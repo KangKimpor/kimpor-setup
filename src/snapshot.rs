@@ -1,0 +1,151 @@
+//! Offscreen test bench (`--features snapshot`).
+//!
+//! Runs the real `App` against a picture instead of the live desktop, feeds it synthetic input
+//! with a fixed time step and writes composited frames. Nothing on the user's screen changes:
+//! point KIMPOR_CONFIG_DIR at a config with `replace=0` and run with
+//! `KIMPOR_SHOT_IN=desktop.bgra KIMPOR_SHOT_SIZE=1920x1200 KIMPOR_SHOT_OUT=dir`.
+
+use crate::app::App;
+use crate::capture::Job;
+use crate::gfx::{Gpu, Surface};
+use crate::wnd::{Event, HookKey, Id};
+use std::env::var;
+use windows::core::Result;
+use windows::Win32::Foundation::*;
+use windows::Win32::Graphics::Direct3D11::*;
+
+/// A still image standing in for the desktop.
+pub struct Desktop {
+    px: Vec<u8>,
+    w: usize,
+    h: usize,
+}
+
+impl Default for Desktop {
+    fn default() -> Self {
+        let size = var("KIMPOR_SHOT_SIZE").unwrap_or_default();
+        let (w, h) = size.split_once('x').and_then(|(a, b)| Some((a.parse().ok()?, b.parse().ok()?))).unwrap_or((0, 0));
+        let px = var("KIMPOR_SHOT_IN").ok().and_then(|p| std::fs::read(p).ok()).unwrap_or_default();
+        assert_eq!(px.len(), w * h * 4, "KIMPOR_SHOT_IN must be raw BGRA of KIMPOR_SHOT_SIZE");
+        Self { px, w, h }
+    }
+}
+
+impl Desktop {
+    pub fn ready(&self) -> bool {
+        self.w > 0
+    }
+
+    pub fn fill(&self, g: &Gpu, job: &mut Job) -> Result<()> {
+        let (w, h) = (job.into.sharp.w as i32, job.into.sharp.h as i32);
+        let mut crop = vec![0u8; (w * h * 4) as usize];
+        for y in 0..h {
+            for x in 0..w {
+                let (sx, sy) = (x + job.at.left, y + job.at.top);
+                if sx >= 0 && sy >= 0 && (sx as usize) < self.w && (sy as usize) < self.h {
+                    let (d, s) = (((y * w + x) * 4) as usize, (sy as usize * self.w + sx as usize) * 4);
+                    crop[d..d + 4].copy_from_slice(&self.px[s..s + 4]);
+                }
+            }
+        }
+        unsafe { g.ctx.UpdateSubresource(&job.into.sharp.tex, 0, None::<*const D3D11_BOX>, crop.as_ptr().cast(), w as u32 * 4, 0) };
+        g.blur(job.into, job.blur)?;
+        if job.measure {
+            job.into.luma = g.luma(&job.into.a)?;
+        }
+        Ok(())
+    }
+
+    /// Premultiplied "over", the same blend the compositor does.
+    pub fn composite(&self, g: &Gpu, layers: &[(&Surface, RECT)], file: &str) -> Result<()> {
+        let mut out = self.px.clone();
+        for (s, at) in layers {
+            let shot = s.shot.borrow();
+            let Some(t) = shot.as_ref() else { continue };
+            let (px, w, h) = g.read(t)?;
+            for y in 0..h {
+                for x in 0..w {
+                    let (dx, dy) = (x as i32 + at.left, y as i32 + at.top);
+                    if dx < 0 || dy < 0 || dx as usize >= self.w || dy as usize >= self.h {
+                        continue;
+                    }
+                    let (d, i) = ((dy as usize * self.w + dx as usize) * 4, (y * w + x) * 4);
+                    let k = 255 - px[i + 3] as u32;
+                    for c in 0..3 {
+                        out[d + c] = (px[i + c] as u32 + (out[d + c] as u32 * k + 127) / 255).min(255) as u8;
+                    }
+                }
+            }
+        }
+        std::fs::write(file, out).map_err(|_| E_FAIL.into())
+    }
+}
+
+const DT: f32 = 1.0 / 120.0;
+
+pub fn run() -> Result<()> {
+    let dir = var("KIMPOR_SHOT_OUT").unwrap_or_else(|_| ".".into());
+    let mut app = App::new()?;
+    let settle = |app: &mut App, frames: usize| {
+        for _ in 0..frames {
+            app.frame(DT);
+        }
+    };
+    // Icons and system state arrive from other threads.
+    for _ in 0..60 {
+        app.frame(DT);
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    let save = |app: &App, name: &str| app.composite(&format!("{dir}/{name}.bgra"));
+    settle(&mut app, 60);
+    save(&app, "dock-rest")?;
+
+    let (w, h) = app.size();
+    for (name, f) in [("dock-hover", 0.50), ("dock-hover-left", 0.40)] {
+        app.handle(Event::Move(Id::DockInput, w * f, h - 40.0));
+        settle(&mut app, 60);
+        save(&app, name)?;
+    }
+    app.handle(Event::RightUp(Id::DockInput, w * 0.40, h - 40.0));
+    settle(&mut app, 60);
+    save(&app, "menu-app")?;
+    app.handle(Event::Down(Id::Menu, 5.0, 5.0));
+    app.handle(Event::Leave(Id::DockInput));
+    settle(&mut app, 60);
+
+    app.handle(Event::Hook(HookKey::ControlCenter));
+    let mut at = 0;
+    for ms in [50, 100, 150, 220, 320] {
+        let frame = ms * 120 / 1000;
+        settle(&mut app, frame - at);
+        at = frame;
+        save(&app, &format!("panel-{ms:03}ms"))?;
+    }
+    settle(&mut app, 120);
+    std::thread::sleep(std::time::Duration::from_millis(1500));
+    settle(&mut app, 60);
+    save(&app, "panel")?;
+    let (x, y) = app.panel_point(0.55, 6.55);
+    app.handle(Event::Down(Id::Panel, x, y));
+    settle(&mut app, 30);
+    save(&app, "panel-drag")?;
+    app.handle(Event::Up(Id::Panel, x, y));
+    let (x, y) = app.panel_point(0.5, 7.15);
+    app.handle(Event::Down(Id::Panel, x, y));
+    app.handle(Event::Up(Id::Panel, x, y));
+    settle(&mut app, 120);
+    save(&app, "panel-edit")?;
+    app.handle(Event::Key(Id::Panel, 0x1b));
+    settle(&mut app, 60);
+    app.handle(Event::RightUp(Id::Bar, 200.0, 10.0));
+    settle(&mut app, 60);
+    save(&app, "menu-settings")?;
+    app.clear_icons();
+    for _ in 0..60 {
+        app.frame(DT);
+        std::thread::sleep(std::time::Duration::from_millis(16));
+    }
+    save(&app, "dock-clear")?;
+    app.shutdown();
+    Ok(())
+}

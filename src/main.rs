@@ -1,0 +1,129 @@
+//! Kimpor's Dock: a Liquid Glass dock, menu bar and Control Center for Windows 11.
+#![windows_subsystem = "windows"]
+
+mod anim;
+mod app;
+mod apps;
+mod bar;
+mod capture;
+mod config;
+mod ctx;
+mod dock;
+mod gfx;
+mod hooks;
+mod icons;
+mod menu;
+mod panel;
+mod preview;
+mod reg;
+#[cfg(feature = "snapshot")]
+mod snapshot;
+mod sys;
+mod taskbar;
+mod text;
+mod wnd;
+
+use std::time::Instant;
+use windows::Win32::Foundation::*;
+use windows::Win32::Graphics::DirectComposition::DCompositionWaitForCompositorClock;
+use windows::Win32::System::Com::*;
+use windows::Win32::System::Diagnostics::Debug::*;
+use windows::Win32::UI::HiDpi::*;
+use windows::Win32::UI::WindowsAndMessaging::*;
+
+fn running_instance() -> Option<HWND> {
+    unsafe { FindWindowW(wnd::CLASS, wnd::MAIN_TITLE).ok().filter(|h| !h.is_invalid()) }
+}
+
+unsafe extern "system" fn on_crash(_: *const EXCEPTION_POINTERS) -> i32 {
+    taskbar::emergency_restore();
+    EXCEPTION_CONTINUE_SEARCH
+}
+
+const EXCEPTION_CONTINUE_SEARCH: i32 = 0;
+
+fn main() {
+    let arg = std::env::args().nth(1).unwrap_or_default();
+    if arg == "--restore" {
+        // Escape hatch: brings the Windows taskbar back whatever state things are in.
+        let mut cfg = config::Config::load();
+        taskbar::restore(cfg.taskbar.take().unwrap_or(0));
+        return cfg.save();
+    }
+    if arg == "--replace" {
+        // Handing over from a previous instance of ourselves; wait for it to be gone.
+        for _ in 0..100 {
+            if running_instance().is_none() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
+    if let Some(h) = running_instance() {
+        let msg = if arg == "--quit" { WM_CLOSE } else { wnd::WM_TOGGLE };
+        unsafe {
+            let _ = PostMessageW(Some(h), msg, WPARAM(0), LPARAM(0));
+        }
+        return;
+    }
+    if arg == "--quit" {
+        return;
+    }
+
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        taskbar::emergency_restore();
+        default_hook(info);
+    }));
+    unsafe {
+        SetUnhandledExceptionFilter(Some(on_crash));
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+    }
+    if let Err(e) = run() {
+        taskbar::emergency_restore();
+        let text = windows::core::HSTRING::from(format!("Kimpor's Dock could not start.\n\n{e}"));
+        unsafe { MessageBoxW(None, &text, windows::core::w!("Kimpor's Dock"), MB_ICONERROR) };
+    }
+}
+
+fn run() -> windows::core::Result<()> {
+    wnd::register()?;
+    #[cfg(feature = "snapshot")]
+    return snapshot::run();
+    #[cfg(not(feature = "snapshot"))]
+    main_loop()
+}
+
+#[cfg_attr(feature = "snapshot", allow(dead_code))]
+fn main_loop() -> windows::core::Result<()> {
+    let mut app = app::App::new()?;
+    let mut last = Instant::now();
+    let mut animating = false;
+    while app.running {
+        unsafe {
+            if animating {
+                // Paced by the compositor, so motion runs at the display's own refresh rate.
+                DCompositionWaitForCompositorClock(None, 50);
+            } else {
+                MsgWaitForMultipleObjectsEx(None, app.timeout(), QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+                last = Instant::now();
+            }
+            let mut m = MSG::default();
+            while PeekMessageW(&mut m, None, 0, 0, PM_REMOVE).as_bool() {
+                let _ = TranslateMessage(&m);
+                DispatchMessageW(&m);
+            }
+        }
+        while let Some(e) = wnd::pop() {
+            app.handle(e);
+        }
+        let now = Instant::now();
+        // After a pause, start with one nominal frame rather than a leap.
+        let dt = if animating { (now - last).as_secs_f32().min(0.05) } else { 1.0 / 120.0 };
+        last = now;
+        animating = app.frame(dt);
+    }
+    app.shutdown();
+    Ok(())
+}

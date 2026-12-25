@@ -1,0 +1,1343 @@
+//! Ties the surfaces together: events in, decisions here, pixels out.
+
+use crate::apps::{self, AppInfo, Tracker};
+use crate::bar::{Bar, Spot};
+use crate::capture::{Capture, Job};
+use crate::config::Config;
+use crate::ctx::{primary_monitor, Ctx};
+use crate::dock::{Click, Dock, Item, Kind};
+use crate::gfx::{Gpu, Quads};
+use crate::menu::{self, Do, Menu, Row};
+use crate::panel::{Action, Hud, Panel, State, Tile};
+use crate::preview::{self, Preview};
+use crate::sys::{Cmd, Poster, Reply, Worker};
+use crate::text::Text;
+use crate::wnd::{self, Event, HookKey, Id};
+use crate::{hooks, icons, reg, taskbar};
+use std::sync::mpsc::{channel, Receiver};
+use std::time::{Duration, Instant};
+use windows::core::Result;
+use windows::Win32::Foundation::*;
+use windows::Win32::Graphics::Dwm::DwmFlush;
+use windows::Win32::System::Shutdown::LockWorkStation;
+use windows::Win32::UI::Input::KeyboardAndMouse::*;
+use windows::Win32::UI::Shell::ABN_FULLSCREENAPP;
+use windows::Win32::UI::Shell::ABN_POSCHANGED;
+use windows::Win32::UI::WindowsAndMessaging::*;
+
+const RUN_KEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+const RUN_NAME: &str = "KimporsDock";
+const TRASH: &str = "shell:RecycleBinFolder";
+
+/// Things that happen a little later. Each kind has at most one pending deadline.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Timer {
+    /// Re-read the window list.
+    Sync,
+    /// Clock, battery, fullscreen, overlap and taskbar checks.
+    House,
+    OpenPreview,
+    ClosePreview,
+    /// Take a fresh still of what is behind the dock and bar.
+    Still,
+    Still2,
+    AutoHide,
+    /// Poll media and volume while the panel is open.
+    Poll,
+    /// Give idle GPU memory back.
+    Trim,
+    /// Shortcut to press once the panel is out of the way.
+    Shortcut,
+    Rebuild,
+    /// The Recycle Bin changed; fetch its icon again.
+    Trash,
+}
+
+pub struct App {
+    ctx: Ctx,
+    dock: Dock,
+    bar: Bar,
+    panel: Panel,
+    hud: Hud,
+    menu: Menu,
+    preview: Preview,
+    st: State,
+    tracker: Tracker,
+    capture: Capture,
+    rx: Receiver<Reply>,
+    out: Poster,
+    dock_space: taskbar::Reserve,
+    bar_space: taskbar::Reserve,
+    timers: Vec<(Timer, Instant)>,
+    /// The last foreground window that was not ours.
+    front: HWND,
+    shortcut: Vec<VIRTUAL_KEY>,
+    excluded: bool,
+    /// Another window is over (under) the dock, so its glass must be live.
+    covered: bool,
+    quiet_polls: u32,
+    last_poll: Instant,
+    peeking: Option<Instant>,
+    pub running: bool,
+}
+
+fn after(ms: u64) -> Instant {
+    Instant::now() + Duration::from_millis(ms)
+}
+
+impl App {
+    pub fn new() -> Result<Self> {
+        let mut cfg = Config::load();
+        let (tx, rx) = channel();
+        let out = Poster { tx, wake: wnd::wake };
+        let (monitor, scale) = primary_monitor();
+        wnd::create(Id::Main)?;
+        let (dock, bar) = (Dock::new()?, Bar::new()?);
+        if cfg.first_run {
+            cfg.pins = apps::default_pins();
+        }
+        let mut app = Self {
+            dock_space: taskbar::Reserve::new(dock.input, Id::DockInput),
+            bar_space: taskbar::Reserve::new(bar.hwnd, Id::Bar),
+            dock,
+            bar,
+            panel: Panel::new()?,
+            hud: Hud::new()?,
+            menu: Menu::new()?,
+            preview: Preview::new()?,
+            st: State::default(),
+            tracker: Tracker::default(),
+            capture: Capture::default(),
+            rx,
+            timers: vec![],
+            front: HWND::default(),
+            shortcut: vec![],
+            excluded: false,
+            covered: false,
+            quiet_polls: 0,
+            last_poll: Instant::now(),
+            peeking: None,
+            running: true,
+            ctx: Ctx { g: Gpu::new()?, text: Text::new()?, cfg, worker: Worker::new(out.clone()), scale, monitor, quads: Quads::default(), shapes: vec![] },
+            out,
+        };
+        app.start()?;
+        Ok(app)
+    }
+
+    fn start(&mut self) -> Result<()> {
+        if self.ctx.cfg.replace {
+            self.take_over();
+        }
+        let mut first = Item::new(Kind::Launcher, true);
+        first.set_icon(self.ctx.g.image(icons::SIZE as u32, icons::SIZE as u32, &icons::launcher(self.ctx.cfg.clear_icons))?);
+        self.dock.items.push(first);
+        let pins: Vec<AppInfo> = self.ctx.cfg.pins.iter().filter_map(|p| apps::resolve(p)).collect();
+        for info in pins {
+            self.dock.items.push(Item::new(Kind::App(info), true));
+        }
+        self.dock.items.push(Item::new(Kind::Trash, true));
+        for i in 0..self.dock.items.len() {
+            self.dock.revive(i);
+        }
+        self.sync_windows();
+        self.load_icons(false);
+        if self.ctx.cfg.first_run {
+            self.ctx.cfg.first_run = false;
+            self.ctx.cfg.save();
+        }
+        self.bar.update();
+        self.ctx.worker.send(Cmd::Refresh);
+        self.layout()?;
+        self.still();
+        self.set_visible(!self.fullscreen());
+        self.arm(Timer::House, 2000);
+        self.arm(Timer::Still, 700); // the taskbar has finished sliding away by then
+        Ok(())
+    }
+
+    /// (Re)builds everything that depends on the monitor.
+    fn layout(&mut self) -> Result<()> {
+        self.ctx.measure_monitor();
+        self.dock.resize(&mut self.ctx)?;
+        self.bar.resize(&self.ctx)?;
+        self.reserve();
+        Ok(())
+    }
+
+    fn reserve(&mut self) {
+        let m = self.ctx.monitor;
+        self.bar_space.set(m, self.bar.win.bottom - self.bar.win.top);
+        let px = if self.ctx.cfg.autohide { 0 } else { self.dock.reserved(&self.ctx) };
+        self.dock_space.set(m, px);
+    }
+
+    fn take_over(&mut self) {
+        if self.ctx.cfg.taskbar.is_none() {
+            // Remember the user's own setting before touching it, even if we later crash.
+            self.ctx.cfg.taskbar = Some(taskbar::state());
+            if !self.ctx.cfg.first_run {
+                self.ctx.cfg.save();
+            }
+        }
+        taskbar::hide();
+        hooks::start();
+    }
+
+    fn give_back(&mut self) {
+        hooks::stop();
+        if let Some(s) = self.ctx.cfg.taskbar.take() {
+            taskbar::restore(s);
+            self.ctx.cfg.save();
+        }
+    }
+
+    pub fn shutdown(&mut self) {
+        self.dock_space.release();
+        self.bar_space.release();
+        self.give_back();
+    }
+
+    // ------------------------------------------------------------------ timers
+
+    fn arm(&mut self, t: Timer, ms: u64) {
+        self.cancel(t);
+        self.timers.push((t, after(ms)));
+    }
+
+    fn arm_once(&mut self, t: Timer, ms: u64) {
+        if !self.timers.iter().any(|x| x.0 == t) {
+            self.timers.push((t, after(ms)));
+        }
+    }
+
+    fn cancel(&mut self, t: Timer) {
+        self.timers.retain(|x| x.0 != t);
+    }
+
+    /// How long the main loop may sleep.
+    pub fn timeout(&self) -> u32 {
+        let now = Instant::now();
+        let mut t = self.timers.iter().map(|x| x.1.saturating_duration_since(now)).min().unwrap_or(Duration::from_secs(5));
+        if self.capture.active() {
+            // Live glass: follow motion closely, but back off when nothing behind us moves.
+            t = t.min(Duration::from_millis(if self.quiet_polls < 40 { 8 } else { 50 }));
+        }
+        if let Some(s) = self.hud.waiting() {
+            t = t.min(Duration::from_secs_f32(s));
+        }
+        t.as_millis() as u32 + 1
+    }
+
+    fn run_timers(&mut self) {
+        let now = Instant::now();
+        while let Some(i) = self.timers.iter().position(|x| x.1 <= now) {
+            let (t, _) = self.timers.swap_remove(i);
+            match t {
+                Timer::Sync => self.sync_windows(),
+                Timer::House => self.housekeeping(),
+                Timer::OpenPreview => self.open_preview(),
+                Timer::ClosePreview => {
+                    if !self.preview.inside {
+                        self.preview.close();
+                    }
+                }
+                Timer::Still | Timer::Still2 => self.still(),
+                Timer::AutoHide => {
+                    if self.ctx.cfg.autohide && self.dock.hover.is_none() && !self.preview.open && !self.menu.open && !self.dock.dragging() {
+                        self.dock.hide.to = 1.0;
+                        self.dock.dirty = true;
+                    }
+                }
+                Timer::Poll => {
+                    if self.panel.open {
+                        self.ctx.worker.send(Cmd::Poll);
+                        self.arm(Timer::Poll, 1000);
+                    }
+                }
+                Timer::Trim => {
+                    if !self.capture.active() {
+                        self.ctx.g.trim();
+                    }
+                }
+                Timer::Trash => self.fetch_icons(vec![(TRASH.into(), false)]),
+                Timer::Shortcut => hooks::tap(&std::mem::take(&mut self.shortcut)),
+                Timer::Rebuild => {
+                    let _ = self.layout();
+                    self.still();
+                }
+            }
+        }
+    }
+
+    fn housekeeping(&mut self) {
+        self.arm(Timer::House, 2000);
+        self.bar.update();
+        self.set_visible(!self.fullscreen());
+        if self.ctx.cfg.replace {
+            let resting = self.peeking.is_none_or(|t| t.elapsed().as_secs() >= 2) && !taskbar::in_use();
+            if resting && taskbar::is_showing() {
+                taskbar::hide();
+                self.peeking = None;
+            }
+        }
+        self.check_covered();
+    }
+
+    // ------------------------------------------------------------------- glass
+
+    fn set_excluded(&mut self, on: bool) {
+        if self.excluded != on {
+            self.excluded = on;
+            for h in [self.dock.hwnd, self.bar.hwnd, self.panel.hwnd, self.hud.hwnd, self.menu.hwnd, self.preview.hwnd] {
+                wnd::exclude_from_capture(h, on);
+            }
+            if on {
+                // The compositor needs a frame or two before captures stop containing us.
+                unsafe {
+                    let _ = DwmFlush();
+                    let _ = DwmFlush();
+                }
+            }
+        }
+    }
+
+    fn wants_live(&self) -> bool {
+        self.dock.visible && !self.ctx.cfg.in_captures && (self.covered || self.panel.visible() || self.menu.surface.is_some() || self.hud.surface.is_some())
+    }
+
+    /// Captures every glass surface once, then either stays live or goes back to costing nothing.
+    fn still(&mut self) {
+        self.set_excluded(true);
+        if self.capture.restart(&self.ctx.g).is_ok() {
+            let _ = self.poll_glass(60, true);
+        }
+        self.quiet_polls = 0;
+        self.settle();
+    }
+
+    /// Fills a popup's backdrop before it is first shown.
+    fn prime(&mut self) {
+        if !self.ctx.cfg.in_captures {
+            self.set_excluded(true);
+        }
+        if self.capture.restart(&self.ctx.g).is_ok() {
+            let _ = self.poll_glass(60, true);
+        }
+        self.quiet_polls = 0;
+    }
+
+    /// Stops capturing when no surface needs live glass.
+    fn settle(&mut self) {
+        if !self.wants_live() {
+            if self.capture.active() || self.excluded {
+                self.capture.stop();
+                self.set_excluded(false);
+                self.arm(Timer::Trim, 1500);
+            }
+        } else if !self.capture.active() && self.last_poll.elapsed().as_millis() > 500 {
+            // Lost to a mode switch, UAC prompt or fullscreen game: try again now and then.
+            self.last_poll = Instant::now();
+            self.set_excluded(true);
+            if self.capture.restart(&self.ctx.g).is_ok() {
+                let _ = self.poll_glass(30, true);
+            }
+        }
+    }
+
+    fn poll_glass(&mut self, wait: u32, all: bool) -> Result<()> {
+        self.last_poll = Instant::now();
+        let popups_only = self.ctx.cfg.in_captures && !self.excluded;
+        let mut jobs: Vec<Job> = vec![];
+        let mut dirty: Vec<&mut bool> = vec![];
+        if let (Some(b), false) = (self.dock.surface.as_mut().and_then(|s| s.back.as_mut()), popups_only) {
+            jobs.push(Job { at: self.dock.win, into: b, blur: 1, measure: all });
+            dirty.push(&mut self.dock.dirty);
+        }
+        if let (Some(b), true, false) = (self.bar.surface.as_mut().and_then(|s| s.back.as_mut()), all, popups_only) {
+            jobs.push(Job { at: self.bar.win, into: b, blur: 0, measure: true });
+            dirty.push(&mut self.bar.dirty);
+        }
+        if let Some(b) = self.panel.surface.as_mut().and_then(|s| s.back.as_mut()) {
+            jobs.push(Job { at: self.panel.win, into: b, blur: 2, measure: all });
+            dirty.push(&mut self.panel.dirty);
+        }
+        if let Some(b) = self.menu.surface.as_mut().and_then(|s| s.back.as_mut()) {
+            jobs.push(Job { at: self.menu.win, into: b, blur: 3, measure: all });
+            dirty.push(&mut self.menu.dirty);
+        }
+        if let Some(b) = self.hud.surface.as_mut().and_then(|s| s.back.as_mut()) {
+            jobs.push(Job { at: self.hud.win, into: b, blur: 2, measure: all });
+            dirty.push(&mut self.hud.dirty);
+        }
+        let changed = self.capture.poll(&self.ctx.g, wait, all, &mut jobs)?;
+        let mut any = false;
+        for (d, c) in dirty.into_iter().zip(changed) {
+            *d |= c;
+            any |= c;
+        }
+        self.quiet_polls = if any { 0 } else { self.quiet_polls.saturating_add(1) };
+        Ok(())
+    }
+
+    /// Checks whether another window sits behind the dock.
+    fn check_covered(&mut self) {
+        let p = self.dock.plate();
+        let covered = self.dock.visible
+            && self.dock.hide.to < 0.5
+            && self.tracker.windows().iter().any(|w| unsafe {
+                let mut r = RECT::default();
+                !IsIconic(w.hwnd).as_bool() && GetWindowRect(w.hwnd, &mut r).is_ok() && r.left < p.right && r.right > p.left && r.top < p.bottom && r.bottom > p.top + 2
+            });
+        if covered != self.covered {
+            self.covered = covered;
+            self.still();
+        }
+    }
+
+    // ---------------------------------------------------------------- windows
+
+    fn fullscreen(&self) -> bool {
+        unsafe {
+            let h = GetForegroundWindow();
+            let mut r = RECT::default();
+            if h.is_invalid() || GetWindowRect(h, &mut r).is_err() || self.is_ours(h) {
+                return false;
+            }
+            let m = self.ctx.monitor;
+            let covers = r.left <= m.left && r.top <= m.top && r.right >= m.right && r.bottom >= m.bottom;
+            covers && !matches!(taskbar::class(h).as_str(), "Progman" | "WorkerW" | "XamlExplorerHostIslandWindow" | "Windows.UI.Core.CoreWindow" | "ForegroundStaging" | "MultitaskingViewFrame")
+        }
+    }
+
+    fn is_ours(&self, h: HWND) -> bool {
+        let mut pid = 0;
+        unsafe { GetWindowThreadProcessId(h, Some(&mut pid)) };
+        pid == std::process::id()
+    }
+
+    fn set_visible(&mut self, on: bool) {
+        if on == self.dock.visible {
+            return;
+        }
+        self.dock.visible = on;
+        self.bar.visible = on;
+        if on {
+            self.dock.dirty = true;
+            self.bar.dirty = true;
+            self.draw();
+        } else {
+            self.panel.close();
+            self.menu.close();
+            self.preview.close();
+        }
+        for h in [self.dock.hwnd, self.dock.input, self.bar.hwnd] {
+            wnd::show(h, on);
+        }
+        self.settle();
+        if on {
+            self.arm(Timer::Still, 250);
+        }
+    }
+
+    fn sync_windows(&mut self) {
+        let list = self.tracker.windows();
+        let fg = unsafe { GetForegroundWindow() };
+        if !fg.is_invalid() && !self.is_ours(fg) {
+            self.front = fg;
+        }
+        let before: Vec<bool> = self.dock.items.iter().map(|i| i.windows.is_empty()).collect();
+        self.dock.items.iter_mut().for_each(|i| i.windows.clear());
+        let mut fresh = false;
+        for w in &list {
+            // An exact app id beats a shared executable.
+            let same_id = |i: &Item| i.app().is_some_and(|a| !w.id.aumid.is_empty() && a.id.aumid.eq_ignore_ascii_case(&w.id.aumid));
+            let found = self.dock.items.iter().position(same_id).or_else(|| self.dock.items.iter().position(|i| i.app().is_some_and(|a| a.id.matches(&w.id))));
+            match found {
+                Some(i) => {
+                    self.dock.items[i].windows.push(w.hwnd);
+                    if self.dock.is_leaving(i) {
+                        self.dock.revive(i);
+                    }
+                }
+                None => {
+                    let mut item = Item::new(Kind::App(apps::describe(&w.id)), false);
+                    item.windows.push(w.hwnd);
+                    let at = self.dock.items.len().saturating_sub(1);
+                    self.dock.items.insert(at, item);
+                    self.dock.revive(at);
+                    self.dock.hover = None;
+                    fresh = true;
+                }
+            }
+        }
+        for i in 0..self.dock.items.len() {
+            let it = &self.dock.items[i];
+            if it.app().is_some() && !it.pinned && it.windows.is_empty() && !self.dock.is_leaving(i) {
+                self.dock.remove(i);
+            } else if !fresh && before.get(i) == Some(&true) && !it.windows.is_empty() {
+                self.dock.settle_bounce(i);
+            }
+        }
+        if fresh {
+            let _ = self.dock.resize(&mut self.ctx);
+            self.load_icons(false);
+            self.arm(Timer::Still, 400);
+        }
+        if self.preview.open {
+            let alive = self.preview.windows().all(|h| list.iter().any(|w| w.hwnd == h));
+            if !alive {
+                self.reopen_preview();
+            }
+        }
+        self.bar.app = self.front_name();
+        self.bar.dirty = true;
+        self.dock.dirty = true;
+        self.set_visible(!self.fullscreen());
+        self.check_covered();
+    }
+
+    fn active_item(&self) -> Option<usize> {
+        self.dock.items.iter().position(|i| i.windows.contains(&self.front))
+    }
+
+    fn front_name(&self) -> String {
+        self.active_item().map_or("Desktop".into(), |i| self.dock.items[i].name().to_string())
+    }
+
+    /// Loads missing icons (or all of them) off the UI thread; they fade in as they arrive.
+    fn load_icons(&self, all: bool) {
+        let mut want: Vec<(String, bool)> = vec![];
+        for it in &self.dock.items {
+            if all || it.icon.is_none() {
+                match &it.kind {
+                    Kind::App(a) => want.push((a.path.clone(), true)),
+                    Kind::Trash => want.push((TRASH.into(), false)),
+                    Kind::Launcher => {}
+                }
+            }
+        }
+        if !want.is_empty() {
+            self.fetch_icons(want);
+        }
+    }
+
+    fn fetch_icons(&self, want: Vec<(String, bool)>) {
+        let (out, clear) = (self.out.clone(), self.ctx.cfg.clear_icons);
+        let _ = std::thread::Builder::new().name("icons".into()).stack_size(512 << 10).spawn(move || unsafe {
+            use windows::Win32::System::Com::*;
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            for (path, plate) in want {
+                let px = icons::load(&path, plate, clear);
+                out.send(Reply::Icon(path, px));
+            }
+            CoUninitialize();
+        });
+    }
+
+    fn save_pins(&mut self) {
+        self.ctx.cfg.pins = self.dock.items.iter().filter(|i| i.pinned).filter_map(|i| i.app().map(|a| a.path.clone())).collect();
+        self.ctx.cfg.save();
+    }
+
+    // ----------------------------------------------------------------- popups
+
+    fn toggle_panel(&mut self) {
+        if self.panel.open {
+            self.panel.close();
+            self.bar.control_open = false;
+            self.bar.dirty = true;
+            return;
+        }
+        if !self.dock.visible {
+            return;
+        }
+        self.menu.close();
+        self.preview.close();
+        self.hud.dismiss();
+        let anchor = self.bar.control_anchor();
+        if self.panel.prepare(&self.ctx, &self.st, anchor).is_err() {
+            return;
+        }
+        self.prime();
+        self.panel.reveal();
+        let _ = self.panel.draw(&mut self.ctx, &self.st);
+        wnd::show(self.panel.hwnd, true);
+        wnd::focus(self.panel.hwnd);
+        self.bar.control_open = true;
+        self.bar.dirty = true;
+        self.ctx.worker.send(Cmd::Refresh);
+        self.arm(Timer::Poll, 1000);
+    }
+
+    fn open_menu(&mut self, rows: Vec<Row>, x: f32, y: f32, up: bool) {
+        self.preview.close();
+        self.hud.dismiss();
+        self.cancel(Timer::OpenPreview);
+        if self.menu.prepare(&mut self.ctx, rows, x, y, up).is_err() {
+            return;
+        }
+        self.prime();
+        self.menu.reveal();
+        let _ = self.menu.draw(&mut self.ctx);
+        wnd::show(self.menu.hwnd, true);
+        wnd::focus(self.menu.hwnd);
+    }
+
+    fn settings_rows(&self) -> Vec<Row> {
+        let c = &self.ctx.cfg;
+        vec![
+            Row::Slider("Size", (c.icon - 32.0) / 40.0, Do::Size),
+            Row::Slider("Magnification", c.magnify - 1.0, Do::Magnify),
+            Row::Line,
+            Row::Check("Automatically Hide Dock".into(), c.autohide, Do::AutoHide),
+            Row::Check("Clear Glass Icons".into(), c.clear_icons, Do::ClearIcons),
+            Row::Check("Replace Windows Taskbar".into(), c.replace, Do::Replace),
+            Row::Check("Show in Screenshots".into(), c.in_captures, Do::InCaptures),
+            Row::Check("Open at Login".into(), reg::exists(RUN_KEY, RUN_NAME), Do::AtLogin),
+            Row::Line,
+            Row::Action("Quit Kimpor's Dock".into(), Do::Quit),
+        ]
+    }
+
+    fn dock_menu(&mut self, x: f32, y: f32) {
+        let Some(i) = self.dock.item_at(x, y) else {
+            let top = self.dock.plate().top as f32 - self.ctx.px(8.0);
+            let rows = self.settings_rows();
+            return self.open_menu(rows, x, top, true);
+        };
+        let it = &self.dock.items[i];
+        let rows = match &it.kind {
+            Kind::Launcher => self.settings_rows(),
+            Kind::Trash => vec![Row::Action("Open".into(), Do::OpenTrash), Row::Line, Row::Action("Empty Recycle Bin...".into(), Do::EmptyTrash)],
+            Kind::App(a) => {
+                let app = || a.path.clone();
+                let mut rows: Vec<Row> = it.windows.iter().take(8).map(|h| Row::Check(apps::title(*h), *h == self.front, Do::Raise(h.0 as isize))).collect();
+                if !rows.is_empty() {
+                    rows.push(Row::Line);
+                }
+                rows.push(Row::Action(if it.windows.is_empty() { "Open" } else { "New Window" }.into(), Do::NewWindow(app())));
+                rows.push(if it.pinned { Row::Action("Remove from Dock".into(), Do::Unpin(app())) } else { Row::Action("Keep in Dock".into(), Do::Pin(app())) });
+                match it.windows.len() {
+                    0 => {}
+                    1 => rows.extend([Row::Line, Row::Action("Close Window".into(), Do::CloseAll(app()))]),
+                    n => rows.extend([Row::Line, Row::Action(format!("Close All {n} Windows"), Do::CloseAll(app()))]),
+                }
+                rows
+            }
+        };
+        let (ax, ay) = self.dock.anchor(&self.ctx, i);
+        self.open_menu(rows, ax, ay - self.ctx.px(8.0), true);
+    }
+
+    fn open_preview(&mut self) {
+        let Some(i) = self.dock.hover else { return };
+        if self.menu.open || self.dock.dragging() || self.dock.items[i].windows.is_empty() {
+            return;
+        }
+        let it = &self.dock.items[i];
+        let Some(owner) = it.app().map(|a| a.path.clone()) else { return };
+        if self.preview.open && self.preview.owner.as_deref() == Some(&owner) {
+            return;
+        }
+        let anchor = self.dock.anchor(&self.ctx, i);
+        let (windows, icon) = (it.windows.clone(), it.icon.clone());
+        if self.preview.show(&mut self.ctx, &owner, &windows, icon, anchor).is_ok() {
+            let _ = self.preview.draw(&mut self.ctx);
+            wnd::show(self.preview.hwnd, true);
+        }
+    }
+
+    /// Rebuilds the open preview after its app gained or lost windows.
+    fn reopen_preview(&mut self) {
+        let owner = self.preview.owner.take();
+        let item = self.dock.items.iter().position(|i| i.app().is_some_and(|a| Some(&a.path) == owner.as_ref()) && !i.windows.is_empty());
+        let Some(i) = item else { return self.preview.close() };
+        let (windows, icon) = (self.dock.items[i].windows.clone(), self.dock.items[i].icon.clone());
+        let anchor = self.dock.anchor(&self.ctx, i);
+        let _ = self.preview.show(&mut self.ctx, &owner.unwrap_or_default(), &windows, icon, anchor);
+    }
+
+    /// The hovered dock item changed: move, open or schedule closing the preview.
+    fn hover_changed(&mut self) {
+        let runs = self.dock.hover.is_some_and(|i| !self.dock.items[i].windows.is_empty());
+        if runs && !self.menu.open {
+            self.cancel(Timer::ClosePreview);
+            // Once one is up, sliding along the dock switches immediately.
+            self.arm(Timer::OpenPreview, if self.preview.open { 30 } else { 380 });
+        } else {
+            self.cancel(Timer::OpenPreview);
+            if self.preview.open {
+                self.arm(Timer::ClosePreview, 220);
+            }
+        }
+        if self.ctx.cfg.autohide {
+            match self.dock.hover {
+                Some(_) => self.cancel(Timer::AutoHide),
+                None => self.arm(Timer::AutoHide, 450),
+            }
+        }
+    }
+
+    // ---------------------------------------------------------------- actions
+
+    fn click_item(&mut self, i: usize) {
+        self.cancel(Timer::OpenPreview);
+        let it = &self.dock.items[i];
+        match &it.kind {
+            Kind::Launcher => hooks::tap(&[VK_LWIN]),
+            Kind::Trash => apps::launch(TRASH),
+            Kind::App(a) if it.windows.is_empty() => {
+                apps::launch(&a.path);
+                self.dock.items[i].start_bounce(5);
+            }
+            Kind::App(a) => {
+                let picked = (self.preview.open && self.preview.touched && self.preview.owner.as_deref() == Some(&a.path)).then(|| self.preview.current()).flatten();
+                let front = it.windows.contains(&self.front);
+                match picked {
+                    Some(h) => apps::activate(h),
+                    None if front && it.windows.len() == 1 => {
+                        if unsafe { IsIconic(self.front).as_bool() } { apps::activate(self.front) } else { apps::minimize(self.front) }
+                    }
+                    // Already in front: cycle to this app's rearmost window.
+                    None if front => apps::activate(*it.windows.last().unwrap()),
+                    None => apps::activate(it.windows[0]),
+                }
+                self.preview.close();
+            }
+        }
+    }
+
+    fn run(&mut self, d: Do) {
+        match d {
+            Do::Raise(h) => apps::activate(HWND(h as *mut _)),
+            Do::NewWindow(p) => {
+                apps::launch(&p);
+                if let Some(i) = self.item_of(&p) {
+                    self.dock.items[i].start_bounce(3);
+                }
+            }
+            Do::Pin(p) => {
+                if let Some(i) = self.item_of(&p) {
+                    self.dock.items[i].pinned = true;
+                    self.save_pins();
+                }
+            }
+            Do::Unpin(p) => {
+                if let Some(i) = self.item_of(&p) {
+                    self.unpin(i);
+                }
+            }
+            Do::CloseAll(p) => self.item_of(&p).into_iter().flat_map(|i| &self.dock.items[i].windows).for_each(|h| apps::close(*h)),
+            Do::OpenTrash => apps::launch(TRASH),
+            Do::EmptyTrash => apps::empty_trash(),
+            Do::AutoHide => {
+                self.ctx.cfg.autohide ^= true;
+                self.ctx.cfg.save();
+                self.dock.hide.to = 0.0;
+                self.reserve();
+                if self.ctx.cfg.autohide {
+                    self.arm(Timer::AutoHide, 900);
+                }
+                let _ = self.dock.resize(&mut self.ctx);
+                self.arm(Timer::Still, 500);
+            }
+            Do::ClearIcons => {
+                self.ctx.cfg.clear_icons ^= true;
+                self.ctx.cfg.save();
+                if let Ok(t) = self.ctx.g.image(icons::SIZE as u32, icons::SIZE as u32, &icons::launcher(self.ctx.cfg.clear_icons)) {
+                    self.dock.items[0].set_icon(t);
+                }
+                self.load_icons(true);
+            }
+            Do::Replace => {
+                self.ctx.cfg.replace ^= true;
+                if self.ctx.cfg.replace { self.take_over() } else { self.give_back() }
+                self.ctx.cfg.save();
+                self.arm(Timer::Rebuild, 600);
+            }
+            Do::InCaptures => {
+                self.ctx.cfg.in_captures ^= true;
+                self.ctx.cfg.save();
+            }
+            Do::AtLogin => match std::env::current_exe() {
+                _ if reg::exists(RUN_KEY, RUN_NAME) => reg::delete(RUN_KEY, RUN_NAME),
+                Ok(p) => reg::set_string(RUN_KEY, RUN_NAME, &format!("\"{}\"", p.display())),
+                Err(_) => {}
+            },
+            Do::SetOutput(id) => self.ctx.worker.send(Cmd::Output(id)),
+            Do::Quit => self.running = false,
+            Do::Size | Do::Magnify => {}
+        }
+    }
+
+    fn slide(&mut self, d: Do, v: f32) {
+        match d {
+            Do::Size => self.ctx.cfg.icon = (32.0 + 40.0 * v).round(),
+            Do::Magnify => self.ctx.cfg.magnify = 1.0 + v,
+            _ => return,
+        }
+        let _ = self.dock.resize(&mut self.ctx);
+        // New surfaces start empty; the menu keeps glass live, so ask for a full frame.
+        self.prime();
+    }
+
+    fn item_of(&self, path: &str) -> Option<usize> {
+        self.dock.items.iter().position(|i| i.app().is_some_and(|a| a.path == path))
+    }
+
+    fn unpin(&mut self, i: usize) {
+        let Some(it) = self.dock.items.get_mut(i) else { return };
+        it.pinned = false;
+        if it.windows.is_empty() {
+            self.dock.remove(i);
+        }
+        self.save_pins();
+    }
+
+    fn act(&mut self, a: Action) {
+        match a {
+            Action::Volume(v) => {
+                (self.st.volume, self.st.muted) = (v, false);
+                self.bar.dirty = true;
+                self.ctx.worker.send(Cmd::Volume(v));
+                self.panel.sync(&self.st);
+            }
+            Action::Brightness(v) => {
+                self.st.brightness = Some(v);
+                self.ctx.worker.send(Cmd::Brightness(v));
+                self.panel.sync(&self.st);
+            }
+            Action::Mute => self.ctx.worker.send(Cmd::ToggleMute),
+            Action::Media(k) => self.ctx.worker.send(Cmd::Media(k)),
+            Action::LayoutChanged => self.ctx.cfg.save(),
+            Action::Close => self.close_panel(),
+            Action::Outputs(x, y) => {
+                let rows: Vec<Row> = self.st.outputs.iter().map(|o| Row::Check(o.name.clone(), o.current, Do::SetOutput(o.id.clone()))).collect();
+                if !rows.is_empty() {
+                    let x = x + self.ctx.px(292.0);
+                    self.open_menu(rows, x, y + self.ctx.px(6.0), false);
+                }
+            }
+            Action::Toggle(t) => self.toggle(t),
+        }
+    }
+
+    fn close_panel(&mut self) {
+        self.panel.close();
+        self.bar.control_open = false;
+        self.bar.dirty = true;
+    }
+
+    fn toggle(&mut self, t: Tile) {
+        // Flip the tile right away and let the worker's answer correct it if the switch failed.
+        let mut keys = |k: &[VIRTUAL_KEY]| {
+            self.shortcut = k.to_vec();
+            true
+        };
+        let close = match t {
+            Tile::Wifi => match self.st.wifi {
+                Some(on) => {
+                    self.st.wifi = Some(!on);
+                    self.ctx.worker.send(Cmd::Wifi(!on));
+                    false
+                }
+                None => settings_page(t),
+            },
+            Tile::Bluetooth => match self.st.bluetooth {
+                Some(on) => {
+                    self.st.bluetooth = Some(!on);
+                    self.ctx.worker.send(Cmd::Bluetooth(!on));
+                    false
+                }
+                None => settings_page(t),
+            },
+            Tile::Dark => {
+                self.st.dark ^= true;
+                self.ctx.worker.send(Cmd::Dark);
+                false
+            }
+            Tile::Night => match &mut self.st.night {
+                Some(on) => {
+                    *on ^= true;
+                    self.ctx.worker.send(Cmd::Night);
+                    false
+                }
+                None => settings_page(t),
+            },
+            Tile::Focus => match &mut self.st.focus {
+                Some(on) => {
+                    *on ^= true;
+                    self.ctx.worker.send(Cmd::Focus);
+                    false
+                }
+                None => settings_page(t),
+            },
+            Tile::Windows => keys(&[VK_LWIN, VK_TAB]),
+            Tile::Project => keys(&[VK_LWIN, VK_P]),
+            Tile::Cast => keys(&[VK_LWIN, VK_K]),
+            Tile::Screenshot => keys(&[VK_LWIN, VK_SHIFT, VK_S]),
+            Tile::Record => keys(&[VK_LWIN, VK_SHIFT, VK_R]),
+            Tile::Settings => settings_page(t),
+            Tile::Lock => unsafe { LockWorkStation().is_ok() },
+            Tile::Media | Tile::Display | Tile::Sound => false,
+        };
+        if close {
+            self.close_panel();
+            if !self.shortcut.is_empty() {
+                self.arm(Timer::Shortcut, 220);
+            }
+        } else {
+            self.panel.sync(&self.st);
+            self.bar.dirty = true;
+        }
+    }
+
+    fn click_bar(&mut self, spot: Spot) {
+        if spot != Spot::Control && self.panel.open {
+            self.close_panel();
+        }
+        match spot {
+            Spot::Start => hooks::tap(&[VK_LWIN]),
+            Spot::App => {
+                let rows = self.settings_rows();
+                let x = self.ctx.monitor.left as f32 + self.ctx.px(246.0);
+                self.open_menu(rows, x, self.bar.win.bottom as f32 + self.ctx.px(6.0), false);
+            }
+            Spot::Tray => {
+                if self.ctx.cfg.replace {
+                    self.peeking = Some(Instant::now());
+                    taskbar::peek();
+                }
+                hooks::tap(&[VK_LWIN, VK_B]);
+            }
+            Spot::Volume | Spot::Control => self.toggle_panel(),
+            Spot::Wifi => apps::launch("ms-availablenetworks:"),
+            Spot::Battery => apps::launch("ms-settings:powersleep"),
+            Spot::Clock => hooks::tap(&[VK_LWIN, VK_N]),
+        }
+    }
+
+    // ----------------------------------------------------------------- events
+
+    pub fn handle(&mut self, e: Event) {
+        match e {
+            Event::Move(Id::DockInput, x, y) => {
+                self.cancel(Timer::AutoHide);
+                if self.dock.hide.to > 0.5 {
+                    self.dock.hide.to = 0.0;
+                    let _ = self.dock.resize(&mut self.ctx);
+                }
+                let before = self.dock.hover;
+                self.dock.on_move(&self.ctx, x, y);
+                if before != self.dock.hover {
+                    self.hover_changed();
+                }
+                if self.dock.dragging() && self.preview.open {
+                    self.preview.close();
+                }
+            }
+            Event::Leave(Id::DockInput) => {
+                let before = self.dock.hover;
+                self.dock.on_leave();
+                if before.is_some() || self.ctx.cfg.autohide {
+                    self.hover_changed();
+                }
+            }
+            Event::Down(Id::DockInput, x, y) => {
+                self.menu.close();
+                if self.panel.open {
+                    self.close_panel();
+                }
+                self.dock.on_down(x, y);
+            }
+            Event::Up(Id::DockInput, x, y) => match self.dock.on_up(x, y) {
+                Click::Item(i) => self.click_item(i),
+                Click::Rearranged => self.save_pins(),
+                Click::Removed(i) => self.unpin(i),
+                Click::None => {}
+            },
+            Event::CaptureLost(Id::DockInput) => self.dock.cancel_press(),
+            Event::RightUp(Id::DockInput, x, y) => self.dock_menu(x, y),
+            Event::Wheel(Id::DockInput | Id::Preview, n) => {
+                if self.preview.open {
+                    self.preview.on_wheel(n);
+                } else if self.dock.hover.is_some() {
+                    self.cancel(Timer::OpenPreview);
+                    self.open_preview();
+                }
+            }
+            Event::Drop(files) => {
+                for f in files {
+                    let ext = f.rsplit('.').next().unwrap_or_default().to_lowercase();
+                    let Some(info) = matches!(ext.as_str(), "lnk" | "exe").then(|| apps::resolve(&f)).flatten() else { continue };
+                    if let Some(i) = self.dock.items.iter().position(|i| i.app().is_some_and(|a| a.id.matches(&info.id))) {
+                        self.dock.items[i].pinned = true;
+                    } else {
+                        let at = self.dock.items.len() - 1;
+                        self.dock.items.insert(at, Item::new(Kind::App(info), true));
+                        self.dock.revive(at);
+                    }
+                }
+                let _ = self.dock.resize(&mut self.ctx);
+                self.load_icons(false);
+                self.save_pins();
+                self.arm(Timer::Still, 300);
+            }
+
+            Event::Move(Id::Preview, x, y) => {
+                self.cancel(Timer::ClosePreview);
+                self.preview.on_move(x, y);
+            }
+            Event::Leave(Id::Preview) => {
+                self.preview.on_leave();
+                self.arm(Timer::ClosePreview, 220);
+            }
+            Event::Up(Id::Preview, x, y) => match self.preview.on_up(self.ctx.scale, x, y) {
+                Some(preview::Out::Raise(h)) => {
+                    apps::activate(h);
+                    self.preview.close();
+                }
+                Some(preview::Out::Close(h)) => apps::close(h),
+                Some(preview::Out::Minimize(h)) => apps::minimize(h),
+                None => self.preview.close(),
+            },
+
+            Event::Move(Id::Bar, x, _) => self.bar.on_move(x),
+            Event::Leave(Id::Bar) => self.bar.on_leave(),
+            Event::Down(Id::Bar, x, _) => {
+                self.menu.close();
+                self.bar.down = self.bar.spot_at(x);
+            }
+            Event::Up(Id::Bar, x, _) => {
+                if let Some(s) = self.bar.down.take().filter(|s| Some(*s) == self.bar.spot_at(x)) {
+                    self.click_bar(s);
+                }
+            }
+            Event::RightUp(Id::Bar, x, _) => {
+                let rows = self.settings_rows();
+                let x = x + self.ctx.px(120.0);
+                self.open_menu(rows, x, self.bar.win.bottom as f32 + self.ctx.px(6.0), false);
+            }
+            Event::Wheel(Id::Bar, n) => {
+                if self.bar.spot_at(cursor().0) == Some(Spot::Volume) {
+                    self.ctx.worker.send(Cmd::VolumeStep(0.02 * n));
+                }
+            }
+
+            Event::Move(Id::Panel, x, y) => {
+                if let Some(a) = self.panel.on_move(&self.ctx, x, y) {
+                    self.act(a);
+                }
+            }
+            Event::Leave(Id::Panel) => self.panel.on_leave(),
+            Event::Down(Id::Panel, x, y) => {
+                self.menu.close();
+                if let Some(a) = self.panel.on_down(&self.ctx, x, y) {
+                    self.act(a);
+                }
+            }
+            Event::Up(Id::Panel, x, y) => {
+                if let Some(a) = self.panel.on_up(&mut self.ctx, &self.st, x, y) {
+                    self.act(a);
+                }
+            }
+            Event::CaptureLost(Id::Panel) => self.panel.cancel_press(),
+            Event::Wheel(Id::Panel, n) => {
+                if let Some(a) = self.panel.on_wheel(&self.st, n) {
+                    self.act(a);
+                }
+            }
+            Event::Key(Id::Panel, k) if k == VK_ESCAPE.0 => self.close_panel(),
+            Event::Deactivated(Id::Panel) => {
+                // Our own output-device menu taking focus is not "clicking elsewhere".
+                if self.panel.open && unsafe { GetForegroundWindow() } != self.menu.hwnd {
+                    self.close_panel();
+                }
+            }
+
+            Event::Move(Id::Menu, x, y) => {
+                let out = self.menu.on_move(self.ctx.scale, x, y);
+                self.menu_out(out);
+            }
+            Event::Leave(Id::Menu) => self.menu.on_leave(),
+            Event::Down(Id::Menu, x, y) => {
+                let out = self.menu.on_down(self.ctx.scale, x, y);
+                self.menu_out(out);
+            }
+            Event::Up(Id::Menu, x, y) => {
+                let out = self.menu.on_up(self.ctx.scale, x, y);
+                self.menu_out(out);
+                self.ctx.cfg.save();
+            }
+            Event::Key(Id::Menu, k) => {
+                let out = self.menu.on_key(VIRTUAL_KEY(k));
+                self.menu_out(out);
+            }
+            Event::Deactivated(Id::Menu) => {
+                if self.menu.open {
+                    self.menu.close();
+                }
+                let fg = unsafe { GetForegroundWindow() };
+                if self.panel.open && fg != self.panel.hwnd && fg != self.menu.hwnd {
+                    self.close_panel();
+                }
+            }
+
+            Event::Shell(code, hwnd) => {
+                // 0x8006: a window is flashing for attention.
+                if code == 0x8006 {
+                    let h = HWND(hwnd as *mut _);
+                    if let Some(i) = self.dock.items.iter().position(|i| i.windows.contains(&h)).filter(|_| h != self.front) {
+                        self.dock.items[i].start_bounce(2);
+                        self.dock.dirty = true;
+                    }
+                } else {
+                    self.arm_once(Timer::Sync, if code == 6 { 400 } else { 40 });
+                }
+            }
+            Event::AppBar(_, code, _) => {
+                if code == ABN_FULLSCREENAPP || code == ABN_POSCHANGED {
+                    self.arm_once(Timer::Sync, 60);
+                }
+            }
+            Event::Hook(k) => {
+                let key = |s: f32| Cmd::VolumeStep(s);
+                match k {
+                    HookKey::ControlCenter => self.toggle_panel(),
+                    HookKey::VolumeUp => self.ctx.worker.send(key(0.02)),
+                    HookKey::VolumeDown => self.ctx.worker.send(key(-0.02)),
+                    HookKey::Mute => self.ctx.worker.send(key(0.0)),
+                }
+            }
+            Event::DisplayChanged => {
+                self.capture.stop();
+                self.ctx.text.clear();
+                self.panel.close();
+                self.menu.close();
+                self.preview.close();
+                // A different primary monitor may hang off a different GPU; starting over is safest.
+                if self.ctx.g.primary_moved() {
+                    return self.relaunch();
+                }
+                self.arm(Timer::Rebuild, 300);
+            }
+            Event::WallpaperChanged | Event::SettingsChanged => {
+                self.st.dark = crate::sys::theme::is_dark();
+                self.panel.sync(&self.st);
+                // Wallpapers cross-fade for about a second.
+                self.arm(Timer::Still, 350);
+                self.arm(Timer::Still2, 1500);
+            }
+            Event::PowerChanged => {
+                self.bar.update();
+                self.arm(Timer::Still, 1000);
+            }
+            Event::ExplorerRestarted => {
+                self.dock_space.forget();
+                self.bar_space.forget();
+                if self.ctx.cfg.replace {
+                    taskbar::hide();
+                }
+                self.arm(Timer::Rebuild, 800);
+            }
+            Event::TrashChanged => self.arm(Timer::Trash, 600),
+            Event::EndSession | Event::Quit => self.running = false,
+            _ => {}
+        }
+    }
+
+    fn menu_out(&mut self, out: Option<menu::Out>) {
+        match out {
+            Some(menu::Out::Run(d)) => self.run(d),
+            Some(menu::Out::Slide(d, v)) => self.slide(d, v),
+            None => {}
+        }
+    }
+
+    fn replies(&mut self) {
+        while let Ok(r) = self.rx.try_recv() {
+            match r {
+                Reply::Icon(path, px) => {
+                    let clear = self.ctx.cfg.clear_icons;
+                    for i in 0..self.dock.items.len() {
+                        let it = &self.dock.items[i];
+                        let hit = match &it.kind {
+                            Kind::App(a) => a.path == path,
+                            Kind::Trash => path == TRASH,
+                            Kind::Launcher => false,
+                        };
+                        if !hit {
+                            continue;
+                        }
+                        let px = px.clone().or_else(|| it.windows.first().and_then(|h| icons::from_window(*h, clear)));
+                        if let Some(t) = px.and_then(|p| self.ctx.g.image(icons::SIZE as u32, icons::SIZE as u32, &p).ok()) {
+                            self.dock.items[i].set_icon(t);
+                            self.dock.dirty = true;
+                        }
+                    }
+                    continue;
+                }
+                Reply::Volume { level, muted, from_keys } => {
+                    let same = self.st.volume == level && self.st.muted == muted;
+                    (self.st.volume, self.st.muted) = (level, muted);
+                    self.bar.dirty |= !same;
+                    if from_keys && !self.panel.open && self.dock.visible {
+                        self.show_hud();
+                    }
+                }
+                Reply::Outputs(o) => self.st.outputs = o,
+                Reply::Brightness(b) => self.st.brightness = b,
+                Reply::Bluetooth(b) => self.st.bluetooth = b,
+                Reply::Wifi(w, name) => {
+                    (self.st.wifi, self.st.network) = (w, name);
+                    self.bar.dirty = true;
+                }
+                Reply::Night(n) => self.st.night = n,
+                Reply::Focus(f) => self.st.focus = f,
+                Reply::Dark(d) => self.st.dark = d,
+                Reply::Media(m) => {
+                    match &m {
+                        Some(m) if m.art.is_some() => self.st.art = m.art.as_ref().and_then(|a| self.ctx.g.image(icons::SIZE as u32, icons::SIZE as u32, a).ok()),
+                        Some(m) if m.has_art => {}
+                        _ => self.st.art = None,
+                    }
+                    self.st.media = m;
+                }
+            }
+            self.panel.sync(&self.st);
+        }
+    }
+
+    fn show_hud(&mut self) {
+        let new = self.hud.surface.is_none();
+        if new {
+            let level = if self.st.muted { 0.0 } else { self.st.volume };
+            if self.hud.prepare(&self.ctx, self.bar.win.bottom, level).is_err() {
+                return;
+            }
+            self.prime();
+        }
+        self.hud.show(self.st.volume, self.st.muted);
+        if new {
+            let _ = self.hud.draw(&mut self.ctx);
+            wnd::show(self.hud.hwnd, true);
+        }
+    }
+
+    /// Starts a fresh process (GPU reset, primary monitor moved) without a taskbar flash.
+    fn relaunch(&mut self) {
+        self.dock_space.release();
+        self.bar_space.release();
+        if let Ok(exe) = std::env::current_exe() {
+            if std::process::Command::new(exe).arg("--replace").spawn().is_ok() {
+                std::process::exit(0);
+            }
+        }
+        self.running = false;
+    }
+
+    // ------------------------------------------------------------------ frame
+
+    /// One step of the main loop. Returns true while animations are running.
+    pub fn frame(&mut self, dt: f32) -> bool {
+        self.replies();
+        self.run_timers();
+        if self.capture.active() && self.wants_live() {
+            let _ = self.poll_glass(0, false);
+        }
+        self.settle();
+
+        self.dock.suppress_label = self.preview.open || self.menu.open;
+        let dock = self.dock.tick(&mut self.ctx, dt);
+        let panel = self.panel.tick(dt);
+        let hud = self.hud.tick(dt);
+        let menu = self.menu.tick(dt);
+        let preview = self.preview.tick(dt);
+        self.dock.dirty |= dock;
+        self.panel.dirty |= panel;
+        self.hud.dirty |= hud;
+        self.menu.dirty |= menu;
+        self.preview.dirty |= preview;
+        if !self.draw() {
+            self.relaunch();
+        }
+        dock | panel | hud | menu | preview
+    }
+
+    /// Repaints whatever changed. Returns false if the GPU went away.
+    fn draw(&mut self) -> bool {
+        let active = self.active_item();
+        let c = &mut self.ctx;
+        let mut ok = true;
+        if self.dock.dirty && self.dock.visible {
+            ok &= self.dock.draw(c, active).is_ok();
+        }
+        if self.bar.dirty && self.bar.visible {
+            ok &= self.bar.draw(c, &self.st).is_ok();
+        }
+        if self.panel.dirty {
+            ok &= self.panel.draw(c, &self.st).is_ok();
+        }
+        if self.hud.dirty {
+            ok &= self.hud.draw(c).is_ok();
+        }
+        if self.menu.dirty {
+            ok &= self.menu.draw(c).is_ok();
+        }
+        if self.preview.dirty {
+            ok &= self.preview.draw(c).is_ok();
+        }
+        ok || !c.g.lost()
+    }
+}
+
+fn cursor() -> (f32, f32) {
+    let mut p = POINT::default();
+    let _ = unsafe { GetCursorPos(&mut p) };
+    (p.x as f32, p.y as f32)
+}
+
+/// Opens the Settings page behind a tile; always true so the panel closes.
+fn settings_page(t: Tile) -> bool {
+    apps::launch(match t {
+        Tile::Wifi => "ms-settings:network-wifi",
+        Tile::Bluetooth => "ms-settings:bluetooth",
+        Tile::Night => "ms-settings:nightlight",
+        Tile::Focus => "ms-settings:notifications",
+        _ => "ms-settings:",
+    });
+    true
+}
+
+/// Access for the offscreen test bench.
+#[cfg(feature = "snapshot")]
+impl App {
+    pub fn size(&self) -> (f32, f32) {
+        let m = self.ctx.monitor;
+        ((m.right - m.left) as f32, (m.bottom - m.top) as f32)
+    }
+
+    /// Screen position inside the panel: `x` as a fraction of its width, `y` in grid rows.
+    pub fn panel_point(&self, x: f32, y: f32) -> (f32, f32) {
+        let (w, r) = (self.ctx.px(292.0), self.panel.win);
+        (r.left as f32 + self.ctx.px(30.0) + w * x, r.top as f32 + self.ctx.px(30.0 + (y - 1.0) * 76.0))
+    }
+
+    pub fn clear_icons(&mut self) {
+        self.run(Do::ClearIcons);
+    }
+
+    pub fn composite(&self, file: &str) -> Result<()> {
+        let layers = [
+            (&self.dock.surface, self.dock.win),
+            (&self.bar.surface, self.bar.win),
+            (&self.preview.surface, self.preview.win),
+            (&self.panel.surface, self.panel.win),
+            (&self.hud.surface, self.hud.win),
+            (&self.menu.surface, self.menu.win),
+        ];
+        let layers: Vec<_> = layers.iter().filter_map(|(s, r)| s.as_ref().map(|s| (s, *r))).collect();
+        self.capture.fake.composite(&self.ctx.g, &layers, file)
+    }
+}

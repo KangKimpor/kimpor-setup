@@ -1,0 +1,315 @@
+//! Which apps are running, which window belongs to which app, and how to start or raise them.
+
+use std::collections::HashMap;
+use std::path::Path;
+use windows::core::{Interface, Result, BOOL, HSTRING, PCWSTR, PWSTR};
+use windows::Win32::Foundation::*;
+use windows::Win32::Graphics::Dwm::*;
+use windows::Win32::Storage::EnhancedStorage::PKEY_AppUserModel_ID;
+use windows::Win32::Storage::FileSystem::*;
+use windows::Win32::System::Com::StructuredStorage::PropVariantToStringAlloc;
+use windows::Win32::System::Com::*;
+use windows::Win32::System::Threading::*;
+use windows::Win32::UI::Shell::PropertiesSystem::*;
+use windows::Win32::UI::Shell::*;
+use windows::Win32::UI::WindowsAndMessaging::*;
+
+/// How an app is recognised. Either side may be empty.
+#[derive(Clone, Default, PartialEq, Debug)]
+pub struct Identity {
+    pub aumid: String,
+    pub exe: String,
+}
+
+impl Identity {
+    /// Installed web apps share the browser's executable but deserve their own tile.
+    fn is_web_app(&self) -> bool {
+        self.aumid.contains("_crx_") || self.aumid.contains("-pwa-")
+    }
+
+    fn is_packaged(&self) -> bool {
+        self.aumid.contains('!')
+    }
+
+    pub fn matches(&self, other: &Identity) -> bool {
+        if !self.aumid.is_empty() && self.aumid.eq_ignore_ascii_case(&other.aumid) {
+            return true;
+        }
+        if self.is_web_app() || other.is_web_app() || self.is_packaged() != other.is_packaged() && self.exe.ends_with("applicationframehost.exe") {
+            return false;
+        }
+        !self.exe.is_empty() && self.exe == other.exe && !self.exe.ends_with("applicationframehost.exe")
+    }
+}
+
+#[derive(Clone)]
+pub struct AppWindow {
+    pub hwnd: HWND,
+    pub id: Identity,
+}
+
+/// An app tile's static description.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AppInfo {
+    pub id: Identity,
+    pub name: String,
+    /// What to hand to the shell to start it, and where its icon comes from.
+    pub path: String,
+}
+
+#[derive(Default)]
+pub struct Tracker {
+    known: HashMap<isize, Identity>,
+}
+
+impl Tracker {
+    /// Every window that would have had a taskbar button, front to back.
+    pub fn windows(&mut self) -> Vec<AppWindow> {
+        let mut handles: Vec<HWND> = Vec::with_capacity(64);
+        unsafe {
+            let _ = EnumWindows(Some(collect), LPARAM(&mut handles as *mut _ as isize));
+        }
+        self.known.retain(|h, _| handles.iter().any(|w| w.0 as isize == *h));
+        handles
+            .into_iter()
+            .map(|hwnd| AppWindow { hwnd, id: self.known.entry(hwnd.0 as isize).or_insert_with(|| identify(hwnd)).clone() })
+            .collect()
+    }
+}
+
+unsafe extern "system" fn collect(hwnd: HWND, out: LPARAM) -> BOOL {
+    if is_app_window(hwnd) {
+        (*(out.0 as *mut Vec<HWND>)).push(hwnd);
+    }
+    true.into()
+}
+
+fn is_app_window(hwnd: HWND) -> bool {
+    unsafe {
+        if !IsWindowVisible(hwnd).as_bool() {
+            return false;
+        }
+        let ex = WINDOW_EX_STYLE(GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32);
+        let app = ex.contains(WS_EX_APPWINDOW);
+        if ex.contains(WS_EX_TOOLWINDOW) && !app || ex.contains(WS_EX_NOACTIVATE) && !app {
+            return false;
+        }
+        if !app && GetWindow(hwnd, GW_OWNER).is_ok_and(|o| !o.is_invalid()) {
+            return false;
+        }
+        if GetWindowTextLengthW(hwnd) == 0 {
+            return false;
+        }
+        // Suspended store apps and windows on other virtual desktops are "cloaked".
+        let mut cloaked = 0u32;
+        let _ = DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, (&mut cloaked as *mut u32).cast(), 4);
+        if cloaked != 0 {
+            return false;
+        }
+        let mut pid = 0;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        pid != GetCurrentProcessId()
+    }
+}
+
+fn identify(hwnd: HWND) -> Identity {
+    unsafe {
+        let mut pid = 0;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        let aumid = SHGetPropertyStoreForWindow::<IPropertyStore>(hwnd).ok().and_then(|s| store_aumid(&s)).unwrap_or_default();
+        Identity { aumid, exe: exe_of(pid).unwrap_or_default().to_lowercase() }
+    }
+}
+
+unsafe fn store_aumid(s: &IPropertyStore) -> Option<String> {
+    let v = s.GetValue(&PKEY_AppUserModel_ID).ok()?;
+    let p = PropVariantToStringAlloc(&v).ok()?;
+    take(p).filter(|s| !s.is_empty())
+}
+
+/// Converts and frees a shell-allocated string.
+pub unsafe fn take(p: PWSTR) -> Option<String> {
+    let s = p.to_string().ok();
+    CoTaskMemFree(Some(p.0.cast()));
+    s
+}
+
+fn exe_of(pid: u32) -> Option<String> {
+    unsafe {
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let mut buf = [0u16; 1024];
+        let mut n = buf.len() as u32;
+        let r = QueryFullProcessImageNameW(h, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut n);
+        let _ = CloseHandle(h);
+        r.ok()?;
+        Some(String::from_utf16_lossy(&buf[..n as usize]))
+    }
+}
+
+/// Describes the app behind a window that is not pinned.
+pub fn describe(id: &Identity) -> AppInfo {
+    if !id.aumid.is_empty() {
+        let path = format!("shell:AppsFolder\\{}", id.aumid);
+        if let Some(name) = display_name(&path) {
+            return AppInfo { id: id.clone(), name, path };
+        }
+    }
+    let name = file_description(&id.exe).unwrap_or_else(|| stem(&id.exe));
+    AppInfo { id: id.clone(), name, path: id.exe.clone() }
+}
+
+fn stem(path: &str) -> String {
+    Path::new(path).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default()
+}
+
+fn display_name(path: &str) -> Option<String> {
+    unsafe {
+        let item: IShellItem = SHCreateItemFromParsingName(&HSTRING::from(path), None).ok()?;
+        take(item.GetDisplayName(SIGDN_NORMALDISPLAY).ok()?)
+    }
+}
+
+fn file_description(exe: &str) -> Option<String> {
+    unsafe {
+        let path = HSTRING::from(exe);
+        let n = GetFileVersionInfoSizeW(&path, None);
+        if n == 0 {
+            return None;
+        }
+        let mut data = vec![0u8; n as usize];
+        GetFileVersionInfoW(&path, None, n, data.as_mut_ptr().cast()).ok()?;
+        let query = |q: &str| -> Option<&[u16]> {
+            let (mut p, mut len) = (std::ptr::null_mut(), 0u32);
+            VerQueryValueW(data.as_ptr().cast(), &HSTRING::from(q), &mut p, &mut len).ok().ok()?;
+            (len > 0 && !p.is_null()).then(|| std::slice::from_raw_parts(p.cast::<u16>(), len as usize))
+        };
+        let lang = query("\\VarFileInfo\\Translation").filter(|l| !l.is_empty())?;
+        let (a, b) = (lang[0], *lang.as_ptr().add(1));
+        let s = query(&format!("\\StringFileInfo\\{a:04x}{b:04x}\\FileDescription"))?;
+        let s = String::from_utf16_lossy(s);
+        let s = s.trim_end_matches('\0').trim();
+        (!s.is_empty()).then(|| s.to_string())
+    }
+}
+
+/// Resolves a pin (shortcut, executable or AppsFolder item). `None` if it no longer exists.
+pub fn resolve(path: &str) -> Option<AppInfo> {
+    if let Some(aumid) = path.strip_prefix("shell:AppsFolder\\") {
+        let name = display_name(path)?;
+        return Some(AppInfo { id: Identity { aumid: aumid.into(), exe: String::new() }, name, path: path.into() });
+    }
+    if !Path::new(path).exists() {
+        return None;
+    }
+    if path.to_lowercase().ends_with(".lnk") {
+        let id = shortcut(path).unwrap_or_default();
+        return Some(AppInfo { id, name: stem(path), path: path.into() });
+    }
+    let name = file_description(path).unwrap_or_else(|| stem(path));
+    Some(AppInfo { id: Identity { aumid: String::new(), exe: path.to_lowercase() }, name, path: path.into() })
+}
+
+fn shortcut(path: &str) -> Result<Identity> {
+    unsafe {
+        let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)?;
+        link.cast::<IPersistFile>()?.Load(&HSTRING::from(path), STGM_READ)?;
+        let mut buf = [0u16; 1024];
+        link.GetPath(&mut buf, std::ptr::null_mut(), 0)?;
+        let mut exe = PCWSTR(buf.as_ptr()).to_string().unwrap_or_default().to_lowercase();
+        let aumid = link.cast::<IPropertyStore>().ok().and_then(|s| store_aumid(&s)).unwrap_or_default();
+        if exe.is_empty() && aumid.eq_ignore_ascii_case("Microsoft.Windows.Explorer") {
+            exe = explorer();
+        }
+        Ok(Identity { aumid, exe })
+    }
+}
+
+pub fn explorer() -> String {
+    format!("{}\\explorer.exe", std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".into())).to_lowercase()
+}
+
+/// First-run pins: File Explorer plus whatever is pinned to the Windows taskbar.
+pub fn default_pins() -> Vec<String> {
+    let mut out = vec![];
+    if let Ok(appdata) = std::env::var("APPDATA") {
+        let dir = Path::new(&appdata).join("Microsoft\\Internet Explorer\\Quick Launch\\User Pinned\\TaskBar");
+        let mut files: Vec<_> = std::fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("lnk"))).collect();
+        files.sort_by_key(|p| !p.to_string_lossy().contains("Explorer"));
+        out.extend(files.iter().map(|p| p.to_string_lossy().into_owned()));
+    }
+    if !out.iter().any(|p| p.contains("Explorer")) {
+        out.insert(0, explorer());
+    }
+    out.push("shell:AppsFolder\\windows.immersivecontrolpanel_cw5n1h2txyewy!microsoft.windows.immersivecontrolpanel".into());
+    out
+}
+
+pub fn title(hwnd: HWND) -> String {
+    let mut buf = [0u16; 256];
+    let n = unsafe { GetWindowTextW(hwnd, &mut buf) };
+    String::from_utf16_lossy(&buf[..n as usize])
+}
+
+pub fn activate(hwnd: HWND) {
+    unsafe {
+        if IsIconic(hwnd).as_bool() {
+            let _ = ShowWindowAsync(hwnd, SW_RESTORE);
+        }
+        let _ = SetForegroundWindow(hwnd);
+    }
+}
+
+pub fn minimize(hwnd: HWND) {
+    unsafe {
+        let _ = ShowWindowAsync(hwnd, SW_MINIMIZE);
+    }
+}
+
+pub fn close(hwnd: HWND) {
+    unsafe {
+        let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+    }
+}
+
+/// Starts something through the shell on a throwaway thread, because the shell may block.
+pub fn launch(path: &str) {
+    let path = HSTRING::from(path);
+    let _ = std::thread::Builder::new().stack_size(256 << 10).spawn(move || unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+        let mut info = SHELLEXECUTEINFOW {
+            cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
+            fMask: SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI,
+            lpFile: PCWSTR(path.as_ptr()),
+            nShow: SW_SHOWNORMAL.0,
+            ..Default::default()
+        };
+        let _ = ShellExecuteExW(&mut info);
+        CoUninitialize();
+    });
+}
+
+pub fn empty_trash() {
+    let _ = std::thread::Builder::new().stack_size(256 << 10).spawn(|| unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let _ = SHEmptyRecycleBinW(None, None, 0); // Windows shows its own confirmation.
+        CoUninitialize();
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn id(aumid: &str, exe: &str) -> Identity {
+        Identity { aumid: aumid.into(), exe: exe.into() }
+    }
+
+    #[test]
+    fn matching_rules() {
+        assert!(id("Chrome", "c:\\chrome.exe").matches(&id("", "c:\\chrome.exe")));
+        assert!(id("X!App", "").matches(&id("x!app", "c:\\applicationframehost.exe")));
+        assert!(!id("Chrome._crx_abc", "c:\\chrome.exe").matches(&id("Chrome", "c:\\chrome.exe")));
+        assert!(!id("A!App", "c:\\applicationframehost.exe").matches(&id("B!App", "c:\\applicationframehost.exe")));
+        assert!(!id("", "").matches(&id("", "")));
+    }
+}

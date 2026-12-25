@@ -1,0 +1,89 @@
+//! Win+A and the volume keys.
+//!
+//! Explorer already owns these, so they need a low-level hook. It lives on its own tiny thread:
+//! typing latency must never depend on what the UI is doing.
+
+use crate::wnd::{self, WM_HOOK};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
+use windows::Win32::Foundation::*;
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Threading::GetCurrentThreadId;
+use windows::Win32::UI::Input::KeyboardAndMouse::*;
+use windows::Win32::UI::WindowsAndMessaging::*;
+
+static THREAD: AtomicU32 = AtomicU32::new(0);
+static A_SWALLOWED: AtomicBool = AtomicBool::new(false);
+
+/// Marks input we generate ourselves.
+const TAG: usize = 0x4b44_4f43;
+
+pub fn start() {
+    if THREAD.load(Relaxed) != 0 {
+        return;
+    }
+    let _ = std::thread::Builder::new().name("keys".into()).stack_size(64 << 10).spawn(|| unsafe {
+        let Ok(module) = GetModuleHandleW(None) else { return };
+        let Ok(hook) = SetWindowsHookExW(WH_KEYBOARD_LL, Some(on_key), Some(module.into()), 0) else { return };
+        THREAD.store(GetCurrentThreadId(), Relaxed);
+        let mut m = MSG::default();
+        while GetMessageW(&mut m, None, 0, 0).as_bool() {}
+        let _ = UnhookWindowsHookEx(hook);
+    });
+}
+
+pub fn stop() {
+    let t = THREAD.swap(0, Relaxed);
+    if t != 0 {
+        unsafe {
+            let _ = PostThreadMessageW(t, WM_QUIT, WPARAM(0), LPARAM(0));
+        }
+    }
+}
+
+unsafe extern "system" fn on_key(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    if code == HC_ACTION as i32 {
+        let k = &*(lp.0 as *const KBDLLHOOKSTRUCT);
+        let down = k.flags.0 & LLKHF_UP.0 == 0;
+        if k.dwExtraInfo != TAG && handle(VIRTUAL_KEY(k.vkCode as u16), down) {
+            return LRESULT(1);
+        }
+    }
+    CallNextHookEx(None, code, wp, lp)
+}
+
+/// Returns true to swallow the key.
+fn handle(key: VIRTUAL_KEY, down: bool) -> bool {
+    match key {
+        VK_A if down && (held(VK_LWIN) || held(VK_RWIN)) && ![VK_CONTROL, VK_SHIFT, VK_MENU].into_iter().any(held) => {
+            if !A_SWALLOWED.swap(true, Relaxed) {
+                // Without another key press Windows would open Start when Win is released.
+                tap(&[VIRTUAL_KEY(0xE8)]);
+                wnd::post(WM_HOOK, 0);
+            }
+            true
+        }
+        VK_A if !down => A_SWALLOWED.swap(false, Relaxed),
+        VK_VOLUME_UP | VK_VOLUME_DOWN | VK_VOLUME_MUTE => {
+            if down {
+                wnd::post(WM_HOOK, match key { VK_VOLUME_UP => 1, VK_VOLUME_DOWN => 2, _ => 3 });
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
+/// Asks Windows instead of tracking key-ups, which go missing when the PC is locked with Win+L.
+fn held(k: VIRTUAL_KEY) -> bool {
+    unsafe { GetAsyncKeyState(k.0 as i32) < 0 }
+}
+
+/// Presses the keys in order and releases them in reverse, like a shortcut.
+pub fn tap(keys: &[VIRTUAL_KEY]) {
+    let input = |vk: VIRTUAL_KEY, up: bool| INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: vk, dwFlags: if up { KEYEVENTF_KEYUP } else { KEYBD_EVENT_FLAGS(0) }, dwExtraInfo: TAG, ..Default::default() } },
+    };
+    let all: Vec<INPUT> = keys.iter().map(|k| input(*k, false)).chain(keys.iter().rev().map(|k| input(*k, true))).collect();
+    unsafe { SendInput(&all, size_of::<INPUT>() as i32) };
+}
