@@ -136,6 +136,13 @@ impl Bar {
         self.dirty |= self.hover.take().is_some();
     }
 
+    /// The notification icon under the pointer, and the point below its middle.
+    pub fn pointed(&self) -> Option<(u32, (f32, f32))> {
+        let Some(Spot::Icon(key)) = self.hover else { return None };
+        let s = self.spots.iter().find(|s| s.0 == Spot::Icon(key))?;
+        Some((key, (self.win.left as f32 + (s.1 + s.2) * 0.5, self.win.bottom as f32)))
+    }
+
     /// Where a button begins, in screen px: its menu lines up with that.
     pub fn left_of(&self, spot: Spot) -> f32 {
         self.win.left as f32 + self.spots.iter().find(|s| s.0 == spot).map_or(0.0, |s| s.1)

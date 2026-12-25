@@ -208,6 +208,14 @@ fn display_name(path: &str) -> Option<String> {
     }
 }
 
+/// The name of the program that a window belongs to.
+pub fn program(h: HWND) -> Option<String> {
+    let mut pid = 0;
+    unsafe { GetWindowThreadProcessId(h, Some(&mut pid)) };
+    let exe = exe_of(pid)?;
+    Some(file_description(&exe).unwrap_or_else(|| stem(&exe)))
+}
+
 fn file_description(exe: &str) -> Option<String> {
     unsafe {
         let path = HSTRING::from(exe);

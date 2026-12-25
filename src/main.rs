@@ -27,6 +27,7 @@ mod sys;
 mod taskbar;
 mod text;
 mod tiles;
+mod tip;
 mod tray;
 mod wnd;
 

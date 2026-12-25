@@ -1,6 +1,7 @@
 //! A small software canvas for the top bar. The bar has no glass, and painting it here means that
 //! the clock does not have to wake the graphics driver every minute.
 
+use crate::anim::smooth;
 use crate::gfx::{alpha, Color};
 use crate::text::Mask;
 use windows::core::{Error, Result};
@@ -87,6 +88,12 @@ impl Paper<'_> {
     /// Centre, half size, corner radius.
     pub fn fill(&mut self, cx: f32, cy: f32, hx: f32, hy: f32, radius: f32, c: Color) {
         self.shape(cx, cy, hx, hy, radius, c, |d| 0.5 - d);
+    }
+
+    /// A shadow: a box whose edge is `blur` wide to either side.
+    #[allow(clippy::too_many_arguments)]
+    pub fn soft(&mut self, cx: f32, cy: f32, hx: f32, hy: f32, radius: f32, blur: f32, c: Color) {
+        self.shape(cx, cy, hx + blur, hy + blur, radius + blur, c, |d| smooth(0.0, 2.0 * blur, -d));
     }
 
     pub fn disc(&mut self, cx: f32, cy: f32, r: f32, c: Color) {

@@ -43,8 +43,8 @@ Run `kimpors-dock.exe`. The first start copies the apps pinned to your taskbar.
 - **`Alt+Tab`**: hold Alt and press Tab, `Shift+Tab`, the arrows or use the mouse; Esc stays where you
   are. While a game has the screen, both keys are left to Windows.
 - **Control Center**: `Win+A` or the switches in the top bar. *Edit Controls* adds and removes tiles.
-- **Notification icons**: the arrow in the top bar puts them away and brings them back. Right-click it
-  for Windows' own tray.
+- **Notification icons**: rest the pointer on one for its name. The arrow in the top bar puts them away
+  and brings them back; right-click it for Windows' own tray.
 
 | Command | Effect |
 | --- | --- |
@@ -134,7 +134,7 @@ About half of what remains at rest is address space that Intel's driver reserves
 | File | Job |
 | --- | --- |
 | `app.rs` | Decides everything: events in, actions and drawing out |
-| `dock.rs`, `bar.rs`, `panel.rs`, `menu.rs`, `preview.rs`, `pad.rs`, `switch.rs` | The surfaces |
+| `dock.rs`, `bar.rs`, `panel.rs`, `menu.rs`, `preview.rs`, `pad.rs`, `switch.rs`, `tip.rs` | The surfaces |
 | `gfx.rs`, `shaders/glass.hlsl`, `capture.rs` | Glass rendering and what is behind it |
 | `paper.rs` | Painting the top bar |
 | `icons.rs`, `tiles.rs`, `text.rs` | Icon tiles, their cache, and text |

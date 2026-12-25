@@ -14,6 +14,7 @@ use crate::panel::{Action, Hud, Panel, State, Tile};
 use crate::preview::{self, Preview};
 use crate::sys::{Cmd, Poster, Reply, Worker};
 use crate::text::Text;
+use crate::tip::Tip;
 use crate::wnd::{self, Event, HookKey, Id};
 use crate::{bar, catalog, hooks, login, taskbar, tiles, tray};
 use std::sync::mpsc::{channel, Receiver};
@@ -47,6 +48,8 @@ const DWELL_CORNER: u64 = 420;
 const LINGER: u64 = 260;
 /// How often to look at the window in front, ms. That takes a few microseconds.
 const FRONT: u64 = 250;
+/// How long the pointer rests on a notification icon before its name appears, ms.
+const NAME: u64 = 280;
 
 /// Things that happen a little later. Each kind has at most one pending deadline.
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -84,6 +87,8 @@ enum Timer {
     Apps,
     /// Notification icons changed. Some do several times a second.
     Tray,
+    /// The pointer has stayed on a notification icon.
+    Tip,
     /// The launcher was made ready for nothing.
     Unready,
     /// Alt is still down after Alt+Tab: show what there is to choose from.
@@ -114,6 +119,7 @@ pub struct App {
     preview: Preview,
     pad: Pad,
     switch: Switch,
+    tip: Tip,
     /// Windows in the order they were used, the latest first.
     recent: Vec<HWND>,
     /// When the list of installed apps was last made.
@@ -196,6 +202,7 @@ impl App {
             preview: Preview::new()?,
             pad: Pad::new()?,
             switch: Switch::new()?,
+            tip: Tip::new()?,
             recent: vec![],
             listed: None,
             edge: wnd::create(Id::Edge)?,
@@ -438,6 +445,7 @@ impl App {
                 Timer::Sleep => self.sleep(),
                 Timer::Trash => self.check_trash(),
                 Timer::Tray => self.bar.dirty = true,
+                Timer::Tip => self.tip.open = self.tip.aim.is_some(),
                 Timer::Apps => self.list_apps(),
                 Timer::ShowSwitch => {
                     if self.switch.surface.is_some() && self.switch.open {
@@ -522,7 +530,7 @@ impl App {
     fn set_excluded(&mut self, on: bool) {
         if self.excluded != on {
             self.excluded = on;
-            for h in [self.dock.hwnd, self.bar.hwnd, self.panel.hwnd, self.hud.hwnd, self.menu.hwnd, self.preview.hwnd, self.pad.hwnd, self.switch.hwnd] {
+            for h in [self.dock.hwnd, self.bar.hwnd, self.panel.hwnd, self.hud.hwnd, self.menu.hwnd, self.preview.hwnd, self.pad.hwnd, self.switch.hwnd, self.tip.hwnd] {
                 wnd::exclude_from_capture(h, on);
             }
             if on {
@@ -1284,6 +1292,37 @@ impl App {
         ]
     }
 
+    /// Names the notification icon under the pointer: the first after a moment, the next ones at once.
+    fn name_icon(&mut self) {
+        let at = self.bar.pointed();
+        if at.map(|a| a.0) != self.tip.quiet {
+            self.tip.quiet = None;
+        }
+        let away = self.tip.quiet.is_some() || self.menu.open || self.panel.open || self.pad.open || self.switch.open || self.unseen() || !self.bar.visible || self.bar.slide.to > 0.5;
+        let Some((key, below)) = at.filter(|_| !away) else {
+            if self.tip.aim.take().is_some() || self.tip.open {
+                self.cancel(Timer::Tip);
+                self.tip.close();
+                tray::NAMED.store(0, Relaxed);
+            }
+            return;
+        };
+        if self.tip.aim != Some(key) {
+            self.tip.aim = Some(key);
+            if !self.tip.open && !self.tip.warm() {
+                return self.arm(Timer::Tip, NAME);
+            }
+            self.tip.open = true;
+        }
+        if self.tip.open {
+            tray::NAMED.store(key, Relaxed);
+            match tray::name(key) {
+                Some(name) => self.tip.show(name, below),
+                None => self.tip.close(),
+            }
+        }
+    }
+
     fn system_menu(&mut self, rows: Vec<Row>) {
         self.bar_menu(rows, Spot::Start);
     }
@@ -1859,6 +1898,7 @@ impl App {
             Event::Down(Id::Bar, x, _) => {
                 self.menu.close();
                 self.bar.down = self.bar.spot_at(x);
+                self.tip.quiet = self.bar.pointed().map(|p| p.0);
             }
             Event::Up(Id::Bar, x, _) => {
                 if let Some(s) = self.bar.down.take().filter(|s| Some(*s) == self.bar.spot_at(x)) {
@@ -1866,6 +1906,7 @@ impl App {
                 }
             }
             Event::RightUp(Id::Bar, x, y) => {
+                self.tip.quiet = self.bar.pointed().map(|p| p.0);
                 self.close_panel();
                 let rows = match self.bar.spot_at(x) {
                     Some(Spot::Icon(key)) => return tray::click(key, true, x as i32, y as i32),
@@ -2278,6 +2319,7 @@ impl App {
     pub fn frame(&mut self, dt: f32) -> bool {
         self.replies();
         self.run_timers();
+        self.name_icon();
         if self.capture.active() && self.wants_live() {
             // The compositor wakes us far more often than anything behind the glass changes.
             if self.last_poll.elapsed().as_millis() >= 12 {
@@ -2295,6 +2337,10 @@ impl App {
         let preview = self.preview.tick(dt);
         let pad = self.pad.tick(dt);
         let switch = self.switch.tick(dt);
+        let tip = self.tip.tick(dt);
+        if self.tip.draw(&mut self.ctx) {
+            self.arm_once(Timer::Sleep, self.rest()); // to let go of the fonts
+        }
         self.dock.dirty |= dock;
         self.panel.dirty |= panel;
         self.hud.dirty |= hud;
@@ -2307,7 +2353,7 @@ impl App {
         }
         let drew = self.draw();
         self.curtains(); // after drawing, so that nothing old comes into view
-        dock | bar | panel | hud | menu | preview | pad | switch | drew
+        dock | bar | panel | hud | menu | preview | pad | switch | tip | drew
     }
 
     /// Repaints whatever changed, waking the graphics device if there is anything to paint.

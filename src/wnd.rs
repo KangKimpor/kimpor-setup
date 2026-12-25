@@ -37,12 +37,14 @@ pub enum Id {
     Pad,
     /// The app switcher.
     Switch,
+    /// The name of a notification icon.
+    Tip,
 }
 
 impl Id {
     fn from(v: isize) -> Option<Self> {
         use Id::*;
-        [Main, Dock, DockInput, Bar, Edge, Panel, Hud, Menu, Preview, Pad, Switch].into_iter().find(|i| *i as isize == v)
+        [Main, Dock, DockInput, Bar, Edge, Panel, Hud, Menu, Preview, Pad, Switch, Tip].into_iter().find(|i| *i as isize == v)
     }
 }
 
@@ -165,13 +167,13 @@ pub fn register() -> Result<()> {
 pub fn create(id: Id) -> Result<HWND> {
     let ex = WS_EX_TOOLWINDOW | match id {
         // Painted by hand, see paper.rs.
-        Id::Bar => WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_LAYERED,
+        Id::Bar | Id::Tip => WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_LAYERED,
         _ => WS_EX_NOREDIRECTIONBITMAP,
     } | match id {
         Id::Main => WINDOW_EX_STYLE(0),
         Id::Panel | Id::Menu | Id::Pad => WS_EX_TOPMOST,
         // Click-through: transparent for hit testing, layered so that applies across processes.
-        Id::Dock | Id::Hud => WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_LAYERED | WS_EX_TRANSPARENT,
+        Id::Dock | Id::Hud | Id::Tip => WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_LAYERED | WS_EX_TRANSPARENT,
         _ => WS_EX_TOPMOST | WS_EX_NOACTIVATE,
     };
     unsafe {
@@ -187,7 +189,7 @@ pub fn create(id: Id) -> Result<HWND> {
                 let _ = WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION);
             }
         }
-        if ex.contains(WS_EX_LAYERED) && id != Id::Bar {
+        if ex.contains(WS_EX_LAYERED) && !matches!(id, Id::Bar | Id::Tip) {
             SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA)?;
         }
         if id == Id::DockInput {
@@ -364,6 +366,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             DragFinish(drop);
             push(Event::Drop(files));
         }
+        WM_TRAY if wp.0 != 0 => {} // only a name; waking up for it is enough
         WM_TRAY => push(Event::Tray),
         WM_APPBAR => push(Event::AppBar(id, wp.0 as u32, lp.0)),
         WM_HOOK => push(Event::Hook(match wp.0 {

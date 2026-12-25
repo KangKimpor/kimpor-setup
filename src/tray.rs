@@ -4,6 +4,7 @@
 //! and hears of them first, then passes everything on unchanged. So Explorer always knows them too:
 //! notifications work as ever, and nothing is lost when we quit.
 
+use crate::apps;
 use crate::icons;
 use crate::taskbar;
 use crate::wnd;
@@ -29,6 +30,8 @@ pub struct Icon {
     message: u32,
     version: u32,
     hidden: bool,
+    /// What the app says it is, or how it is doing.
+    tip: String,
     /// `size` x `size`, premultiplied BGRA.
     pub px: Vec<u8>,
     /// All white or all black, so it takes on the colour of the text around it.
@@ -53,6 +56,9 @@ static SIZE: AtomicU32 = AtomicU32::new(16);
 static PLACE: Mutex<Vec<(u32, RECT)>> = Mutex::new(vec![]);
 /// We are the ones who asked all apps for their icons, as Explorer does when it starts.
 static ASKED: AtomicBool = AtomicBool::new(false);
+
+/// The icon whose name is on screen, which has to follow what the app says.
+pub static NAMED: AtomicU32 = AtomicU32::new(0);
 
 const RAISE: u32 = WM_APP;
 const ASK: u32 = WM_APP + 1;
@@ -79,6 +85,20 @@ pub fn running() -> bool {
 
 pub fn with<T>(f: impl FnOnce(&[Icon]) -> T) -> T {
     f(&ICONS.lock().unwrap_or_else(|e| e.into_inner()))
+}
+
+/// What to call an icon: what its app says, or else the name of the app.
+pub fn name(key: u32) -> Option<String> {
+    let (tip, window) = with(|all| all.iter().find(|i| i.key == key).map(|i| (i.tip.clone(), i.window)))?;
+    if !tip.trim().is_empty() {
+        return Some(tip);
+    }
+    let name = apps::program(HWND(window as *mut _)).filter(|n| !n.is_empty())?;
+    // Kept, because finding it out takes a look at the disk.
+    if let Some(i) = ICONS.lock().unwrap_or_else(|e| e.into_inner()).iter_mut().find(|i| i.key == key) {
+        i.tip = name.clone();
+    }
+    Some(name)
 }
 
 /// Where the icons are drawn, for apps that ask.
@@ -257,6 +277,12 @@ impl Word<'_> {
         self.0.get(at..at + 4).map_or(0, |b| u32::from_le_bytes(b.try_into().unwrap()))
     }
 
+    /// At most `n` characters, up to the first zero.
+    fn text(&self, at: usize, n: usize) -> String {
+        let all = self.0.get(at..).unwrap_or_default().as_chunks::<2>().0.iter().take(n).map(|b| u16::from_le_bytes(*b)).take_while(|c| *c != 0);
+        String::from_utf16_lossy(&all.collect::<Vec<_>>())
+    }
+
     fn guid(&self, at: usize) -> u128 {
         let Some(b) = self.0.get(at..at + 16) else { return 0 };
         GUID::from_values(self.u32(at), u16::from_le_bytes([b[4], b[5]]), u16::from_le_bytes([b[6], b[7]]), b[8..].try_into().unwrap()).to_u128()
@@ -296,7 +322,7 @@ fn note(data: &[u8]) -> bool {
             }
             let i = at.unwrap_or_else(|| {
                 static NEXT: AtomicU32 = AtomicU32::new(1);
-                all.push(Icon { key: NEXT.fetch_add(1, Relaxed), window, id, guid, message: 0, version: 0, hidden: false, px: vec![], plain: false });
+                all.push(Icon { key: NEXT.fetch_add(1, Relaxed), window, id, guid, message: 0, version: 0, hidden: false, tip: String::new(), px: vec![], plain: false });
                 all.len() - 1
             });
             let icon = &mut all[i];
@@ -307,6 +333,15 @@ fn note(data: &[u8]) -> bool {
             }
             if flags.contains(NIF_STATE) && d.u32(292) & NIS_HIDDEN.0 != 0 {
                 icon.hidden = d.u32(288) & NIS_HIDDEN.0 != 0;
+            }
+            if flags.contains(NIF_TIP) {
+                let tip = d.text(32, 128);
+                if tip != icon.tip {
+                    icon.tip = tip;
+                    if NAMED.load(Relaxed) == icon.key {
+                        wnd::post(wnd::WM_TRAY, 1);
+                    }
+                }
             }
             let mut drawn = false;
             // Without a new one that can be drawn it keeps the one it had.
@@ -421,6 +456,9 @@ mod tests {
         let mut version = word(NIM_SETVERSION, 77, 2, NIF_MESSAGE);
         version[808] = 4;
         assert!(note(&version) && with(|all| all.iter().any(|i| i.window == 77 && i.id == 2 && i.version == 4)));
+        let mut named = word(NIM_MODIFY, 77, 2, NIF_TIP);
+        named[32..38].copy_from_slice(&[b'H', 0, b'i', 0, 0, 0]);
+        assert!(note(&named) && with(|all| all.iter().any(|i| i.window == 77 && i.id == 2 && i.tip == "Hi")));
         assert!(note(&word(NIM_DELETE, 77, 1, NIF_MESSAGE)) && count() == 1);
         assert!(!note(&word(NIM_DELETE, 77, 1, NIF_MESSAGE)));
         assert!(!note(&[1, 2, 3]) && !note(&[0; 40]) && place(&[0; 8]).is_none());
