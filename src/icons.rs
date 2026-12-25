@@ -53,11 +53,30 @@ fn shell_image(path: &str) -> Result<Pixels> {
     unsafe {
         let item: IShellItem = SHCreateItemFromParsingName(&HSTRING::from(path), None)?;
         let factory: IShellItemImageFactory = item.cast()?;
-        let bmp = factory.GetImage(SIZE { cx: 256, cy: 256 }, SIIGBF_ICONONLY | SIIGBF_BIGGERSIZEOK)?;
-        let out = bitmap(bmp);
-        let _ = DeleteObject(bmp.into());
-        out
+        let get = |n| {
+            let bmp = factory.GetImage(SIZE { cx: n, cy: n }, SIIGBF_ICONONLY | SIIGBF_BIGGERSIZEOK)?;
+            let out = bitmap(bmp);
+            let _ = DeleteObject(bmp.into());
+            out
+        };
+        let large = get(256)?;
+        if framed(&large) { get(48) } else { Ok(large) }
     }
+}
+
+/// Icons that only come small arrive in the middle of a large empty picture frame.
+fn framed(p: &Pixels) -> bool {
+    let (mut frame, mut between) = (0, 0);
+    for y in 0..p.h {
+        for x in 0..p.w {
+            if p.px[(y * p.w + x) * 4 + 3] > 24 {
+                let edge = x.min(y).min(p.w - 1 - x).min(p.h - 1 - y) * 32 / p.w.max(1);
+                frame += (edge == 0) as usize;
+                between += (2..11).contains(&edge) as usize;
+            }
+        }
+    }
+    p.w >= 128 && frame > 0 && between == 0
 }
 
 /// Decodes album art (JPEG/PNG/...) and centre-crops it to a square of `SIZE`.
@@ -443,6 +462,19 @@ mod tests {
         let mid = (SIZE / 2 * SIZE + SIZE / 2) * 4;
         assert_eq!(&t[mid..mid + 4], &[0, 0, 255, 255]);
         assert_eq!(t[3], 0, "corner must be transparent");
+    }
+
+    #[test]
+    fn small_icon_in_a_frame_is_noticed() {
+        let shot = |frame: bool, art: usize| {
+            let at = |x: usize, y: usize| {
+                let edge = x.min(y).min(255 - x).min(255 - y);
+                255 * (frame && edge == 2 || edge >= 128 - art / 2) as u8
+            };
+            Pixels { w: 256, h: 256, px: (0..256 * 256).flat_map(|i| [at(i % 256, i / 256); 4]).collect() }
+        };
+        assert!(framed(&shot(true, 48)));
+        assert!(!framed(&shot(false, 48)) && !framed(&shot(false, 256)) && !framed(&shot(true, 200)));
     }
 
     fn draw(color: impl Fn(f32, f32) -> Option<[u8; 3]>) -> Pixels {

@@ -125,6 +125,8 @@ pub struct Dock {
     pub visible: bool,
     /// Whether the window is there at all; it goes once the dock has slid out of sight.
     pub shown: bool,
+    /// The same for the window that takes the mouse.
+    pub listens: bool,
     /// Accepting input across the magnified area rather than just the plate.
     wide: bool,
 }
@@ -157,6 +159,7 @@ impl Dock {
             suppress_label: false,
             visible: false,
             shown: false,
+            listens: false,
             wide: false,
         })
     }
@@ -180,8 +183,8 @@ impl Dock {
     pub fn plate(&self) -> RECT {
         let (h, m) = (self.plate_h(), self.margin);
         RECT {
-            left: self.win.left + self.layout.x0 as i32,
-            right: self.win.left + self.layout.x1 as i32,
+            left: self.win.left + self.rest.0 as i32,
+            right: self.win.left + self.rest.1 as i32,
             top: (self.win.bottom as f32 - m - h) as i32,
             bottom: (self.win.bottom as f32 - m) as i32,
         }

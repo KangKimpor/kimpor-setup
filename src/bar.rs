@@ -11,7 +11,7 @@ use crate::wnd::{self, Id};
 use windows::core::{w, Result, PCWSTR};
 use windows::Win32::Foundation::*;
 use windows::Win32::Globalization::*;
-use windows::Win32::Graphics::Gdi::{MonitorFromPoint, MONITOR_DEFAULTTONULL};
+use windows::Win32::Graphics::Gdi::{MonitorFromRect, MONITOR_DEFAULTTONULL};
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Spot {
@@ -65,14 +65,17 @@ impl Bar {
         if (self.back.w, self.back.h) != (w, h) {
             self.back = Backdrop::new(w, h);
         }
-        let above = POINT { x: (m.left + m.right) / 2, y: m.top - 1 };
-        self.roof = !unsafe { MonitorFromPoint(above, MONITOR_DEFAULTTONULL) }.is_invalid();
+        let above = RECT { top: 2 * m.top - self.win.bottom, bottom: m.top, ..m };
+        self.roof = !unsafe { MonitorFromRect(&above, MONITOR_DEFAULTTONULL) }.is_invalid();
         wnd::place(self.hwnd, self.at());
         self.dirty = true;
     }
 
     /// Where it is right now, on its way in or out.
-    fn at(&self) -> RECT {
+    pub fn at(&self) -> RECT {
+        if self.roof {
+            return self.win; // there is another display to slide onto
+        }
         let up = ((self.win.bottom - self.win.top) as f32 * self.slide.x.clamp(0.0, 1.0)).round() as i32;
         RECT { top: self.win.top - up, bottom: self.win.bottom - up, ..self.win }
     }

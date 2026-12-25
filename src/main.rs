@@ -6,6 +6,7 @@ mod app;
 mod apps;
 mod bar;
 mod capture;
+mod catalog;
 mod config;
 mod ctx;
 mod dock;
@@ -15,6 +16,7 @@ mod icons;
 mod login;
 mod menu;
 mod panel;
+mod pad;
 mod paper;
 mod preview;
 mod reg;
@@ -51,6 +53,9 @@ fn main() {
     if arg == "--restore" {
         // Escape hatch: brings the Windows taskbar back whatever state things are in.
         return taskbar::rescue(true);
+    }
+    if arg == "--apps" {
+        return catalog::make(std::env::args().nth(2).as_deref() == Some("1"));
     }
     if arg == "--tiles" {
         return tiles::make(std::env::args().skip(2));

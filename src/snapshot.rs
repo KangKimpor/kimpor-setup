@@ -117,7 +117,30 @@ fn regressions(app: &mut App) {
     app.handle(Event::Key(Id::Panel, 0x1b));
     run(app, 60);
     aside(app);
+    launcher(app);
     println!("regressions ok");
+}
+
+/// Opens, searches, chooses with the keyboard and closes. Nothing gets started.
+fn launcher(app: &mut App) {
+    let run = |app: &mut App, frames: usize| (0..frames).for_each(|_| _ = app.frame(DT));
+    app.handle(Event::Hook(HookKey::Launcher));
+    run(app, 30);
+    assert!(app.pad_open(), "the launcher did not open");
+    "zzzqqq".chars().for_each(|c| app.handle(Event::Char(Id::Pad, c)));
+    for k in [0x28, 0x27, 0x26, 0x25, 0x22, 0x21, 0x23, 0x24, 0x09] {
+        app.handle(Event::Key(Id::Pad, k));
+        run(app, 2);
+    }
+    app.handle(Event::Key(Id::Pad, 0x1b));
+    run(app, 5);
+    assert!(app.pad_open(), "the first Esc only clears the search");
+    [0x23, 0x26, 0x22, 0x24].into_iter().for_each(|k| app.handle(Event::Key(Id::Pad, k)));
+    app.handle(Event::Wheel(Id::Pad, -99.0));
+    run(app, 60);
+    app.handle(Event::Key(Id::Pad, 0x1b));
+    run(app, 60);
+    assert!(!app.pad_open(), "the launcher did not close");
 }
 
 /// Stepping aside for an app, and coming back at the edges of the screen.
@@ -217,6 +240,8 @@ fn a_rest(app: &mut App) {
 
 pub fn run() -> Result<()> {
     let dir = var("KIMPOR_SHOT_OUT").unwrap_or_else(|_| ".".into());
+    // Without settings of its own it would take over the desktop of whoever runs it.
+    assert!(var("KIMPOR_CONFIG_DIR").is_ok(), "KIMPOR_CONFIG_DIR is not set");
     let mut app = App::new()?;
     let settle = |app: &mut App, frames: usize| {
         for _ in 0..frames {
@@ -299,6 +324,17 @@ pub fn run() -> Result<()> {
     app.handle(Event::Move(Id::Edge, w * 0.5, 0.0));
     wait(&mut app, 60);
     save(&app, "aside-both")?;
+    app.handle(Event::Hook(HookKey::Launcher));
+    wait(&mut app, 90);
+    save(&app, "pad")?;
+    app.handle(Event::Wheel(Id::Pad, -3.0));
+    wait(&mut app, 60);
+    save(&app, "pad-scrolled")?;
+    "co".chars().for_each(|c| app.handle(Event::Char(Id::Pad, c)));
+    wait(&mut app, 60);
+    save(&app, "pad-search")?;
+    app.handle(Event::Hook(HookKey::Launcher));
+    wait(&mut app, 60);
     app.cover(false);
     regressions(&mut app);
     app.shutdown();

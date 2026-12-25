@@ -1,10 +1,10 @@
-//! Win+A and the volume keys.
+//! The Windows key, Win+A and the volume keys.
 //!
 //! Explorer already owns these, so they need a low-level hook. It lives on its own tiny thread:
 //! typing latency must never depend on what the UI is doing.
 
 use crate::wnd::{self, WM_HOOK};
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering::Relaxed};
 use std::sync::Mutex;
 use windows::Win32::Foundation::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -15,6 +15,12 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 /// The turn, which goes up with every start and stop, and the thread whose turn it is (0 = none).
 static STATE: Mutex<(u32, u32)> = Mutex::new((0, 0));
 static A_SWALLOWED: AtomicBool = AtomicBool::new(false);
+
+/// The Windows key: up, down by itself so far, or down as part of a shortcut.
+static WIN: AtomicU8 = AtomicU8::new(UP);
+const UP: u8 = 0;
+const ALONE: u8 = 1;
+const USED: u8 = 2;
 
 /// Marks input we generate ourselves.
 const TAG: usize = 0x4b44_4f43;
@@ -74,7 +80,30 @@ unsafe extern "system" fn on_key(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
 
 /// Returns true to swallow the key.
 fn handle(key: VIRTUAL_KEY, down: bool) -> bool {
+    if down && !matches!(key, VK_LWIN | VK_RWIN) {
+        WIN.store(USED, Relaxed);
+    }
     match key {
+        VK_LWIN | VK_RWIN if down => {
+            // Held keys repeat; only the first press counts.
+            if !held(key) {
+                let alone = ![VK_CONTROL, VK_SHIFT, VK_MENU, VK_LBUTTON, VK_RBUTTON, VK_LWIN, VK_RWIN].into_iter().any(held);
+                WIN.store(if alone { ALONE } else { USED }, Relaxed);
+                if alone {
+                    wnd::post(WM_HOOK, 5);
+                }
+            }
+            false
+        }
+        VK_LWIN | VK_RWIN => {
+            let tapped = WIN.swap(UP, Relaxed) == ALONE && ![VK_LBUTTON, VK_RBUTTON].into_iter().any(held);
+            if tapped {
+                // Released again right after a key that means nothing, it does not open Start.
+                send(&[(VIRTUAL_KEY(0xE8), false), (VIRTUAL_KEY(0xE8), true), (key, true)]);
+                wnd::post(WM_HOOK, 4);
+            }
+            tapped
+        }
         VK_A if down && (held(VK_LWIN) || held(VK_RWIN)) && ![VK_CONTROL, VK_SHIFT, VK_MENU].into_iter().any(held) => {
             if !A_SWALLOWED.swap(true, Relaxed) {
                 // Without another key press Windows would open Start when Win is released.
@@ -106,10 +135,15 @@ fn held(k: VIRTUAL_KEY) -> bool {
 
 /// Presses the keys in order and releases them in reverse, like a shortcut.
 pub fn tap(keys: &[VIRTUAL_KEY]) {
-    let input = |vk: VIRTUAL_KEY, up: bool| INPUT {
+    send(&keys.iter().map(|k| (*k, false)).chain(keys.iter().rev().map(|k| (*k, true))).collect::<Vec<_>>());
+}
+
+/// Key by key: which one, and whether it goes up.
+fn send(keys: &[(VIRTUAL_KEY, bool)]) {
+    let input = |&(vk, up): &(VIRTUAL_KEY, bool)| INPUT {
         r#type: INPUT_KEYBOARD,
         Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: vk, dwFlags: if up { KEYEVENTF_KEYUP } else { KEYBD_EVENT_FLAGS(0) }, dwExtraInfo: TAG, ..Default::default() } },
     };
-    let all: Vec<INPUT> = keys.iter().map(|k| input(*k, false)).chain(keys.iter().rev().map(|k| input(*k, true))).collect();
+    let all: Vec<INPUT> = keys.iter().map(input).collect();
     unsafe { SendInput(&all, size_of::<INPUT>() as i32) };
 }

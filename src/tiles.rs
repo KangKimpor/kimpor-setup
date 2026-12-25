@@ -36,9 +36,14 @@ pub struct Seen {
     pub stale: bool,
 }
 
-fn dir() -> PathBuf {
+/// Where everything that can be made again is kept.
+pub fn home() -> PathBuf {
     let base = std::env::var_os("KIMPOR_CONFIG_DIR").map(PathBuf::from);
-    base.or_else(|| std::env::var_os("LOCALAPPDATA").map(|a| PathBuf::from(a).join("KimporsDock"))).unwrap_or_default().join("tiles")
+    base.or_else(|| std::env::var_os("LOCALAPPDATA").map(|a| PathBuf::from(a).join("KimporsDock"))).unwrap_or_default()
+}
+
+fn dir() -> PathBuf {
+    home().join("tiles")
 }
 
 fn file(path: &str, clear: bool) -> PathBuf {

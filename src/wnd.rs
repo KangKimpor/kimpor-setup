@@ -33,12 +33,14 @@ pub enum Id {
     Hud,
     Menu,
     Preview,
+    /// The launcher.
+    Pad,
 }
 
 impl Id {
     fn from(v: isize) -> Option<Self> {
         use Id::*;
-        [Main, Dock, DockInput, Bar, Edge, Panel, Hud, Menu, Preview].into_iter().find(|i| *i as isize == v)
+        [Main, Dock, DockInput, Bar, Edge, Panel, Hud, Menu, Preview, Pad].into_iter().find(|i| *i as isize == v)
     }
 }
 
@@ -53,6 +55,7 @@ pub enum Event {
     /// Notches, positive away from the user.
     Wheel(Id, f32),
     Key(Id, u16),
+    Char(Id, char),
     Deactivated(Id),
     CaptureLost(Id),
     Drop(Vec<String>),
@@ -80,6 +83,10 @@ pub enum HookKey {
     VolumeUp,
     VolumeDown,
     Mute,
+    /// The Windows key by itself.
+    Launcher,
+    /// It has gone down and may become that.
+    GetReady,
 }
 
 pub const WM_WAKE: u32 = WM_APP;
@@ -150,7 +157,7 @@ pub fn create(id: Id) -> Result<HWND> {
         _ => WS_EX_NOREDIRECTIONBITMAP,
     } | match id {
         Id::Main => WINDOW_EX_STYLE(0),
-        Id::Panel | Id::Menu => WS_EX_TOPMOST,
+        Id::Panel | Id::Menu | Id::Pad => WS_EX_TOPMOST,
         // Click-through: transparent for hit testing, layered so that applies across processes.
         Id::Dock | Id::Hud => WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_LAYERED | WS_EX_TRANSPARENT,
         _ => WS_EX_TOPMOST | WS_EX_NOACTIVATE,
@@ -252,40 +259,6 @@ pub fn focus(hwnd: HWND) {
     }
 }
 
-/// Gives what was just pressed or scrolled on the edge window to whatever is under it: tabs and close
-/// buttons reach up to the first row of pixels, and have to keep working there.
-unsafe fn pass_on(hwnd: HWND, msg: u32, wp: WPARAM) {
-    show(hwnd, false);
-    // Input is injected as the physical button, which Windows may then swap.
-    let swapped = GetSystemMetrics(SM_SWAPBUTTON) != 0;
-    let left = (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, VK_LBUTTON);
-    let right = (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, VK_RBUTTON);
-    let high = (wp.0 >> 16) as u16;
-    let (down, up, key) = match msg {
-        WM_LBUTTONDOWN => if swapped { right } else { left },
-        WM_RBUTTONDOWN => if swapped { left } else { right },
-        WM_MBUTTONDOWN => (MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, VK_MBUTTON),
-        WM_XBUTTONDOWN => (MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, if high == 1 { VK_XBUTTON1 } else { VK_XBUTTON2 }),
-        WM_MOUSEWHEEL => (MOUSEEVENTF_WHEEL, MOUSE_EVENT_FLAGS(0), VIRTUAL_KEY(0)),
-        _ => (MOUSEEVENTF_HWHEEL, MOUSE_EVENT_FLAGS(0), VIRTUAL_KEY(0)),
-    };
-    let data = match msg {
-        WM_XBUTTONDOWN => high as u32,
-        WM_MOUSEWHEEL | WM_MOUSEHWHEEL => high as i16 as i32 as u32,
-        _ => 0,
-    };
-    let input = |flags| INPUT { r#type: INPUT_MOUSE, Anonymous: INPUT_0 { mi: MOUSEINPUT { mouseData: data, dwFlags: flags, ..Default::default() } } };
-    let all = match up.0 != 0 {
-        false => vec![input(down)],
-        // We were too slow and it is over already.
-        true if GetAsyncKeyState(key.0 as i32) >= 0 => vec![input(down), input(up)],
-        // Until the button is released everything goes to the window it was pressed on, which is
-        // this one. So release it here and press it there; the real release then follows by itself.
-        true => vec![input(up), input(down)],
-    };
-    SendInput(&all, size_of::<INPUT>() as i32);
-}
-
 unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     if msg == WM_NCCREATE {
         let cs = &*(lp.0 as *const CREATESTRUCTW);
@@ -299,11 +272,6 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
         let _ = windows::Win32::Graphics::Gdi::ClientToScreen(hwnd, &mut p);
         (p.x as f32, p.y as f32)
     };
-    if id == Id::Edge && matches!(msg, WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_XBUTTONDOWN | WM_MOUSEWHEEL | WM_MOUSEHWHEEL) {
-        pass_on(hwnd, msg, wp);
-        push(Event::Down(id, 0.0, 0.0));
-        return LRESULT(0);
-    }
     match msg {
         WM_MOUSEMOVE => {
             let key = hwnd.0 as isize;
@@ -335,7 +303,9 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
         }
         WM_MOUSEWHEEL | WM_MOUSEHWHEEL => push(Event::Wheel(id, (wp.0 >> 16) as i16 as f32 / 120.0)),
         WM_KEYDOWN => push(Event::Key(id, wp.0 as u16)),
-        WM_MOUSEACTIVATE if !matches!(id, Id::Panel | Id::Menu) => return LRESULT(MA_NOACTIVATE as isize),
+        // One half of a character outside the basic plane says nothing by itself.
+        WM_CHAR => char::from_u32(wp.0 as u32).into_iter().for_each(|c| push(Event::Char(id, c))),
+        WM_MOUSEACTIVATE if !matches!(id, Id::Panel | Id::Menu | Id::Pad) => return LRESULT(MA_NOACTIVATE as isize),
         WM_ACTIVATE if wp.0 & 0xffff == 0 => push(Event::Deactivated(id)),
         WM_DROPFILES => {
             let drop = HDROP(wp.0 as *mut _);
@@ -355,7 +325,9 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             0 => HookKey::ControlCenter,
             1 => HookKey::VolumeUp,
             2 => HookKey::VolumeDown,
-            _ => HookKey::Mute,
+            3 => HookKey::Mute,
+            4 => HookKey::Launcher,
+            _ => HookKey::GetReady,
         })),
         WM_TRASH => {
             // The details arrive in shared memory that has to be released.

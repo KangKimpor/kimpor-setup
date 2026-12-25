@@ -356,6 +356,11 @@ pub fn launch(path: &str) {
     });
 }
 
+/// For putting text into an address.
+pub fn escape(s: &str) -> String {
+    s.bytes().map(|b| if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect()
+}
+
 pub fn empty_trash() {
     let _ = std::thread::Builder::new().stack_size(256 << 10).spawn(|| unsafe {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
@@ -370,6 +375,11 @@ mod tests {
 
     fn id(aumid: &str, exe: &str) -> Identity {
         Identity { aumid: aumid.into(), exe: exe.into() }
+    }
+
+    #[test]
+    fn escapes_everything_special() {
+        assert_eq!(escape("a b&c=\u{e9}/1"), "a%20b%26c%3D%C3%A9%2F1");
     }
 
     #[test]

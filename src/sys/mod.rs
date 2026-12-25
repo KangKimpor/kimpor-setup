@@ -59,6 +59,8 @@ pub enum Reply {
     Media(Option<Media>),
     /// The tile for a path is ready, in the clear look or not.
     Tile(String, bool),
+    /// The list of installed apps has been made again.
+    Apps,
     /// Whether there is something in the Recycle Bin.
     Trash(bool),
 }

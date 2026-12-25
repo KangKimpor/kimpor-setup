@@ -302,6 +302,9 @@ pub fn lower_icons(px: i32) {
         let Some((desk, view)) = found else { return };
         let (mut all, mut now) = (RECT::default(), RECT::default());
         if GetWindowRect(desk, &mut all).is_ok() && GetWindowRect(view, &mut now).is_ok() && now.top - all.top != px {
+            if all.top < 0 && px > 0 {
+                return; // the desktop starts on a display above ours, which has no bar
+            }
             // Asynchronous: Explorer may be busy, and we are not going to wait for it.
             let _ = SetWindowPos(view, None, 0, px, all.right - all.left, all.bottom - all.top - px, SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
         }

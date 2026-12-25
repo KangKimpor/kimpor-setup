@@ -29,6 +29,15 @@ pub enum Do {
     Size,
     Magnify,
     SetOutput(String),
+    /// Opens something through the shell.
+    Open(String),
+    Lock,
+    Sleep,
+    /// Asks before doing the next one.
+    Ask(&'static str, &'static str),
+    /// Runs `shutdown` with this.
+    Leave(&'static str),
+    Nothing,
     Quit,
 }
 
