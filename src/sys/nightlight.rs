@@ -10,7 +10,7 @@ const OFF: u8 = 0x13;
 
 fn is_on(d: &[u8]) -> Option<bool> {
     match (d.first(), d.get(18)) {
-        (Some(0x43), Some(&ON)) if d.len() >= 43 => Some(true),
+        (Some(0x43), Some(&ON)) if d.len() >= 43 && d[23..25] == [0x10, 0x00] => Some(true),
         (Some(0x43), Some(&OFF)) if d.len() >= 41 => Some(false),
         _ => None,
     }

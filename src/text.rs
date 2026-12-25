@@ -34,15 +34,17 @@ pub struct Text {
     params: IDWriteRenderingParams,
     cache: HashMap<Key, (Rc<Tex>, u32)>,
     stamp: u32,
+    /// Stands in for text that could not be drawn, for example because the GPU was just reset.
+    blank: Rc<Tex>,
 }
 
 impl Text {
-    pub fn new() -> Result<Self> {
+    pub fn new(g: &Gpu) -> Result<Self> {
         unsafe {
             let factory: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_ISOLATED)?;
             let interop = factory.GetGdiInterop()?;
             let params = factory.CreateCustomRenderingParams(1.4, 0.0, 0.0, DWRITE_PIXEL_GEOMETRY_FLAT, DWRITE_RENDERING_MODE_NATURAL_SYMMETRIC)?;
-            Ok(Self { factory, interop, params, cache: HashMap::new(), stamp: 0 })
+            Ok(Self { factory, interop, params, cache: HashMap::new(), stamp: 0, blank: g.mask(1, 1, &[0])? })
         }
     }
 
@@ -59,9 +61,7 @@ impl Text {
             let cut = self.stamp.saturating_sub(600);
             self.cache.retain(|_, (t, used)| *used > cut || Rc::strong_count(t) > 1);
         }
-        let tex = self
-            .raster(g, text, face, px, max)
-            .unwrap_or_else(|_| g.mask(1, 1, &[0]).expect("1x1 texture"));
+        let Ok(tex) = self.raster(g, text, face, px, max) else { return self.blank.clone() };
         self.cache.insert(key, (tex.clone(), self.stamp));
         tex
     }

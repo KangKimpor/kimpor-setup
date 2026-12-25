@@ -270,12 +270,23 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             2 => HookKey::VolumeDown,
             _ => HookKey::Mute,
         })),
-        WM_TRASH => push(Event::TrashChanged),
+        WM_TRASH => {
+            // The details arrive in shared memory that has to be released.
+            let h = SHChangeNotification_Lock(HANDLE(wp.0 as *mut _), lp.0 as u32, None, None);
+            if !h.is_invalid() {
+                let _ = SHChangeNotification_Unlock(HANDLE(h.0));
+            }
+            push(Event::TrashChanged);
+        }
         WM_TOGGLE => push(Event::Hook(HookKey::ControlCenter)),
         WM_DISPLAYCHANGE | WM_DPICHANGED if id == Id::Main => push(Event::DisplayChanged),
         WM_SETTINGCHANGE if id == Id::Main => push(if wp.0 as u32 == SPI_SETDESKWALLPAPER.0 { Event::WallpaperChanged } else { Event::SettingsChanged }),
         WM_POWERBROADCAST => push(Event::PowerChanged),
-        WM_ENDSESSION if id == Id::Main && wp.0 != 0 => push(Event::EndSession),
+        WM_ENDSESSION if id == Id::Main && wp.0 != 0 => {
+            // Windows may end the process as soon as this returns, so there is no later.
+            crate::taskbar::rescue(false);
+            push(Event::EndSession);
+        }
         WM_CLOSE if id == Id::Main => {
             push(Event::Quit);
             return LRESULT(0);

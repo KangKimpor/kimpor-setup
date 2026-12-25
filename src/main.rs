@@ -36,7 +36,7 @@ fn running_instance() -> Option<HWND> {
 }
 
 unsafe extern "system" fn on_crash(_: *const EXCEPTION_POINTERS) -> i32 {
-    taskbar::emergency_restore();
+    taskbar::rescue(false);
     EXCEPTION_CONTINUE_SEARCH
 }
 
@@ -46,9 +46,7 @@ fn main() {
     let arg = std::env::args().nth(1).unwrap_or_default();
     if arg == "--restore" {
         // Escape hatch: brings the Windows taskbar back whatever state things are in.
-        let mut cfg = config::Config::load();
-        taskbar::restore(cfg.taskbar.take().unwrap_or(0));
-        return cfg.save();
+        return taskbar::rescue(true);
     }
     if arg == "--replace" {
         // Handing over from a previous instance of ourselves; wait for it to be gone.
@@ -72,7 +70,7 @@ fn main() {
 
     let default_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
-        taskbar::emergency_restore();
+        taskbar::rescue(false);
         default_hook(info);
     }));
     unsafe {
@@ -81,7 +79,7 @@ fn main() {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
     }
     if let Err(e) = run() {
-        taskbar::emergency_restore();
+        taskbar::rescue(false);
         let text = windows::core::HSTRING::from(format!("Kimpor's Dock could not start.\n\n{e}"));
         unsafe { MessageBoxW(None, &text, windows::core::w!("Kimpor's Dock"), MB_ICONERROR) };
     }

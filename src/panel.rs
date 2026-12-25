@@ -214,6 +214,7 @@ impl Panel {
         let right = ctx.monitor.right + ((SIDE - 12.0) * s) as i32;
         let top = (anchor.1 - (SIDE - 10.0) * s) as i32;
         self.win = RECT { left: right - w, right, top, bottom: (top + h).min(ctx.monitor.bottom) };
+        self.surface = None; // a window can only have one composition target
         self.surface = Some(Surface::new(&ctx.g, self.hwnd, w as u32, (self.win.bottom - top).max(1) as u32, true)?);
         wnd::place(self.hwnd, self.win);
         self.edit = false;
@@ -245,6 +246,8 @@ impl Panel {
     pub fn relayout(&mut self, ctx: &Ctx, st: &State) {
         let s = ctx.scale;
         let (tiles, rows) = Self::flow(ctx, st, self.edit);
+        // Tile numbers are about to change.
+        (self.down, self.over) = (None, None);
         let first = self.slots.is_empty();
         let mut old = std::mem::take(&mut self.slots);
         for (tile, to, enabled) in tiles {
@@ -426,7 +429,7 @@ impl Panel {
             Part::Mute => return Some(Action::Volume((st.volume + notches * 0.04).clamp(0.0, 1.0))),
             _ => return None,
         };
-        match self.slots[i].tile {
+        match self.slots.get(i)?.tile {
             Sound => Some(Action::Volume((st.volume + notches * 0.04).clamp(0.0, 1.0))),
             Display => st.brightness.map(|b| Action::Brightness((b + notches * 0.05).clamp(0.0, 1.0))),
             _ => None,
@@ -670,6 +673,7 @@ impl Hud {
         let right = ctx.monitor.right + ((SIDE - 12.0) * s) as i32;
         let top = top - ((SIDE - 10.0) * s) as i32;
         self.win = RECT { left: right - w, right, top, bottom: top + h };
+        self.surface = None;
         self.surface = Some(Surface::new(&ctx.g, self.hwnd, w as u32, h as u32, true)?);
         wnd::place(self.hwnd, self.win);
         self.vis.set(0.0);

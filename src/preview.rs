@@ -45,17 +45,20 @@ struct Card {
     tilt: Spring,
 }
 
+/// A registered thumbnail; dropping it tells DWM.
+struct Handle(isize);
+
 struct Thumb {
-    id: isize,
+    _handle: Handle,
     /// Rounds the corners; carries the transform.
     frame: IDCompositionVisual2,
     fade: IDCompositionEffectGroup,
 }
 
-impl Drop for Thumb {
+impl Drop for Handle {
     fn drop(&mut self) {
         unsafe {
-            let _ = DwmUnregisterThumbnail(self.id);
+            let _ = DwmUnregisterThumbnail(self.0);
         }
     }
 }
@@ -326,7 +329,11 @@ fn thumbnail(ctx: &Ctx, host: HWND, source: HWND, w: f32, h: f32, surface: &Surf
         };
         let (mut raw, mut id) = (std::ptr::null_mut(), 0isize);
         create(host, source, 2, &props, ctx.g.dcomp.as_raw(), &mut raw, &mut id).ok()?;
-        let picture = IDCompositionVisual2::from_raw(raw);
+        let handle = Handle(id);
+        if raw.is_null() {
+            return Err(E_POINTER.into());
+        }
+        let picture = IDCompositionVisual::from_raw(raw);
         let frame = ctx.g.dcomp.CreateVisual()?;
         let clip = ctx.g.dcomp.CreateRectangleClip()?;
         let r = RADIUS * ctx.scale;
@@ -345,6 +352,6 @@ fn thumbnail(ctx: &Ctx, host: HWND, source: HWND, w: f32, h: f32, surface: &Surf
         frame.SetEffect(&fade)?;
         frame.AddVisual(&picture, true, None)?;
         surface.root.AddVisual(&frame, true, None)?;
-        Ok(Thumb { id, frame, fade })
+        Ok(Thumb { _handle: handle, frame, fade })
     }
 }

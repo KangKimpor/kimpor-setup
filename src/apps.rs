@@ -178,15 +178,16 @@ fn file_description(exe: &str) -> Option<String> {
         }
         let mut data = vec![0u8; n as usize];
         GetFileVersionInfoW(&path, None, n, data.as_mut_ptr().cast()).ok()?;
-        let query = |q: &str| -> Option<&[u16]> {
+        // The length counts bytes for the root and VarFileInfo blocks but characters for strings.
+        let query = |q: &str| -> Option<(*const u16, usize)> {
             let (mut p, mut len) = (std::ptr::null_mut(), 0u32);
             VerQueryValueW(data.as_ptr().cast(), &HSTRING::from(q), &mut p, &mut len).ok().ok()?;
-            (len > 0 && !p.is_null()).then(|| std::slice::from_raw_parts(p.cast::<u16>(), len as usize))
+            (len > 0 && !p.is_null()).then_some((p as *const u16, len as usize))
         };
-        let lang = query("\\VarFileInfo\\Translation").filter(|l| !l.is_empty())?;
-        let (a, b) = (lang[0], *lang.as_ptr().add(1));
-        let s = query(&format!("\\StringFileInfo\\{a:04x}{b:04x}\\FileDescription"))?;
-        let s = String::from_utf16_lossy(s);
+        let (lang, _) = query("\\VarFileInfo\\Translation").filter(|l| l.1 >= 4)?;
+        let (a, b) = (*lang, *lang.add(1));
+        let (s, n) = query(&format!("\\StringFileInfo\\{a:04x}{b:04x}\\FileDescription"))?;
+        let s = String::from_utf16_lossy(std::slice::from_raw_parts(s, n));
         let s = s.trim_end_matches('\0').trim();
         (!s.is_empty()).then(|| s.to_string())
     }

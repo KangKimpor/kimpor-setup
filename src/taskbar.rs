@@ -185,10 +185,16 @@ pub fn restore(state: u32) {
     set_state(state);
 }
 
-/// Last-resort restore for panics and unhandled exceptions.
-pub fn emergency_restore() {
-    if HIDDEN.swap(false, Relaxed) {
-        restore(crate::config::Config::load().taskbar.unwrap_or(0));
+/// Puts the taskbar back whatever state things are in, going by what was saved before we hid it.
+/// Used for crashes, failed starts, the end of the session and `--restore`.
+pub fn rescue(force: bool) {
+    let mut cfg = crate::config::Config::load();
+    let saved = cfg.taskbar.take();
+    if HIDDEN.swap(false, Relaxed) || saved.is_some() || force {
+        restore(saved.unwrap_or(0));
+    }
+    if saved.is_some() {
+        cfg.save();
     }
 }
 

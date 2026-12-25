@@ -18,7 +18,7 @@ use std::sync::mpsc::{channel, Receiver};
 use std::time::{Duration, Instant};
 use windows::core::Result;
 use windows::Win32::Foundation::*;
-use windows::Win32::Graphics::Dwm::DwmFlush;
+use windows::Win32::Graphics::Dwm::{DwmFlush, DwmGetWindowAttribute, DWMWA_EXTENDED_FRAME_BOUNDS};
 use windows::Win32::System::Shutdown::LockWorkStation;
 use windows::Win32::System::Threading::{GetCurrentProcess, SetProcessWorkingSetSize};
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
@@ -78,6 +78,8 @@ pub struct App {
     quiet_polls: u32,
     last_poll: Instant,
     peeking: Option<Instant>,
+    /// Work area currently reserved for the dock, px.
+    space: i32,
     pub running: bool,
 }
 
@@ -96,6 +98,7 @@ impl App {
         if cfg.first_run {
             cfg.pins = apps::default_pins();
         }
+        let g = Gpu::new()?;
         let mut app = Self {
             shell: taskbar::Shell::new(),
             dock,
@@ -116,8 +119,9 @@ impl App {
             quiet_polls: 0,
             last_poll: Instant::now(),
             peeking: None,
+            space: 0,
             running: true,
-            ctx: Ctx { g: Gpu::new()?, text: Text::new()?, cfg, worker: Worker::new(out.clone()), scale, monitor, quads: Quads::default(), shapes: vec![] },
+            ctx: Ctx { text: Text::new(&g)?, g, cfg, worker: Worker::new(out.clone()), scale, monitor, quads: Quads::default(), shapes: vec![] },
             out,
         };
         app.start()?;
@@ -170,6 +174,7 @@ impl App {
         self.shell.reserve(self.bar.hwnd, Id::Bar, m, self.bar.win.bottom - self.bar.win.top);
         let px = if self.ctx.cfg.autohide { 0 } else { self.dock.reserved(&self.ctx) };
         self.shell.reserve(self.dock.input, Id::DockInput, m, px);
+        self.space = px;
     }
 
     fn take_over(&mut self) {
@@ -250,7 +255,9 @@ impl App {
                 }
                 Timer::Still | Timer::Still2 => self.still(),
                 Timer::AutoHide => {
-                    if self.ctx.cfg.autohide && self.dock.hover.is_none() && !self.preview.open && !self.menu.open && !self.dock.dragging() {
+                    if self.preview.open || self.menu.open || self.dock.dragging() {
+                        self.arm(Timer::AutoHide, 450);
+                    } else if self.ctx.cfg.autohide && self.dock.hover.is_none() {
                         self.dock.hide.to = 1.0;
                         self.dock.dirty = true;
                     }
@@ -283,6 +290,9 @@ impl App {
     fn housekeeping(&mut self) {
         self.arm(Timer::House, 2000);
         self.bar.update();
+        if self.ctx.cfg.autohide && self.dock.hide.to < 0.5 && self.dock.hover.is_none() {
+            self.arm_once(Timer::AutoHide, 450); // whatever kept it up is over
+        }
         self.set_visible(!self.fullscreen());
         if self.ctx.cfg.replace {
             let resting = self.peeking.is_none_or(|t| t.elapsed().as_secs() >= 2) && !taskbar::in_use();
@@ -328,13 +338,14 @@ impl App {
 
     /// Fills a popup's backdrop before it is first shown.
     fn prime(&mut self) {
-        if !self.ctx.cfg.in_captures {
-            self.set_excluded(true);
-        }
+        self.set_excluded(true);
         if self.capture.restart(&self.ctx.g).is_ok() {
             let _ = self.poll_glass(60, true);
         }
         self.quiet_polls = 0;
+        if self.ctx.cfg.in_captures {
+            self.settle(); // this one picture has to do
+        }
     }
 
     /// Stops capturing when no surface needs live glass.
@@ -357,14 +368,13 @@ impl App {
 
     fn poll_glass(&mut self, wait: u32, all: bool) -> Result<()> {
         self.last_poll = Instant::now();
-        let popups_only = self.ctx.cfg.in_captures && !self.excluded;
         let mut jobs: Vec<Job> = vec![];
         let mut dirty: Vec<&mut bool> = vec![];
-        if let (Some(b), false) = (self.dock.surface.as_mut().and_then(|s| s.back.as_mut()), popups_only) {
+        if let Some(b) = self.dock.surface.as_mut().and_then(|s| s.back.as_mut()) {
             jobs.push(Job { at: self.dock.win, into: b, blur: 1, measure: all });
             dirty.push(&mut self.dock.dirty);
         }
-        if let (Some(b), true, false) = (self.bar.surface.as_mut().and_then(|s| s.back.as_mut()), all, popups_only) {
+        if let (Some(b), true) = (self.bar.surface.as_mut().and_then(|s| s.back.as_mut()), all) {
             jobs.push(Job { at: self.bar.win, into: b, blur: 0, measure: true });
             dirty.push(&mut self.bar.dirty);
         }
@@ -397,7 +407,9 @@ impl App {
             && self.dock.hide.to < 0.5
             && self.tracker.windows().iter().any(|w| unsafe {
                 let mut r = RECT::default();
-                !IsIconic(w.hwnd).as_bool() && GetWindowRect(w.hwnd, &mut r).is_ok() && r.left < p.right && r.right > p.left && r.top < p.bottom && r.bottom > p.top + 2
+                // Without the invisible resize border, which on dense displays reaches the dock.
+                let seen = DwmGetWindowAttribute(w.hwnd, DWMWA_EXTENDED_FRAME_BOUNDS, (&mut r as *mut RECT).cast(), size_of::<RECT>() as u32).is_ok() || GetWindowRect(w.hwnd, &mut r).is_ok();
+                seen && !IsIconic(w.hwnd).as_bool() && r.left < p.right && r.right > p.left && r.top < p.bottom && r.bottom > p.top + 2
             });
         if covered != self.covered {
             self.covered = covered;
@@ -440,7 +452,7 @@ impl App {
             self.bar.dirty = true;
             self.draw();
         } else {
-            self.panel.close();
+            self.close_panel();
             self.menu.close();
             self.preview.close();
         }
@@ -477,6 +489,7 @@ impl App {
                     let mut item = Item::new(Kind::App(apps::describe(&w.id)), false);
                     item.windows.push(w.hwnd);
                     let at = self.dock.items.len().saturating_sub(1);
+                    self.dock.cancel_press();
                     self.dock.items.insert(at, item);
                     self.dock.revive(at);
                     self.dock.hover = None;
@@ -542,7 +555,7 @@ impl App {
             let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
             for (path, plate) in want {
                 let px = icons::load(&path, plate, clear);
-                out.send(Reply::Icon(path, px));
+                out.send(Reply::Icon(path, clear, px));
             }
             CoUninitialize();
         });
@@ -988,6 +1001,7 @@ impl App {
                         self.dock.items[i].pinned = true;
                     } else {
                         let at = self.dock.items.len() - 1;
+                        self.dock.cancel_press();
                         self.dock.items.insert(at, Item::new(Kind::App(info), true));
                         self.dock.revive(at);
                     }
@@ -1082,11 +1096,17 @@ impl App {
                 let out = self.menu.on_up(self.ctx.scale, x, y);
                 self.menu_out(out);
                 self.ctx.cfg.save();
+                if !self.ctx.cfg.autohide && self.space != self.dock.reserved(&self.ctx) {
+                    self.reserve(); // the size slider was let go
+                }
+                self.focus_panel();
             }
             Event::Key(Id::Menu, k) => {
                 let out = self.menu.on_key(VIRTUAL_KEY(k));
                 self.menu_out(out);
+                self.focus_panel();
             }
+            Event::CaptureLost(Id::Menu) => self.menu.cancel_drag(),
             Event::Deactivated(Id::Menu) => {
                 if self.menu.open {
                     self.menu.close();
@@ -1126,7 +1146,7 @@ impl App {
             Event::DisplayChanged => {
                 self.capture.stop();
                 self.ctx.text.clear();
-                self.panel.close();
+                self.close_panel();
                 self.menu.close();
                 self.preview.close();
                 // A different primary monitor may hang off a different GPU; starting over is safest.
@@ -1158,6 +1178,13 @@ impl App {
         }
     }
 
+    /// Hands the keyboard back to Control Center when a menu opened from it is done.
+    fn focus_panel(&self) {
+        if self.panel.open && !self.menu.open {
+            wnd::focus(self.panel.hwnd);
+        }
+    }
+
     fn menu_out(&mut self, out: Option<menu::Out>) {
         match out {
             Some(menu::Out::Run(d)) => self.run(d),
@@ -1169,8 +1196,9 @@ impl App {
     fn replies(&mut self) {
         while let Ok(r) = self.rx.try_recv() {
             match r {
-                Reply::Icon(path, px) => {
-                    let clear = self.ctx.cfg.clear_icons;
+                // An icon in a look that has been switched off since is too late to matter.
+                Reply::Icon(_, clear, _) if clear != self.ctx.cfg.clear_icons => continue,
+                Reply::Icon(path, clear, px) => {
                     for i in 0..self.dock.items.len() {
                         let it = &self.dock.items[i];
                         let hit = match &it.kind {
@@ -1333,6 +1361,11 @@ impl App {
     pub fn panel_point(&self, x: f32, y: f32) -> (f32, f32) {
         let (w, r) = (self.ctx.px(292.0), self.panel.win);
         (r.left as f32 + self.ctx.px(30.0) + w * x, r.top as f32 + self.ctx.px(30.0 + (y - 1.0) * 76.0))
+    }
+
+    /// Where the open menu is, and whether Control Center is open.
+    pub fn popups(&self) -> (Option<(i32, i32)>, bool) {
+        (self.menu.open.then_some((self.menu.win.left, self.menu.win.top)), self.panel.open)
     }
 
     pub fn clear_icons(&mut self) {

@@ -95,6 +95,7 @@ impl Menu {
             }
         }
         let tall: f32 = rows.iter().map(Row::height).sum::<f32>() + PAD * 2.0;
+        self.surface = None; // a window can only have one composition target
         self.rows = rows;
         self.width = wide;
         self.up = up;
@@ -103,7 +104,7 @@ impl Menu {
         let edge = (SIDE - 8.0) * s;
         let left = if up { x - w * 0.5 } else { x + SIDE * s - w };
         let left = left.clamp(mon.left as f32 - edge, mon.right as f32 + edge - w);
-        let top = if up { y - h + SIDE * s } else { y - SIDE * s }.max(mon.top as f32 - edge);
+        let top = if up { y - h + SIDE * s } else { y - SIDE * s }.min(mon.bottom as f32 + edge - h).max(mon.top as f32 - edge);
         self.win = RECT { left: left as i32, top: top as i32, right: (left + w).ceil() as i32, bottom: (top + h).ceil() as i32 };
         let (w, h) = (self.win.right - self.win.left, self.win.bottom - self.win.top);
         self.surface = Some(Surface::new(&ctx.g, self.hwnd, w as u32, h as u32, true)?);
@@ -122,6 +123,7 @@ impl Menu {
 
     pub fn close(&mut self) {
         self.open = false;
+        self.drag = None;
         self.vis.to = 0.0;
         self.dirty = true;
     }
@@ -173,6 +175,9 @@ impl Menu {
     }
 
     pub fn on_down(&mut self, s: f32, x: f32, y: f32) -> Option<Out> {
+        if !self.open {
+            return None;
+        }
         if !self.contains(s, x, y) {
             self.close();
             return None;
@@ -194,6 +199,11 @@ impl Menu {
         self.choose(i)
     }
 
+    pub fn cancel_drag(&mut self) {
+        self.drag = None;
+        self.dirty = true;
+    }
+
     fn choose(&mut self, i: usize) -> Option<Out> {
         match &self.rows[i] {
             Row::Action(_, d) | Row::Check(_, _, d) => {
@@ -207,6 +217,9 @@ impl Menu {
 
     pub fn on_key(&mut self, vk: VIRTUAL_KEY) -> Option<Out> {
         let n = self.rows.len();
+        if !self.open || n == 0 {
+            return None;
+        }
         self.dirty = true;
         match vk {
             VK_ESCAPE => self.close(),

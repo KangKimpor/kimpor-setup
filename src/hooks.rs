@@ -4,7 +4,7 @@
 //! typing latency must never depend on what the UI is doing.
 
 use crate::wnd::{self, WM_HOOK};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::{Relaxed, SeqCst}};
 use windows::Win32::Foundation::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::GetCurrentThreadId;
@@ -17,22 +17,37 @@ static A_SWALLOWED: AtomicBool = AtomicBool::new(false);
 /// Marks input we generate ourselves.
 const TAG: usize = 0x4b44_4f43;
 
+/// Goes up with every start and stop, so a thread can tell that it has been overtaken.
+static TURN: AtomicU32 = AtomicU32::new(0);
+
 pub fn start() {
-    if THREAD.load(Relaxed) != 0 {
-        return;
-    }
-    let _ = std::thread::Builder::new().name("keys".into()).stack_size(64 << 10).spawn(|| unsafe {
-        let Ok(module) = GetModuleHandleW(None) else { return };
-        let Ok(hook) = SetWindowsHookExW(WH_KEYBOARD_LL, Some(on_key), Some(module.into()), 0) else { return };
-        THREAD.store(GetCurrentThreadId(), Relaxed);
+    let turn = TURN.fetch_add(1, SeqCst) + 1;
+    quit();
+    let _ = std::thread::Builder::new().name("keys".into()).stack_size(64 << 10).spawn(move || unsafe {
         let mut m = MSG::default();
-        while GetMessageW(&mut m, None, 0, 0).as_bool() {}
-        let _ = UnhookWindowsHookEx(hook);
+        // Creates this thread's message queue, so that a quit message cannot get lost.
+        let _ = PeekMessageW(&mut m, None, 0, 0, PM_NOREMOVE);
+        let me = GetCurrentThreadId();
+        THREAD.store(me, SeqCst);
+        let hook = GetModuleHandleW(None).and_then(|module| SetWindowsHookExW(WH_KEYBOARD_LL, Some(on_key), Some(module.into()), 0));
+        if let Ok(hook) = hook {
+            // Overtaken before THREAD was set means nobody could tell us to quit.
+            if TURN.load(SeqCst) == turn {
+                while GetMessageW(&mut m, None, 0, 0).as_bool() {}
+            }
+            let _ = UnhookWindowsHookEx(hook);
+        }
+        let _ = THREAD.compare_exchange(me, 0, SeqCst, SeqCst);
     });
 }
 
 pub fn stop() {
-    let t = THREAD.swap(0, Relaxed);
+    TURN.fetch_add(1, SeqCst);
+    quit();
+}
+
+fn quit() {
+    let t = THREAD.swap(0, SeqCst);
     if t != 0 {
         unsafe {
             let _ = PostThreadMessageW(t, WM_QUIT, WPARAM(0), LPARAM(0));
@@ -63,6 +78,11 @@ fn handle(key: VIRTUAL_KEY, down: bool) -> bool {
             true
         }
         VK_A if !down => A_SWALLOWED.swap(false, Relaxed),
+        VK_A => {
+            // This press reaches the app, so its release has to as well.
+            A_SWALLOWED.store(false, Relaxed);
+            false
+        }
         VK_VOLUME_UP | VK_VOLUME_DOWN | VK_VOLUME_MUTE => {
             if down {
                 wnd::post(WM_HOOK, match key { VK_VOLUME_UP => 1, VK_VOLUME_DOWN => 2, _ => 3 });

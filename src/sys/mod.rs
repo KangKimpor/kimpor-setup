@@ -14,7 +14,9 @@ pub mod power;
 pub mod radio;
 pub mod theme;
 
-use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
+use std::collections::VecDeque;
+use std::sync::mpsc::Sender;
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 use windows::Win32::System::Com::*;
 
@@ -51,7 +53,8 @@ pub enum Reply {
     Focus(Option<bool>),
     Dark(bool),
     Media(Option<Media>),
-    Icon(String, Option<Vec<u8>>),
+    /// Path, whether it was made for the clear look, pixels.
+    Icon(String, bool, Option<Vec<u8>>),
 }
 
 #[derive(Clone)]
@@ -68,66 +71,60 @@ impl Poster {
     }
 }
 
+/// Work for the system thread. The flag says whether a thread is there to take it; it only changes
+/// under the lock, so a command can never fall between two threads.
+#[derive(Default)]
+struct Inbox {
+    todo: Mutex<(VecDeque<Cmd>, bool)>,
+    more: Condvar,
+}
+
 pub struct Worker {
     out: Poster,
-    tx: Option<Sender<Cmd>>,
+    inbox: Arc<Inbox>,
 }
 
 impl Worker {
     pub fn new(out: Poster) -> Self {
-        Self { out, tx: None }
+        Self { out, inbox: Arc::default() }
     }
 
     pub fn send(&mut self, cmd: Cmd) {
-        let cmd = match &self.tx {
-            Some(tx) => match tx.send(cmd) {
-                Ok(()) => return,
-                Err(e) => e.0, // the previous thread idled out
-            },
-            None => cmd,
-        };
-        let (tx, rx) = channel();
-        let _ = tx.send(cmd);
-        let out = self.out.clone();
-        if std::thread::Builder::new().name("system".into()).stack_size(512 << 10).spawn(move || run(rx, out)).is_ok() {
-            self.tx = Some(tx);
+        let mut g = self.inbox.todo.lock().unwrap();
+        g.0.push_back(cmd);
+        if g.1 {
+            self.inbox.more.notify_one();
+        } else {
+            let (inbox, out) = (self.inbox.clone(), self.out.clone());
+            g.1 = std::thread::Builder::new().name("system".into()).stack_size(512 << 10).spawn(move || run(&inbox, out)).is_ok();
         }
     }
 }
 
-fn run(rx: Receiver<Cmd>, out: Poster) {
+fn run(inbox: &Inbox, out: Poster) {
     unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
     }
     let mut state = State::default();
-    let mut queue = std::collections::VecDeque::new();
-    loop {
-        if queue.is_empty() {
-            match rx.recv_timeout(Duration::from_secs(6)) {
-                Ok(c) => queue.push_back(c),
-                // The channel stays open for the last instant between timeout and drop; Worker::send
-                // notices the closed receiver and starts a fresh thread.
-                Err(RecvTimeoutError::Timeout | RecvTimeoutError::Disconnected) => break,
-            }
-        }
-        queue.extend(rx.try_iter());
-        coalesce(&mut queue);
-        if let Some(cmd) = queue.pop_front() {
-            state.handle(cmd, &out);
-        }
+    while let Some(cmd) = next(inbox) {
+        state.handle(cmd, &out);
     }
     drop(state);
-    // Commands that raced with the timeout still count.
-    let late: Vec<Cmd> = rx.try_iter().collect();
-    if !late.is_empty() {
-        let mut state = State::default();
-        late.into_iter().for_each(|c| state.handle(c, &out));
-    }
     unsafe { CoUninitialize() };
 }
 
+/// The next command, or `None` after a few idle seconds.
+fn next(inbox: &Inbox) -> Option<Cmd> {
+    let g = inbox.todo.lock().unwrap();
+    let (mut g, _) = inbox.more.wait_timeout_while(g, Duration::from_secs(6), |g| g.0.is_empty()).unwrap();
+    coalesce(&mut g.0);
+    let cmd = g.0.pop_front();
+    g.1 = cmd.is_some();
+    cmd
+}
+
 /// While a slider is dragged only the newest value matters.
-fn coalesce(q: &mut std::collections::VecDeque<Cmd>) {
+fn coalesce(q: &mut VecDeque<Cmd>) {
     let mut i = 0;
     while i + 1 < q.len() {
         let stale = matches!(

@@ -192,7 +192,7 @@ impl Dock {
         self.margin = ctx.px(MARGIN);
         let rest = n * (self.icon + self.gap()) + self.icon * 0.5 + self.pad() * 2.0;
         let grow = self.icon * (ctx.cfg.magnify - 1.0) * 3.0;
-        let need = (rest + grow + ctx.px(SIDE) * 2.0).min(mw).ceil() as u32;
+        let need = (rest + grow + ctx.px(SIDE) * 2.0).max(ctx.px(300.0)).min(mw).ceil() as u32; // room for a long name too
         let w = need.next_multiple_of(128).min(mw as u32);
         let hop = self.icon * (ctx.cfg.magnify - 1.0).max(0.6);
         let h = (self.plate_h() + ctx.px(MARGIN) + hop + ctx.px(48.0)).ceil() as u32;
@@ -533,7 +533,7 @@ impl Dock {
             if let Some(c) = self.hover.and_then(|i| l.cells.get(i)).copied().or_else(|| nearest(l, self.last_x)) {
                 let a = self.label.x.clamp(0.0, 1.0);
                 let (hw, hh) = (t.w * 0.5 + 11.0 * k, 13.0 * k);
-                let cx = (c.left + c.width * 0.5).clamp(hw + 2.0, s.w as f32 - hw - 2.0);
+                let cx = (c.left + c.width * 0.5).min(s.w as f32 - hw - 2.0).max(hw + 2.0);
                 let cy = base - c.size - 13.0 * k - hh + (1.0 - a) * 4.0 * k;
                 let ink: Color = [0.10, 0.11, 0.13, 0.80 * a];
                 q.push(Quad::Soft, cx, cy + 2.0 * k, hw, hh, hh, 5.0 * k, 0.0, [0.0, 0.0, 0.0, 0.28 * a], None);

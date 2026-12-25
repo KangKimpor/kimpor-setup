@@ -83,6 +83,42 @@ impl Desktop {
 
 const DT: f32 = 1.0 / 120.0;
 
+/// Things that once went wrong.
+fn regressions(app: &mut App) {
+    let run = |app: &mut App, frames: usize| (0..frames).for_each(|_| drop(app.frame(DT)));
+    let (w, h) = app.size();
+    // A menu opened over another one, and Control Center reopened while it is still fading out.
+    app.handle(Event::RightUp(Id::DockInput, w * 0.40, h - 40.0));
+    run(app, 30);
+    let first = app.popups().0;
+    app.handle(Event::RightUp(Id::DockInput, w * 0.55, h - 40.0));
+    let second = app.popups().0;
+    assert!(first.is_some() && second.is_some() && first != second, "second menu did not open: {first:?} {second:?}");
+    app.handle(Event::Key(Id::Menu, 0x1b));
+    run(app, 60);
+    app.handle(Event::Hook(HookKey::ControlCenter));
+    run(app, 60);
+    app.handle(Event::Hook(HookKey::ControlCenter));
+    run(app, 5);
+    app.handle(Event::Hook(HookKey::ControlCenter));
+    assert!(app.popups().1, "Control Center did not reopen");
+    // The wheel right after edit mode, when the tile under the cursor no longer exists.
+    let (x, y) = app.panel_point(0.5, 7.15);
+    app.handle(Event::Down(Id::Panel, x, y));
+    app.handle(Event::Up(Id::Panel, x, y));
+    run(app, 60);
+    let (x, y) = app.panel_point(0.05, 7.1);
+    app.handle(Event::Move(Id::Panel, x, y));
+    app.handle(Event::Key(Id::Panel, 0x1b));
+    run(app, 60);
+    app.handle(Event::Hook(HookKey::ControlCenter));
+    run(app, 60);
+    app.handle(Event::Wheel(Id::Panel, 0.0));
+    app.handle(Event::Key(Id::Panel, 0x1b));
+    run(app, 60);
+    println!("regressions ok");
+}
+
 pub fn run() -> Result<()> {
     let dir = var("KIMPOR_SHOT_OUT").unwrap_or_else(|_| ".".into());
     let mut app = App::new()?;
@@ -146,6 +182,7 @@ pub fn run() -> Result<()> {
         std::thread::sleep(std::time::Duration::from_millis(16));
     }
     save(&app, "dock-clear")?;
+    regressions(&mut app);
     app.shutdown();
     Ok(())
 }
