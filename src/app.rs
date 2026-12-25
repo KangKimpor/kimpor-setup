@@ -7,7 +7,7 @@ use crate::config::Config;
 use crate::ctx::{primary_monitor, Ctx};
 use crate::dock::{Click, Dock, Item, Kind};
 use crate::gfx::{Gpu, Quads, Source, Surface};
-use crate::menu::{self, Do, Menu, Row};
+use crate::menu::{self, At, Do, Menu, Row};
 use crate::pad::{self, Pad};
 use crate::switch::{self, Switch};
 use crate::panel::{Action, Hud, Panel, State, Tile};
@@ -540,7 +540,7 @@ impl App {
     }
 
     fn wants_live(&self) -> bool {
-        !self.unseen() && self.dock.visible && !self.ctx.cfg.in_captures && (self.covered || self.waits.0.is_some() || self.panel.visible() || self.pad.surface.is_some() || self.switch.surface.is_some() || self.menu.surface.is_some() || self.hud.surface.is_some())
+        !self.unseen() && self.dock.visible && !self.ctx.cfg.in_captures && (self.covered || self.waits.0.as_ref().is_some_and(|w| !w.busy) || self.panel.visible() || self.pad.surface.is_some() || self.switch.surface.is_some() || self.menu.surface.is_some() || self.hud.surface.is_some())
     }
 
     /// Captures every glass surface once, then either stays live or goes back to costing nothing.
@@ -938,7 +938,7 @@ impl App {
             self.pad.close();
             self.switch.close();
             hooks::done_switching();
-            for t in [Timer::OpenPreview, Timer::ShowDock, Timer::ShowBar] {
+            for t in [Timer::OpenPreview, Timer::ShowDock, Timer::ShowBar, Timer::ShowSwitch, Timer::HeldAlt, Timer::Unready] {
                 self.cancel(t);
             }
             self.waits = (None, None);
@@ -955,9 +955,10 @@ impl App {
         let fg = unsafe { GetForegroundWindow() };
         if !fg.is_invalid() && !self.is_ours(fg) {
             self.front = fg;
-            if self.recent.first() != Some(&fg) {
-                self.recent.retain(|h| *h != fg && unsafe { IsWindow(Some(*h)).as_bool() });
-                self.recent.insert(0, fg);
+            let main = apps::main_window(fg, &list);
+            if self.recent.first() != Some(&main) {
+                self.recent.retain(|h| *h != main && unsafe { IsWindow(Some(*h)).as_bool() });
+                self.recent.insert(0, main);
             }
         }
         let before: Vec<bool> = self.dock.items.iter().map(|i| i.windows.is_empty()).collect();
@@ -1164,7 +1165,8 @@ impl App {
             return;
         }
         self.cancel(Timer::Unready);
-        self.pad.reveal();
+        pressing(); // forgets the click that asked for it
+        self.pad.reveal(unsafe { GetForegroundWindow() });
         wnd::show(self.pad.hwnd, true);
         wnd::focus(self.pad.hwnd);
         // Something may have been installed since.
@@ -1201,13 +1203,14 @@ impl App {
         self.preview.close();
         self.pad.close();
         self.sync_windows();
-        let mut list: Vec<HWND> = self.tracker.windows().iter().map(|w| w.hwnd).collect();
+        let all = self.tracker.windows();
+        let mut list: Vec<HWND> = all.iter().map(|w| w.hwnd).collect();
         // Windows that nobody has been to since we started keep the order they lie in.
         list.sort_by_key(|h| self.recent.iter().position(|r| r == h).unwrap_or(usize::MAX));
         if list.is_empty() {
             return hooks::done_switching();
         }
-        let here = list[0] == unsafe { GetForegroundWindow() };
+        let here = list[0] == apps::main_window(unsafe { GetForegroundWindow() }, &all);
         let first = if back { list.len() - 1 } else { here as usize };
         let card = |h: HWND| {
             let app = self.dock.items.iter().find(|i| i.windows.contains(&h));
@@ -1231,7 +1234,7 @@ impl App {
             if unsafe { IsIconic(h).as_bool() } {
                 apps::activate(h);
             }
-            wnd::focus(h);
+            wnd::focus(apps::entrance(h));
         }
     }
 
@@ -1260,7 +1263,7 @@ impl App {
             pad::Out::Menu(p, x, y) => {
                 let pinned = self.item_of(&p).is_some_and(|i| self.dock.items[i].pinned);
                 let keep = if pinned { Row::Action("Remove from Dock".into(), Do::Unpin(p.clone())) } else { Row::Action("Keep in Dock".into(), Do::Pin(p.clone())) };
-                return self.open_menu(vec![Row::Action("Open".into(), Do::Open(p)), keep], x, y, false);
+                return self.open_menu(vec![Row::Action("Open".into(), Do::Open(p)), keep], x, y, At::Left);
             }
         }
         self.pad.close();
@@ -1282,15 +1285,19 @@ impl App {
     }
 
     fn system_menu(&mut self, rows: Vec<Row>) {
-        let x = self.ctx.monitor.left as f32 + self.ctx.px(182.0);
-        self.open_menu(rows, x, self.bar.win.bottom as f32 + self.ctx.px(6.0), false);
+        self.bar_menu(rows, Spot::Start);
     }
 
-    fn open_menu(&mut self, rows: Vec<Row>, x: f32, y: f32, up: bool) {
+    /// Drops down from one of the bar's buttons.
+    fn bar_menu(&mut self, rows: Vec<Row>, from: Spot) {
+        self.open_menu(rows, self.bar.left_of(from), self.bar.win.bottom as f32 + self.ctx.px(6.0), At::Right);
+    }
+
+    fn open_menu(&mut self, rows: Vec<Row>, x: f32, y: f32, at: At) {
         self.preview.close();
         self.hud.dismiss();
         self.cancel(Timer::OpenPreview);
-        if self.menu.prepare(&mut self.ctx, rows, x, y, up).is_err() || !self.prime() {
+        if self.menu.prepare(&mut self.ctx, rows, x, y, at).is_err() || !self.prime() {
             return self.menu.vanish();
         }
         self.menu.reveal();
@@ -1320,7 +1327,7 @@ impl App {
         let Some(i) = self.dock.item_at(x, y) else {
             let top = self.dock.plate().top as f32 - self.ctx.px(8.0);
             let rows = self.settings_rows();
-            return self.open_menu(rows, x, top, true);
+            return self.open_menu(rows, x, top, At::Above);
         };
         let it = &self.dock.items[i];
         let rows = match &it.kind {
@@ -1343,7 +1350,7 @@ impl App {
             }
         };
         let (ax, ay) = self.dock.anchor(&self.ctx, i);
-        self.open_menu(rows, ax, ay - self.ctx.px(8.0), true);
+        self.open_menu(rows, ax, ay - self.ctx.px(8.0), At::Above);
     }
 
     fn open_preview(&mut self) {
@@ -1472,7 +1479,7 @@ impl App {
             Do::Ask(what, how) => self.system_menu(vec![Row::Action(what.into(), Do::Leave(how)), Row::Action("Cancel".into(), Do::Nothing)]),
             Do::Leave(how) => {
                 const NO_WINDOW: u32 = 0x0800_0000;
-                let _ = std::process::Command::new(apps::system("shutdown.exe")).args(how.split(' ')).creation_flags(NO_WINDOW).spawn();
+                let _ = std::process::Command::new(apps::system("shutdown.exe")).args(how.split(' ').filter(|a| *a != "/hybrid" || apps::fast_start())).creation_flags(NO_WINDOW).spawn();
             }
             Do::Nothing => {}
             Do::Unpin(p) => {
@@ -1588,7 +1595,7 @@ impl App {
                 let rows: Vec<Row> = self.st.outputs.iter().map(|o| Row::Check(o.name.clone(), o.current, Do::SetOutput(o.id.clone()))).collect();
                 if !rows.is_empty() {
                     let x = x + self.ctx.px(292.0);
-                    self.open_menu(rows, x, y + self.ctx.px(6.0), false);
+                    self.open_menu(rows, x, y + self.ctx.px(6.0), At::Left);
                 }
             }
             Action::Toggle(t) => self.toggle(t),
@@ -1676,8 +1683,7 @@ impl App {
             }
             Spot::App => {
                 let rows = self.settings_rows();
-                let x = self.ctx.monitor.left as f32 + self.ctx.px(246.0);
-                self.open_menu(rows, x, self.bar.win.bottom as f32 + self.ctx.px(6.0), false);
+                self.bar_menu(rows, Spot::App);
             }
             Spot::Icon(key) => {
                 let (x, y) = cursor();
@@ -1740,7 +1746,7 @@ impl App {
         if let Event::Move(_, x, y) = e {
             *POINTER.lock().unwrap() = (x, y);
         }
-        if self.unseen() && matches!(e, Event::Down(..) | Event::RightUp(..) | Event::Wheel(..) | Event::Key(..) | Event::Hook(HookKey::ControlCenter | HookKey::Launcher)) {
+        if self.unseen() && matches!(e, Event::Down(..) | Event::RightUp(..) | Event::Wheel(..) | Event::Key(..) | Event::Hook(HookKey::ControlCenter | HookKey::Launcher | HookKey::Switch(_))) {
             // Somebody is there after all; do not depend on hearing about every unlock.
             (self.dark, self.locked) = (false, false);
             self.seen_changed();
@@ -1867,7 +1873,7 @@ impl App {
                     _ => self.settings_rows(),
                 };
                 let x = x + self.ctx.px(120.0);
-                self.open_menu(rows, x, self.bar.win.bottom as f32 + self.ctx.px(6.0), false);
+                self.open_menu(rows, x, self.bar.win.bottom as f32 + self.ctx.px(6.0), At::Left);
             }
             Event::Wheel(Id::Bar, n) => {
                 if self.bar.spot_at(cursor().0) == Some(Spot::Volume) {
@@ -1932,7 +1938,7 @@ impl App {
             Event::Deactivated(Id::Pad) => {
                 let fg = unsafe { GetForegroundWindow() };
                 if self.pad.open && fg != self.pad.hwnd && fg != self.menu.hwnd {
-                    if !pressing() && self.pad.insists() { wnd::focus(self.pad.hwnd) } else { self.pad.close() }
+                    if !pressing() && self.pad.insists(fg) { wnd::focus(self.pad.hwnd) } else { self.pad.close() }
                 }
             }
 
@@ -2007,6 +2013,12 @@ impl App {
                     HookKey::SwitchTo => self.switch_to(),
                     HookKey::SwitchOff => self.switch.close(),
                     HookKey::GetReady => _ = self.ready_pad(),
+                    HookKey::NeverMind if self.pad.ready() => {
+                        self.cancel(Timer::Unready);
+                        self.pad.vanish();
+                        self.settle();
+                    }
+                    HookKey::NeverMind => {}
                     HookKey::VolumeUp => self.ctx.worker.send(key(0.02)),
                     HookKey::VolumeDown => self.ctx.worker.send(key(-0.02)),
                     HookKey::Mute => self.ctx.worker.send(key(0.0)),
@@ -2364,11 +2376,11 @@ impl App {
     }
 }
 
-/// Whether a mouse button is down, or was since the last time.
 fn alt_held() -> bool {
     cfg!(feature = "snapshot") || unsafe { GetAsyncKeyState(VK_MENU.0 as i32) < 0 }
 }
 
+/// Whether a mouse button is down, or was since the last time.
 #[cfg(not(feature = "snapshot"))]
 fn pressing() -> bool {
     [VK_LBUTTON, VK_RBUTTON, VK_MBUTTON].map(|k| unsafe { GetAsyncKeyState(k.0 as i32) }).into_iter().any(|s| s != 0)

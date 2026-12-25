@@ -77,6 +77,16 @@ impl Row {
     }
 }
 
+/// Where a menu goes from the point it is opened at.
+#[derive(Clone, Copy, PartialEq)]
+pub enum At {
+    /// Centred above it.
+    Above,
+    /// Below, and to the left or right of it.
+    Left,
+    Right,
+}
+
 pub struct Menu {
     pub hwnd: HWND,
     pub surface: Option<Surface>,
@@ -99,7 +109,8 @@ impl Menu {
     }
 
     /// Lays the menu out at `x` (centred when `up`, right-aligned otherwise) next to `y`.
-    pub fn prepare(&mut self, ctx: &mut Ctx, rows: Vec<Row>, x: f32, y: f32, up: bool) -> Result<()> {
+    pub fn prepare(&mut self, ctx: &mut Ctx, rows: Vec<Row>, x: f32, y: f32, at: At) -> Result<()> {
+        let up = at == At::Above;
         let s = ctx.scale;
         let mut wide = 170f32;
         for r in &rows {
@@ -116,7 +127,11 @@ impl Menu {
         let (w, h) = ((wide + SIDE * 2.0) * s, (tall + SIDE * 2.0) * s);
         let mon = ctx.monitor;
         let edge = (SIDE - 8.0) * s;
-        let left = if up { x - w * 0.5 } else { x + SIDE * s - w };
+        let left = match at {
+            At::Above => x - w * 0.5,
+            At::Left => x + SIDE * s - w,
+            At::Right => x - SIDE * s,
+        };
         let left = left.min(mon.right as f32 + edge - w).max(mon.left as f32 - edge);
         let top = if up { y - h + SIDE * s } else { y - SIDE * s }.min(mon.bottom as f32 + edge - h).max(mon.top as f32 - edge);
         self.win = RECT { left: left as i32, top: top as i32, right: (left + w).ceil() as i32, bottom: (top + h).ceil() as i32 };

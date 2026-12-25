@@ -8,7 +8,8 @@ use crate::icons;
 use crate::taskbar;
 use crate::wnd;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering::Relaxed};
-use std::sync::Mutex;
+use std::sync::{mpsc, Mutex};
+use std::thread::JoinHandle;
 use std::time::Duration;
 use windows::core::{w, GUID, PCWSTR};
 use windows::Win32::Foundation::*;
@@ -30,6 +31,8 @@ pub struct Icon {
     hidden: bool,
     /// `size` x `size`, premultiplied BGRA.
     pub px: Vec<u8>,
+    /// All white or all black, so it takes on the colour of the text around it.
+    pub plain: bool,
 }
 
 impl Icon {
@@ -43,7 +46,8 @@ const OURS: [u128; 4] = [0x7820AE73_23E3_4229_82C1_E41CB67D5B9C, 0x7820AE74_23E3
 
 static ICONS: Mutex<Vec<Icon>> = Mutex::new(vec![]);
 static WINDOW: AtomicIsize = AtomicIsize::new(0);
-static THREAD: AtomicU32 = AtomicU32::new(0);
+/// The thread it all happens on, and its number.
+static THREAD: Mutex<Option<(JoinHandle<()>, u32)>> = Mutex::new(None);
 /// Icon size in pixels.
 static SIZE: AtomicU32 = AtomicU32::new(16);
 static PLACE: Mutex<Vec<(u32, RECT)>> = Mutex::new(vec![]);
@@ -84,28 +88,31 @@ pub fn placed(at: Vec<(u32, RECT)>) {
 
 pub fn start(size: u32) {
     SIZE.store(size, Relaxed);
-    if cfg!(feature = "snapshot") || THREAD.load(Relaxed) != 0 {
+    let mut thread = THREAD.lock().unwrap_or_else(|e| e.into_inner());
+    if cfg!(feature = "snapshot") || thread.as_ref().is_some_and(|t| !t.0.is_finished()) {
         return;
     }
-    let _ = std::thread::Builder::new().name("tray".into()).stack_size(256 << 10).spawn(|| unsafe {
-        THREAD.store(GetCurrentThreadId(), Relaxed);
+    let (tell, told) = mpsc::channel();
+    let spawned = std::thread::Builder::new().name("tray".into()).stack_size(256 << 10).spawn(move || unsafe {
+        // Creates the message queue. Only from then on can the thread be told to stop.
+        let _ = PeekMessageW(&mut MSG::default(), None, WM_USER, WM_USER, PM_NOREMOVE);
+        let _ = tell.send(GetCurrentThreadId());
         run();
-        THREAD.store(0, Relaxed);
     });
+    *thread = spawned.ok().and_then(|t| Some((t, told.recv().ok()?)));
 }
 
 /// Gives the name back, and waits until Explorer's window is the only one that has it.
 pub fn stop() {
-    let t = THREAD.load(Relaxed);
-    if t == 0 {
-        return;
-    }
-    let _ = unsafe { PostThreadMessageW(t, WM_QUIT, WPARAM(0), LPARAM(0)) };
-    for _ in 0..50 {
-        if THREAD.load(Relaxed) == 0 {
+    let thread = THREAD.lock().unwrap_or_else(|e| e.into_inner());
+    let Some((t, id)) = &*thread else { return };
+    let _ = unsafe { PostThreadMessageW(*id, WM_QUIT, WPARAM(0), LPARAM(0)) };
+    // One that takes longer, for a busy Explorer, still stops. Until then no other one starts.
+    for _ in 0..100 {
+        if t.is_finished() {
             break;
         }
-        std::thread::sleep(Duration::from_millis(10));
+        std::thread::sleep(Duration::from_millis(5));
     }
 }
 
@@ -133,8 +140,6 @@ fn forget_dead() {
 }
 
 unsafe fn run() {
-    let mut m = MSG::default();
-    let _ = PeekMessageW(&mut m, None, WM_USER, WM_USER, PM_NOREMOVE); // creates the queue
     let Ok(module) = GetModuleHandleW(None) else { return };
     let class = WNDCLASSW { lpfnWndProc: Some(proc), hInstance: module.into(), lpszClassName: w!("Shell_TrayWnd"), ..Default::default() };
     RegisterClassW(&class);
@@ -155,14 +160,13 @@ unsafe fn run() {
         let window = CreateWindowExW(ex, w!("Shell_TrayWnd"), PCWSTR::null(), WS_POPUP, 0, 0, 0, 0, None, None, Some(module.into()), None);
         let mut go_on = true;
         if let Ok(h) = window {
-            WINDOW.store(h.0 as isize, Relaxed);
             let _ = ChangeWindowMessageFilterEx(h, WM_COPYDATA, MSGFLT_ALLOW, None); // store apps, too
             raise(h);
             ask();
             go_on = pump(Some(explorer), INFINITE);
-            WINDOW.store(0, Relaxed);
             let _ = DestroyWindow(h);
         }
+        WINDOW.store(0, Relaxed);
         let _ = CloseHandle(explorer);
         ICONS.lock().unwrap_or_else(|e| e.into_inner()).clear();
         wnd::post(wnd::WM_TRAY, 0);
@@ -202,6 +206,11 @@ unsafe fn raise(h: HWND) {
 
 unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
+        // From the very start nobody may take it for Explorer's.
+        WM_NCCREATE => {
+            WINDOW.store(h.0 as isize, Relaxed);
+            DefWindowProcW(h, msg, wp, lp)
+        }
         WM_COPYDATA if lp.0 != 0 => {
             let c = &*(lp.0 as *const COPYDATASTRUCT);
             let data = if c.lpData.is_null() { &[] } else { std::slice::from_raw_parts(c.lpData.cast::<u8>(), c.cbData as usize) };
@@ -226,7 +235,8 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
             LRESULT(0)
         }
         WM_CLOSE => LRESULT(0),
-        WM_USER..RAISE => LRESULT(forward(msg, wp, lp).unwrap_or(0)),
+        // Scripts ask the taskbar to minimise everything, for one.
+        WM_COMMAND | WM_USER..RAISE => LRESULT(forward(msg, wp, lp).unwrap_or(0)),
         _ => DefWindowProcW(h, msg, wp, lp),
     }
 }
@@ -263,6 +273,8 @@ fn note(data: &[u8]) -> bool {
     }
     let (what, window, id, flags) = (NOTIFY_ICON_MESSAGE(d.u32(4)), d.u32(12) as i32 as isize, d.u32(16), NOTIFY_ICON_DATA_FLAGS(d.u32(20)));
     let guid = if flags.contains(NIF_GUID) { d.guid(944) } else { 0 };
+    // Drawn before anybody has to wait for the list.
+    let picture = (matches!(what, NIM_ADD | NIM_MODIFY) && flags.contains(NIF_ICON) && !OURS.contains(&guid)).then(|| icons::small(HICON(d.u32(28) as i32 as isize as *mut _), SIZE.load(Relaxed) as usize)).flatten();
     let mut all = ICONS.lock().unwrap_or_else(|e| e.into_inner());
     let at = all.iter().position(|i| if guid != 0 { i.guid == guid } else { i.window == window && i.id == id });
     let changed = match what {
@@ -284,7 +296,7 @@ fn note(data: &[u8]) -> bool {
             }
             let i = at.unwrap_or_else(|| {
                 static NEXT: AtomicU32 = AtomicU32::new(1);
-                all.push(Icon { key: NEXT.fetch_add(1, Relaxed), window, id, guid, message: 0, version: 0, hidden: false, px: vec![] });
+                all.push(Icon { key: NEXT.fetch_add(1, Relaxed), window, id, guid, message: 0, version: 0, hidden: false, px: vec![], plain: false });
                 all.len() - 1
             });
             let icon = &mut all[i];
@@ -297,9 +309,10 @@ fn note(data: &[u8]) -> bool {
                 icon.hidden = d.u32(288) & NIS_HIDDEN.0 != 0;
             }
             let mut drawn = false;
-            if flags.contains(NIF_ICON) {
-                let px = icons::small(HICON(d.u32(28) as i32 as isize as *mut _), SIZE.load(Relaxed) as usize).unwrap_or_default();
+            // Without a new one that can be drawn it keeps the one it had.
+            if let Some(px) = picture {
                 drawn = px != icon.px;
+                icon.plain = plain(&px);
                 icon.px = px;
             }
             drawn || before != (icon.hidden, icon.px.is_empty())
@@ -310,6 +323,18 @@ fn note(data: &[u8]) -> bool {
         wnd::post(wnd::WM_TRAY, 0);
     }
     at.is_some() || what != NIM_DELETE
+}
+
+/// Whether a picture is nothing but a white or a black shape. Premultiplied BGRA.
+fn plain(px: &[u8]) -> bool {
+    let (mut low, mut high, mut any) = (255, 0, false);
+    for p in px.as_chunks::<4>().0.iter().filter(|p| p[3] > 128) {
+        for c in &p[..3] {
+            let c = (*c as u32 * 255 / p[3] as u32).min(255);
+            (low, high, any) = (low.min(c), high.max(c), true);
+        }
+    }
+    any && (low >= 225 || high <= 40)
 }
 
 /// Answers an app that asks where its icon is: first the top left corner, then the size.
@@ -336,9 +361,8 @@ pub fn click(key: u32, right: bool, x: i32, y: i32) {
     /// The last left click: which icon, and when.
     static LAST: Mutex<(u32, u32)> = Mutex::new((0, 0));
     unsafe {
-        let mut pid = 0;
-        GetWindowThreadProcessId(window, Some(&mut pid));
-        let _ = AllowSetForegroundWindow(pid); // for its menu
+        // For its menu, which may well belong to another process of the app.
+        let _ = AllowSetForegroundWindow(ASFW_ANY);
         let send = |m: u32| {
             let (wp, lp) = if version >= NOTIFYICON_VERSION_4 {
                 (x as u16 as usize | (y as u16 as usize) << 16, m | id << 16)
@@ -377,6 +401,14 @@ mod tests {
             v[at..at + 4].copy_from_slice(&x.to_le_bytes());
         }
         v
+    }
+
+    #[test]
+    fn tells_shapes_from_pictures() {
+        assert!(plain(&[[255; 4], [0; 4], [200, 200, 200, 200], [9, 90, 9, 90]].concat()));
+        assert!(plain(&[[0, 0, 0, 255], [20, 20, 20, 255]].concat()));
+        assert!(!plain(&[[255; 4], [0, 0, 0, 255]].concat()), "black on white");
+        assert!(!plain(&[[255; 4], [30, 30, 240, 255]].concat()) && !plain(&[0; 16]));
     }
 
     #[test]

@@ -42,6 +42,10 @@ pub struct Pad {
     tall: f32,
     since: Instant,
     tries: u8,
+    /// The window that had the focus before.
+    from: HWND,
+    /// Where the pointer happened to be. It has a say once it moves.
+    mouse: Option<(f32, f32)>,
     pub dirty: bool,
     all: Vec<Entry>,
     show: Vec<Hit>,
@@ -89,6 +93,8 @@ impl Pad {
             asked: HashSet::new(),
             since: Instant::now(),
             tries: 0,
+            from: HWND::default(),
+            mouse: None,
             vis: Spring::new(0.0, 46.0, 0.92),
             scroll: Spring::new(0.0, 24.0, 1.0),
         })
@@ -124,8 +130,10 @@ impl Pad {
         self.find();
     }
 
-    pub fn reveal(&mut self) {
+    pub fn reveal(&mut self, from: HWND) {
         self.open = true;
+        self.from = from;
+        self.mouse = None;
         self.since = Instant::now();
         self.tries = 0;
         self.dirty = true;
@@ -154,9 +162,9 @@ impl Pad {
 
     /// Windows sometimes gives the focus back to the app that just lost it. That is not somebody
     /// clicking elsewhere.
-    pub fn insists(&mut self) -> bool {
+    pub fn insists(&mut self, front: HWND) -> bool {
         self.tries += 1;
-        self.open && self.tries < 4 && self.since.elapsed().as_millis() < 400
+        self.open && (front.is_invalid() || front == self.from) && self.tries < 4 && self.since.elapsed().as_millis() < 400
     }
 
     /// Gone at once.
@@ -172,6 +180,9 @@ impl Pad {
     }
 
     pub fn close(&mut self) {
+        if self.ready() {
+            return self.vanish(); // nobody has seen it
+        }
         self.open = false;
         self.pressed = None;
         self.vis.to = 0.0;
@@ -193,6 +204,7 @@ impl Pad {
             self.chosen = Some(0);
         }
         self.scroll.set(0.0);
+        self.mouse = None;
         self.dirty = true;
     }
 
@@ -254,6 +266,12 @@ impl Pad {
     // ------------------------------------------------------------------- input
 
     pub fn on_move(&mut self, s: f32, x: f32, y: f32) {
+        // Windows reports a pointer that rests where the launcher appears, too.
+        let from = *self.mouse.get_or_insert((x, y));
+        if from.0.is_finite() && (x - from.0).abs() + (y - from.1).abs() < 4.0 {
+            return;
+        }
+        self.mouse = Some((f32::INFINITY, 0.0)); // from now on every move counts
         let h = self.hit(s, x, y);
         // Leaving the icons does not take the choice of the keyboard away.
         if h.is_some() && h != self.chosen {
@@ -340,6 +358,7 @@ impl Pad {
             (_, VK_END) => n - 1,
             (None, _) => 0,
             (Some(i), VK_LEFT) => i.saturating_sub(1),
+            (Some(i), VK_TAB) if unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0 => i.saturating_sub(1),
             (Some(i), VK_RIGHT | VK_TAB) => (i + 1).min(n - 1),
             (Some(i), _) => {
                 let (col, row, _) = self.at(i);
@@ -440,9 +459,7 @@ impl Pad {
         let t = ctx.label(if hint { "Search Apps" } else { &self.typed }, Face::Regular, 20.0, WIDE - PAD * 2.0 - 60.0);
         let (tx, ty) = px(PAD + 40.0, SEARCH * 0.5);
         q.mask_scaled(&t, tx + t.w * 0.5 * k, ty - s, k, alpha(ink, if hint { 0.45 } else { 1.0 } * a));
-        // A space at the end has no width in the picture of the text.
-        let space = self.typed.chars().rev().take_while(|c| *c == ' ').count() as f32 * 5.0 * s;
-        let caret = tx + if hint { -2.0 * s } else { (t.w + 1.5 * s + space) * k };
+        let caret = tx + if hint { -2.0 * s } else { (t.w + 1.5 * s) * k };
         q.fill(caret, ty - 11.0 * s, 1.6 * s, 22.0 * s, 0.8 * s, [0.04, 0.48, 1.0, a]);
         let (lx, ly) = px(0.0, SEARCH);
         q.fill(lx, ly, WIDE * s * k, 1.0, 0.0, alpha(ink, 0.14 * a));

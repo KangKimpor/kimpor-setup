@@ -295,8 +295,30 @@ pub fn activate(hwnd: HWND) {
         if IsIconic(hwnd).as_bool() {
             let _ = ShowWindowAsync(hwnd, SW_RESTORE);
         }
-        let _ = SetForegroundWindow(hwnd);
+        let _ = SetForegroundWindow(entrance(hwnd));
     }
+}
+
+/// Where the keyboard belongs when a window comes to the front: in the dialog it is waiting for, if
+/// there is one.
+pub fn entrance(hwnd: HWND) -> HWND {
+    unsafe {
+        let popup = GetLastActivePopup(hwnd);
+        if IsWindowVisible(popup).as_bool() && windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled(popup).as_bool() { popup } else { hwnd }
+    }
+}
+
+/// The window in `list` that a dialog belongs to, or that it is.
+pub fn main_window(h: HWND, list: &[AppWindow]) -> HWND {
+    std::iter::successors(Some(h), |h| unsafe { GetWindow(*h, GW_OWNER) }.ok().filter(|o| !o.is_invalid())).take(8).find(|h| list.iter().any(|w| w.hwnd == *h)).unwrap_or(h)
+}
+
+/// Whether shutting down may leave part of Windows on disk to start faster. Asked to regardless,
+/// `shutdown.exe` may not do anything.
+pub fn fast_start() -> bool {
+    use windows::Win32::System::Power::{GetPwrCapabilities, SYSTEM_POWER_CAPABILITIES};
+    let mut c = SYSTEM_POWER_CAPABILITIES::default();
+    unsafe { GetPwrCapabilities(&mut c) && c.HiberFilePresent && crate::reg::machine("SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Power", "HiberbootEnabled") == Some(1) }
 }
 
 /// Where a window is seen to be: without the invisible resize border, which on dense displays

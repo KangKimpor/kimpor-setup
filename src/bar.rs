@@ -6,7 +6,7 @@ use crate::gfx::*;
 use crate::paper::{self, Paper};
 use crate::panel::{volume_icon, State};
 use crate::sys::power::{self, Power};
-use crate::text::Face;
+use crate::text::{Face, Mask};
 use crate::tray;
 use crate::wnd::{self, Id};
 use windows::core::{w, Result, PCWSTR};
@@ -136,6 +136,11 @@ impl Bar {
         self.dirty |= self.hover.take().is_some();
     }
 
+    /// Where a button begins, in screen px: its menu lines up with that.
+    pub fn left_of(&self, spot: Spot) -> f32 {
+        self.win.left as f32 + self.spots.iter().find(|s| s.0 == spot).map_or(0.0, |s| s.1)
+    }
+
     /// Centre of the Control Center button in screen px: the panel grows out of it.
     pub fn control_anchor(&self) -> (f32, f32) {
         let x = self.spots.iter().find(|s| s.0 == Spot::Control).map_or(self.win.right as f32 - 40.0, |s| (s.1 + s.2) * 0.5);
@@ -256,7 +261,13 @@ impl Bar {
                         break;
                     }
                     glow(q, Spot::Icon(i.key), x0, x, right);
-                    q.picture(&i.px, n, ((x0 + x - n as f32) * 0.5).round() as usize, ((h - n as f32) * 0.5).round() as usize);
+                    let (px, py) = (((x0 + x - n as f32) * 0.5).round(), ((h - n as f32) * 0.5).round());
+                    if i.plain {
+                        let a8: Vec<u8> = i.px.iter().skip(3).step_by(4).copied().collect();
+                        q.mask(&Mask { w: n as u32, h: n as u32, a8: &a8 }, px, py, right);
+                    } else {
+                        q.picture(&i.px, n, px as usize, py as usize);
+                    }
                     self.spots.push((Spot::Icon(i.key), x0, x));
                     let at = self.win;
                     places.push((i.key, RECT { left: at.left + x0 as i32, right: at.left + x as i32, ..at }));

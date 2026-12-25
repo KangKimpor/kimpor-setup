@@ -68,6 +68,8 @@ pub fn stop() {
 fn next() -> u32 {
     let mut s = STATE.lock().unwrap();
     s.0 += 1;
+    SWITCHING.store(false, Relaxed);
+    WIN.store(UP, Relaxed);
     let old = std::mem::take(&mut s.1);
     if old != 0 {
         unsafe {
@@ -91,7 +93,10 @@ unsafe extern "system" fn on_key(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
 /// Returns true to swallow the key.
 fn handle(key: VIRTUAL_KEY, down: bool) -> bool {
     if down && !matches!(key, VK_LWIN | VK_RWIN) {
-        WIN.store(USED, Relaxed);
+        // A shortcut then, so nothing has to be kept ready.
+        if WIN.swap(USED, Relaxed) == ALONE {
+            wnd::post(WM_HOOK, 10);
+        }
     }
     // Every press starts anew: a release may have gone past us.
     let ate = eaten(key);
@@ -157,7 +162,6 @@ fn handle(key: VIRTUAL_KEY, down: bool) -> bool {
     }
 }
 
-/// Asks Windows instead of tracking key-ups, which go missing when the PC is locked with Win+L.
 /// Keys while the switcher is up: whether to swallow them, or `None` if they are not for it.
 fn switching(key: VIRTUAL_KEY, down: bool) -> Option<bool> {
     let alt = matches!(key, VK_MENU | VK_LMENU | VK_RMENU);
@@ -171,11 +175,12 @@ fn switching(key: VIRTUAL_KEY, down: bool) -> Option<bool> {
         VK_TAB => 6 + held(VK_SHIFT) as usize,
         VK_RIGHT | VK_DOWN => 6,
         VK_LEFT | VK_UP => 7,
+        VK_RETURN | VK_SPACE => 8,
         VK_ESCAPE => 9,
         _ => return None,
     };
     if down {
-        SWITCHING.store(key != VK_ESCAPE, Relaxed);
+        SWITCHING.store(what < 8, Relaxed);
         eat(key);
         wnd::post(WM_HOOK, what);
     }
@@ -194,6 +199,7 @@ fn eaten(key: VIRTUAL_KEY) -> bool {
     EATEN[key.0 as usize / 64 % 4].fetch_and(!bit, Relaxed) & bit != 0
 }
 
+/// Asks Windows instead of tracking key-ups, which go missing when the PC is locked with Win+L.
 fn held(k: VIRTUAL_KEY) -> bool {
     unsafe { GetAsyncKeyState(k.0 as i32) < 0 }
 }
@@ -205,9 +211,14 @@ pub fn tap(keys: &[VIRTUAL_KEY]) {
 
 /// Key by key: which one, and whether it goes up.
 fn send(keys: &[(VIRTUAL_KEY, bool)]) -> bool {
-    let input = |&(vk, up): &(VIRTUAL_KEY, bool)| INPUT {
-        r#type: INPUT_KEYBOARD,
-        Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: vk, dwFlags: if up { KEYEVENTF_KEYUP } else { KEYBD_EVENT_FLAGS(0) }, dwExtraInfo: TAG, ..Default::default() } },
+    let input = |&(vk, up): &(VIRTUAL_KEY, bool)| {
+        // As the real key would say it, for virtual machines and remote desktops that look closer.
+        let mut flags = if up { KEYEVENTF_KEYUP } else { KEYBD_EVENT_FLAGS(0) };
+        if matches!(vk, VK_LWIN | VK_RWIN) {
+            flags |= KEYEVENTF_EXTENDEDKEY;
+        }
+        let scan = unsafe { MapVirtualKeyW(vk.0 as u32, MAPVK_VK_TO_VSC) } as u16;
+        INPUT { r#type: INPUT_KEYBOARD, Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: vk, wScan: scan, dwFlags: flags, dwExtraInfo: TAG, ..Default::default() } } }
     };
     let all: Vec<INPUT> = keys.iter().map(input).collect();
     unsafe { SendInput(&all, size_of::<INPUT>() as i32) as usize == all.len() }

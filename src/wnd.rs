@@ -91,6 +91,8 @@ pub enum HookKey {
     Launcher,
     /// It has gone down and may become that.
     GetReady,
+    /// But it was part of a shortcut.
+    NeverMind,
     /// Alt+Tab: on to the next window, or back.
     Switch(bool),
     /// Alt was released.
@@ -310,6 +312,9 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 let _ = TrackMouseEvent(&mut t);
             }
             let (x, y) = xy();
+            if id == Id::Edge {
+                show(hwnd, false); // at once: a click may follow, and that is for the app below
+            }
             push(Event::Move(id, x, y));
         }
         WM_MOUSELEAVE => {
@@ -371,6 +376,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             6 => HookKey::Switch(false),
             7 => HookKey::Switch(true),
             8 => HookKey::SwitchTo,
+            10 => HookKey::NeverMind,
             _ => HookKey::SwitchOff,
         })),
         WM_TRASH => {

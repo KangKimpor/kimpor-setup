@@ -11,6 +11,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::time::{SystemTime, UNIX_EPOCH};
 use windows::core::{Interface, HSTRING};
 use windows::Win32::Storage::EnhancedStorage::PKEY_Link_TargetParsingPath;
@@ -111,17 +112,28 @@ pub fn search(all: &[Entry], typed: &str) -> Vec<usize> {
 /// Lists the apps again in the background and reports when the file is there.
 pub fn refresh(out: Poster, clear: bool) {
     const BELOW_NORMAL: u32 = 0x4000;
-    let _ = std::thread::Builder::new().name("apps".into()).stack_size(128 << 10).spawn(move || {
+    static BUSY: AtomicBool = AtomicBool::new(false);
+    if BUSY.swap(true, Relaxed) {
+        return; // the one at it takes a while the first time
+    }
+    let run = move || {
         let Ok(exe) = std::env::current_exe() else { return };
         let mut c = Command::new(exe);
         c.args(["--apps", if clear { "1" } else { "0" }]).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).creation_flags(BELOW_NORMAL);
         if let Some(from) = c.spawn().ok().and_then(|c| c.stdout) {
-            // The first line says that the list is done; the rest are tiles made for next time.
-            if BufReader::new(from).lines().map_while(Result::ok).map(|_| out.send(Reply::Apps)).count() == 0 {
-                out.send(Reply::Apps);
+            // An empty line says that the list is done; the rest are tiles that have been made.
+            for line in BufReader::new(from).lines().map_while(Result::ok) {
+                out.send(if line.is_empty() { Reply::Apps } else { Reply::Tile(line, clear) });
             }
         }
+    };
+    let spawned = std::thread::Builder::new().name("apps".into()).stack_size(128 << 10).spawn(move || {
+        run();
+        BUSY.store(false, Relaxed);
     });
+    if spawned.is_err() {
+        BUSY.store(false, Relaxed);
+    }
 }
 
 /// The helper process: `--apps <clear>`. Writes the list, then makes whatever tiles are missing.

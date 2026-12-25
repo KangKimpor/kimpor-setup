@@ -26,6 +26,14 @@ pub fn dword(key: &str, name: &str) -> Option<u32> {
     read(key, name, RRF_RT_REG_DWORD)?.try_into().ok().map(u32::from_le_bytes)
 }
 
+/// The same for all users of the PC.
+pub fn machine(key: &str, name: &str) -> Option<u32> {
+    let (key, name) = (HSTRING::from(key), HSTRING::from(name));
+    let (mut v, mut n) = (0u32, 4u32);
+    unsafe { RegGetValueW(HKEY_LOCAL_MACHINE, &key, &name, RRF_RT_REG_DWORD, None, Some((&mut v as *mut u32).cast()), Some(&mut n)) }.ok().ok()?;
+    Some(v)
+}
+
 pub fn set_dword(key: &str, name: &str, v: u32) {
     write(key, name, REG_DWORD, &v.to_le_bytes());
 }
