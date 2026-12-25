@@ -189,6 +189,12 @@ pub fn place(hwnd: HWND, r: RECT) {
     }
 }
 
+pub fn raise_topmost(hwnd: HWND) {
+    unsafe {
+        let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+    }
+}
+
 pub fn show(hwnd: HWND, on: bool) {
     unsafe {
         let _ = ShowWindow(hwnd, if on { SW_SHOWNA } else { SW_HIDE });
@@ -312,7 +318,11 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
         WM_WTSSESSION_CHANGE if id == Id::Main && wp.0 as u32 == WTS_SESSION_UNLOCK => push(Event::Locked(false)),
         WM_ENDSESSION if id == Id::Main && wp.0 != 0 => {
             // Windows may end the process as soon as this returns, so there is no later.
-            crate::taskbar::rescue(false);
+            // If Open at Login is enabled, leave auto-hide intact across reboot so Explorer
+            // doesn't flash the original taskbar before we launch on next sign-in.
+            if !crate::login::enabled() {
+                crate::taskbar::rescue(false);
+            }
             push(Event::EndSession);
         }
         WM_CLOSE if id == Id::Main => {

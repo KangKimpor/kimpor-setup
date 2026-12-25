@@ -1,28 +1,42 @@
 //! Standing in for the Windows taskbar, and giving it back exactly as it was.
 
 use crate::wnd::{Id, WM_APPBAR};
-use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+use std::cell::Cell;
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering::Relaxed, Ordering::SeqCst};
 use std::sync::mpsc::{channel, Sender};
 use std::thread::JoinHandle;
 use std::time::Duration;
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::*;
+use windows::Win32::UI::Accessibility::*;
 use windows::Win32::UI::Input::KeyboardAndMouse::{VK_B, VK_LWIN};
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
-/// Set while the taskbar is hidden, so crash handlers know there is something to undo.
+/// Set while the taskbar is hidden, so crash handlers and the visibility watcher know to keep it hidden.
 static HIDDEN: AtomicBool = AtomicBool::new(false);
+/// Set only while the user explicitly asked to peek at the system tray.
+static PEEKING: AtomicBool = AtomicBool::new(false);
+/// Cached primary taskbar handle to avoid class-name lookups on every window show event.
+static TRAY_HWND: AtomicIsize = AtomicIsize::new(0);
+
+thread_local! {
+    static HOOK: Cell<HWINEVENTHOOK> = const { Cell::new(HWINEVENTHOOK(std::ptr::null_mut())) };
+}
 
 fn data(hwnd: HWND) -> APPBARDATA {
     APPBARDATA { cbSize: size_of::<APPBARDATA>() as u32, hWnd: hwnd, uCallbackMessage: WM_APPBAR, ..Default::default() }
 }
 
 fn tray() -> HWND {
-    unsafe { FindWindowW(w!("Shell_TrayWnd"), PCWSTR::null()).unwrap_or_default() }
+    let h = unsafe { FindWindowW(w!("Shell_TrayWnd"), PCWSTR::null()).unwrap_or_default() };
+    if !h.is_invalid() {
+        TRAY_HWND.store(h.0 as isize, Relaxed);
+    }
+    h
 }
 
-fn each_taskbar(f: impl Fn(HWND)) {
+fn each_taskbar(mut f: impl FnMut(HWND)) {
     unsafe {
         let t = tray();
         if !t.is_invalid() {
@@ -36,12 +50,28 @@ fn each_taskbar(f: impl Fn(HWND)) {
     }
 }
 
+fn is_taskbar_window(hwnd: HWND) -> bool {
+    if hwnd.0 as isize == TRAY_HWND.load(Relaxed) && !hwnd.is_invalid() {
+        return true;
+    }
+    let c = class(hwnd);
+    if c == "Shell_TrayWnd" {
+        TRAY_HWND.store(hwnd.0 as isize, Relaxed);
+        return true;
+    }
+    c == "Shell_SecondaryTrayWnd"
+}
+
 pub fn state() -> u32 {
     unsafe { SHAppBarMessage(ABM_GETSTATE, &mut data(tray())) as u32 }
 }
 
 fn set_state(s: u32) {
-    let mut d = data(tray());
+    let t = tray();
+    if t.is_invalid() {
+        return;
+    }
+    let mut d = data(t);
     d.lParam = LPARAM(s as isize);
     unsafe { SHAppBarMessage(ABM_SETSTATE, &mut d) };
 }
@@ -50,6 +80,49 @@ fn show_all(on: bool) {
     each_taskbar(|h| unsafe {
         let _ = ShowWindow(h, if on { SW_SHOWNA } else { SW_HIDE });
     });
+}
+
+/// Hides every Windows taskbar window immediately without blocking on Explorer.
+pub fn hide_now() {
+    PEEKING.store(false, SeqCst);
+    HIDDEN.store(true, SeqCst);
+    each_taskbar(|h| unsafe {
+        let _ = ShowWindowAsync(h, SW_HIDE);
+    });
+}
+
+/// Watches for Explorer re-showing any taskbar window and hides it at once (except during tray peek).
+/// Must be called on the UI thread (which runs the message loop).
+pub fn watch(on: bool) {
+    if cfg!(feature = "snapshot") {
+        return;
+    }
+    HOOK.with(|cell| {
+        let cur = cell.get();
+        if on {
+            if cur.0.is_null() {
+                let h = unsafe { SetWinEventHook(EVENT_OBJECT_SHOW, EVENT_OBJECT_SHOW, None, Some(on_win_event), 0, 0, WINEVENT_OUTOFCONTEXT) };
+                cell.set(h);
+            }
+        } else if !cur.0.is_null() {
+            unsafe {
+                let _ = UnhookWinEvent(cur);
+            }
+            cell.set(HWINEVENTHOOK(std::ptr::null_mut()));
+        }
+    });
+}
+
+unsafe extern "system" fn on_win_event(_hook: HWINEVENTHOOK, _event: u32, hwnd: HWND, id_object: i32, id_child: i32, _thread: u32, _time: u32) {
+    if id_object != OBJID_WINDOW.0 || id_child != CHILDID_SELF as i32 || hwnd.is_invalid() {
+        return;
+    }
+    if !HIDDEN.load(Relaxed) || PEEKING.load(Relaxed) {
+        return;
+    }
+    if is_taskbar_window(hwnd) {
+        let _ = ShowWindowAsync(hwnd, SW_HIDE);
+    }
 }
 
 /// Requests to Explorer. It can take seconds to answer while it rearranges the desktop, so they
@@ -87,16 +160,19 @@ impl Shell {
     }
 
     pub fn hide(&self) {
+        PEEKING.store(false, SeqCst);
         HIDDEN.store(true, SeqCst);
         self.ask(Ask::Hide);
     }
 
     /// Lets the real taskbar slide in for access to tray icons.
     pub fn peek(&self) {
+        PEEKING.store(true, SeqCst);
         self.ask(Ask::Peek);
     }
 
     pub fn restore(&self, state: u32) {
+        PEEKING.store(false, SeqCst);
         self.ask(Ask::Restore(state));
     }
 
@@ -134,13 +210,24 @@ fn run(a: Ask, active: &mut Vec<isize>) {
             // Auto-hide first, so the taskbar gives up its screen space. Explorer answers that by
             // showing the window again a moment later, so hiding it takes a few tries.
             // If somebody has restored it since we were asked, it stays restored.
-            let wanted = || HIDDEN.load(SeqCst);
+            let wanted = || HIDDEN.load(SeqCst) && !PEEKING.load(SeqCst);
+            // At login we can start before Explorer has finished creating Shell_TrayWnd.
+            for _ in 0..100 {
+                if !wanted() || !tray().is_invalid() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            if !wanted() || tray().is_invalid() {
+                return;
+            }
+            show_all(false);
             let before = state();
             let fresh = before & ABS_AUTOHIDE == 0;
             if fresh && wanted() {
                 set_state(ABS_AUTOHIDE);
             }
-            for i in 0..if fresh { 9 } else { 1 } {
+            for i in 0..if fresh { 9 } else { 2 } {
                 if i > 0 {
                     std::thread::sleep(Duration::from_millis(50));
                 }
@@ -148,7 +235,7 @@ fn run(a: Ask, active: &mut Vec<isize>) {
                     show_all(false);
                 }
             }
-            if !wanted() {
+            if !HIDDEN.load(SeqCst) {
                 // The clean-up may have run between a check and the call after it: have the last word.
                 show_all(true);
                 if fresh {
@@ -157,6 +244,7 @@ fn run(a: Ask, active: &mut Vec<isize>) {
             }
         }
         Ask::Peek => {
+            PEEKING.store(true, SeqCst);
             show_all(true);
             crate::hooks::tap(&[VK_LWIN, VK_B]);
         }
@@ -196,9 +284,13 @@ fn run(a: Ask, active: &mut Vec<isize>) {
     }
 }
 
-/// Explorer shows the taskbar again on its own at times.
+/// Explorer shows the primary or a secondary taskbar again on its own at times.
 pub fn is_showing() -> bool {
-    unsafe { IsWindowVisible(tray()).as_bool() }
+    let mut shown = false;
+    each_taskbar(|h| unsafe {
+        shown |= IsWindowVisible(h).as_bool();
+    });
+    shown
 }
 
 /// True while the user is working in the taskbar or its overflow flyout.
@@ -215,6 +307,7 @@ pub fn in_use() -> bool {
 }
 
 pub fn restore(state: u32) {
+    PEEKING.store(false, SeqCst);
     HIDDEN.store(false, SeqCst);
     show_all(true);
     set_state(state);
@@ -225,6 +318,7 @@ pub fn restore(state: u32) {
 pub fn rescue(force: bool) {
     let mut cfg = crate::config::Config::load();
     let saved = cfg.taskbar.take();
+    PEEKING.store(false, SeqCst);
     if HIDDEN.swap(false, SeqCst) || saved.is_some() || force {
         restore(saved.unwrap_or(0));
     }

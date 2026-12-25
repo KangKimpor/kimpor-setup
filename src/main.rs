@@ -12,6 +12,7 @@ mod dock;
 mod gfx;
 mod hooks;
 mod icons;
+mod login;
 mod menu;
 mod panel;
 mod paper;
@@ -55,6 +56,9 @@ fn main() {
         return tiles::make(std::env::args().skip(2));
     }
     if let Some(h) = running_instance() {
+        if arg == "--autostart" {
+            return;
+        }
         let msg = if arg == "--quit" { WM_CLOSE } else { wnd::WM_TOGGLE };
         unsafe {
             let _ = PostMessageW(Some(h), msg, WPARAM(0), LPARAM(0));

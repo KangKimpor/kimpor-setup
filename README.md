@@ -32,6 +32,7 @@ Run `kimpors-dock.exe`. The first start copies the apps pinned to your taskbar.
 | Command | Effect |
 | --- | --- |
 | `kimpors-dock.exe` | Start, or toggle Control Center if already running |
+| `kimpors-dock.exe --autostart` | Start at login (does nothing if already running) |
 | `kimpors-dock.exe --quit` | Quit and restore the taskbar |
 | `kimpors-dock.exe --restore` | Only restore the taskbar, for example after ending the process in Task Manager |
 
@@ -104,5 +105,5 @@ About half of what remains at rest is address space that Intel's driver reserves
 | `gfx.rs`, `shaders/glass.hlsl`, `capture.rs` | Glass rendering and what is behind it |
 | `paper.rs` | Painting the top bar |
 | `icons.rs`, `tiles.rs`, `text.rs` | Icon tiles, their cache, and text |
-| `taskbar.rs`, `hooks.rs` | Standing in for the taskbar, `Win+A` and the volume keys |
+| `taskbar.rs`, `hooks.rs`, `login.rs` | Standing in for the taskbar, `Win+A`, volume keys and instant login |
 | `sys/` | Audio, brightness, radios, media, Focus, night light, theme |

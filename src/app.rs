@@ -13,7 +13,7 @@ use crate::preview::{self, Preview};
 use crate::sys::{Cmd, Poster, Reply, Worker};
 use crate::text::Text;
 use crate::wnd::{self, Event, HookKey, Id};
-use crate::{hooks, reg, taskbar, tiles};
+use crate::{hooks, login, taskbar, tiles};
 use std::sync::mpsc::{channel, Receiver};
 use std::time::{Duration, Instant};
 use windows::core::Result;
@@ -27,8 +27,6 @@ use windows::Win32::UI::Shell::ABN_FULLSCREENAPP;
 use windows::Win32::UI::Shell::ABN_POSCHANGED;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
-const RUN_KEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
-const RUN_NAME: &str = "KimporsDock";
 const TRASH: &str = "shell:RecycleBinFolder";
 /// How long nothing may change before the graphics device goes, ms.
 const REST: u64 = 4000;
@@ -97,6 +95,7 @@ pub struct App {
     active: Option<usize>,
     /// Work area currently reserved for the dock, px.
     space: i32,
+    ending_session: bool,
     pub running: bool,
 }
 
@@ -110,6 +109,11 @@ fn after(ms: u64) -> Instant {
 impl App {
     pub fn new() -> Result<Self> {
         let mut cfg = Config::load();
+        login::init();
+        if cfg.replace {
+            // Hide Explorer's taskbar at once before GPU/window setup finishes.
+            taskbar::hide_now();
+        }
         let (tx, rx) = channel();
         let out = Poster { tx, wake: wnd::wake };
         let (monitor, scale) = primary_monitor();
@@ -148,6 +152,7 @@ impl App {
             peeking: None,
             active: None,
             space: 0,
+            ending_session: false,
             running: true,
             ctx: Ctx { text: Text::new(), g, cfg, worker: Worker::new(out.clone()), scale, monitor, quads: Quads::default(), shapes: vec![] },
             out,
@@ -214,11 +219,13 @@ impl App {
                 self.ctx.cfg.save();
             }
         }
+        taskbar::watch(true);
         self.shell.hide();
         hooks::start();
     }
 
     fn give_back(&mut self) {
+        taskbar::watch(false);
         hooks::stop();
         if let Some(s) = self.ctx.cfg.taskbar.take() {
             self.shell.restore(s);
@@ -231,7 +238,12 @@ impl App {
             self.ctx.cfg.save();
         }
         self.release_space();
-        self.give_back();
+        if self.ending_session && login::enabled() {
+            taskbar::watch(false);
+            hooks::stop();
+        } else {
+            self.give_back();
+        }
         self.shell.finish();
     }
 
@@ -307,6 +319,10 @@ impl App {
                 Timer::Shortcut => hooks::tap(&std::mem::take(&mut self.shortcut)),
                 Timer::Rebuild => {
                     let _ = self.layout();
+                    if self.ctx.cfg.replace && self.peeking.is_none() {
+                        taskbar::hide_now();
+                        self.shell.hide();
+                    }
                     self.still();
                 }
             }
@@ -321,10 +337,14 @@ impl App {
         }
         self.set_visible(!self.fullscreen());
         if self.ctx.cfg.replace {
-            let resting = self.peeking.is_none_or(|t| t.elapsed().as_secs() >= 2) && !taskbar::in_use();
-            if resting && taskbar::is_showing() {
+            if let Some(t) = self.peeking {
+                if t.elapsed().as_secs() >= 2 && !taskbar::in_use() {
+                    self.peeking = None;
+                    self.shell.hide();
+                }
+            } else if taskbar::is_showing() {
+                taskbar::hide_now();
                 self.shell.hide();
-                self.peeking = None;
             }
         }
         self.check_covered();
@@ -720,7 +740,7 @@ impl App {
             Row::Check("Clear Glass Icons".into(), c.clear_icons, Do::ClearIcons),
             Row::Check("Replace Windows Taskbar".into(), c.replace, Do::Replace),
             Row::Check("Show in Screenshots".into(), c.in_captures, Do::InCaptures),
-            Row::Check("Open at Login".into(), reg::exists(RUN_KEY, RUN_NAME), Do::AtLogin),
+            Row::Check("Open at Login".into(), login::enabled(), Do::AtLogin),
             Row::Line,
             Row::Action("Quit Kimpor's Dock".into(), Do::Quit),
         ]
@@ -887,11 +907,11 @@ impl App {
                 self.ctx.cfg.in_captures ^= true;
                 self.ctx.cfg.save();
             }
-            Do::AtLogin => match std::env::current_exe() {
-                _ if reg::exists(RUN_KEY, RUN_NAME) => reg::delete(RUN_KEY, RUN_NAME),
-                Ok(p) => reg::set_string(RUN_KEY, RUN_NAME, &format!("\"{}\"", p.display())),
-                Err(_) => {}
-            },
+            Do::AtLogin => {
+                if let Ok(p) = std::env::current_exe() {
+                    login::set(!login::enabled(), &p);
+                }
+            }
             Do::SetOutput(id) => self.ctx.worker.send(Cmd::Output(id)),
             Do::Quit => self.running = false,
             Do::Size | Do::Magnify => {}
@@ -1061,6 +1081,15 @@ impl App {
             self.cancel(Timer::House);
             self.arm(Timer::Sleep, 0);
         } else {
+            if self.ctx.cfg.replace && self.peeking.is_none() {
+                taskbar::hide_now();
+                self.shell.hide();
+            }
+            if self.dock.visible {
+                for h in [self.dock.hwnd, self.dock.input, self.bar.hwnd] {
+                    wnd::raise_topmost(h);
+                }
+            }
             self.all_dirty();
             self.arm(Timer::House, 0);
             self.arm(Timer::Still, 300);
@@ -1277,6 +1306,9 @@ impl App {
                 }
             }
             Event::DisplayChanged => {
+                if self.ctx.cfg.replace && self.peeking.is_none() {
+                    taskbar::hide_now();
+                }
                 self.capture.stop();
                 self.ctx.text.clear();
                 self.close_panel();
@@ -1295,6 +1327,12 @@ impl App {
             }
             Event::PowerChanged => {
                 self.bar.update();
+                if self.ctx.cfg.replace && self.peeking.is_none() {
+                    taskbar::hide_now();
+                    if !self.unseen() {
+                        self.arm_once(Timer::House, 300);
+                    }
+                }
             }
             Event::Screen(_) | Event::Locked(_) => {
                 let before = self.unseen();
@@ -1308,12 +1346,17 @@ impl App {
             }
             Event::ExplorerRestarted => {
                 if self.ctx.cfg.replace {
+                    taskbar::hide_now();
                     self.shell.hide();
                 }
                 self.arm(Timer::Rebuild, 800);
             }
             Event::TrashChanged => self.arm(Timer::Trash, 600),
-            Event::EndSession | Event::Quit => self.running = false,
+            Event::EndSession => {
+                self.ending_session = true;
+                self.running = false;
+            }
+            Event::Quit => self.running = false,
             _ => {}
         }
     }
