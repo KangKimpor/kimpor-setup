@@ -1,12 +1,13 @@
 //! Standing in for the Windows taskbar, and giving it back exactly as it was.
 
 use crate::wnd::{Id, WM_APPBAR};
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::sync::mpsc::{channel, Sender};
 use std::thread::JoinHandle;
 use std::time::Duration;
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::*;
+use windows::Win32::UI::Input::KeyboardAndMouse::{VK_B, VK_LWIN};
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -55,10 +56,13 @@ fn show_all(on: bool) {
 /// run in order on their own thread and the UI never waits.
 enum Ask {
     Hide,
+    /// Shows the taskbar, then puts the keyboard in its notification area.
     Peek,
     Restore(u32),
     /// Reserve this many pixels along an edge of a monitor; zero releases it.
     Reserve { bar: isize, edge: u32, monitor: RECT, px: i32 },
+    /// Answers once everything before it is done.
+    Flush(Sender<()>),
 }
 
 pub struct Shell {
@@ -83,7 +87,7 @@ impl Shell {
     }
 
     pub fn hide(&self) {
-        HIDDEN.store(true, Relaxed);
+        HIDDEN.store(true, SeqCst);
         self.ask(Ask::Hide);
     }
 
@@ -101,7 +105,14 @@ impl Shell {
         self.ask(Ask::Reserve { bar: bar.0 as isize, edge: if id == Id::Bar { ABE_TOP } else { ABE_BOTTOM }, monitor, px });
     }
 
-    /// Waits until Explorer has dealt with everything asked so far; nothing can be asked after.
+    /// Waits until Explorer has dealt with everything asked so far.
+    pub fn flush(&self) {
+        let (tx, rx) = channel();
+        self.ask(Ask::Flush(tx));
+        let _ = rx.recv();
+    }
+
+    /// The same, after which nothing can be asked any more.
     pub fn finish(&mut self) {
         self.asks = None;
         if let Some(t) = self.thread.take() {
@@ -110,22 +121,46 @@ impl Shell {
     }
 }
 
+/// A start that fails halfway must not leave requests running behind the clean-up's back.
+impl Drop for Shell {
+    fn drop(&mut self) {
+        self.finish();
+    }
+}
+
 fn run(a: Ask, active: &mut Vec<isize>) {
     match a {
         Ask::Hide => {
             // Auto-hide first, so the taskbar gives up its screen space. Explorer answers that by
             // showing the window again a moment later, so hiding it takes a few tries.
-            let fresh = state() & ABS_AUTOHIDE == 0;
-            if fresh {
+            // If somebody has restored it since we were asked, it stays restored.
+            let wanted = || HIDDEN.load(SeqCst);
+            let before = state();
+            let fresh = before & ABS_AUTOHIDE == 0;
+            if fresh && wanted() {
                 set_state(ABS_AUTOHIDE);
             }
-            show_all(false);
-            for _ in 0..if fresh { 8 } else { 0 } {
-                std::thread::sleep(Duration::from_millis(50));
-                show_all(false);
+            for i in 0..if fresh { 9 } else { 1 } {
+                if i > 0 {
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                if wanted() {
+                    show_all(false);
+                }
+            }
+            if !wanted() {
+                // The clean-up may have run between a check and the call after it: have the last word.
+                show_all(true);
+                if fresh {
+                    set_state(before);
+                }
             }
         }
-        Ask::Peek => show_all(true),
+        Ask::Peek => {
+            show_all(true);
+            crate::hooks::tap(&[VK_LWIN, VK_B]);
+        }
+        Ask::Flush(tx) => drop(tx.send(())),
         Ask::Restore(s) => restore(s),
         Ask::Reserve { bar, edge, monitor, px } => {
             let mut d = data(HWND(bar as *mut _));
@@ -180,7 +215,7 @@ pub fn in_use() -> bool {
 }
 
 pub fn restore(state: u32) {
-    HIDDEN.store(false, Relaxed);
+    HIDDEN.store(false, SeqCst);
     show_all(true);
     set_state(state);
 }
@@ -190,7 +225,7 @@ pub fn restore(state: u32) {
 pub fn rescue(force: bool) {
     let mut cfg = crate::config::Config::load();
     let saved = cfg.taskbar.take();
-    if HIDDEN.swap(false, Relaxed) || saved.is_some() || force {
+    if HIDDEN.swap(false, SeqCst) || saved.is_some() || force {
         restore(saved.unwrap_or(0));
     }
     if saved.is_some() {

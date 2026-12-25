@@ -1,18 +1,16 @@
 //! Text and glyph icons: DirectWrite shapes and rasterises (with font fallback, so any language
-//! works), we keep the coverage mask as a small texture.
+//! works), we keep the coverage mask.
 
 use crate::gfx::{Gpu, Tex};
 
-use std::collections::HashMap;
 use std::ffi::c_void;
-use std::rc::Rc;
 use windows::core::{implement, w, Interface, Ref, Result, BOOL, IUnknown, PCWSTR};
 use windows::Win32::Foundation::*;
 use windows_core::IUnknownImpl;
 use windows::Win32::Graphics::DirectWrite::*;
 use windows::Win32::Graphics::Gdi::*;
 
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Face {
     Regular,
     Semibold,
@@ -20,57 +18,96 @@ pub enum Face {
     Icon,
 }
 
-#[derive(PartialEq, Eq, Hash)]
-struct Key {
+/// One rasterised piece of text. The coverage stays here so a new device needs no DirectWrite.
+struct Entry {
     text: String,
     face: Face,
     px: u32,
     max: u32,
+    used: u32,
+    size: (u32, u32),
+    a8: Vec<u8>,
+    /// Where it is in the shared texture, and in which generation of it.
+    at: Tex,
+    age: u32,
 }
 
 pub struct Text {
+    factory: Option<Fonts>,
+    cache: Vec<Entry>,
+    stamp: u32,
+}
+
+/// DirectWrite, loaded for the first new piece of text and dropped again when the UI sleeps.
+struct Fonts {
     factory: IDWriteFactory,
     interop: IDWriteGdiInterop,
     params: IDWriteRenderingParams,
-    cache: HashMap<Key, (Rc<Tex>, u32)>,
-    stamp: u32,
-    /// Stands in for text that could not be drawn, for example because the GPU was just reset.
-    blank: Rc<Tex>,
+}
+
+impl Fonts {
+    fn new() -> Result<Self> {
+        unsafe {
+            let factory: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
+            let interop = factory.GetGdiInterop()?;
+            let params = factory.CreateCustomRenderingParams(1.4, 0.0, 0.0, DWRITE_PIXEL_GEOMETRY_FLAT, DWRITE_RENDERING_MODE_NATURAL_SYMMETRIC)?;
+            Ok(Self { factory, interop, params })
+        }
+    }
 }
 
 impl Text {
-    pub fn new(g: &Gpu) -> Result<Self> {
-        unsafe {
-            let factory: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_ISOLATED)?;
-            let interop = factory.GetGdiInterop()?;
-            let params = factory.CreateCustomRenderingParams(1.4, 0.0, 0.0, DWRITE_PIXEL_GEOMETRY_FLAT, DWRITE_RENDERING_MODE_NATURAL_SYMMETRIC)?;
-            Ok(Self { factory, interop, params, cache: HashMap::new(), stamp: 0, blank: g.mask(1, 1, &[0])? })
-        }
+    pub fn new() -> Self {
+        Self { factory: None, cache: vec![], stamp: 0 }
     }
 
     /// Rasterises `text` at `px` pixels per em, ellipsised to `max` pixels wide (0 = no limit).
-    pub fn get(&mut self, g: &Gpu, text: &str, face: Face, px: f32, max: f32) -> Rc<Tex> {
-        let key = Key { text: text.into(), face, px: (px * 16.0) as u32, max: max as u32 };
+    /// Text that cannot be drawn right now comes back empty.
+    pub fn get(&mut self, g: &Gpu, text: &str, face: Face, px: f32, max: f32) -> Tex {
+        let (key_px, key_max) = ((px * 16.0) as u32, max as u32);
         self.stamp += 1;
-        if let Some((t, used)) = self.cache.get_mut(&key) {
-            *used = self.stamp;
-            return t.clone();
+        let hit = self.cache.iter().position(|e| e.px == key_px && e.max == key_max && e.face == face && e.text == text);
+        let i = match hit {
+            Some(i) => i,
+            None => {
+                if self.cache.len() >= 160 {
+                    // Old window titles and song names; keep the most recently used half.
+                    let mut used: Vec<u32> = self.cache.iter().map(|e| e.used).collect();
+                    let cut = *used.select_nth_unstable(80).1;
+                    self.cache.retain(|e| e.used > cut);
+                }
+                if self.factory.is_none() {
+                    self.factory = Fonts::new().ok();
+                }
+                let Some((w, h, a8)) = self.factory.as_ref().and_then(|f| f.raster(text, face, px, max).ok()) else { return Tex::default() };
+                self.cache.push(Entry { text: text.into(), face, px: key_px, max: key_max, used: 0, size: (w, h), a8, at: Tex::default(), age: 0 });
+                self.cache.len() - 1
+            }
+        };
+        let e = &mut self.cache[i];
+        e.used = self.stamp;
+        if e.age != g.age() {
+            match g.mask(e.size.0, e.size.1, &e.a8) {
+                Some(t) => (e.at, e.age) = (t, g.age()),
+                // Still the right size, so that measuring works without a device.
+                None => return Tex::sized(e.size.0, e.size.1),
+            }
         }
-        if self.cache.len() >= 160 {
-            // Old window titles and song names; keep the most recently used half.
-            let cut = self.stamp.saturating_sub(600);
-            self.cache.retain(|_, (t, used)| *used > cut || Rc::strong_count(t) > 1);
-        }
-        let Ok(tex) = self.raster(g, text, face, px, max) else { return self.blank.clone() };
-        self.cache.insert(key, (tex.clone(), self.stamp));
-        tex
+        e.at
     }
 
     pub fn clear(&mut self) {
         self.cache.clear();
     }
 
-    fn raster(&self, g: &Gpu, text: &str, face: Face, px: f32, max: f32) -> Result<Rc<Tex>> {
+    /// Lets go of DirectWrite; what has been rasterised stays.
+    pub fn sleep(&mut self) {
+        self.factory = None;
+    }
+}
+
+impl Fonts {
+    fn raster(&self, text: &str, face: Face, px: f32, max: f32) -> Result<(u32, u32, Vec<u8>)> {
         unsafe {
             let (family, weight): (PCWSTR, _) = match face {
                 Face::Regular => (w!("Segoe UI Variable Text"), DWRITE_FONT_WEIGHT_MEDIUM),
@@ -80,9 +117,10 @@ impl Text {
             let format = self.factory.CreateTextFormat(family, None, weight, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, px, w!("en-us"))?;
             format.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
             let utf16: Vec<u16> = text.chars().map(|c| if c.is_control() { ' ' } else { c }).collect::<String>().encode_utf16().take(512).collect();
-            let limit = if max > 0.0 { max } else { 4096.0 };
-            let layout = self.factory.CreateTextLayout(&utf16, &format, limit, 512.0)?;
-            if max > 0.0 {
+            // Whatever the scale, a piece of text has to fit the shared texture.
+            let max = if max > 0.0 { max.min(1000.0) } else { 1000.0 };
+            let layout = self.factory.CreateTextLayout(&utf16, &format, max, 512.0)?;
+            {
                 let sign = self.factory.CreateEllipsisTrimmingSign(&format)?;
                 let trim = DWRITE_TRIMMING { granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER, delimiter: 0, delimiterCount: 0 };
                 layout.SetTrimming(&trim, &sign)?;
@@ -90,7 +128,7 @@ impl Text {
             let mut m = DWRITE_TEXT_METRICS::default();
             layout.GetMetrics(&mut m)?;
             // Side bearings may overhang the advance box, so rasterise with a pixel of slack.
-            let w = (m.widthIncludingTrailingWhitespace.min(limit).ceil() as i32 + 2).max(1);
+            let w = (m.widthIncludingTrailingWhitespace.min(max).ceil() as i32 + 2).max(1);
             let h = (m.height.ceil() as i32).max(1);
 
             let brt = self.interop.CreateBitmapRenderTarget(None, w as u32, h as u32)?;
@@ -113,7 +151,7 @@ impl Text {
             for y in 0..h as usize {
                 a8.extend((0..w as usize).map(|x| bits[y * stride + x * 4 + 1]));
             }
-            g.mask(w as u32, h as u32, &a8)
+            Ok((w as u32, h as u32, a8))
         }
     }
 }

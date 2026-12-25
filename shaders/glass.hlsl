@@ -1,8 +1,10 @@
 // Kimpor's Dock - every pixel on screen goes through this file.
 // Compiled to bytecode by build.rs, so nothing is compiled at runtime.
 
-Texture2D    t0 : register(t0);   // sharp backdrop / sprite
+Texture2D    t0 : register(t0);   // sharp backdrop
 Texture2D    t1 : register(t1);   // quarter-resolution blurred backdrop
+Texture2DArray icons : register(t2);
+Texture2D    masks : register(t3); // text and symbols
 SamplerState s0 : register(s0);   // trilinear, clamp
 
 // ---------------------------------------------------------------- fullscreen
@@ -42,13 +44,14 @@ float4 ps_blur(FsOut i) : SV_Target {
 // --------------------------------------------------------------------- glass
 
 #define MAX_SHAPES 24
+#define MAX_CELLS 256
 
 struct Shape {
     float4 rect;    // centre.xy, half size.xy (px)
     float4 props;   // corner radius, white fill 0..1, lift 0..1, opacity
 };
 
-cbuffer Glass : register(b0) {
+cbuffer Glass : register(b1) {
     float2 size;        // surface size in px
     float  scale;       // px per dip
     float  goo;         // smooth-union radius in px
@@ -58,12 +61,22 @@ cbuffer Glass : register(b0) {
     float  tint;        // darkening for legibility
     float  opacity;
     float  shadow;
-    uint   count;
     float  luma;        // average backdrop luminance
     float  light;       // 1 = light glass with dark contents, for bright backdrops
-    float3 pad;
     Shape  shapes[MAX_SHAPES];
+    uint4  cells[MAX_CELLS];    // left, top, right | bottom << 16, bit mask of the shapes in reach
 };
+
+struct GlassOut { float4 pos : SV_Position; nointerpolation uint near : NEAR; };
+
+GlassOut vs_glass(uint id : SV_VertexID, uint cell : SV_InstanceID) {
+    uint4 c = cells[cell];
+    float2 p = float2(id & 1 ? c.z & 0xffff : c.x, id >> 1 ? c.z >> 16 : c.y);
+    GlassOut o;
+    o.pos = float4(p / size * float2(2, -2) + float2(-1, 1), 0, 1);
+    o.near = c.w;
+    return o;
+}
 
 // Signed distance to a rounded box, with its analytic gradient in yz.
 float3 sd_round(float2 p, float2 h, float r) {
@@ -80,15 +93,14 @@ float3 backdrop(float2 px, float f) {
     return lerp(t0.SampleLevel(s0, uv, 0).rgb, t1.SampleLevel(s0, uv, 0).rgb, f);
 }
 
-float4 ps_glass(FsOut i) : SV_Target {
+float4 ps_glass(GlassOut i) : SV_Target {
     float2 p = i.pos.xy;
     float3 f = float3(1e5, 0, 0);
     float3 props = 0;                       // fill, lift, opacity
     float  k = max(goo, 0.01);
 
-    for (uint n = 0; n < count; n++) {
-        Shape s = shapes[n];
-        if (s.props.w <= 0.001) continue;
+    for (uint near = i.near; near; near &= near - 1) {
+        Shape s = shapes[firstbitlow(near)];
         float3 e = sd_round(p - s.rect.xy, s.rect.zw, s.props.x);
         float  t = saturate(0.5 + 0.5 * (f.x - e.x) / k);
         f.yz = lerp(f.yz, e.yz, t);
@@ -161,7 +173,7 @@ struct QuadIn {
     float4 b : B;   // cos, sin, corner radius, stroke width / softness
     float4 c : C;   // straight rgba
     float4 d : D;   // uv rect
-    float4 e : E;   // kind
+    float4 e : E;   // kind, icon slice
     uint   id : SV_VertexID;
 };
 
@@ -191,12 +203,12 @@ QuadOut vs_quad(QuadIn i) {
 float4 ps_quad(QuadOut i) : SV_Target {
     int kind = (int)i.e.x;
     if (kind == 1) {
-        float a = t0.Sample(s0, i.uv).r * i.c.a;
+        float a = masks.Sample(s0, i.uv).r * i.c.a;
         return float4(i.c.rgb * a, a);
     }
     float d = sd_round(i.local, i.a.zw, i.b.z).x;
     if (kind == 2) {
-        float4 t = t0.SampleBias(s0, i.uv, -0.4);
+        float4 t = icons.SampleBias(s0, float3(i.uv, i.e.y), -0.4);
         float a = saturate(0.5 - d) * i.c.a;
         return float4(t.rgb * i.c.rgb, t.a) * a;
     }

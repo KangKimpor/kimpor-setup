@@ -1,5 +1,6 @@
 //! Which apps are running, which window belongs to which app, and how to start or raise them.
 
+use crate::tiles::{self, Seen};
 use std::collections::HashMap;
 use std::path::Path;
 use windows::core::{Interface, Result, BOOL, HSTRING, PCWSTR, PWSTR};
@@ -146,16 +147,53 @@ fn exe_of(pid: u32) -> Option<String> {
     }
 }
 
-/// Describes the app behind a window that is not pinned.
-pub fn describe(id: &Identity) -> AppInfo {
+/// Describes the app behind a window that is not pinned, from what is already known. The tile that
+/// gets requested for `path` settles whether that was right.
+pub fn describe(id: &Identity, clear: bool) -> AppInfo {
     if !id.aumid.is_empty() {
         let path = format!("shell:AppsFolder\\{}", id.aumid);
-        if let Some(name) = display_name(&path) {
-            return AppInfo { id: id.clone(), name, path };
+        match tiles::find(&path, clear) {
+            Some(Seen { info: Some(i), .. }) => return AppInfo { id: id.clone(), ..i },
+            // Asked before: this id is not something the shell can start.
+            Some(_) if !id.exe.is_empty() => {}
+            _ => return AppInfo { id: id.clone(), name: if id.exe.is_empty() { id.aumid.clone() } else { stem(&id.exe) }, path },
         }
     }
-    let name = file_description(&id.exe).unwrap_or_else(|| stem(&id.exe));
-    AppInfo { id: id.clone(), name, path: id.exe.clone() }
+    by_exe(id, clear)
+}
+
+/// The same, going by the executable alone.
+pub fn by_exe(id: &Identity, clear: bool) -> AppInfo {
+    let info = tiles::find(&id.exe, clear).and_then(|s| s.info).unwrap_or_else(|| unnamed(&id.exe));
+    AppInfo { id: id.clone(), ..info }
+}
+
+/// An executable or shortcut nobody has looked at closely.
+pub fn unnamed(path: &str) -> AppInfo {
+    AppInfo { id: Identity { aumid: String::new(), exe: path.to_lowercase() }, name: stem(path), path: path.into() }
+}
+
+/// A pin at startup. `None` if it no longer exists.
+pub fn pinned(path: &str, clear: bool) -> Option<AppInfo> {
+    let shell = path.strip_prefix(APPS);
+    if shell.is_none() && !Path::new(path).exists() {
+        return None;
+    }
+    if let Some(i) = tiles::find(path, clear).and_then(|s| s.info) {
+        return Some(i);
+    }
+    match shell {
+        // Looking it up is slow; the tile will bring its name.
+        Some(aumid) => Some(AppInfo { id: Identity { aumid: aumid.into(), exe: String::new() }, name: String::new(), path: path.into() }),
+        None => resolve(path),
+    }
+}
+
+pub const APPS: &str = "shell:AppsFolder\\";
+
+pub fn trash_full() -> bool {
+    let mut info = SHQUERYRBINFO { cbSize: size_of::<SHQUERYRBINFO>() as u32, ..Default::default() };
+    unsafe { SHQueryRecycleBinW(None, &mut info).is_ok() && info.i64NumItems > 0 }
 }
 
 fn stem(path: &str) -> String {
@@ -195,7 +233,7 @@ fn file_description(exe: &str) -> Option<String> {
 
 /// Resolves a pin (shortcut, executable or AppsFolder item). `None` if it no longer exists.
 pub fn resolve(path: &str) -> Option<AppInfo> {
-    if let Some(aumid) = path.strip_prefix("shell:AppsFolder\\") {
+    if let Some(aumid) = path.strip_prefix(APPS) {
         let name = display_name(path)?;
         return Some(AppInfo { id: Identity { aumid: aumid.into(), exe: String::new() }, name, path: path.into() });
     }

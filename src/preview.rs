@@ -79,7 +79,7 @@ pub struct Preview {
     pub selected: usize,
     /// The wheel or the cursor chose a card, so a click on the icon should honour it.
     pub touched: bool,
-    icon: Option<Rc<Tex>>,
+    icon: Option<Rc<Icon>>,
     vis: Spring,
     pub open: bool,
     pub inside: bool,
@@ -102,11 +102,13 @@ impl Preview {
     }
 
     /// Shows `windows` above `anchor` (screen px, bottom centre).
-    pub fn show(&mut self, ctx: &mut Ctx, owner: &str, windows: &[HWND], icon: Option<Rc<Tex>>, anchor: (f32, f32)) -> Result<()> {
+    pub fn show(&mut self, ctx: &mut Ctx, owner: &str, windows: &[HWND], icon: Option<Rc<Icon>>, anchor: (f32, f32)) -> Result<()> {
         let s = ctx.scale;
         let was_open = self.surface.is_some();
         self.cards.clear();
         self.surface = None;
+        // Stays that way if anything below fails.
+        (self.open, self.owner) = (false, None);
         // A stable order: z-order would shuffle the cards every time one is raised.
         let mut list: Vec<HWND> = windows.iter().copied().take(8).collect();
         let front = list.first().copied();

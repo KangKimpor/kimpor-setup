@@ -37,7 +37,7 @@ impl Desktop {
     }
 
     pub fn fill(&self, g: &Gpu, job: &mut Job) -> Result<()> {
-        let (w, h) = (job.into.sharp.w as i32, job.into.sharp.h as i32);
+        let (w, h) = (job.into.w as i32, job.into.h as i32);
         let mut crop = vec![0u8; (w * h * 4) as usize];
         for y in 0..h {
             for x in 0..w {
@@ -48,21 +48,16 @@ impl Desktop {
                 }
             }
         }
-        unsafe { g.ctx.UpdateSubresource(&job.into.sharp.tex, 0, None::<*const D3D11_BOX>, crop.as_ptr().cast(), w as u32 * 4, 0) };
-        g.blur(job.into, job.blur)?;
-        if job.measure {
-            job.into.luma = g.luma(&job.into.a)?;
-        }
-        Ok(())
+        unsafe { g.live()?.ctx.UpdateSubresource(&job.into.panes(g)?.sharp.tex, 0, None::<*const D3D11_BOX>, crop.as_ptr().cast(), w as u32 * 4, 0) };
+        job.finish(g)
     }
 
     /// Premultiplied "over", the same blend the compositor does.
-    pub fn composite(&self, g: &Gpu, layers: &[(&Surface, RECT)], file: &str) -> Result<()> {
+    pub fn composite(&self, layers: &[(&Surface, RECT)], file: &str) -> Result<()> {
         let mut out = self.px.clone();
         for (s, at) in layers {
             let shot = s.shot.borrow();
-            let Some(t) = shot.as_ref() else { continue };
-            let (px, w, h) = g.read(t)?;
+            let Some((px, w, h)) = shot.as_ref().map(|s| (&s.0, s.1, s.2)) else { continue };
             for y in 0..h {
                 for x in 0..w {
                     let (dx, dy) = (x as i32 + at.left, y as i32 + at.top);
@@ -81,11 +76,17 @@ impl Desktop {
     }
 }
 
+/// Measuring speed rather than looks: frames are not copied.
+pub fn benching() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| var("KIMPOR_BENCH").is_ok())
+}
+
 const DT: f32 = 1.0 / 120.0;
 
 /// Things that once went wrong.
 fn regressions(app: &mut App) {
-    let run = |app: &mut App, frames: usize| (0..frames).for_each(|_| drop(app.frame(DT)));
+    let run = |app: &mut App, frames: usize| (0..frames).for_each(|_| _ = app.frame(DT));
     let (w, h) = app.size();
     // A menu opened over another one, and Control Center reopened while it is still fading out.
     app.handle(Event::RightUp(Id::DockInput, w * 0.40, h - 40.0));
@@ -119,6 +120,48 @@ fn regressions(app: &mut App) {
     println!("regressions ok");
 }
 
+/// Speed test (`KIMPOR_BENCH=1`): the same scripted input for every version, in CPU cycles.
+fn bench(app: &mut App) {
+    use std::time::Instant;
+    use windows::Win32::System::Threading::GetCurrentProcess;
+    use windows::Win32::System::WindowsProgramming::QueryProcessCycleTime;
+    let cycles = || {
+        let mut c = 0;
+        unsafe { QueryProcessCycleTime(GetCurrentProcess(), &mut c).unwrap() };
+        c
+    };
+    let (w, h) = app.size();
+    let run = |app: &mut App, name: &str, n: usize, step: &mut dyn FnMut(&mut App, usize)| {
+        let (c, t) = (cycles(), Instant::now());
+        for i in 0..n {
+            step(app, i);
+        }
+        println!("{name:28} {:8.0} kcycles  {:7.3} ms each", (cycles() - c) as f64 / n as f64 / 1e3, t.elapsed().as_secs_f64() * 1e3 / n as f64);
+    };
+    let wait = crate::next_refresh;
+    run(app, "warm up", 60, &mut |a, _| { wait(); a.frame(1.0 / 165.0); });
+    run(app, "sweeping the dock", 500, &mut |a, i| {
+        wait();
+        a.handle(Event::Move(Id::DockInput, w * (0.5 + 0.17 * (i as f32 * 0.03).sin()), h - 40.0));
+        a.frame(1.0 / 165.0);
+    });
+    a_rest(app);
+    run(app, "nothing to do", 300, &mut |a, _| { wait(); a.frame(1.0 / 165.0); });
+    run(app, "open + close Control Center", 6, &mut |a, _| {
+        for _ in 0..2 {
+            a.handle(Event::Hook(HookKey::ControlCenter));
+            for _ in 0..60 { wait(); a.frame(1.0 / 165.0); }
+        }
+    });
+}
+
+fn a_rest(app: &mut App) {
+    app.handle(Event::Leave(Id::DockInput));
+    for _ in 0..90 {
+        app.frame(1.0 / 165.0);
+    }
+}
+
 pub fn run() -> Result<()> {
     let dir = var("KIMPOR_SHOT_OUT").unwrap_or_else(|_| ".".into());
     let mut app = App::new()?;
@@ -134,6 +177,11 @@ pub fn run() -> Result<()> {
     }
     let save = |app: &App, name: &str| app.composite(&format!("{dir}/{name}.bgra"));
     settle(&mut app, 60);
+    if var("KIMPOR_BENCH").is_ok() {
+        bench(&mut app);
+        app.shutdown();
+        return Ok(());
+    }
     save(&app, "dock-rest")?;
 
     let (w, h) = app.size();

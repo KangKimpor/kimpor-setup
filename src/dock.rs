@@ -3,7 +3,7 @@
 use crate::anim::{smooth, Spring};
 use crate::apps::AppInfo;
 use crate::ctx::Ctx;
-use crate::gfx::{alpha, Color, Kind as Quad, Optics, Shape, Surface, Tex, WHITE};
+use crate::gfx::{alpha, Color, Kind as Quad, Optics, Icon, Shape, Surface, WHITE};
 use crate::text::Face;
 use crate::wnd::{self, Id};
 use std::f32::consts::{FRAC_PI_2, PI};
@@ -22,7 +22,7 @@ pub struct Item {
     pub pinned: bool,
     /// Front to back.
     pub windows: Vec<HWND>,
-    pub icon: Option<Rc<Tex>>,
+    pub icon: Option<Rc<Icon>>,
     /// The icon has been requested.
     pub asked: bool,
     /// 0 while entering or leaving the dock, 1 when settled.
@@ -63,7 +63,7 @@ impl Item {
         }
     }
 
-    pub fn set_icon(&mut self, t: Rc<Tex>) {
+    pub fn set_icon(&mut self, t: Rc<Icon>) {
         self.icon = Some(t);
         self.fade.to = 1.0;
     }
@@ -118,6 +118,8 @@ pub struct Dock {
     pub hover: Option<usize>,
     press: Option<Press>,
     layout: Layout,
+    /// Left and right end of the plate without magnification.
+    rest: (f32, f32),
     pub dirty: bool,
     pub suppress_label: bool,
     pub visible: bool,
@@ -148,6 +150,7 @@ impl Dock {
             hover: None,
             press: None,
             layout: Layout::default(),
+            rest: (0.0, 0.0),
             dirty: true,
             suppress_label: false,
             visible: false,
@@ -205,6 +208,7 @@ impl Dock {
         self.win = RECT { left, right: left + s.w as i32, top: mon.bottom - s.h as i32, bottom: mon.bottom };
         wnd::place(self.hwnd, self.win);
         self.layout = self.compute(ctx);
+        self.measure_rest();
         self.place_input(ctx, true);
         self.dirty = true;
         Ok(())
@@ -248,8 +252,23 @@ impl Dock {
         Layout { cells, x0: shift - self.pad(), x1: shift + grown + self.pad() }
     }
 
+    fn measure_rest(&mut self) {
+        let mid = (self.win.right - self.win.left) as f32 * 0.5;
+        let half = self.items.iter().map(|i| (self.icon + self.gap()) * i.grow.to).sum::<f32>() * 0.5 + self.icon * 0.21 + self.pad();
+        self.rest = (mid - half, mid + half);
+    }
+
+    /// First row of the surface that glass can show up in or look at, refraction included.
+    pub fn glass_top(&self) -> u32 {
+        let h = (self.win.bottom - self.win.top) as f32;
+        (h - self.margin - self.plate_h() * 1.6).max(0.0) as u32
+    }
+
     fn place_input(&mut self, ctx: &Ctx, force: bool) {
         let grow = if self.wide { self.icon * (ctx.cfg.magnify - 1.0) } else { 0.0 };
+        // While magnified, room for the widest the dock can get: moving a window on every frame is
+        // far more work for Windows than drawing the dock.
+        let (x0, x1) = if self.wide { (self.rest.0 - grow * 3.0, self.rest.1 + grow * 3.0) } else { (self.layout.x0, self.layout.x1) };
         let mon = ctx.monitor;
         let r = if self.hide.to > 0.5 {
             // Hidden: only a hair at the screen edge listens.
@@ -257,8 +276,8 @@ impl Dock {
         } else {
             // Down to the very edge, so flinging the cursor to the bottom still lands.
             RECT {
-                left: self.win.left + (self.layout.x0 - grow) as i32,
-                right: self.win.left + (self.layout.x1 + grow) as i32,
+                left: (self.win.left + x0 as i32).max(self.win.left),
+                right: (self.win.left + x1 as i32).min(self.win.right),
                 top: (self.win.bottom as f32 - self.margin - self.plate_h() - grow) as i32,
                 bottom: mon.bottom,
             }
@@ -310,7 +329,10 @@ impl Dock {
             // Entering mid-dock should not sweep the wave across from the old position.
             self.last_x = x;
             self.amp.to = 1.0;
-            self.wide = true;
+            if !self.wide {
+                self.wide = true;
+                self.measure_rest();
+            }
             self.hover = hover;
         } else if self.press.is_none() {
             self.on_leave();
@@ -323,10 +345,9 @@ impl Dock {
         if self.press.as_ref().is_some_and(|p| p.dragging) {
             return;
         }
-        self.mouse = None;
+        self.dirty |= self.mouse.take().is_some() || self.hover.take().is_some() || self.amp.to != 0.0;
         self.hover = None;
         self.amp.to = 0.0;
-        self.dirty = true;
     }
 
     fn drag(&mut self, ctx: &Ctx) {

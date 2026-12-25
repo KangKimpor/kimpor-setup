@@ -27,6 +27,8 @@ pub use media::{Media, MediaKey};
 pub enum Cmd {
     /// Read everything (panel opened).
     Refresh,
+    /// Read what the bar shows and what decides which tiles Control Center has.
+    Glance,
     /// Read only what changes by itself while the panel is open.
     Poll,
     Volume(f32),
@@ -49,12 +51,16 @@ pub enum Reply {
     Brightness(Option<f32>),
     Bluetooth(Option<bool>),
     Wifi(Option<bool>, String),
+    /// Just the switch, without a network name.
+    WifiOn(Option<bool>),
     Night(Option<bool>),
     Focus(Option<bool>),
     Dark(bool),
     Media(Option<Media>),
-    /// Path, whether it was made for the clear look, pixels.
-    Icon(String, bool, Option<Vec<u8>>),
+    /// The tile for a path is ready, in the clear look or not.
+    Tile(String, bool),
+    /// Whether there is something in the Recycle Bin.
+    Trash(bool),
 }
 
 #[derive(Clone)]
@@ -156,6 +162,11 @@ impl State {
                 self.radios(out);
                 out.send(Reply::Media(self.media.read(true)));
                 out.send(Reply::Outputs(audio::outputs().unwrap_or_default()));
+            }
+            Cmd::Glance => {
+                volume(out, false);
+                out.send(Reply::WifiOn(radio::wifi_on()));
+                out.send(Reply::Brightness(brightness::get()));
             }
             Cmd::Poll => {
                 volume(out, false);

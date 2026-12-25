@@ -65,25 +65,41 @@ writes frames to disk without touching your desktop; see `src/snapshot.rs`.
 
 ## How it stays light
 
-- One Direct3D 11 pass per surface draws the glass, and DirectComposition puts it on screen.
-  Shaders are compiled at build time.
+- **The graphics driver is only loaded while something moves.** It is by far the largest thing in the
+  process, so a few seconds after the last change the Direct3D device is let go. Windows keeps
+  showing the last frame, and the next movement brings the device back.
+- Each surface takes one draw for its glass and one for everything on it. The glass is split into
+  cells that only look at the shapes next to them. Shaders are compiled at build time.
+- Icon tiles are drawn once by a short-lived helper process (`--tiles`) and kept in
+  `%LOCALAPPDATA%\KimporsDock\tiles`, which can be deleted at any time.
 - Over bright windows the glass turns light and its contents dark, decided once per opening.
-- At rest nothing is captured or drawn. The dock keeps one still of the wallpaper and only follows
-  the screen while a window is behind it or a panel is open.
+- At rest nothing is captured or drawn, and nothing at all while the display is off or the PC is
+  locked. The dock keeps one small still of the wallpaper and only follows the screen while a window
+  is behind it or a panel is open.
 - Closed panels free their surfaces. The system worker thread exits a few seconds after it is needed.
 - Window procedures only queue events and one loop handles them, so there is no locking in the UI.
 - Requests to Explorer, which can take seconds, run on their own thread.
 
-Measured on one laptop (Intel graphics, 1920x1200 at 165 Hz, December 2026): 0 % CPU at rest, about
-1.5 % of one core with live glass open, first window 0.4 s after launch, `Win+A` on screen in about
-30 ms. Resident memory falls to a few MB when idle and is about 26 MB private while in use; committed
-memory is about 45 MB, most of it the graphics driver's.
+Measured on one laptop (Intel graphics, 1920x1200 at 165 Hz, December 2026), against the version
+before these measures:
+
+| | Before | Now |
+| --- | --- | --- |
+| Committed memory at rest | 43.8 MB | 8.6 MB |
+| Private memory in use while drawing | 27 MB | 23 MB |
+| CPU time to start | 0.62 s | 0.17 s |
+| Graphics time per frame, Control Center opening and closing | 3.8 ms | 1.1 ms |
+| CPU per frame, moving along the dock | 0.97 M cycles | 0.74 M cycles |
+| CPU per frame, opening and closing Control Center | 1.26 M cycles | 1.12 M cycles |
+
+About half of what remains at rest is address space that Intel's driver reserves and never touches.
+Once a minute the clock changes and the driver is back for a few seconds.
 
 | File | Job |
 | --- | --- |
 | `app.rs` | Decides everything: events in, actions and drawing out |
 | `dock.rs`, `bar.rs`, `panel.rs`, `menu.rs`, `preview.rs` | The surfaces |
 | `gfx.rs`, `shaders/glass.hlsl`, `capture.rs` | Glass rendering and what is behind it |
-| `icons.rs`, `text.rs` | Icon tiles and text |
+| `icons.rs`, `tiles.rs`, `text.rs` | Icon tiles, their cache, and text |
 | `taskbar.rs`, `hooks.rs` | Standing in for the taskbar, `Win+A` and the volume keys |
 | `sys/` | Audio, brightness, radios, media, Focus, night light, theme |

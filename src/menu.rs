@@ -103,7 +103,7 @@ impl Menu {
         let mon = ctx.monitor;
         let edge = (SIDE - 8.0) * s;
         let left = if up { x - w * 0.5 } else { x + SIDE * s - w };
-        let left = left.clamp(mon.left as f32 - edge, mon.right as f32 + edge - w);
+        let left = left.min(mon.right as f32 + edge - w).max(mon.left as f32 - edge);
         let top = if up { y - h + SIDE * s } else { y - SIDE * s }.min(mon.bottom as f32 + edge - h).max(mon.top as f32 - edge);
         self.win = RECT { left: left as i32, top: top as i32, right: (left + w).ceil() as i32, bottom: (top + h).ceil() as i32 };
         let (w, h) = (self.win.right - self.win.left, self.win.bottom - self.win.top);

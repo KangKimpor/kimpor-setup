@@ -4,7 +4,6 @@ use crate::config::Config;
 use crate::gfx::*;
 use crate::sys::Worker;
 use crate::text::{Face, Text};
-use std::rc::Rc;
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::UI::HiDpi::*;
@@ -26,12 +25,12 @@ impl Ctx {
         dips * self.scale
     }
 
-    pub fn label(&mut self, s: &str, face: Face, size: f32, max: f32) -> Rc<Tex> {
+    pub fn label(&mut self, s: &str, face: Face, size: f32, max: f32) -> Tex {
         let (px, max) = (size * self.scale, max * self.scale);
         self.text.get(&self.g, s, face, px, max)
     }
 
-    pub fn glyph(&mut self, code: char, size: f32) -> Rc<Tex> {
+    pub fn glyph(&mut self, code: char, size: f32) -> Tex {
         let mut b = [0; 4];
         let px = size * self.scale;
         self.text.get(&self.g, code.encode_utf8(&mut b), Face::Icon, px, 0.0)

@@ -104,7 +104,7 @@ pub struct State {
     pub night: Option<bool>,
     pub focus: Option<bool>,
     pub media: Option<Media>,
-    pub art: Option<Rc<Tex>>,
+    pub art: Option<Rc<Icon>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]

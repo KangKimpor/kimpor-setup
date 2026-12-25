@@ -34,7 +34,7 @@ fn main() {
         assert!(!f.is_null(), "d3dcompiler_47.dll is missing");
         std::mem::transmute(f)
     };
-    for entry in ["vs_full", "ps_down", "ps_blur", "ps_glass", "vs_quad", "ps_quad"] {
+    for entry in ["vs_full", "ps_down", "ps_blur", "vs_glass", "ps_glass", "vs_quad", "ps_quad"] {
         let target = if entry.starts_with("vs") { "vs_5_0" } else { "ps_5_0" };
         let (e, t) = (CString::new(entry).unwrap(), CString::new(target).unwrap());
         let (mut code, mut err) = (null_mut(), null_mut());
@@ -51,9 +51,10 @@ fn main() {
     }
 }
 
-/// Wraps `assets/icon.ico` in a .res file, which saves needing the SDK's resource compiler.
+/// Wraps the icon and the manifest in a .res file, which saves needing the SDK's resource compiler.
 fn icon(out: &str) {
     println!("cargo:rerun-if-changed=assets/icon.ico");
+    println!("cargo:rerun-if-changed=assets/app.manifest");
     if env::var("CARGO_CFG_TARGET_ENV").as_deref() != Ok("msvc") {
         return;
     }
@@ -79,7 +80,10 @@ fn icon(out: &str) {
         group.extend((i + 1).to_le_bytes());
     }
     entry(&mut res, 14, 1, &group);
+    // The manifest picks the segment heap, which keeps far less memory around for later.
+    entry(&mut res, 24, 1, &fs::read("assets/app.manifest").unwrap());
     let file = Path::new(out).join("icon.res");
     fs::write(&file, res).unwrap();
     println!("cargo:rustc-link-arg-bins={}", file.display());
+    println!("cargo:rustc-link-arg-bins=/MANIFEST:NO"); // the linker would add its own
 }

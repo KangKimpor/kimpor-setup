@@ -81,8 +81,7 @@ impl Bar {
     }
 
     pub fn on_leave(&mut self) {
-        self.hover = None;
-        self.dirty = true;
+        self.dirty |= self.hover.take().is_some();
     }
 
     /// Centre of the Control Center button in screen px: the panel grows out of it.

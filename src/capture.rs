@@ -28,6 +28,21 @@ pub struct Job<'a> {
     pub measure: bool,
 }
 
+impl Job<'_> {
+    /// Everything that follows from a new sharp picture.
+    pub fn finish(&mut self, g: &Gpu) -> Result<()> {
+        let p = self.into.panes(g)?;
+        g.blur(p, self.blur)?;
+        if self.measure {
+            self.into.luma = g.luma(&p.a)?;
+        }
+        if self.blur == 0 {
+            self.into.panes = None; // the bar only wants to know how bright it is
+        }
+        Ok(())
+    }
+}
+
 impl Capture {
     pub fn active(&self) -> bool {
         self.dup.is_some()
@@ -45,12 +60,13 @@ impl Capture {
             return Ok(());
         }
         unsafe {
-            let dup = g.output.DuplicateOutput(&g.dev)?;
+            let l = g.live()?;
+            let dup = l.output.DuplicateOutput(&l.dev)?;
             let desc = dup.GetDesc();
             if desc.Rotation != DXGI_MODE_ROTATION_IDENTITY && desc.Rotation != DXGI_MODE_ROTATION_UNSPECIFIED {
                 return Err(DXGI_ERROR_UNSUPPORTED.into());
             }
-            let r = g.output.GetDesc()?.DesktopCoordinates;
+            let r = l.output.GetDesc()?.DesktopCoordinates;
             self.origin = POINT { x: r.left, y: r.top };
             self.dup = Some(dup);
         }
@@ -87,7 +103,7 @@ impl Capture {
                 let rects = if all { None } else { self.dirty(&dup, &info)? };
                 for (job, hit) in jobs.iter_mut().zip(changed.iter_mut()) {
                     let (x, y) = (job.at.left - self.origin.x, job.at.top - self.origin.y);
-                    let (w, h) = (job.into.sharp.w as i32, job.into.sharp.h as i32);
+                    let (w, h) = (job.into.w as i32, job.into.h as i32);
                     let touched = match &rects {
                         None => true,
                         Some(rs) => rs.iter().any(|r| r.left < x + w && r.right > x && r.top < y + h && r.bottom > y),
@@ -101,7 +117,7 @@ impl Capture {
                         continue;
                     }
                     let bx = D3D11_BOX { left: l as u32, top: t as u32, front: 0, right: r as u32, bottom: b as u32, back: 1 };
-                    g.ctx.CopySubresourceRegion(&job.into.sharp.tex, 0, (l - x) as u32, (t - y) as u32, 0, &frame, 0, Some(&bx));
+                    g.live()?.ctx.CopySubresourceRegion(&job.into.panes(g)?.sharp.tex, 0, (l - x) as u32, (t - y) as u32, 0, &frame, 0, Some(&bx));
                     *hit = true;
                 }
                 Ok(())
@@ -111,10 +127,7 @@ impl Capture {
         }
         for (job, hit) in jobs.iter_mut().zip(&changed) {
             if *hit {
-                g.blur(job.into, job.blur)?;
-                if job.measure {
-                    job.into.luma = g.luma(&job.into.a)?;
-                }
+                job.finish(g)?;
             }
         }
         Ok(changed)

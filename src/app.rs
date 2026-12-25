@@ -6,20 +6,21 @@ use crate::capture::{Capture, Job};
 use crate::config::Config;
 use crate::ctx::{primary_monitor, Ctx};
 use crate::dock::{Click, Dock, Item, Kind};
-use crate::gfx::{Gpu, Quads};
+use crate::gfx::{Gpu, Quads, Source, Surface};
 use crate::menu::{self, Do, Menu, Row};
 use crate::panel::{Action, Hud, Panel, State, Tile};
 use crate::preview::{self, Preview};
 use crate::sys::{Cmd, Poster, Reply, Worker};
 use crate::text::Text;
 use crate::wnd::{self, Event, HookKey, Id};
-use crate::{hooks, icons, reg, taskbar};
+use crate::{hooks, reg, taskbar, tiles};
 use std::sync::mpsc::{channel, Receiver};
 use std::time::{Duration, Instant};
 use windows::core::Result;
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Dwm::{DwmFlush, DwmGetWindowAttribute, DWMWA_EXTENDED_FRAME_BOUNDS};
 use windows::Win32::System::Shutdown::LockWorkStation;
+use windows::Win32::System::Memory::{HeapOptimizeResources, HeapSetInformation};
 use windows::Win32::System::Threading::{GetCurrentProcess, SetProcessWorkingSetSize};
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::Shell::ABN_FULLSCREENAPP;
@@ -29,6 +30,8 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 const RUN_KEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 const RUN_NAME: &str = "KimporsDock";
 const TRASH: &str = "shell:RecycleBinFolder";
+/// How long nothing may change before the graphics device goes, ms.
+const REST: u64 = 4000;
 
 /// Things that happen a little later. Each kind has at most one pending deadline.
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -45,12 +48,16 @@ enum Timer {
     AutoHide,
     /// Poll media and volume while the panel is open.
     Poll,
-    /// Give idle GPU memory back.
-    Trim,
+    /// Let go of the graphics device.
+    Sleep,
+    /// The graphics device could not be created; try again.
+    Retry,
+    /// Write settings that a slider is still changing.
+    Save,
     /// Shortcut to press once the panel is out of the way.
     Shortcut,
     Rebuild,
-    /// The Recycle Bin changed; fetch its icon again.
+    /// The Recycle Bin changed; see which icon it needs.
     Trash,
 }
 
@@ -75,13 +82,24 @@ pub struct App {
     excluded: bool,
     /// Another window is over (under) the dock, so its glass must be live.
     covered: bool,
+    /// The display is off, the session is locked: either way there is nobody to draw for.
+    dark: bool,
+    locked: bool,
     quiet_polls: u32,
     last_poll: Instant,
+    last_draw: Instant,
+    last_input: Instant,
+    trash_full: bool,
     peeking: Option<Instant>,
+    /// The dock item in front, as last drawn.
+    active: Option<usize>,
     /// Work area currently reserved for the dock, px.
     space: i32,
     pub running: bool,
 }
+
+/// HEAP_OPTIMIZE_RESOURCES_INFORMATION: version 1, no flags.
+const HEAP_OPTIMIZE_RESOURCES: [u32; 2] = [1, 0];
 
 fn after(ms: u64) -> Instant {
     Instant::now() + Duration::from_millis(ms)
@@ -98,7 +116,8 @@ impl App {
         if cfg.first_run {
             cfg.pins = apps::default_pins();
         }
-        let g = Gpu::new()?;
+        let mut g = Gpu::new()?;
+        g.wake()?; // no point in starting without one
         let mut app = Self {
             shell: taskbar::Shell::new(),
             dock,
@@ -116,12 +135,18 @@ impl App {
             shortcut: vec![],
             excluded: false,
             covered: false,
+            dark: false,
+            locked: false,
             quiet_polls: 0,
             last_poll: Instant::now(),
+            last_draw: Instant::now(),
+            last_input: Instant::now(),
+            trash_full: false,
             peeking: None,
+            active: None,
             space: 0,
             running: true,
-            ctx: Ctx { text: Text::new(&g)?, g, cfg, worker: Worker::new(out.clone()), scale, monitor, quads: Quads::default(), shapes: vec![] },
+            ctx: Ctx { text: Text::new(), g, cfg, worker: Worker::new(out.clone()), scale, monitor, quads: Quads::default(), shapes: vec![] },
             out,
         };
         app.start()?;
@@ -132,10 +157,9 @@ impl App {
         if self.ctx.cfg.replace {
             self.take_over();
         }
-        let mut first = Item::new(Kind::Launcher, true);
-        first.set_icon(self.ctx.g.image(icons::SIZE as u32, icons::SIZE as u32, &icons::launcher(self.ctx.cfg.clear_icons))?);
-        self.dock.items.push(first);
-        let pins: Vec<AppInfo> = self.ctx.cfg.pins.iter().filter_map(|p| apps::resolve(p)).collect();
+        self.dock.items.push(Item::new(Kind::Launcher, true));
+        let clear = self.ctx.cfg.clear_icons;
+        let pins: Vec<AppInfo> = self.ctx.cfg.pins.iter().filter_map(|p| apps::pinned(p, clear)).collect();
         for info in pins {
             self.dock.items.push(Item::new(Kind::App(info), true));
         }
@@ -145,17 +169,18 @@ impl App {
         }
         self.sync_windows();
         self.load_icons(false);
+        self.check_trash();
         if self.ctx.cfg.first_run {
             self.ctx.cfg.first_run = false;
             self.ctx.cfg.save();
         }
         self.bar.update();
-        self.ctx.worker.send(Cmd::Refresh);
+        self.ctx.worker.send(Cmd::Glance);
         self.layout()?;
         self.still();
         self.set_visible(!self.fullscreen());
         self.arm(Timer::House, 2000);
-        self.arm(Timer::Trim, 6000);
+        self.arm(Timer::Sleep, REST);
         self.arm(Timer::Still, 700); // the taskbar has finished sliding away by then
         Ok(())
     }
@@ -180,6 +205,7 @@ impl App {
     fn take_over(&mut self) {
         if self.ctx.cfg.taskbar.is_none() {
             // Remember the user's own setting before touching it, even if we later crash.
+            self.shell.flush(); // it may still be giving the taskbar back from last time
             self.ctx.cfg.taskbar = Some(taskbar::state());
             if !self.ctx.cfg.first_run {
                 self.ctx.cfg.save();
@@ -198,6 +224,9 @@ impl App {
     }
 
     pub fn shutdown(&mut self) {
+        if self.timers.iter().any(|t| t.0 == Timer::Save) {
+            self.ctx.cfg.save();
+        }
         self.release_space();
         self.give_back();
         self.shell.finish();
@@ -232,7 +261,7 @@ impl App {
         let mut t = self.timers.iter().map(|x| x.1.saturating_duration_since(now)).min().unwrap_or(Duration::from_secs(5));
         if self.capture.active() {
             // Live glass: follow motion closely, but back off when nothing behind us moves.
-            t = t.min(Duration::from_millis(if self.quiet_polls < 40 { 8 } else { 50 }));
+            t = t.min(Duration::from_millis(if self.quiet_polls < 20 { 15 } else { 50 }));
         }
         if let Some(s) = self.hud.waiting() {
             t = t.min(s);
@@ -268,16 +297,10 @@ impl App {
                         self.arm(Timer::Poll, 1000);
                     }
                 }
-                Timer::Trim => {
-                    if !self.capture.active() {
-                        self.ctx.g.trim();
-                        // Pages only startup or a closed panel needed go back to Windows.
-                        unsafe {
-                            let _ = SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
-                        }
-                    }
-                }
-                Timer::Trash => self.fetch_icons(vec![(TRASH.into(), false)]),
+                Timer::Sleep => self.sleep(),
+                Timer::Trash => self.check_trash(),
+                Timer::Retry => {} // waking up for it is enough
+                Timer::Save => self.ctx.cfg.save(),
                 Timer::Shortcut => hooks::tap(&std::mem::take(&mut self.shortcut)),
                 Timer::Rebuild => {
                     let _ = self.layout();
@@ -322,12 +345,19 @@ impl App {
         }
     }
 
+    fn unseen(&self) -> bool {
+        self.dark || self.locked
+    }
+
     fn wants_live(&self) -> bool {
-        self.dock.visible && !self.ctx.cfg.in_captures && (self.covered || self.panel.visible() || self.menu.surface.is_some() || self.hud.surface.is_some())
+        !self.unseen() && self.dock.visible && !self.ctx.cfg.in_captures && (self.covered || self.panel.visible() || self.menu.surface.is_some() || self.hud.surface.is_some())
     }
 
     /// Captures every glass surface once, then either stays live or goes back to costing nothing.
     fn still(&mut self) {
+        if !self.wake() {
+            return;
+        }
         self.set_excluded(true);
         if self.capture.restart(&self.ctx.g).is_ok() {
             let _ = self.poll_glass(60, true);
@@ -338,6 +368,9 @@ impl App {
 
     /// Fills a popup's backdrop before it is first shown.
     fn prime(&mut self) {
+        if !self.wake() {
+            return;
+        }
         self.set_excluded(true);
         if self.capture.restart(&self.ctx.g).is_ok() {
             let _ = self.poll_glass(60, true);
@@ -354,9 +387,8 @@ impl App {
             if self.capture.active() || self.excluded {
                 self.capture.stop();
                 self.set_excluded(false);
-                self.arm_once(Timer::Trim, 1500);
             }
-        } else if !self.capture.active() && self.last_poll.elapsed().as_millis() > 500 {
+        } else if self.ctx.g.awake() && !self.capture.active() && self.last_poll.elapsed().as_millis() > 500 {
             // Lost to a mode switch, UAC prompt or fullscreen game: try again now and then.
             self.last_poll = Instant::now();
             self.set_excluded(true);
@@ -486,7 +518,7 @@ impl App {
                     }
                 }
                 None => {
-                    let mut item = Item::new(Kind::App(apps::describe(&w.id)), false);
+                    let mut item = Item::new(Kind::App(apps::describe(&w.id, self.ctx.cfg.clear_icons)), false);
                     item.windows.push(w.hwnd);
                     let at = self.dock.items.len().saturating_sub(1);
                     self.dock.cancel_press();
@@ -516,9 +548,10 @@ impl App {
                 self.reopen_preview();
             }
         }
-        self.bar.app = self.front_name();
-        self.bar.dirty = true;
-        self.dock.dirty = true;
+        // Most news about windows changes nothing that is drawn.
+        let same = before.iter().copied().eq(self.dock.items.iter().map(|i| i.windows.is_empty()));
+        self.dock.dirty |= fresh || !same || self.active != self.active_item();
+        self.name_front();
         self.set_visible(!self.fullscreen());
         self.check_covered();
     }
@@ -527,38 +560,87 @@ impl App {
         self.dock.items.iter().position(|i| i.windows.contains(&self.front))
     }
 
-    fn front_name(&self) -> String {
-        self.active_item().map_or("Desktop".into(), |i| self.dock.items[i].name().to_string())
+    fn name_front(&mut self) {
+        let name = self.active_item().map_or("Desktop", |i| self.dock.items[i].name());
+        if self.bar.app != name {
+            self.bar.app = name.to_string();
+            self.bar.dirty = true;
+        }
     }
 
-    /// Loads missing icons (or all of them) off the UI thread; they fade in as they arrive.
+    /// Which tile an item shows.
+    fn tile_path(&self, i: usize) -> &str {
+        match &self.dock.items[i].kind {
+            Kind::Launcher => tiles::LAUNCHER,
+            Kind::App(a) => &a.path,
+            Kind::Trash if self.trash_full => tiles::TRASH_FULL,
+            Kind::Trash => tiles::TRASH_EMPTY,
+        }
+    }
+
+    /// Gives items their icons (new items, or all of them). Known ones are there at once; the
+    /// others are made off the UI thread and fade in as they arrive.
     fn load_icons(&mut self, all: bool) {
-        let mut want: Vec<(String, bool)> = vec![];
-        for it in &mut self.dock.items {
-            if all || !std::mem::replace(&mut it.asked, true) {
-                match &it.kind {
-                    Kind::App(a) => want.push((a.path.clone(), true)),
-                    Kind::Trash => want.push((TRASH.into(), false)),
-                    Kind::Launcher => {}
-                }
+        let clear = self.ctx.cfg.clear_icons;
+        let mut want: Vec<(String, Option<isize>)> = vec![];
+        for i in 0..self.dock.items.len() {
+            if std::mem::replace(&mut self.dock.items[i].asked, true) && !all {
+                continue;
+            }
+            let path = self.tile_path(i).to_string();
+            let seen = tiles::find(&path, clear);
+            if seen.as_ref().is_some_and(|s| s.icon) {
+                self.put_icon(i, &path);
+            }
+            if seen.is_none_or(|s| s.stale) {
+                want.push((path, self.dock.items[i].windows.first().map(|h| h.0 as isize)));
             }
         }
         if !want.is_empty() {
-            self.fetch_icons(want);
+            tiles::fetch(self.out.clone(), clear, want);
         }
     }
 
-    fn fetch_icons(&self, want: Vec<(String, bool)>) {
-        let (out, clear) = (self.out.clone(), self.ctx.cfg.clear_icons);
-        let _ = std::thread::Builder::new().name("icons".into()).stack_size(512 << 10).spawn(move || unsafe {
-            use windows::Win32::System::Com::*;
-            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-            for (path, plate) in want {
-                let px = icons::load(&path, plate, clear);
-                out.send(Reply::Icon(path, clear, px));
+    fn put_icon(&mut self, i: usize, path: &str) {
+        let icon = self.ctx.g.icon(Source::Tile(path.into(), self.ctx.cfg.clear_icons));
+        self.dock.items[i].set_icon(icon);
+        self.dock.dirty = true;
+    }
+
+    /// A tile was made, or could not be.
+    fn tile_ready(&mut self, path: &str) {
+        let clear = self.ctx.cfg.clear_icons;
+        let seen = tiles::find(path, clear);
+        let mut again = false;
+        for i in (0..self.dock.items.len()).filter(|i| self.tile_path(*i) == path).collect::<Vec<_>>() {
+            if seen.as_ref().is_some_and(|s| s.icon) {
+                self.put_icon(i, path);
             }
-            CoUninitialize();
-        });
+            let it = &mut self.dock.items[i];
+            let Kind::App(a) = &mut it.kind else { continue };
+            match seen.as_ref().and_then(|s| s.info.as_ref()) {
+                Some(info) => a.name = info.name.clone(),
+                None if !path.starts_with(apps::APPS) => {}
+                // Not something the shell can start by its id, so go by the executable instead.
+                None if !a.id.exe.is_empty() => {
+                    *a = apps::by_exe(&a.id, clear);
+                    it.asked = false;
+                    again = true;
+                }
+                None if it.windows.is_empty() => self.dock.remove(i), // uninstalled
+                None => {}
+            }
+        }
+        if again {
+            self.load_icons(false);
+        }
+        self.name_front();
+    }
+
+    /// Finds out off the UI thread whether the Recycle Bin is full.
+    fn check_trash(&self) {
+        let out = self.out.clone();
+        let _ = std::thread::Builder::new().name("trash".into()).stack_size(256 << 10).spawn(move || out.send(Reply::Trash(apps::trash_full())));
     }
 
     fn save_pins(&mut self) {
@@ -668,7 +750,7 @@ impl App {
         }
         let anchor = self.dock.anchor(&self.ctx, i);
         let (windows, icon) = (it.windows.clone(), it.icon.clone());
-        if self.preview.show(&mut self.ctx, &owner, &windows, icon, anchor).is_ok() {
+        if self.wake() && self.preview.show(&mut self.ctx, &owner, &windows, icon, anchor).is_ok() {
             let _ = self.preview.draw(&mut self.ctx);
             wnd::show(self.preview.hwnd, true);
         }
@@ -771,9 +853,6 @@ impl App {
             Do::ClearIcons => {
                 self.ctx.cfg.clear_icons ^= true;
                 self.ctx.cfg.save();
-                if let Ok(t) = self.ctx.g.image(icons::SIZE as u32, icons::SIZE as u32, &icons::launcher(self.ctx.cfg.clear_icons)) {
-                    self.dock.items[0].set_icon(t);
-                }
                 self.load_icons(true);
             }
             Do::Replace => {
@@ -803,6 +882,7 @@ impl App {
             Do::Magnify => self.ctx.cfg.magnify = 1.0 + v,
             _ => return,
         }
+        self.arm(Timer::Save, 400); // however the menu gets closed
         let _ = self.dock.resize(&mut self.ctx);
         // New surfaces start empty; the menu keeps glass live, so ask for a full frame.
         self.prime();
@@ -934,8 +1014,9 @@ impl App {
                 if self.ctx.cfg.replace {
                     self.peeking = Some(Instant::now());
                     self.shell.peek();
+                } else {
+                    hooks::tap(&[VK_LWIN, VK_B]);
                 }
-                hooks::tap(&[VK_LWIN, VK_B]);
             }
             Spot::Volume | Spot::Control => self.toggle_panel(),
             Spot::Wifi => apps::launch("ms-availablenetworks:"),
@@ -947,6 +1028,9 @@ impl App {
     // ----------------------------------------------------------------- events
 
     pub fn handle(&mut self, e: Event) {
+        if matches!(e, Event::Move(..) | Event::Down(..) | Event::Up(..) | Event::Wheel(..) | Event::Key(..) | Event::Hook(_)) {
+            self.last_input = Instant::now();
+        }
         match e {
             Event::Move(Id::DockInput, x, y) => {
                 self.cancel(Timer::AutoHide);
@@ -984,7 +1068,10 @@ impl App {
                 Click::None => {}
             },
             Event::CaptureLost(Id::DockInput) => self.dock.cancel_press(),
-            Event::RightUp(Id::DockInput, x, y) => self.dock_menu(x, y),
+            Event::RightUp(Id::DockInput, x, y) => {
+                self.close_panel();
+                self.dock_menu(x, y);
+            }
             Event::Wheel(Id::DockInput | Id::Preview, n) => {
                 if self.preview.open {
                     self.preview.on_wheel(n);
@@ -1042,6 +1129,7 @@ impl App {
                 }
             }
             Event::RightUp(Id::Bar, x, _) => {
+                self.close_panel();
                 let rows = self.settings_rows();
                 let x = x + self.ctx.px(120.0);
                 self.open_menu(rows, x, self.bar.win.bottom as f32 + self.ctx.px(6.0), false);
@@ -1149,10 +1237,8 @@ impl App {
                 self.close_panel();
                 self.menu.close();
                 self.preview.close();
-                // A different primary monitor may hang off a different GPU; starting over is safest.
-                if self.ctx.g.primary_moved() {
-                    return self.relaunch();
-                }
+                // A different primary monitor may hang off a different GPU.
+                self.reset_gpu();
                 self.arm(Timer::Rebuild, 300);
             }
             Event::WallpaperChanged | Event::SettingsChanged => {
@@ -1165,6 +1251,23 @@ impl App {
             Event::PowerChanged => {
                 self.bar.update();
                 self.arm(Timer::Still, 1000);
+            }
+            Event::Screen(_) | Event::Locked(_) => {
+                let before = self.unseen();
+                match e {
+                    Event::Screen(on) => self.dark = !on,
+                    _ => self.locked = matches!(e, Event::Locked(true)),
+                }
+                if self.unseen() == before {
+                } else if before {
+                    self.all_dirty();
+                    self.arm(Timer::Still, 300);
+                } else {
+                    self.close_panel();
+                    self.menu.close();
+                    self.preview.close();
+                    self.arm(Timer::Sleep, 0);
+                }
             }
             Event::ExplorerRestarted => {
                 if self.ctx.cfg.replace {
@@ -1196,23 +1299,18 @@ impl App {
     fn replies(&mut self) {
         while let Ok(r) = self.rx.try_recv() {
             match r {
-                // An icon in a look that has been switched off since is too late to matter.
-                Reply::Icon(_, clear, _) if clear != self.ctx.cfg.clear_icons => continue,
-                Reply::Icon(path, clear, px) => {
-                    for i in 0..self.dock.items.len() {
-                        let it = &self.dock.items[i];
-                        let hit = match &it.kind {
-                            Kind::App(a) => a.path == path,
-                            Kind::Trash => path == TRASH,
-                            Kind::Launcher => false,
-                        };
-                        if !hit {
-                            continue;
-                        }
-                        let px = px.clone().or_else(|| it.windows.first().and_then(|h| icons::from_window(*h, clear)));
-                        if let Some(t) = px.and_then(|p| self.ctx.g.image(icons::SIZE as u32, icons::SIZE as u32, &p).ok()) {
-                            self.dock.items[i].set_icon(t);
-                            self.dock.dirty = true;
+                Reply::Tile(path, clear) => {
+                    // A look that has been switched off since is too late to matter.
+                    if clear == self.ctx.cfg.clear_icons {
+                        self.tile_ready(&path);
+                    }
+                    continue;
+                }
+                Reply::Trash(full) => {
+                    if std::mem::replace(&mut self.trash_full, full) != full {
+                        if let Some(i) = self.dock.items.iter().position(|i| matches!(i.kind, Kind::Trash)) {
+                            self.dock.items[i].asked = false;
+                            self.load_icons(false);
                         }
                     }
                     continue;
@@ -1226,18 +1324,29 @@ impl App {
                     }
                 }
                 Reply::Outputs(o) => self.st.outputs = o,
-                Reply::Brightness(b) => self.st.brightness = b,
+                Reply::Brightness(b) => {
+                    // Without a screen that can be dimmed there is no tile for it.
+                    let other = self.st.brightness.is_some() != b.is_some();
+                    self.st.brightness = b;
+                    if other && self.panel.open {
+                        self.panel.relayout(&self.ctx, &self.st);
+                    }
+                }
                 Reply::Bluetooth(b) => self.st.bluetooth = b,
                 Reply::Wifi(w, name) => {
                     (self.st.wifi, self.st.network) = (w, name);
                     self.bar.dirty = true;
                 }
+                Reply::WifiOn(w) => {
+                    self.bar.dirty |= self.st.wifi != w;
+                    self.st.wifi = w;
+                }
                 Reply::Night(n) => self.st.night = n,
                 Reply::Focus(f) => self.st.focus = f,
                 Reply::Dark(d) => self.st.dark = d,
-                Reply::Media(m) => {
-                    match &m {
-                        Some(m) if m.art.is_some() => self.st.art = m.art.as_ref().and_then(|a| self.ctx.g.image(icons::SIZE as u32, icons::SIZE as u32, a).ok()),
+                Reply::Media(mut m) => {
+                    match &mut m {
+                        Some(m) if m.art.is_some() => self.st.art = m.art.take().map(|a| self.ctx.g.icon(Source::Pixels(a))),
                         Some(m) if m.has_art => {}
                         _ => self.st.art = None,
                     }
@@ -1264,26 +1373,99 @@ impl App {
         }
     }
 
-    /// Starts a fresh process (GPU reset, primary monitor moved) without a taskbar flash.
-    fn relaunch(&mut self) {
-        self.release_space();
-        self.shell.finish();
-        if let Ok(exe) = std::env::current_exe() {
-            if std::process::Command::new(exe).arg("--replace").spawn().is_ok() {
-                std::process::exit(0);
+    // ------------------------------------------------------------------ sleep
+
+    /// Makes sure there is a graphics device. If not, tries again in a moment.
+    ///
+    /// Never while the display is off or the PC is locked, because nobody would see it.
+    fn wake(&mut self) -> bool {
+        if self.unseen() || self.timers.iter().any(|t| t.0 == Timer::Retry) {
+            return false;
+        }
+        match self.ctx.g.wake() {
+            Ok(false) => true,
+            Ok(true) => {
+                if let Some(s) = &mut self.dock.surface {
+                    s.wake(&self.ctx.g);
+                }
+                self.last_draw = Instant::now();
+                self.arm_once(Timer::Sleep, self.rest());
+                true
+            }
+            Err(_) => {
+                self.reset_gpu();
+                self.arm(Timer::Retry, 500);
+                false
             }
         }
-        self.running = false;
+    }
+
+    /// How long to keep the graphics device after drawing: a while when somebody is using the dock,
+    /// not when it was only the clock.
+    fn rest(&self) -> u64 {
+        if self.last_input.elapsed().as_millis() < REST as u128 { REST } else { 300 }
+    }
+
+    /// Lets go of the graphics device once nothing has moved for a while. The compositor keeps
+    /// showing what was drawn last.
+    fn sleep(&mut self) {
+        let still = self.last_draw.elapsed().as_millis() as u64;
+        let popup = [&self.panel.surface, &self.hud.surface, &self.menu.surface, &self.preview.surface].iter().any(|s| s.is_some());
+        if !self.ctx.g.awake() {
+            return;
+        }
+        if (still < self.rest() && !self.unseen()) || popup || self.capture.active() {
+            return self.arm(Timer::Sleep, self.rest().saturating_sub(still).max(200));
+        }
+        let top = self.dock.glass_top();
+        if let Some(s) = &mut self.dock.surface {
+            s.sleep(&self.ctx.g, top, 1);
+        }
+        if let Some(s) = &mut self.bar.surface {
+            s.sleep(&self.ctx.g, 0, 0);
+        }
+        self.ctx.g.sleep();
+        self.ctx.text.sleep();
+        unsafe {
+            // Free memory inside the heaps goes back to Windows, then everything not in use.
+            let now = HEAP_OPTIMIZE_RESOURCES;
+            let _ = HeapSetInformation(None, HeapOptimizeResources, Some(now.as_ptr().cast()), size_of_val(&now));
+            let _ = SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
+        }
+    }
+
+    /// Forgets a device that is gone or on the wrong GPU. The next frame starts a new one.
+    fn reset_gpu(&mut self) {
+        self.capture.stop();
+        for s in self.surfaces() {
+            s.forget();
+        }
+        self.ctx.g.sleep();
+        self.all_dirty();
+    }
+
+    fn surfaces(&mut self) -> impl Iterator<Item = &mut Surface> {
+        [&mut self.dock.surface, &mut self.bar.surface, &mut self.panel.surface, &mut self.hud.surface, &mut self.menu.surface, &mut self.preview.surface].into_iter().flatten()
+    }
+
+    fn all_dirty(&mut self) {
+        for d in [&mut self.dock.dirty, &mut self.bar.dirty, &mut self.panel.dirty, &mut self.hud.dirty, &mut self.menu.dirty, &mut self.preview.dirty] {
+            *d = true;
+        }
     }
 
     // ------------------------------------------------------------------ frame
 
-    /// One step of the main loop. Returns true while animations are running.
+    /// One step of the main loop. Returns true if the next one should follow with the next refresh
+    /// of the screen: something is moving, or was just drawn and may be about to move again.
     pub fn frame(&mut self, dt: f32) -> bool {
         self.replies();
         self.run_timers();
         if self.capture.active() && self.wants_live() {
-            let _ = self.poll_glass(0, false);
+            // The compositor wakes us far more often than anything behind the glass changes.
+            if self.last_poll.elapsed().as_millis() >= 12 {
+                let _ = self.poll_glass(0, false);
+            }
         }
         self.settle();
 
@@ -1298,36 +1480,65 @@ impl App {
         self.hud.dirty |= hud;
         self.menu.dirty |= menu;
         self.preview.dirty |= preview;
-        if !self.draw() {
-            self.relaunch();
-        }
-        dock | panel | hud | menu | preview
+        let drew = self.draw();
+        dock | panel | hud | menu | preview | drew
     }
 
-    /// Repaints whatever changed. Returns false if the GPU went away.
+    /// Repaints whatever changed, waking the graphics device if there is anything to paint.
     fn draw(&mut self) -> bool {
-        let active = self.active_item();
-        let c = &mut self.ctx;
+        // What is not on screen cannot be out of date.
+        self.panel.dirty &= self.panel.surface.is_some();
+        self.hud.dirty &= self.hud.surface.is_some();
+        self.menu.dirty &= self.menu.surface.is_some();
+        self.preview.dirty &= self.preview.surface.is_some();
+        let (dock, bar) = (self.dock.dirty && self.dock.visible, self.bar.dirty && self.bar.visible);
+        if !(dock || bar || self.panel.dirty || self.hud.dirty || self.menu.dirty || self.preview.dirty) || !self.wake() {
+            return false;
+        }
+        if dock && self.dock.surface.as_ref().and_then(|s| s.back.as_ref()).is_some_and(|b| b.panes.is_none()) {
+            // A new surface has nothing behind its glass yet. If capturing fails, dark glass will do.
+            self.still();
+            if let Some(b) = self.dock.surface.as_mut().and_then(|s| s.back.as_mut()) {
+                let _ = b.panes(&self.ctx.g);
+            }
+        }
         let mut ok = true;
-        if self.dock.dirty && self.dock.visible {
-            ok &= self.dock.draw(c, active).is_ok();
+        for round in 0..4 {
+            if self.ctx.g.crowded() {
+                // The shared texture for text is full: start over, with more room if it was in vain.
+                self.ctx.g.fresh_shelf(round > 1);
+                self.all_dirty();
+            }
+            self.active = self.active_item();
+            let (active, c) = (self.active, &mut self.ctx);
+            if self.dock.dirty && self.dock.visible {
+                ok &= self.dock.draw(c, active).is_ok();
+            }
+            if self.bar.dirty && self.bar.visible {
+                ok &= self.bar.draw(c, &self.st).is_ok();
+            }
+            if self.panel.dirty {
+                ok &= self.panel.draw(c, &self.st).is_ok();
+            }
+            if self.hud.dirty {
+                ok &= self.hud.draw(c).is_ok();
+            }
+            if self.menu.dirty {
+                ok &= self.menu.draw(c).is_ok();
+            }
+            if self.preview.dirty {
+                ok &= self.preview.draw(c).is_ok();
+            }
+            if !c.g.crowded() {
+                break;
+            }
         }
-        if self.bar.dirty && self.bar.visible {
-            ok &= self.bar.draw(c, &self.st).is_ok();
+        self.last_draw = Instant::now();
+        self.arm_once(Timer::Sleep, self.rest());
+        if !ok && self.ctx.g.lost() {
+            self.reset_gpu();
         }
-        if self.panel.dirty {
-            ok &= self.panel.draw(c, &self.st).is_ok();
-        }
-        if self.hud.dirty {
-            ok &= self.hud.draw(c).is_ok();
-        }
-        if self.menu.dirty {
-            ok &= self.menu.draw(c).is_ok();
-        }
-        if self.preview.dirty {
-            ok &= self.preview.draw(c).is_ok();
-        }
-        ok || !c.g.lost()
+        true
     }
 }
 
@@ -1382,6 +1593,6 @@ impl App {
             (&self.menu.surface, self.menu.win),
         ];
         let layers: Vec<_> = layers.iter().filter_map(|(s, r)| s.as_ref().map(|s| (s, *r))).collect();
-        self.capture.fake.composite(&self.ctx.g, &layers, file)
+        self.capture.fake.composite(&layers, file)
     }
 }

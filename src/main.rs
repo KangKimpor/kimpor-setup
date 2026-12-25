@@ -21,6 +21,7 @@ mod snapshot;
 mod sys;
 mod taskbar;
 mod text;
+mod tiles;
 mod wnd;
 
 use std::time::Instant;
@@ -28,6 +29,7 @@ use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::DirectComposition::DCompositionWaitForCompositorClock;
 use windows::Win32::System::Com::*;
 use windows::Win32::System::Diagnostics::Debug::*;
+use windows::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
 use windows::Win32::UI::HiDpi::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -48,14 +50,8 @@ fn main() {
         // Escape hatch: brings the Windows taskbar back whatever state things are in.
         return taskbar::rescue(true);
     }
-    if arg == "--replace" {
-        // Handing over from a previous instance of ourselves; wait for it to be gone.
-        for _ in 0..100 {
-            if running_instance().is_none() {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(20));
-        }
+    if arg == "--tiles" {
+        return tiles::make(std::env::args().skip(2));
     }
     if let Some(h) = running_instance() {
         let msg = if arg == "--quit" { WM_CLOSE } else { wnd::WM_TOGGLE };
@@ -83,6 +79,20 @@ fn main() {
         let text = windows::core::HSTRING::from(format!("Kimpor's Dock could not start.\n\n{e}"));
         unsafe { MessageBoxW(None, &text, windows::core::w!("Kimpor's Dock"), MB_ICONERROR) };
     }
+    // Everything is put away by now. Leaving the ordinary way runs the unload code of every DLL,
+    // and Intel's shader compiler sometimes spins in there forever on a core of its own.
+    let _ = unsafe { TerminateProcess(GetCurrentProcess(), 0) };
+}
+
+/// Sleeps until the compositor starts its next frame.
+fn next_refresh() {
+    unsafe {
+        // With the display off there is no clock and the wait fails at once, which must not turn
+        // an unfinished animation into a busy loop.
+        if DCompositionWaitForCompositorClock(None, 50) > WAIT_TIMEOUT.0 {
+            std::thread::sleep(std::time::Duration::from_millis(16));
+        }
+    }
 }
 
 fn run() -> windows::core::Result<()> {
@@ -102,7 +112,7 @@ fn main_loop() -> windows::core::Result<()> {
         unsafe {
             if animating {
                 // Paced by the compositor, so motion runs at the display's own refresh rate.
-                DCompositionWaitForCompositorClock(None, 50);
+                next_refresh();
             } else {
                 MsgWaitForMultipleObjectsEx(None, app.timeout(), QS_ALLINPUT, MWMO_INPUTAVAILABLE);
                 last = Instant::now();

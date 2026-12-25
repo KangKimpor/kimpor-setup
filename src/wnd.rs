@@ -9,6 +9,9 @@ use std::sync::atomic::{AtomicIsize, AtomicU32, Ordering::Relaxed};
 use windows::core::{w, Result, PCWSTR};
 use windows::Win32::Foundation::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Power::{RegisterPowerSettingNotification, POWERBROADCAST_SETTING};
+use windows::Win32::System::RemoteDesktop::{WTSRegisterSessionNotification, NOTIFY_FOR_THIS_SESSION};
+use windows::Win32::System::SystemServices::GUID_CONSOLE_DISPLAY_STATE;
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::Shell::*;
@@ -57,6 +60,10 @@ pub enum Event {
     WallpaperChanged,
     SettingsChanged,
     PowerChanged,
+    /// The display was switched on or off.
+    Screen(bool),
+    /// The session was locked or unlocked.
+    Locked(bool),
     ExplorerRestarted,
     /// Something went into or out of the Recycle Bin.
     TrashChanged,
@@ -148,6 +155,11 @@ pub fn create(id: Id) -> Result<HWND> {
             MAIN.store(hwnd.0 as isize, Relaxed);
             let _ = RegisterShellHookWindow(hwnd);
             watch_trash(hwnd);
+            // The offscreen test bench has to draw whether or not anyone is there.
+            if !cfg!(feature = "snapshot") {
+                let _ = RegisterPowerSettingNotification(HANDLE(hwnd.0), &GUID_CONSOLE_DISPLAY_STATE, DEVICE_NOTIFY_WINDOW_HANDLE);
+                let _ = WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION);
+            }
         }
         if ex.contains(WS_EX_LAYERED) {
             SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA)?;
@@ -177,6 +189,10 @@ pub fn place(hwnd: HWND, r: RECT) {
 pub fn show(hwnd: HWND, on: bool) {
     unsafe {
         let _ = ShowWindow(hwnd, if on { SW_SHOWNA } else { SW_HIDE });
+        if !on {
+            // A hidden window may never hear that the mouse left it.
+            TRACKING.with_borrow_mut(|t| t.retain(|h| *h != hwnd.0 as isize));
+        }
     }
 }
 
@@ -281,7 +297,14 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
         WM_TOGGLE => push(Event::Hook(HookKey::ControlCenter)),
         WM_DISPLAYCHANGE | WM_DPICHANGED if id == Id::Main => push(Event::DisplayChanged),
         WM_SETTINGCHANGE if id == Id::Main => push(if wp.0 as u32 == SPI_SETDESKWALLPAPER.0 { Event::WallpaperChanged } else { Event::SettingsChanged }),
+        WM_POWERBROADCAST if wp.0 as u32 == PBT_POWERSETTINGCHANGE => {
+            // The only setting asked for: 0 is off, 1 on, 2 dimmed.
+            let s = &*(lp.0 as *const POWERBROADCAST_SETTING);
+            push(Event::Screen(s.Data[0] != 0));
+        }
         WM_POWERBROADCAST => push(Event::PowerChanged),
+        WM_WTSSESSION_CHANGE if wp.0 as u32 == WTS_SESSION_LOCK => push(Event::Locked(true)),
+        WM_WTSSESSION_CHANGE if wp.0 as u32 == WTS_SESSION_UNLOCK => push(Event::Locked(false)),
         WM_ENDSESSION if id == Id::Main && wp.0 != 0 => {
             // Windows may end the process as soon as this returns, so there is no later.
             crate::taskbar::rescue(false);

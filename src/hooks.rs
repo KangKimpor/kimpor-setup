@@ -4,55 +4,61 @@
 //! typing latency must never depend on what the UI is doing.
 
 use crate::wnd::{self, WM_HOOK};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::{Relaxed, SeqCst}};
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::Mutex;
 use windows::Win32::Foundation::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
-static THREAD: AtomicU32 = AtomicU32::new(0);
+/// The turn, which goes up with every start and stop, and the thread whose turn it is (0 = none).
+static STATE: Mutex<(u32, u32)> = Mutex::new((0, 0));
 static A_SWALLOWED: AtomicBool = AtomicBool::new(false);
 
 /// Marks input we generate ourselves.
 const TAG: usize = 0x4b44_4f43;
 
-/// Goes up with every start and stop, so a thread can tell that it has been overtaken.
-static TURN: AtomicU32 = AtomicU32::new(0);
-
 pub fn start() {
-    let turn = TURN.fetch_add(1, SeqCst) + 1;
-    quit();
+    let turn = next();
     let _ = std::thread::Builder::new().name("keys".into()).stack_size(64 << 10).spawn(move || unsafe {
         let mut m = MSG::default();
         // Creates this thread's message queue, so that a quit message cannot get lost.
         let _ = PeekMessageW(&mut m, None, 0, 0, PM_NOREMOVE);
-        let me = GetCurrentThreadId();
-        THREAD.store(me, SeqCst);
+        {
+            let mut s = STATE.lock().unwrap();
+            if s.0 != turn {
+                return; // overtaken by a later start or stop
+            }
+            s.1 = GetCurrentThreadId();
+        }
         let hook = GetModuleHandleW(None).and_then(|module| SetWindowsHookExW(WH_KEYBOARD_LL, Some(on_key), Some(module.into()), 0));
         if let Ok(hook) = hook {
-            // Overtaken before THREAD was set means nobody could tell us to quit.
-            if TURN.load(SeqCst) == turn {
-                while GetMessageW(&mut m, None, 0, 0).as_bool() {}
-            }
+            while GetMessageW(&mut m, None, 0, 0).as_bool() {}
             let _ = UnhookWindowsHookEx(hook);
         }
-        let _ = THREAD.compare_exchange(me, 0, SeqCst, SeqCst);
+        let mut s = STATE.lock().unwrap();
+        if s.0 == turn {
+            s.1 = 0;
+        }
     });
 }
 
 pub fn stop() {
-    TURN.fetch_add(1, SeqCst);
-    quit();
+    next();
 }
 
-fn quit() {
-    let t = THREAD.swap(0, SeqCst);
-    if t != 0 {
+/// Ends the current thread's turn and returns the number of the new one.
+fn next() -> u32 {
+    let mut s = STATE.lock().unwrap();
+    s.0 += 1;
+    let old = std::mem::take(&mut s.1);
+    if old != 0 {
         unsafe {
-            let _ = PostThreadMessageW(t, WM_QUIT, WPARAM(0), LPARAM(0));
+            let _ = PostThreadMessageW(old, WM_QUIT, WPARAM(0), LPARAM(0));
         }
     }
+    s.0
 }
 
 unsafe extern "system" fn on_key(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {

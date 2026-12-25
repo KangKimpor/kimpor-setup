@@ -2,6 +2,8 @@
 
 use windows::core::Result;
 use windows::Devices::Radios::*;
+use windows::Win32::Foundation::HANDLE;
+use windows::Win32::NetworkManagement::WiFi::*;
 use windows::Networking::Connectivity::NetworkInformation;
 
 pub enum Kind {
@@ -44,6 +46,33 @@ pub fn set(kind: Kind, on: bool) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Whether Wi-Fi is on, without the dozen libraries behind the radio API above.
+pub fn wifi_on() -> Option<bool> {
+    unsafe {
+        let (mut version, mut h) = (0, HANDLE::default());
+        if WlanOpenHandle(2, None, &mut version, &mut h) != 0 {
+            return None;
+        }
+        let mut list = std::ptr::null_mut::<WLAN_INTERFACE_INFO_LIST>();
+        let mut on = None;
+        if WlanEnumInterfaces(h, None, &mut list) == 0 {
+            for i in 0..(*list).dwNumberOfItems as usize {
+                let id = (*(&raw const (*list).InterfaceInfo).cast::<WLAN_INTERFACE_INFO>().add(i)).InterfaceGuid;
+                let (mut size, mut data) = (0, std::ptr::null_mut());
+                if WlanQueryInterface(h, &id, wlan_intf_opcode_radio_state, None, &mut size, &mut data, None) == 0 {
+                    let r = &*data.cast::<WLAN_RADIO_STATE>();
+                    let any = r.PhyRadioState.iter().take(r.dwNumberOfPhys as usize).any(|p| p.dot11SoftwareRadioState == dot11_radio_state_on && p.dot11HardwareRadioState == dot11_radio_state_on);
+                    on = Some(on.unwrap_or(false) || any);
+                    WlanFreeMemory(data);
+                }
+            }
+            WlanFreeMemory(list.cast());
+        }
+        WlanCloseHandle(h, None);
+        on
+    }
 }
 
 /// Name of the connected network, or empty when offline.
