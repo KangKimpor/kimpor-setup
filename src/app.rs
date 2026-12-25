@@ -86,6 +86,8 @@ pub struct App {
     dark: bool,
     locked: bool,
     quiet_polls: u32,
+    /// How often in a row `look` came back with nothing.
+    misses: u32,
     last_poll: Instant,
     last_draw: Instant,
     last_input: Instant,
@@ -138,6 +140,7 @@ impl App {
             dark: false,
             locked: false,
             quiet_polls: 0,
+            misses: 0,
             last_poll: Instant::now(),
             last_draw: Instant::now(),
             last_input: Instant::now(),
@@ -358,11 +361,7 @@ impl App {
         if !self.wake() {
             return;
         }
-        self.set_excluded(true);
-        if self.capture.restart(&self.ctx.g).is_ok() {
-            let _ = self.poll_glass(60, true);
-        }
-        self.quiet_polls = 0;
+        self.look();
         self.settle();
     }
 
@@ -371,11 +370,7 @@ impl App {
         if !self.wake() {
             return false;
         }
-        self.set_excluded(true);
-        if self.capture.restart(&self.ctx.g).is_ok() {
-            let _ = self.poll_glass(60, true);
-        }
-        self.quiet_polls = 0;
+        self.look();
         if self.ctx.cfg.in_captures {
             self.settle(); // this one picture has to do
         }
@@ -403,10 +398,19 @@ impl App {
         } else if self.ctx.g.awake() && !self.capture.active() && self.last_poll.elapsed().as_millis() > 500 {
             // Lost to a mode switch, UAC prompt or fullscreen game: try again now and then.
             self.last_poll = Instant::now();
-            self.set_excluded(true);
-            if self.capture.restart(&self.ctx.g).is_ok() {
-                let _ = self.poll_glass(30, true);
-            }
+            self.look();
+        }
+    }
+
+    /// Starts capturing and takes the first picture. The glass keeps the one it had if none comes,
+    /// and there are a few more tries.
+    fn look(&mut self) {
+        self.set_excluded(true);
+        let got = self.capture.restart(&self.ctx.g).is_ok() && self.poll_glass(100, true).is_ok() && !self.capture.waiting();
+        self.quiet_polls = 0;
+        self.misses = if got { 0 } else { self.misses + 1 };
+        if (1..5).contains(&self.misses) {
+            self.arm_once(Timer::Still, 400);
         }
     }
 

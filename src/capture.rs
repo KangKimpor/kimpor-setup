@@ -4,6 +4,7 @@
 //! the last picture and costs nothing; see `App::refresh_glass` for when it goes live.
 
 use crate::gfx::{Backdrop, Gpu};
+use std::time::{Duration, Instant};
 use windows::core::{Interface, Result};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Direct3D11::*;
@@ -14,6 +15,8 @@ use windows::Win32::Graphics::Dxgi::*;
 pub struct Capture {
     dup: Option<IDXGIOutputDuplication>,
     origin: POINT,
+    /// Nothing seen yet since the start.
+    fresh: bool,
     scratch: Vec<RECT>,
     #[cfg(feature = "snapshot")]
     pub fake: crate::snapshot::Desktop,
@@ -50,9 +53,15 @@ impl Capture {
         self.dup = None;
     }
 
-    /// Starts a new duplication; its first frame is always the complete desktop.
+    /// True until a new duplication has delivered its first picture.
+    pub fn waiting(&self) -> bool {
+        self.fresh
+    }
+
+    /// Starts a new duplication.
     pub fn restart(&mut self, g: &Gpu) -> Result<()> {
         self.dup = None;
+        self.fresh = false;
         #[cfg(feature = "snapshot")]
         if self.fake.ready() {
             return Ok(());
@@ -67,6 +76,7 @@ impl Capture {
             let r = l.output.GetDesc()?.DesktopCoordinates;
             self.origin = POINT { x: r.left, y: r.top };
             self.dup = Some(dup);
+            self.fresh = true;
         }
         Ok(())
     }
@@ -86,14 +96,24 @@ impl Capture {
         unsafe {
             let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
             let mut res = None;
-            match dup.AcquireNextFrame(wait_ms, &mut info, &mut res) {
-                Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => return Ok(changed),
-                Err(e) => {
-                    self.dup = None; // Access lost: mode switch, secure desktop, fullscreen game...
-                    return Err(e);
+            let until = Instant::now() + Duration::from_millis(wait_ms as u64);
+            loop {
+                match dup.AcquireNextFrame(until.saturating_duration_since(Instant::now()).as_millis() as u32, &mut info, &mut res) {
+                    Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => return Ok(changed),
+                    Err(e) => {
+                        self.dup = None; // Access lost: mode switch, secure desktop, fullscreen game...
+                        return Err(e);
+                    }
+                    // A new duplication starts with an empty frame that was never presented: all black.
+                    Ok(()) if self.fresh && info.LastPresentTime == 0 => {
+                        res = None;
+                        dup.ReleaseFrame()?;
+                    }
+                    Ok(()) => break,
                 }
-                Ok(()) => {}
             }
+            // The first picture is new everywhere.
+            let all = all || self.fresh;
             let result = (|| -> Result<()> {
                 let frame: ID3D11Texture2D = res.unwrap().cast()?;
                 let mut fd = D3D11_TEXTURE2D_DESC::default();
@@ -122,6 +142,7 @@ impl Capture {
             })();
             let _ = dup.ReleaseFrame();
             result?;
+            self.fresh = false;
         }
         for (job, hit) in jobs.iter_mut().zip(&changed) {
             if *hit {
