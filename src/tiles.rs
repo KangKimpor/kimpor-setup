@@ -103,22 +103,14 @@ fn store(path: &str, clear: bool, info: Option<&AppInfo>, px: &[u8]) {
     }
 }
 
-/// How long the shell may take over one icon.
+/// How long the shell may take over one icon, give or take as much again.
 const PATIENCE: Duration = Duration::from_secs(10);
 
 /// Makes tiles off the UI thread and reports each as it is ready. The windows, if any, are asked
 /// for their icon when the shell has none.
 pub fn fetch(out: Poster, clear: bool, want: Vec<(String, Option<isize>)>) {
     let _ = std::thread::Builder::new().name("tiles".into()).stack_size(256 << 10).spawn(move || {
-        // A command line holds 32k characters.
-        let mut room = 0;
-        let starts_new = |a: &(String, _), _: &_| {
-            room += a.0.len() + 3;
-            let full = room > 24_000;
-            room *= !full as usize;
-            !full
-        };
-        for want in want.chunk_by(starts_new) {
+        for want in want.chunk_by(fits()) {
             let mut left: Vec<_> = want.iter().collect();
             let done = |line: &str, left: &mut Vec<&(String, Option<isize>)>| {
                 let Some(i) = left.iter().position(|w| w.0 == line) else { return };
@@ -134,9 +126,11 @@ pub fn fetch(out: Poster, clear: bool, want: Vec<(String, Option<isize>)>) {
                 out.send(Reply::Tile(path.clone(), clear));
             };
             while !left.is_empty() {
-                if let Some(from) = helper(clear, left.iter().map(|w| w.0.as_str())) {
-                    BufReader::new(from).lines().map_while(Result::ok).for_each(|l| done(&l, &mut left));
-                }
+                let Some(from) = helper(clear, left.iter().map(|w| w.0.as_str())) else {
+                    want.iter().for_each(|w| done(&w.0, &mut left));
+                    break;
+                };
+                BufReader::new(from).lines().map_while(Result::ok).for_each(|l| done(&l, &mut left));
                 // Some shell extension crashed or stalled it: go on without the one it was at.
                 if let Some(w) = left.first() {
                     done(&w.0, &mut left);
@@ -144,6 +138,17 @@ pub fn fetch(out: Poster, clear: bool, want: Vec<(String, Option<isize>)>) {
             }
         }
     });
+}
+
+/// Splits paths into groups that fit on a command line, which holds 32k characters.
+fn fits<T>() -> impl FnMut(&(String, T), &(String, T)) -> bool {
+    let mut used = 0;
+    move |a, b| {
+        used = used.max(a.0.len() + 3) + b.0.len() + 3;
+        let ok = used <= 24_000;
+        used *= ok as usize;
+        ok
+    }
 }
 
 fn helper<'a>(clear: bool, paths: impl Iterator<Item = &'a str>) -> Option<std::process::ChildStdout> {
@@ -214,6 +219,16 @@ mod tests {
         data.extend(&px);
         let (head, got) = split(&data).unwrap();
         assert_eq!((head[1], head[3], head[5], got), ("C:\\a.lnk", "Name", "c:\\a.exe", &px[..]));
+    }
+
+    #[test]
+    fn no_group_is_too_long_for_a_command_line() {
+        for size in [10, 9_000, 13_000, 20_000] {
+            let want: Vec<_> = (0..40).map(|i| ("x".repeat(size + i % 7), ())).collect();
+            let groups: Vec<_> = want.chunk_by(fits()).collect();
+            assert!(groups.iter().all(|g| g.len() == 1 || g.iter().map(|w| w.0.len() + 3).sum::<usize>() <= 24_000));
+            assert_eq!(groups.len(), [1, 20, 40, 40][[10, 9_000, 13_000, 20_000].iter().position(|s| *s == size).unwrap()]);
+        }
     }
 
     #[test]

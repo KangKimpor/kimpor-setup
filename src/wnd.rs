@@ -308,8 +308,8 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             }
         }
         WM_POWERBROADCAST if id == Id::Main => push(Event::PowerChanged),
-        WM_WTSSESSION_CHANGE if wp.0 as u32 == WTS_SESSION_LOCK => push(Event::Locked(true)),
-        WM_WTSSESSION_CHANGE if wp.0 as u32 == WTS_SESSION_UNLOCK => push(Event::Locked(false)),
+        WM_WTSSESSION_CHANGE if id == Id::Main && wp.0 as u32 == WTS_SESSION_LOCK => push(Event::Locked(true)),
+        WM_WTSSESSION_CHANGE if id == Id::Main && wp.0 as u32 == WTS_SESSION_UNLOCK => push(Event::Locked(false)),
         WM_ENDSESSION if id == Id::Main && wp.0 != 0 => {
             // Windows may end the process as soon as this returns, so there is no later.
             crate::taskbar::rescue(false);

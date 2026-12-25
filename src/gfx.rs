@@ -717,17 +717,7 @@ impl Live {
     fn put_mask(&self, height: u32, (x, y, w, h): (u32, u32, u32, u32), a8: &[u8]) -> Result<()> {
         let mut masks = self.masks.borrow_mut();
         if masks.is_none() {
-            let (tex, srv) = self.texture(&D3D11_TEXTURE2D_DESC {
-                Width: SHELF_W,
-                Height: height,
-                MipLevels: 1,
-                ArraySize: 1,
-                Format: DXGI_FORMAT_R8_UNORM,
-                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-                Usage: D3D11_USAGE_DEFAULT,
-                BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
-                ..Default::default()
-            })?;
+            let Target { tex, srv, .. } = self.blank(SHELF_W, height, DXGI_FORMAT_R8_UNORM)?;
             unsafe { self.ctx.PSSetShaderResources(3, Some(&[Some(srv)])) };
             *masks = Some(tex);
         }
@@ -737,13 +727,18 @@ impl Live {
     }
 
     pub fn target(&self, w: u32, h: u32) -> Result<Target> {
+        self.blank(w, h, DXGI_FORMAT_B8G8R8A8_UNORM)
+    }
+
+    /// A texture of zeros. Without the clearing it could show whatever was in that memory before.
+    fn blank(&self, w: u32, h: u32, format: DXGI_FORMAT) -> Result<Target> {
         let (w, h) = (w.max(1), h.max(1));
         let (tex, srv) = self.texture(&D3D11_TEXTURE2D_DESC {
             Width: w,
             Height: h,
             MipLevels: 1,
             ArraySize: 1,
-            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            Format: format,
             SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
             Usage: D3D11_USAGE_DEFAULT,
             BindFlags: (D3D11_BIND_SHADER_RESOURCE.0 | D3D11_BIND_RENDER_TARGET.0) as u32,
@@ -751,7 +746,9 @@ impl Live {
         })?;
         let mut rtv = None;
         unsafe { self.dev.CreateRenderTargetView(&tex, None, Some(&mut rtv))? };
-        Ok(Target { tex, srv, rtv: rtv.unwrap(), w, h })
+        let rtv = rtv.unwrap();
+        unsafe { self.ctx.ClearRenderTargetView(&rtv, &[0.0; 4]) };
+        Ok(Target { tex, srv, rtv, w, h })
     }
 
     unsafe fn scissor(&self, w: u32, h: u32) {

@@ -434,7 +434,9 @@ impl App {
             jobs.push(Job { at: self.hud.win, into: b, blur: 2, measure: all });
             dirty.push(&mut self.hud.dirty);
         }
-        let changed = self.capture.poll(&self.ctx.g, wait, all, &mut jobs)?;
+        let changed = self.capture.poll(&self.ctx.g, wait, all, &mut jobs);
+        self.bar.back.panes = None; // it only wanted to know how bright it is there
+        let changed = changed?;
         let mut any = false;
         for (d, c) in dirty.into_iter().zip(changed) {
             *d |= c;
@@ -777,7 +779,7 @@ impl App {
         let Some(i) = item else { return self.preview.close() };
         let (windows, icon) = (self.dock.items[i].windows.clone(), self.dock.items[i].icon.clone());
         let anchor = self.dock.anchor(&self.ctx, i);
-        if self.preview.show(&mut self.ctx, &owner.unwrap_or_default(), &windows, icon, anchor).is_err() {
+        if !self.wake() || self.preview.show(&mut self.ctx, &owner.unwrap_or_default(), &windows, icon, anchor).is_err() {
             self.preview.vanish();
         }
     }
@@ -1045,10 +1047,12 @@ impl App {
 
     fn seen_changed(&mut self) {
         if self.unseen() {
+            // At once: nobody sees them fade, and the device is about to go.
             self.close_panel();
-            self.menu.close();
-            self.preview.close();
-            self.hud.dismiss();
+            self.panel.vanish();
+            self.menu.vanish();
+            self.preview.vanish();
+            self.hud.vanish();
             self.settle();
             self.cancel(Timer::House);
             self.arm(Timer::Sleep, 0);
@@ -1060,7 +1064,7 @@ impl App {
     }
 
     pub fn handle(&mut self, e: Event) {
-        if self.unseen() && matches!(e, Event::Down(..) | Event::Key(..)) {
+        if self.unseen() && matches!(e, Event::Down(..) | Event::RightUp(..) | Event::Wheel(..) | Event::Key(..) | Event::Hook(HookKey::ControlCenter)) {
             // Somebody is there after all; do not depend on hearing about every unlock.
             (self.dark, self.locked) = (false, false);
             self.seen_changed();
@@ -1452,10 +1456,6 @@ impl App {
             let top = self.dock.glass_top(self.ctx.scale);
             if let Some(s) = &mut self.dock.surface {
                 s.sleep(&self.ctx.g, top, 1);
-            }
-            // Popups on their way out while nobody is looking.
-            for s in self.surfaces().skip(1) {
-                s.forget();
             }
             self.ctx.g.sleep();
         }

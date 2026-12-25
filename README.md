@@ -89,9 +89,11 @@ before these measures:
 | Committed memory at rest | 43.8 MB | 8.6 MB |
 | Private memory in use while drawing | 27 MB | 23 MB |
 | CPU time to start | 0.62 s | 0.17 s |
-| Graphics time per frame, Control Center opening and closing | 3.8 ms | 1.1 ms |
-| CPU per frame, moving along the dock | 0.97 M cycles | 0.74 M cycles |
-| CPU per frame, opening and closing Control Center | 1.26 M cycles | 1.12 M cycles |
+| Graphics time per frame, Control Center opening and closing | 2.9 ms | 1.2 ms |
+| CPU per frame with nothing to draw | 0.13 M cycles | 0.07 M cycles |
+
+CPU per frame while something moves changed much less: between nothing and a quarter, depending on what
+else the PC was doing. Most of it is spent inside the graphics driver.
 
 About half of what remains at rest is address space that Intel's driver reserves and never touches.
 

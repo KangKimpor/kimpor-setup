@@ -37,9 +37,6 @@ impl Job<'_> {
         if self.measure {
             self.into.luma = g.luma(&p.a)?;
         }
-        if self.blur == 0 {
-            self.into.panes = None; // the bar only wants to know how bright it is
-        }
         Ok(())
     }
 }
