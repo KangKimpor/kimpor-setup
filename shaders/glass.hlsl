@@ -60,6 +60,8 @@ cbuffer Glass : register(b0) {
     float  shadow;
     uint   count;
     float  luma;        // average backdrop luminance
+    float  light;       // 1 = light glass with dark contents, for bright backdrops
+    float3 pad;
     Shape  shapes[MAX_SHAPES];
 };
 
@@ -103,7 +105,7 @@ float4 ps_glass(FsOut i) : SV_Target {
 
     // Soft contact shadow, dropped slightly downwards.
     float ds = d - g.y * 5 * scale;
-    float sh = shadow * exp2(-max(ds, 0) / (6.5 * scale)) * saturate(1 - d / reach);
+    float sh = shadow * (1 - 0.45 * light) * exp2(-max(ds, 0) / (6.5 * scale)) * saturate(1 - d / reach);
     if (cover <= 0) return float4(0, 0, 0, sh * props.z * opacity);
 
     // Convex rim, flat centre: x is 1 on the edge and 0 past the bevel.
@@ -126,15 +128,16 @@ float4 ps_glass(FsOut i) : SV_Target {
     float y = dot(c, float3(0.2126, 0.7152, 0.0722));
     c = max(lerp(y.xxx, c, 1.18), 0);
     float bright = smoothstep(0.28, 0.95, lerp(y, luma, 0.35));
-    c *= 1 - tint * (0.22 + 0.62 * bright);
-    c += 0.035 + 0.10 * props.y;
+    float3 dim = c * (1 - tint * (0.22 + 0.62 * bright)) + 0.035 + 0.10 * props.y;
+    float3 milk = lerp(c, 0.95, 0.30 + 0.45 * tint) - 0.07 * props.y;
+    c = lerp(dim, milk, light);
 
     // Light from the top left; the far rim catches the internal reflection.
     float  facing = dot(g, float2(-0.55, -0.835));
     float  edge = saturate(1 - abs(d + 0.9 * scale) / (0.95 * scale));
     float  key = facing > 0 ? facing * facing : 0.55 * facing * facing;
     float  depth = x * x;
-    c *= 1 - 0.20 * depth * saturate(-facing);
+    c *= 1 - lerp(0.20, 0.10, light) * depth * saturate(-facing);
     c += depth * depth * (0.05 + 0.15 * saturate(facing));
     c += edge * (0.13 + 0.55 * key);
 

@@ -63,6 +63,8 @@ struct GlassCb {
     shadow: f32,
     count: u32,
     luma: f32,
+    light: f32,
+    pad: [f32; 3],
     shapes: [Shape; MAX_SHAPES],
 }
 
@@ -430,7 +432,9 @@ impl Gpu {
                     opacity: optics.opacity,
                     shadow: optics.shadow,
                     count: shapes.len().min(MAX_SHAPES) as u32,
-                    luma: b.luma.0,
+                    luma: (b.luma.0 + b.luma.1) * 0.5,
+                    light: b.light() as u32 as f32,
+                    pad: [0.0; 3],
                     shapes: [Shape::default(); MAX_SHAPES],
                 };
                 for (d, s) in cb.shapes.iter_mut().zip(shapes) {
@@ -574,6 +578,11 @@ pub struct Backdrop {
 }
 
 impl Backdrop {
+    /// Bright enough that the glass turns light and its contents dark.
+    pub fn light(&self) -> bool {
+        self.luma.0 + self.luma.1 > 1.24
+    }
+
     pub fn new(g: &Gpu, w: u32, h: u32) -> Result<Self> {
         let (qw, qh) = (w.div_ceil(4), h.div_ceil(4));
         Ok(Self { sharp: g.target(w, h)?, a: g.target(qw, qh)?, b: g.target(qw, qh)?, luma: (0.3, 0.3) })
@@ -594,6 +603,11 @@ pub struct Surface {
 }
 
 impl Surface {
+    /// The colour for text and symbols on this surface's glass.
+    pub fn ink(&self) -> Color {
+        if self.back.as_ref().is_some_and(Backdrop::light) { [0.07, 0.07, 0.09, 1.0] } else { WHITE }
+    }
+
     pub fn new(g: &Gpu, hwnd: HWND, w: u32, h: u32, glass: bool) -> Result<Self> {
         unsafe {
             let desc = DXGI_SWAP_CHAIN_DESC1 {

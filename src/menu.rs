@@ -254,31 +254,33 @@ impl Menu {
         ctx.shapes.push(Shape { cx, cy, hx: w * 0.5 * k, hy: h * 0.5 * k, radius: 15.0 * s, fill: 0.0, lift: 0.0, opacity: 1.0 });
         let mut q = std::mem::take(&mut ctx.quads);
         q.clear();
+        let ink = surface.ink();
         let a = smooth(0.35, 1.0, v);
         let x = SIDE * s;
         let mut y = (SIDE + PAD) * s;
         let checks = self.rows.iter().any(|r| matches!(r, Row::Check(..)));
         for (i, r) in self.rows.iter().enumerate() {
             let rh = r.height() * s;
-            if self.hover == Some(i) {
+            let hot = self.hover == Some(i);
+            if hot {
                 q.fill(x + PAD * s, y, w - 2.0 * PAD * s, rh, 9.0 * s, [0.04, 0.48, 1.0, 0.92 * a]);
             }
             match r {
-                Row::Line => q.fill(x + 16.0 * s, y + rh * 0.5 - 0.5, w - 32.0 * s, 1.0, 0.0, alpha(WHITE, 0.20 * a)),
+                Row::Line => q.fill(x + 16.0 * s, y + rh * 0.5 - 0.5, w - 32.0 * s, 1.0, 0.0, alpha(ink, 0.20 * a)),
                 Row::Action(t, _) | Row::Check(t, ..) => {
                     let t = ctx.label(t, Face::Regular, 13.0, 300.0);
                     let gutter = if checks { 20.0 } else { 0.0 };
-                    q.mask(&t, x + (16.0 + gutter) * s, y + (rh - t.h) * 0.5 - 0.5 * s, alpha(WHITE, a));
+                    q.mask(&t, x + (16.0 + gutter) * s, y + (rh - t.h) * 0.5 - 0.5 * s, alpha(if hot { WHITE } else { ink }, a));
                     if matches!(r, Row::Check(_, true, _)) {
                         let g = ctx.glyph('\u{E73E}', 12.0);
-                        q.mask_centered(&g, x + 21.0 * s, y + rh * 0.5, alpha(WHITE, a));
+                        q.mask_centered(&g, x + 21.0 * s, y + rh * 0.5, alpha(if hot { WHITE } else { ink }, a));
                     }
                 }
                 Row::Slider(t, val, _) => {
                     let t = ctx.label(t, Face::Regular, 12.0, 300.0);
-                    q.mask(&t, x + 16.0 * s, y + 4.0 * s, alpha(WHITE, 0.8 * a));
+                    q.mask(&t, x + 16.0 * s, y + 4.0 * s, alpha(ink, 0.8 * a));
                     let knob = if self.drag == Some(i) { self.knob.x } else { 0.0 };
-                    slider(&mut q, s, x + 16.0 * s, x + w - 16.0 * s, y + 31.0 * s, *val, a, knob.max(0.35));
+                    slider(&mut q, s, x + 16.0 * s, x + w - 16.0 * s, y + 31.0 * s, *val, alpha(ink, a), knob.max(0.35));
                 }
             }
             y += rh;

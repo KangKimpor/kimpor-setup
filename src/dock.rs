@@ -23,6 +23,8 @@ pub struct Item {
     /// Front to back.
     pub windows: Vec<HWND>,
     pub icon: Option<Rc<Tex>>,
+    /// The icon has been requested.
+    pub asked: bool,
     /// 0 while entering or leaving the dock, 1 when settled.
     grow: Spring,
     /// Leftover offset after a reorder, so neighbours glide instead of jumping.
@@ -37,7 +39,7 @@ const HOP: f32 = 0.46;
 
 impl Item {
     pub fn new(kind: Kind, pinned: bool) -> Self {
-        Self { kind, pinned, windows: vec![], icon: None, grow: Spring::new(0.0, 22.0, 0.9), dx: Spring::new(0.0, 24.0, 0.85), fade: Spring::new(0.0, 16.0, 1.0), bounce: None, leaving: false }
+        Self { kind, pinned, windows: vec![], icon: None, asked: false, grow: Spring::new(0.0, 22.0, 0.9), dx: Spring::new(0.0, 24.0, 0.85), fade: Spring::new(0.0, 16.0, 1.0), bounce: None, leaving: false }
     }
 
     pub fn app(&self) -> Option<&AppInfo> {
@@ -471,7 +473,10 @@ impl Dock {
         let bottom = s.h as f32 - self.margin + slide;
         let h = self.plate_h();
         let l = &self.layout;
-        let light = s.back.as_ref().map_or(0.3, |b| b.luma.0);
+        let ink = s.ink();
+        let light = ink != WHITE;
+        // Clear icons are white glass; over something bright they turn into dark glass.
+        let base_tint = if light && ctx.cfg.clear_icons { 0.16 } else { 1.0 };
 
         ctx.shapes.clear();
         ctx.shapes.push(Shape { cx: (l.x0 + l.x1) * 0.5, cy: bottom - h * 0.5, hx: (l.x1 - l.x0) * 0.5, hy: h * 0.5, radius: self.icon * 0.42, fill: 0.0, lift: 0.0, opacity: 1.0 });
@@ -489,7 +494,7 @@ impl Dock {
             let mut cy = base - c.size * 0.5;
             if matches!(it.kind, Kind::Trash) {
                 let x = c.left - self.icon * 0.21;
-                q.fill(x - 0.5 * k, bottom - h * 0.80, k.max(1.0), h * 0.60, 0.5, alpha(WHITE, 0.28 * it.grow.x));
+                q.fill(x - 0.5 * k, bottom - h * 0.80, k.max(1.0), h * 0.60, 0.5, alpha(ink, 0.28 * it.grow.x));
             }
             if let Some((t, _)) = it.bounce {
                 cy -= (t / HOP * PI).sin().abs() * self.icon * 0.52;
@@ -510,20 +515,17 @@ impl Dock {
                 if !matches!(it.kind, Kind::Trash) {
                     q.push(Quad::Soft, cx, cy + half * 0.10, half * 0.86, half * 0.86, half * 0.5, half * 0.16, 0.0, [0.0, 0.0, 0.0, if ctx.cfg.clear_icons { 0.07 } else { 0.26 } * a], None);
                 }
-                if self.press.as_ref().is_some_and(|p| p.item == i && !p.dragging) && self.hover == Some(i) {
-                    q.push(Quad::Image, cx, cy, half, half, 0.0, 0.0, 0.0, [0.72, 0.72, 0.72, a], Some(t));
-                } else {
-                    q.image(t, cx, cy, half, half, 0.0, a);
-                }
+                let pressed = self.press.as_ref().is_some_and(|p| p.item == i && !p.dragging) && self.hover == Some(i);
+                let m = base_tint * if pressed { 0.72 } else { 1.0 };
+                q.push(Quad::Image, cx, cy, half, half, 0.0, 0.0, 0.0, [m, m, m, a], Some(t));
             } else {
                 q.push(Quad::Fill, cx, cy, half, half, half * 0.56, 0.0, 0.0, alpha(WHITE, 0.10 * it.grow.x), None);
             }
             if !it.windows.is_empty() && dragged != Some(i) {
                 let r = 2.0 * k;
                 let on = if active == Some(i) { 1.0 } else { 0.62 };
-                let dot: Color = if light > 0.72 { [0.0, 0.0, 0.0, 0.75 * on] } else { alpha(WHITE, on) };
                 let wide = if active == Some(i) { 2.2 } else { 1.0 };
-                q.push(Quad::Fill, c.left + c.width * 0.5 + it.dx.x, bottom - self.icon * 0.115, r * wide, r, r, 0.0, 0.0, alpha(dot, it.grow.x), None);
+                q.push(Quad::Fill, c.left + c.width * 0.5 + it.dx.x, bottom - self.icon * 0.115, r * wide, r, r, 0.0, 0.0, alpha(ink, on * it.grow.x), None);
             }
         }
         if self.label.x > 0.01 {
@@ -542,7 +544,7 @@ impl Dock {
                 q.mask_centered(&t, cx, cy - 0.5 * k, alpha(WHITE, a));
             }
         }
-        let o = Optics { frost: 0.42, refraction: 17.0 * k, bevel: 12.0 * k, tint: 0.34, shadow: 0.34, ..ctx.optics() };
+        let o = Optics { frost: if light { 0.85 } else { 0.42 }, refraction: 17.0 * k, bevel: 12.0 * k, tint: 0.34, shadow: 0.34, ..ctx.optics() };
         let r = s.draw(&ctx.g, &o, &ctx.shapes, &q);
         ctx.quads = q;
         self.dirty = false;

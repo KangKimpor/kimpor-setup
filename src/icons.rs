@@ -137,7 +137,7 @@ fn resample(p: &Pixels, (x0, y0, side): (f32, f32, f32), n: usize) -> Vec<[f32; 
         [p.px[i] as f32, p.px[i + 1] as f32, p.px[i + 2] as f32, p.px[i + 3] as f32]
     };
     let step = side / n as f32;
-    let taps = (step.ceil() as usize * 2).clamp(2, 8);
+    let taps = (step.ceil() as usize).clamp(2, 8); // each tap already blends four pixels
     let mut out = Vec::with_capacity(n * n);
     for y in 0..n {
         for x in 0..n {
@@ -217,13 +217,35 @@ struct Art {
     luma: f32,
 }
 
+/// Distance to the squircle and how much light its rim catches, per pixel. The same for every tile.
+fn shape() -> &'static [(f32, f32)] {
+    static SHAPE: std::sync::OnceLock<Vec<(f32, f32)>> = std::sync::OnceLock::new();
+    SHAPE.get_or_init(|| {
+        let nf = SIZE as f32;
+        (0..SIZE * SIZE)
+            .map(|i| {
+                let (x, y) = ((i % SIZE) as f32 + 0.5, (i / SIZE) as f32 + 0.5);
+                let d = squircle(x, y, nf);
+                let rim = (1.0 - (d + 1.7).abs() / 1.7).max(0.0);
+                if rim == 0.0 {
+                    return (d, 0.0);
+                }
+                // Light from the upper left catches the near rim and, through the glass, the far one.
+                let (gx, gy) = (squircle(x + 0.5, y, nf) - squircle(x - 0.5, y, nf), squircle(x, y + 0.5, nf) - squircle(x, y - 0.5, nf));
+                let facing = -(gx * 0.45 + gy * 0.89);
+                (d, rim * if facing > 0.0 { 0.12 + 0.55 * facing } else { 0.12 + 0.26 * -facing })
+            })
+            .collect()
+    })
+}
+
 fn study(full: &[[f32; 4]]) -> Art {
     let n = SIZE;
     let h = n as f32 * 0.5;
     let (mut band, mut band_solid, mut ring, mut ring_solid, mut outside, mut outside_solid) = (0f32, 0f32, 0f32, 0f32, 0f32, 0f32);
     let (mut lum, mut mass) = (0f32, 0f32);
     let at = |i: usize| (((i % n) as f32 + 0.5), ((i / n) as f32 + 0.5));
-    let in_band = |i: usize| (-9.0..-3.0).contains(&squircle(at(i).0, at(i).1, n as f32));
+    let in_band = |i: usize| (-9.0..-3.0).contains(&shape()[i].0);
     let radius = |i: usize| (at(i).0 - h).hypot(at(i).1 - h) / h;
     for (i, c) in full.iter().enumerate() {
         let solid = (c[3] > 0.9) as u32 as f32;
@@ -336,26 +358,15 @@ fn tile(p: &Pixels, clear: bool) -> Vec<u8> {
     let mut out = Vec::with_capacity(n * n);
     for y in 0..n {
         for x in 0..n {
-            let (fx, fy) = (x as f32 + 0.5, y as f32 + 0.5);
-            let d = squircle(fx, fy, nf);
+            let i = y * n + x;
+            let (d, rim) = shape()[i];
             let cover = (0.5 - d).clamp(0.0, 1.0);
             if cover == 0.0 {
                 out.push([0.0; 4]);
                 continue;
             }
-            let v = fy / nf;
-            let i = y * n + x;
+            let v = (y as f32 + 0.5) / nf;
             let c = art[i];
-            // Light from the upper left catches the near rim and, through the glass, the far one.
-            let rim = (1.0 - (d + 1.7).abs() / 1.7).max(0.0);
-            let rim = if rim > 0.0 {
-                let (gx, gy) = (squircle(fx + 0.5, fy, nf) - squircle(fx - 0.5, fy, nf), squircle(fx, fy + 0.5, nf) - squircle(fx, fy - 0.5, nf));
-                let facing = -(gx * 0.45 + gy * 0.89);
-                rim * if facing > 0.0 { 0.12 + 0.55 * facing } else { 0.12 + 0.26 * -facing }
-            } else {
-                0.0
-            };
-
             let mut o = if clear {
                 let glyph = match &info.edge {
                     // On a plain background only what stands out from it is the logo.

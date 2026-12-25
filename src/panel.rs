@@ -7,6 +7,7 @@ use crate::sys::{Media, MediaKey, Output};
 use crate::text::Face;
 use crate::wnd::{self, Id};
 use std::rc::Rc;
+use std::time::{Duration, Instant};
 use windows::core::Result;
 use windows::Win32::Foundation::*;
 
@@ -495,14 +496,15 @@ impl Panel {
             let a = smooth(0.80, 1.0, slot.p.x) * dim;
             if a > 0.0 {
                 let knob = if matches!(self.down, Some(Part::Slider(j)) if std::ptr::eq(&self.slots[j], slot)) { self.knob.x } else { 0.0 };
-                content(ctx, &mut q, slot, r, k, a * vis, fill, st, self.level.x, self.bright.x, knob, self.over);
+                content(ctx, &mut q, slot, r, k, surface.ink(), a * vis, fill, st, self.level.x, self.bright.x, knob, self.over);
             }
             if self.edit {
                 let inset = if small { 9.0 } else { 5.0 };
                 let (bx, by) = (r.x + inset * s, r.y + inset * s);
-                q.disc(bx, by, 9.0 * s, [0.93, 0.93, 0.95, a.max(0.8) * vis]);
+                let (plate, sign) = if surface.ink() == WHITE { ([0.93, 0.93, 0.95, 1.0], INK) } else { ([0.42, 0.42, 0.45, 1.0], WHITE) };
+                q.disc(bx, by, 9.0 * s, alpha(plate, a.max(0.8) * vis));
                 let g = ctx.glyph(if slot.enabled { '\u{E738}' } else { '\u{E710}' }, 9.0);
-                q.mask_centered(&g, bx, by, alpha(INK, vis));
+                q.mask_centered(&g, bx, by, alpha(sign, vis));
             }
         }
         // The pill under the grid.
@@ -512,7 +514,7 @@ impl Panel {
         let (ex, ey) = (lerp(self.anchor.0, e.x + e.w * 0.5, ep), lerp(self.anchor.1, e.y + e.h * 0.5, ep));
         ctx.shapes.push(Shape { cx: ex, cy: ey, hx: ew * 0.5, hy: e.h * 0.5 * closing, radius: e.h * 0.5, fill: 0.0, lift: self.edit_hover.x * 0.6, opacity: ep.clamp(0.0, 1.0) });
         let t = ctx.label(if self.edit { "Done" } else { "Edit Controls" }, Face::Regular, 12.0, 0.0);
-        q.mask_centered(&t, ex, ey - 0.5 * s, alpha(WHITE, smooth(0.7, 1.0, ep) * 0.92 * vis));
+        q.mask_centered(&t, ex, ey - 0.5 * s, alpha(surface.ink(), smooth(0.7, 1.0, ep) * 0.92 * vis));
 
         let o = Optics { frost: 0.88, goo: 34.0 * s * smooth(0.02, 0.45, loose), opacity: smooth(0.0, 0.7, vis), tint: 0.52, ..ctx.optics() };
         let r = surface.draw(&ctx.g, &o, &ctx.shapes, &q);
@@ -523,11 +525,12 @@ impl Panel {
     }
 }
 
-fn content(ctx: &mut Ctx, q: &mut Quads, slot: &Slot, r: R, k: f32, a: f32, fill: f32, st: &State, level: f32, bright: f32, knob: f32, over: Option<Part>) {
+fn content(ctx: &mut Ctx, q: &mut Quads, slot: &Slot, r: R, k: f32, ink: Color, a: f32, fill: f32, st: &State, level: f32, bright: f32, knob: f32, over: Option<Part>) {
     let s = ctx.scale;
-    let white = alpha(WHITE, a);
-    let soft = alpha(WHITE, a * 0.72);
-    let mix = |t: f32| -> Color { [lerp(1.0, INK[0], t), lerp(1.0, INK[1], t), lerp(1.0, INK[2], t), a] };
+    let white = alpha(ink, a);
+    let soft = alpha(ink, a * 0.72);
+    let light = ink != WHITE;
+    let blend = |to: Color, t: f32| -> Color { [lerp(ink[0], to[0], t), lerp(ink[1], to[1], t), lerp(ink[2], to[2], t), a] };
     let (cx, cy) = (r.x + r.w * 0.5, r.y + r.h * 0.5);
     let state = |v: Option<bool>| match v {
         Some(true) => "On",
@@ -544,9 +547,11 @@ fn content(ctx: &mut Ctx, q: &mut Quads, slot: &Slot, r: R, k: f32, a: f32, fill
                 _ => ('\u{E708}', INDIGO, "Focus", if st.focus == Some(true) { "On".into() } else { String::new() }),
             };
             let (dx, rad) = (r.x + 32.0 * s * k, 20.0 * s * k);
-            q.disc(dx, cy, rad, [1.0, 1.0, 1.0, a * lerp(0.20, 0.97, on)]);
+            // Lit: a white disc with a coloured symbol, or the reverse on light glass.
+            let (disc, symbol) = if light { (blend(hue, on), blend(WHITE, on)) } else { (white, blend(hue, on)) };
+            q.disc(dx, cy, rad, alpha(disc, lerp(if light { 0.10 } else { 0.20 }, 0.97, on)));
             let g = ctx.glyph(icon, 17.0);
-            q.mask_scaled(&g, dx, cy, k, [lerp(1.0, hue[0], on), lerp(1.0, hue[1], on), lerp(1.0, hue[2], on), a]);
+            q.mask_scaled(&g, dx, cy, k, symbol);
             let tx = r.x + 60.0 * s;
             let t = ctx.label(title, Face::Semibold, 12.5, 74.0);
             if status.is_empty() {
@@ -563,7 +568,7 @@ fn content(ctx: &mut Ctx, q: &mut Quads, slot: &Slot, r: R, k: f32, a: f32, fill
             match (&st.art, &st.media) {
                 (Some(t), Some(_)) => q.image(t, ax + art * 0.5, ay + art * 0.5, art * 0.5, art * 0.5, 9.0 * s, a),
                 _ => {
-                    q.fill(ax, ay, art, art, 9.0 * s, alpha(WHITE, 0.16 * a));
+                    q.fill(ax, ay, art, art, 9.0 * s, alpha(ink, 0.16 * a));
                     let g = ctx.glyph('\u{E8D6}', 18.0);
                     q.mask_centered(&g, ax + art * 0.5, ay + art * 0.5, soft);
                 }
@@ -583,7 +588,7 @@ fn content(ctx: &mut Ctx, q: &mut Quads, slot: &Slot, r: R, k: f32, a: f32, fill
             for (key, icon, x, size) in keys {
                 let g = ctx.glyph(icon, size);
                 let hot = matches!(over, Some(Part::Media(_, h)) if h == key);
-                q.mask_centered(&g, r.x + x * s, r.y + 115.0 * s, alpha(WHITE, a * dim * if hot { 1.0 } else { 0.82 }));
+                q.mask_centered(&g, r.x + x * s, r.y + 115.0 * s, alpha(ink, a * dim * if hot { 1.0 } else { 0.82 }));
             }
         }
         Display | Sound => {
@@ -599,11 +604,11 @@ fn content(ctx: &mut Ctx, q: &mut Quads, slot: &Slot, r: R, k: f32, a: f32, fill
             if sound {
                 let bx = r.x + r.w - 27.0 * s;
                 let hot = matches!(over, Some(Part::Outputs(_))) as u32 as f32;
-                q.disc(bx, y - 6.0 * s, 15.0 * s, alpha(WHITE, a * (0.20 + 0.12 * hot)));
+                q.disc(bx, y - 6.0 * s, 15.0 * s, alpha(ink, a * (if light { 0.10 } else { 0.20 } + 0.12 * hot)));
                 let g = ctx.glyph('\u{E7F5}', 15.0);
                 q.mask_centered(&g, bx, y - 6.0 * s, white);
             }
-            slider(q, s, r.x + 40.0 * s, r.x + r.w - right * s, y, if sound { level } else { bright }, a, knob);
+            slider(q, s, r.x + 40.0 * s, r.x + r.w - right * s, y, if sound { level } else { bright }, white, knob);
         }
         _ => {
             let (icon, size) = match slot.tile {
@@ -618,18 +623,19 @@ fn content(ctx: &mut Ctx, q: &mut Quads, slot: &Slot, r: R, k: f32, a: f32, fill
                 _ => ('\u{E72E}', 22.0),
             };
             let g = ctx.glyph(icon, size);
-            q.mask_scaled(&g, cx, cy, k, mix(fill));
+            q.mask_scaled(&g, cx, cy, k, blend(if light { BLUE } else { INK }, fill));
         }
     }
 }
 
 /// A thin track; the thumb appears while dragging and turns to glass, as on macOS.
-pub fn slider(q: &mut Quads, s: f32, x0: f32, x1: f32, y: f32, v: f32, a: f32, knob: f32) {
+pub fn slider(q: &mut Quads, s: f32, x0: f32, x1: f32, y: f32, v: f32, ink: Color, knob: f32) {
+    let a = ink[3];
     let h = 4.0 * s;
     let x = lerp(x0, x1, v.clamp(0.0, 1.0));
-    q.fill(x0, y - h * 0.5, x1 - x0, h, h * 0.5, alpha(WHITE, 0.24 * a));
+    q.fill(x0, y - h * 0.5, x1 - x0, h, h * 0.5, alpha(ink, 0.24));
     if x - x0 > 0.5 {
-        q.fill(x0, y - h * 0.5, (x - x0).max(h), h, h * 0.5, alpha(WHITE, 0.97 * a));
+        q.fill(x0, y - h * 0.5, (x - x0).max(h), h, h * 0.5, alpha(ink, 0.97));
     }
     if knob > 0.01 {
         let (hw, hh) = (lerp(5.0, 12.5, knob) * s, lerp(4.0, 8.5, knob) * s);
@@ -646,8 +652,7 @@ pub struct Hud {
     vis: Spring,
     level: Spring,
     muted: bool,
-    /// Seconds left on screen.
-    left: f32,
+    until: Instant,
     pub dirty: bool,
 }
 
@@ -656,7 +661,7 @@ const HUD_H: f32 = 44.0;
 
 impl Hud {
     pub fn new() -> Result<Self> {
-        Ok(Self { hwnd: wnd::create(Id::Hud)?, surface: None, win: RECT::default(), vis: Spring::new(0.0, 22.0, 0.85), level: Spring::new(0.0, 32.0, 1.0), muted: false, left: 0.0, dirty: false })
+        Ok(Self { hwnd: wnd::create(Id::Hud)?, surface: None, win: RECT::default(), vis: Spring::new(0.0, 22.0, 0.85), level: Spring::new(0.0, 32.0, 1.0), muted: false, until: Instant::now(), dirty: false })
     }
 
     pub fn prepare(&mut self, ctx: &Ctx, top: i32, level: f32) -> Result<()> {
@@ -676,24 +681,23 @@ impl Hud {
         self.vis.to = 1.0;
         self.level.to = if muted { 0.0 } else { level };
         self.muted = muted;
-        self.left = 1.5;
+        self.until = Instant::now() + Duration::from_millis(1500);
         self.dirty = true;
     }
 
     pub fn dismiss(&mut self) {
-        self.left = 0.0;
+        self.until = Instant::now();
     }
 
-    pub fn waiting(&self) -> Option<f32> {
-        (self.surface.is_some() && self.vis.to > 0.5).then_some(self.left.max(0.0))
+    pub fn waiting(&self) -> Option<Duration> {
+        (self.surface.is_some() && self.vis.to > 0.5).then(|| self.until.saturating_duration_since(Instant::now()))
     }
 
     pub fn tick(&mut self, dt: f32) -> bool {
         if self.surface.is_none() {
             return false;
         }
-        self.left -= dt;
-        if self.left <= 0.0 {
+        if Instant::now() >= self.until {
             self.vis.to = 0.0;
         }
         let busy = self.vis.step(dt) | self.level.step(dt);
@@ -718,8 +722,8 @@ impl Hud {
         q.clear();
         let a = smooth(0.4, 1.0, v);
         let g = ctx.glyph(volume_icon(self.level.to, self.muted), 17.0);
-        q.mask_centered(&g, cx - hx + 24.0 * s, cy, alpha(WHITE, a));
-        slider(&mut q, s, cx - hx + 46.0 * s, cx + hx - 20.0 * s, cy, self.level.x, a, 0.0);
+        q.mask_centered(&g, cx - hx + 24.0 * s, cy, alpha(surface.ink(), a));
+        slider(&mut q, s, cx - hx + 46.0 * s, cx + hx - 20.0 * s, cy, self.level.x, alpha(surface.ink(), a), 0.0);
         let o = Optics { frost: 0.8, opacity: v.clamp(0.0, 1.0), tint: 0.5, ..ctx.optics() };
         let r = surface.draw(&ctx.g, &o, &ctx.shapes, &q);
         ctx.quads = q;

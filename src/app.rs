@@ -20,6 +20,7 @@ use windows::core::Result;
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Dwm::DwmFlush;
 use windows::Win32::System::Shutdown::LockWorkStation;
+use windows::Win32::System::Threading::{GetCurrentProcess, SetProcessWorkingSetSize};
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::Shell::ABN_FULLSCREENAPP;
 use windows::Win32::UI::Shell::ABN_POSCHANGED;
@@ -66,8 +67,7 @@ pub struct App {
     capture: Capture,
     rx: Receiver<Reply>,
     out: Poster,
-    dock_space: taskbar::Reserve,
-    bar_space: taskbar::Reserve,
+    shell: taskbar::Shell,
     timers: Vec<(Timer, Instant)>,
     /// The last foreground window that was not ours.
     front: HWND,
@@ -97,8 +97,7 @@ impl App {
             cfg.pins = apps::default_pins();
         }
         let mut app = Self {
-            dock_space: taskbar::Reserve::new(dock.input, Id::DockInput),
-            bar_space: taskbar::Reserve::new(bar.hwnd, Id::Bar),
+            shell: taskbar::Shell::new(),
             dock,
             bar,
             panel: Panel::new()?,
@@ -152,6 +151,7 @@ impl App {
         self.still();
         self.set_visible(!self.fullscreen());
         self.arm(Timer::House, 2000);
+        self.arm(Timer::Trim, 6000);
         self.arm(Timer::Still, 700); // the taskbar has finished sliding away by then
         Ok(())
     }
@@ -167,9 +167,9 @@ impl App {
 
     fn reserve(&mut self) {
         let m = self.ctx.monitor;
-        self.bar_space.set(m, self.bar.win.bottom - self.bar.win.top);
+        self.shell.reserve(self.bar.hwnd, Id::Bar, m, self.bar.win.bottom - self.bar.win.top);
         let px = if self.ctx.cfg.autohide { 0 } else { self.dock.reserved(&self.ctx) };
-        self.dock_space.set(m, px);
+        self.shell.reserve(self.dock.input, Id::DockInput, m, px);
     }
 
     fn take_over(&mut self) {
@@ -180,22 +180,28 @@ impl App {
                 self.ctx.cfg.save();
             }
         }
-        taskbar::hide();
+        self.shell.hide();
         hooks::start();
     }
 
     fn give_back(&mut self) {
         hooks::stop();
         if let Some(s) = self.ctx.cfg.taskbar.take() {
-            taskbar::restore(s);
+            self.shell.restore(s);
             self.ctx.cfg.save();
         }
     }
 
     pub fn shutdown(&mut self) {
-        self.dock_space.release();
-        self.bar_space.release();
+        self.release_space();
         self.give_back();
+        self.shell.finish();
+    }
+
+    fn release_space(&self) {
+        let m = self.ctx.monitor;
+        self.shell.reserve(self.bar.hwnd, Id::Bar, m, 0);
+        self.shell.reserve(self.dock.input, Id::DockInput, m, 0);
     }
 
     // ------------------------------------------------------------------ timers
@@ -224,7 +230,7 @@ impl App {
             t = t.min(Duration::from_millis(if self.quiet_polls < 40 { 8 } else { 50 }));
         }
         if let Some(s) = self.hud.waiting() {
-            t = t.min(Duration::from_secs_f32(s));
+            t = t.min(s);
         }
         t.as_millis() as u32 + 1
     }
@@ -258,6 +264,10 @@ impl App {
                 Timer::Trim => {
                     if !self.capture.active() {
                         self.ctx.g.trim();
+                        // Pages only startup or a closed panel needed go back to Windows.
+                        unsafe {
+                            let _ = SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
+                        }
                     }
                 }
                 Timer::Trash => self.fetch_icons(vec![(TRASH.into(), false)]),
@@ -277,7 +287,7 @@ impl App {
         if self.ctx.cfg.replace {
             let resting = self.peeking.is_none_or(|t| t.elapsed().as_secs() >= 2) && !taskbar::in_use();
             if resting && taskbar::is_showing() {
-                taskbar::hide();
+                self.shell.hide();
                 self.peeking = None;
             }
         }
@@ -333,7 +343,7 @@ impl App {
             if self.capture.active() || self.excluded {
                 self.capture.stop();
                 self.set_excluded(false);
-                self.arm(Timer::Trim, 1500);
+                self.arm_once(Timer::Trim, 1500);
             }
         } else if !self.capture.active() && self.last_poll.elapsed().as_millis() > 500 {
             // Lost to a mode switch, UAC prompt or fullscreen game: try again now and then.
@@ -506,10 +516,10 @@ impl App {
     }
 
     /// Loads missing icons (or all of them) off the UI thread; they fade in as they arrive.
-    fn load_icons(&self, all: bool) {
+    fn load_icons(&mut self, all: bool) {
         let mut want: Vec<(String, bool)> = vec![];
-        for it in &self.dock.items {
-            if all || it.icon.is_none() {
+        for it in &mut self.dock.items {
+            if all || !std::mem::replace(&mut it.asked, true) {
                 match &it.kind {
                     Kind::App(a) => want.push((a.path.clone(), true)),
                     Kind::Trash => want.push((TRASH.into(), false)),
@@ -907,7 +917,7 @@ impl App {
             Spot::Tray => {
                 if self.ctx.cfg.replace {
                     self.peeking = Some(Instant::now());
-                    taskbar::peek();
+                    self.shell.peek();
                 }
                 hooks::tap(&[VK_LWIN, VK_B]);
             }
@@ -1134,10 +1144,8 @@ impl App {
                 self.arm(Timer::Still, 1000);
             }
             Event::ExplorerRestarted => {
-                self.dock_space.forget();
-                self.bar_space.forget();
                 if self.ctx.cfg.replace {
-                    taskbar::hide();
+                    self.shell.hide();
                 }
                 self.arm(Timer::Rebuild, 800);
             }
@@ -1227,8 +1235,8 @@ impl App {
 
     /// Starts a fresh process (GPU reset, primary monitor moved) without a taskbar flash.
     fn relaunch(&mut self) {
-        self.dock_space.release();
-        self.bar_space.release();
+        self.release_space();
+        self.shell.finish();
         if let Ok(exe) = std::env::current_exe() {
             if std::process::Command::new(exe).arg("--replace").spawn().is_ok() {
                 std::process::exit(0);
