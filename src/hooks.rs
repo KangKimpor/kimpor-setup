@@ -4,7 +4,7 @@
 //! typing latency must never depend on what the UI is doing.
 
 use crate::wnd::{self, WM_HOOK};
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering::Relaxed};
 use std::sync::Mutex;
 use windows::Win32::Foundation::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -26,7 +26,6 @@ const USED: u8 = 2;
 pub static OURS: AtomicBool = AtomicBool::new(false);
 /// Alt is down and the switcher is up.
 static SWITCHING: AtomicBool = AtomicBool::new(false);
-static TAB_SWALLOWED: AtomicBool = AtomicBool::new(false);
 
 /// The choice was made some other way.
 pub fn done_switching() {
@@ -94,7 +93,9 @@ fn handle(key: VIRTUAL_KEY, down: bool) -> bool {
     if down && !matches!(key, VK_LWIN | VK_RWIN) {
         WIN.store(USED, Relaxed);
     }
-    if key == VK_TAB && !down && TAB_SWALLOWED.swap(false, Relaxed) {
+    // Every press starts anew: a release may have gone past us.
+    let ate = eaten(key);
+    if ate && !down {
         return true;
     }
     if SWITCHING.load(Relaxed) {
@@ -104,7 +105,7 @@ fn handle(key: VIRTUAL_KEY, down: bool) -> bool {
     }
     match key {
         VK_TAB if down && OURS.load(Relaxed) && held(VK_MENU) && ![VK_CONTROL, VK_LWIN, VK_RWIN].into_iter().any(held) => {
-            TAB_SWALLOWED.store(true, Relaxed);
+            eat(VK_TAB);
             SWITCHING.store(true, Relaxed);
             // Without another key press the app would open its menu when Alt is released.
             tap(&[VIRTUAL_KEY(0xE8)]);
@@ -124,12 +125,13 @@ fn handle(key: VIRTUAL_KEY, down: bool) -> bool {
         }
         VK_LWIN | VK_RWIN => {
             let tapped = WIN.swap(UP, Relaxed) == ALONE && ![VK_LBUTTON, VK_RBUTTON].into_iter().any(held);
-            if tapped {
-                // Released again right after a key that means nothing, it does not open Start.
-                send(&[(VIRTUAL_KEY(0xE8), false), (VIRTUAL_KEY(0xE8), true), (key, true)]);
+            // Released again right after a key that means nothing, it does not open Start. Should
+            // Windows not take that from us, the real release has to get through.
+            let sent = tapped && send(&[(VIRTUAL_KEY(0xE8), false), (VIRTUAL_KEY(0xE8), true), (key, true)]);
+            if sent {
                 wnd::post(WM_HOOK, 4);
             }
-            tapped
+            sent
         }
         VK_A if down && (held(VK_LWIN) || held(VK_RWIN)) && ![VK_CONTROL, VK_SHIFT, VK_MENU].into_iter().any(held) => {
             if !A_SWALLOWED.swap(true, Relaxed) {
@@ -156,38 +158,40 @@ fn handle(key: VIRTUAL_KEY, down: bool) -> bool {
 }
 
 /// Asks Windows instead of tracking key-ups, which go missing when the PC is locked with Win+L.
-/// Keys while the switcher is up: whether to swallow them, or `None` if it is not up after all.
+/// Keys while the switcher is up: whether to swallow them, or `None` if they are not for it.
 fn switching(key: VIRTUAL_KEY, down: bool) -> Option<bool> {
-    if matches!(key, VK_MENU | VK_LMENU | VK_RMENU) {
-        if !down {
-            SWITCHING.store(false, Relaxed);
-            wnd::post(WM_HOOK, 8);
-        }
-        return Some(false);
-    }
-    if !held(VK_MENU) {
-        // Released where we could not see it, such as on the lock screen.
+    let alt = matches!(key, VK_MENU | VK_LMENU | VK_RMENU);
+    if alt && !down || !held(VK_MENU) {
         SWITCHING.store(false, Relaxed);
-        wnd::post(WM_HOOK, 9);
+        // Released where we could not see it, such as on the lock screen, it chooses nothing.
+        wnd::post(WM_HOOK, if alt { 8 } else { 9 });
         return None;
     }
-    if matches!(key, VK_SHIFT | VK_LSHIFT | VK_RSHIFT) || !down {
-        return Some(false);
+    let what = match key {
+        VK_TAB => 6 + held(VK_SHIFT) as usize,
+        VK_RIGHT | VK_DOWN => 6,
+        VK_LEFT | VK_UP => 7,
+        VK_ESCAPE => 9,
+        _ => return None,
+    };
+    if down {
+        SWITCHING.store(key != VK_ESCAPE, Relaxed);
+        eat(key);
+        wnd::post(WM_HOOK, what);
     }
-    match key {
-        VK_TAB => {
-            TAB_SWALLOWED.store(true, Relaxed);
-            wnd::post(WM_HOOK, 6 + held(VK_SHIFT) as usize);
-        }
-        VK_RIGHT | VK_DOWN => wnd::post(WM_HOOK, 6),
-        VK_LEFT | VK_UP => wnd::post(WM_HOOK, 7),
-        VK_ESCAPE => {
-            SWITCHING.store(false, Relaxed);
-            wnd::post(WM_HOOK, 9);
-        }
-        _ => {}
-    }
-    Some(true)
+    down.then_some(true)
+}
+
+/// Keys whose press no app has seen, so that it does not see them released either.
+static EATEN: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+fn eat(key: VIRTUAL_KEY) {
+    EATEN[key.0 as usize / 64 % 4].fetch_or(1 << (key.0 % 64), Relaxed);
+}
+
+fn eaten(key: VIRTUAL_KEY) -> bool {
+    let bit = 1u64 << (key.0 % 64);
+    EATEN[key.0 as usize / 64 % 4].fetch_and(!bit, Relaxed) & bit != 0
 }
 
 fn held(k: VIRTUAL_KEY) -> bool {
@@ -200,11 +204,11 @@ pub fn tap(keys: &[VIRTUAL_KEY]) {
 }
 
 /// Key by key: which one, and whether it goes up.
-fn send(keys: &[(VIRTUAL_KEY, bool)]) {
+fn send(keys: &[(VIRTUAL_KEY, bool)]) -> bool {
     let input = |&(vk, up): &(VIRTUAL_KEY, bool)| INPUT {
         r#type: INPUT_KEYBOARD,
         Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: vk, dwFlags: if up { KEYEVENTF_KEYUP } else { KEYBD_EVENT_FLAGS(0) }, dwExtraInfo: TAG, ..Default::default() } },
     };
     let all: Vec<INPUT> = keys.iter().map(input).collect();
-    unsafe { SendInput(&all, size_of::<INPUT>() as i32) };
+    unsafe { SendInput(&all, size_of::<INPUT>() as i32) as usize == all.len() }
 }

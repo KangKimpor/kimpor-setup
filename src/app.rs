@@ -24,11 +24,12 @@ use windows::Win32::Graphics::Dwm::DwmFlush;
 use std::os::windows::process::CommandExt;
 use std::sync::atomic::Ordering::Relaxed;
 use windows::Win32::System::Power::SetSuspendState;
+use windows::Win32::System::SystemInformation::GetTickCount;
 use windows::Win32::System::Shutdown::LockWorkStation;
 use windows::Win32::System::Memory::{HeapOptimizeResources, HeapSetInformation};
 use windows::Win32::System::Threading::{GetCurrentProcess, SetProcessWorkingSetSize};
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
-use windows::Win32::Graphics::Gdi::{MonitorFromPoint, MonitorFromWindow, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY};
+use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITORINFO, MonitorFromPoint, MonitorFromWindow, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY};
 use windows::Win32::UI::Shell::{ABE_BOTTOM, ABE_TOP, ABN_FULLSCREENAPP, ABN_POSCHANGED};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -284,12 +285,7 @@ impl App {
         self.bar.resize(&self.ctx);
         wnd::show(self.edge, false); // it gets placed anew
         self.edge_shown = false;
-        let icon = bar::tray_icon(self.ctx.scale) as u32;
-        if tray::running() && tray::size() != icon {
-            // Pictures of another size have to come from the apps.
-            tray::stop();
-            tray::start(icon);
-        }
+        tray::resize(bar::tray_icon(self.ctx.scale) as u32);
         self.reserve();
         Ok(())
     }
@@ -463,7 +459,10 @@ impl App {
                     }
                 }
                 Timer::Front => {
-                    self.arm(Timer::Front, FRONT);
+                    // Windows do not move by themselves: less often once nobody touches anything.
+                    let mut last = LASTINPUTINFO { cbSize: size_of::<LASTINPUTINFO>() as u32, dwTime: 0 };
+                    let idle = unsafe { GetLastInputInfo(&mut last).as_bool() && GetTickCount().wrapping_sub(last.dwTime) > 5000 };
+                    self.arm(Timer::Front, if idle { 500 } else { FRONT });
                     let mut now = (unsafe { GetForegroundWindow() }, RECT::default());
                     let _ = unsafe { GetWindowRect(now.0, &mut now.1) };
                     if now != self.shape {
@@ -512,6 +511,9 @@ impl App {
         }
         self.check_over(&list);
         self.place_icons();
+        if self.ctx.cfg.replace {
+            tray::start(bar::tray_icon(self.ctx.scale) as u32); // unless it runs already
+        }
         tray::stay_first();
     }
 
@@ -880,16 +882,15 @@ impl App {
         }
         let m = self.ctx.monitor;
         let top = list.iter().map(|w| w.hwnd).find(|h| apps::bounds(*h).is_some_and(|r| r.left <= m.left && r.top <= m.top && r.right >= m.right && r.bottom >= m.bottom));
-        self.takes_all(unsafe { GetForegroundWindow() }) || top.is_some_and(|h| self.takes_all(h))
+        self.takes_all(unsafe { GetForegroundWindow() }, m) || top.is_some_and(|h| self.takes_all(h, m))
     }
 
-    fn takes_all(&self, h: HWND) -> bool {
+    fn takes_all(&self, h: HWND, m: RECT) -> bool {
         unsafe {
             let mut r = RECT::default();
             if h.is_invalid() || GetWindowRect(h, &mut r).is_err() || self.is_ours(h) {
                 return false;
             }
-            let m = self.ctx.monitor;
             let covers = r.left <= m.left && r.top <= m.top && r.right >= m.right && r.bottom >= m.bottom;
             // A maximised window is as large, but most overhang the edges and all keep their frame. A
             // fullscreen one matches the monitor exactly and has none.
@@ -907,7 +908,14 @@ impl App {
 
     /// The keys of what we replace belong to us for as long as we do.
     fn claim_keys(&self) {
-        hooks::OURS.store(self.dock.visible && self.ctx.cfg.replace, Relaxed);
+        // A game on another display wants them just as much.
+        let mut i = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+        let front = unsafe {
+            let h = GetForegroundWindow();
+            let _ = GetMonitorInfoW(MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST), &mut i);
+            h
+        };
+        hooks::OURS.store(self.dock.visible && self.ctx.cfg.replace && !self.takes_all(front, i.rcMonitor), Relaxed);
     }
 
     fn set_visible(&mut self, on: bool) {
@@ -929,6 +937,7 @@ impl App {
             self.preview.close();
             self.pad.close();
             self.switch.close();
+            hooks::done_switching();
             for t in [Timer::OpenPreview, Timer::ShowDock, Timer::ShowBar] {
                 self.cancel(t);
             }
@@ -1005,6 +1014,7 @@ impl App {
             self.grow(fg);
         }
         self.set_visible(!taken);
+        self.claim_keys();
         if self.dock.surface.is_some() {
             self.check_over(&list);
         }
@@ -1206,7 +1216,8 @@ impl App {
         let cards = list.into_iter().map(card).collect();
         self.switch.start(cards, first);
         self.arm(Timer::HeldAlt, 150);
-        if self.wake() && self.switch.prepare(&self.ctx).is_ok() && self.prime() {
+        // Whoever has let go already goes there without seeing any of this.
+        if alt_held() && self.wake() && self.switch.prepare(&self.ctx).is_ok() && self.prime() {
             let _ = self.switch.draw(&mut self.ctx);
             // Whoever has let go by then knows where they are going.
             self.arm(Timer::ShowSwitch, 45u64.saturating_sub(since.elapsed().as_millis() as u64));
@@ -1220,7 +1231,7 @@ impl App {
             if unsafe { IsIconic(h).as_bool() } {
                 apps::activate(h);
             }
-            wnd::front(h);
+            wnd::focus(h);
         }
     }
 
@@ -1452,11 +1463,16 @@ impl App {
                 self.shell.peek();
             }
             Do::Lock => _ = unsafe { LockWorkStation() },
-            Do::Sleep => _ = std::thread::spawn(|| unsafe { SetSuspendState(false, false, false) }),
+            Do::Sleep => {
+                std::thread::spawn(|| unsafe {
+                    apps::may_shut_down();
+                    SetSuspendState(false, false, false)
+                });
+            }
             Do::Ask(what, how) => self.system_menu(vec![Row::Action(what.into(), Do::Leave(how)), Row::Action("Cancel".into(), Do::Nothing)]),
             Do::Leave(how) => {
                 const NO_WINDOW: u32 = 0x0800_0000;
-                let _ = std::process::Command::new("shutdown.exe").args(how.split(' ')).creation_flags(NO_WINDOW).spawn();
+                let _ = std::process::Command::new(apps::system("shutdown.exe")).args(how.split(' ')).creation_flags(NO_WINDOW).spawn();
             }
             Do::Nothing => {}
             Do::Unpin(p) => {
@@ -1695,6 +1711,7 @@ impl App {
             self.preview.vanish();
             self.pad.vanish();
             self.switch.vanish();
+            hooks::done_switching();
             self.hud.vanish();
             self.settle();
             for t in [Timer::House, Timer::Front, Timer::AutoHide, Timer::HideBar, Timer::ShowDock, Timer::ShowBar] {
@@ -2004,6 +2021,9 @@ impl App {
                 self.close_panel();
                 self.menu.close();
                 self.preview.close();
+                self.pad.vanish();
+                self.switch.vanish();
+                hooks::done_switching();
                 // A different primary monitor may hang off a different GPU.
                 self.reset_gpu();
                 self.arm(Timer::Rebuild, 300);

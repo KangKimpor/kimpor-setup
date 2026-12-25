@@ -356,6 +356,30 @@ pub fn launch(path: &str) {
     });
 }
 
+/// Where Windows keeps a program of its own. By name alone, one next to ours would come first.
+pub fn system(name: &str) -> std::path::PathBuf {
+    let mut buf = [0u16; 260];
+    let n = unsafe { windows::Win32::System::SystemInformation::GetSystemDirectoryW(Some(&mut buf)) } as usize;
+    std::path::PathBuf::from(String::from_utf16_lossy(&buf[..n.min(buf.len())])).join(name)
+}
+
+/// Everybody has the privilege to turn off the PC, but has to say so before using it.
+pub fn may_shut_down() {
+    use windows::Win32::Security::*;
+    unsafe {
+        let mut token = HANDLE::default();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &mut token).is_err() {
+            return;
+        }
+        let mut p = TOKEN_PRIVILEGES { PrivilegeCount: 1, ..Default::default() };
+        p.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
+        if LookupPrivilegeValueW(None, SE_SHUTDOWN_NAME, &mut p.Privileges[0].Luid).is_ok() {
+            let _ = AdjustTokenPrivileges(token, false, Some(&p), 0, None, None);
+        }
+        let _ = CloseHandle(token);
+    }
+}
+
 /// For putting text into an address.
 pub fn escape(s: &str) -> String {
     s.bytes().map(|b| if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect()

@@ -26,6 +26,8 @@ pub struct Switch {
     cards: Vec<Card>,
     chosen: usize,
     cols: usize,
+    /// Side of a cell; smaller when there are very many windows.
+    side: f32,
     /// Column and row of the highlight.
     pick: (Spring, Spring),
     vis: Spring,
@@ -40,6 +42,18 @@ const PAD: f32 = 16.0;
 const TITLE: f32 = 34.0;
 const SIDE: f32 = 30.0;
 
+/// The largest cells, and how many next to each other, with which `n` windows fit on the display.
+fn fit(n: usize, wide: f32, high: f32) -> (f32, usize) {
+    let mut side = CELL;
+    loop {
+        let cols = n.clamp(1, ((wide / side) as usize).max(1));
+        if n.div_ceil(cols) as f32 * side <= high || side < 24.0 {
+            return (side, cols);
+        }
+        side *= 0.9;
+    }
+}
+
 impl Switch {
     pub fn new() -> Result<Self> {
         Ok(Self {
@@ -52,6 +66,7 @@ impl Switch {
             cards: vec![],
             chosen: 0,
             cols: 1,
+            side: CELL,
             pick: (Spring::new(0.0, 48.0, 0.95), Spring::new(0.0, 48.0, 0.95)),
             vis: Spring::new(0.0, 46.0, 0.95),
             mouse: None,
@@ -68,10 +83,10 @@ impl Switch {
 
     pub fn prepare(&mut self, ctx: &Ctx) -> Result<()> {
         let (s, m) = (ctx.scale, ctx.monitor);
-        let room = (m.right - m.left) as f32 / s - (PAD + SIDE) * 2.0;
-        self.cols = self.cards.len().clamp(1, ((room / CELL) as usize).max(1));
+        let (wide, high) = ((m.right - m.left) as f32 / s - (PAD + SIDE) * 2.0, (m.bottom - m.top) as f32 / s - (PAD + SIDE) * 2.0 - TITLE);
+        (self.side, self.cols) = fit(self.cards.len(), wide, high);
         let rows = self.cards.len().div_ceil(self.cols);
-        let (w, h) = (self.cols as f32 * CELL + (PAD + SIDE) * 2.0, rows as f32 * CELL + TITLE + (PAD + SIDE) * 2.0 - 6.0);
+        let (w, h) = (self.cols as f32 * self.side + (PAD + SIDE) * 2.0, rows as f32 * self.side + TITLE + (PAD + SIDE) * 2.0 - 6.0);
         let (w, h) = ((w * s).ceil() as i32, (h * s).ceil() as i32);
         let (left, top) = ((m.left + m.right - w) / 2, (m.top + m.bottom - h) / 2);
         self.win = RECT { left, top, right: left + w, bottom: top + h };
@@ -111,7 +126,7 @@ impl Switch {
 
     fn hit(&self, s: f32, x: f32, y: f32) -> Option<usize> {
         let (x, y) = ((x - self.win.left as f32) / s - SIDE - PAD, (y - self.win.top as f32) / s - SIDE - PAD);
-        let (col, row) = ((x / CELL).floor(), (y / CELL).floor());
+        let (col, row) = ((x / self.side).floor(), (y / self.side).floor());
         let i = row * self.cols as f32 + col;
         (x >= 0.0 && y >= 0.0 && col < self.cols as f32 && i < self.cards.len() as f32).then_some(i as usize)
     }
@@ -182,22 +197,22 @@ impl Switch {
         q.clear();
         let (ink, a) = (surface.ink(), smooth(0.2, 0.9, v));
         let mid = |col: f32, row: f32| {
-            let at = |n: f32| (SIDE + PAD + (n + 0.5) * CELL) * s;
+            let at = |n: f32| (SIDE + PAD + (n + 0.5) * self.side) * s;
             (cx + (at(col) - cx) * k, cy + (at(row) - cy) * k)
         };
         let (px, py) = mid(self.pick.0.x, self.pick.1.x);
-        let half = (CELL * 0.5 - 1.0) * s * k;
+        let half = (self.side * 0.5 - 1.0) * s * k;
         q.push(Kind::Fill, px, py, half, half, 21.0 * s, 0.0, 0.0, alpha(ink, 0.17 * a), None);
         for (i, c) in self.cards.iter().enumerate() {
             let (col, row) = self.cell(i);
-            let ((x, y), half) = (mid(col, row), ICON * 0.5 * s * k);
+            let ((x, y), half) = (mid(col, row), ICON / CELL * self.side * 0.5 * s * k);
             match &c.icon {
                 Some(t) => q.image(t, x, y, half, half, 0.0, a),
                 None => q.push(Kind::Fill, x, y, half * 0.9, half * 0.9, half * 0.5, 0.0, 0.0, alpha(ink, 0.10 * a), None),
             }
         }
         if let Some(c) = self.cards.get(self.chosen) {
-            let wide = self.cols as f32 * CELL + PAD;
+            let wide = self.cols as f32 * self.side + PAD;
             let t = ctx.label(&c.title, Face::Regular, 14.0, wide);
             let y = surface.h as f32 - (SIDE + PAD * 0.5 + TITLE * 0.5 - 1.0) * s;
             q.mask_scaled(&t, cx, cy + (y - cy) * k, k, alpha(ink, 0.92 * a));
@@ -207,5 +222,19 @@ impl Switch {
         ctx.quads = q;
         self.dirty = false;
         r
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn any_number_of_windows_fits() {
+        assert_eq!(fit(5, 1400.0, 800.0), (CELL, 5));
+        for n in [1, 14, 15, 60, 200, 400] {
+            let (side, cols) = fit(n, 930.0, 450.0);
+            assert!(cols as f32 * side <= 930.0 && n.div_ceil(cols) as f32 * side <= 450.0, "{n}: {side} {cols}");
+        }
     }
 }

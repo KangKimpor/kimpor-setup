@@ -51,6 +51,7 @@ static PLACE: Mutex<Vec<(u32, RECT)>> = Mutex::new(vec![]);
 static ASKED: AtomicBool = AtomicBool::new(false);
 
 const RAISE: u32 = WM_APP;
+const ASK: u32 = WM_APP + 1;
 
 /// Whether that news was our own doing.
 pub fn asked() -> bool {
@@ -61,8 +62,11 @@ pub fn is_ours(h: HWND) -> bool {
     !h.is_invalid() && h.0 as isize == WINDOW.load(Relaxed)
 }
 
-pub fn size() -> u32 {
-    SIZE.load(Relaxed)
+/// Icons of another size have to come from the apps.
+pub fn resize(size: u32) {
+    if SIZE.swap(size, Relaxed) != size && running() {
+        let _ = unsafe { PostMessageW(Some(HWND(WINDOW.load(Relaxed) as *mut _)), ASK, WPARAM(0), LPARAM(0)) };
+    }
 }
 
 pub fn running() -> bool {
@@ -154,8 +158,7 @@ unsafe fn run() {
             WINDOW.store(h.0 as isize, Relaxed);
             let _ = ChangeWindowMessageFilterEx(h, WM_COPYDATA, MSGFLT_ALLOW, None); // store apps, too
             raise(h);
-            ASKED.store(true, Relaxed);
-            let _ = SendNotifyMessageW(HWND_BROADCAST, RegisterWindowMessageW(w!("TaskbarCreated")), WPARAM(0), LPARAM(0));
+            ask();
             go_on = pump(Some(explorer), INFINITE);
             WINDOW.store(0, Relaxed);
             let _ = DestroyWindow(h);
@@ -187,6 +190,12 @@ unsafe fn pump(until: Option<HANDLE>, ms: u32) -> bool {
     }
 }
 
+/// Has all apps hand in their icons again.
+unsafe fn ask() {
+    ASKED.store(true, Relaxed);
+    let _ = SendNotifyMessageW(HWND_BROADCAST, RegisterWindowMessageW(w!("TaskbarCreated")), WPARAM(0), LPARAM(0));
+}
+
 unsafe fn raise(h: HWND) {
     let _ = SetWindowPos(h, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
 }
@@ -204,25 +213,30 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
             // Before Explorer gets it: by then the app may have destroyed the picture.
             let known = if c.dwData == 1 { note(data) } else { false };
             let theirs = forward(msg, wp, lp);
-            LRESULT(if known { 1 } else { theirs })
+            // Explorer may have known it already, which is no failure. Not answering at all is one,
+            // and the app should try again.
+            LRESULT(if known && theirs.is_some() { 1 } else { theirs.unwrap_or(0) })
         }
         RAISE => {
             raise(h);
             LRESULT(0)
         }
+        ASK => {
+            ask();
+            LRESULT(0)
+        }
         WM_CLOSE => LRESULT(0),
-        WM_USER..RAISE => LRESULT(forward(msg, wp, lp)),
+        WM_USER..RAISE => LRESULT(forward(msg, wp, lp).unwrap_or(0)),
         _ => DefWindowProcW(h, msg, wp, lp),
     }
 }
 
-unsafe fn forward(msg: u32, wp: WPARAM, lp: LPARAM) -> isize {
+/// What Explorer says, if it says anything.
+unsafe fn forward(msg: u32, wp: WPARAM, lp: LPARAM) -> Option<isize> {
     let mut out = 0;
     let real = taskbar::tray();
-    if !real.is_invalid() {
-        SendMessageTimeoutW(real, msg, wp, lp, SMTO_ABORTIFHUNG, 3000, Some(&mut out));
-    }
-    out as isize
+    let ok = !real.is_invalid() && SendMessageTimeoutW(real, msg, wp, lp, SMTO_ABORTIFHUNG, 3000, Some(&mut out)).0 != 0;
+    ok.then_some(out as isize)
 }
 
 /// What an app says about an icon. Handles are 32 bits wide in there, whatever the app is.

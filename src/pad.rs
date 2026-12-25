@@ -38,6 +38,8 @@ pub struct Pad {
     pub surface: Option<Surface>,
     pub win: RECT,
     pub open: bool,
+    /// Height of the glass.
+    tall: f32,
     since: Instant,
     tries: u8,
     pub dirty: bool,
@@ -75,6 +77,7 @@ impl Pad {
             surface: None,
             win: RECT::default(),
             open: false,
+            tall: TALL,
             dirty: false,
             all: vec![],
             show: vec![],
@@ -94,7 +97,8 @@ impl Pad {
     pub fn prepare(&mut self, ctx: &Ctx) -> Result<()> {
         let (s, m) = (ctx.scale, ctx.monitor);
         self.surface = None; // a window can only have one composition target
-        let (w, h) = (((WIDE + SIDE * 2.0) * s).ceil() as i32, ((TALL + SIDE * 2.0) * s).ceil() as i32);
+        self.tall = TALL.min((m.bottom - m.top) as f32 / s - 60.0); // small displays get fewer rows
+        let (w, h) = (((WIDE + SIDE * 2.0) * s).ceil() as i32, ((self.tall + SIDE * 2.0) * s).ceil() as i32);
         let left = (m.left + m.right - w) / 2;
         let top = m.top + ((m.bottom - m.top - h) as f32 * 0.46) as i32;
         self.win = RECT { left, top, right: left + w, bottom: top + h };
@@ -212,7 +216,7 @@ impl Pad {
     }
 
     fn view(&self) -> f32 {
-        TALL - SEARCH - 1.0
+        self.tall - SEARCH - 1.0
     }
 
     /// How far the grid can move.
@@ -244,7 +248,7 @@ impl Pad {
 
     fn inside(&self, s: f32, sx: f32, sy: f32) -> bool {
         let (x, y) = ((sx - self.win.left as f32) / s - SIDE, (sy - self.win.top as f32) / s - SIDE);
-        (0.0..WIDE).contains(&x) && (0.0..TALL).contains(&y)
+        (0.0..WIDE).contains(&x) && (0.0..self.tall).contains(&y)
     }
 
     // ------------------------------------------------------------------- input
@@ -296,6 +300,11 @@ impl Pad {
             '\u{7f}' => {
                 let keep = self.typed.trim_end().rfind(' ').map_or(0, |i| i + 1);
                 self.typed.truncate(keep);
+            }
+            '\u{1}' => self.typed.clear(), // Ctrl+A, and what comes next replaces it all
+            '\u{16}' => {
+                let more = wnd::pasted();
+                self.typed.extend(more.trim().chars().filter(|c| !c.is_control()).take(60));
             }
             c if !c.is_control() && self.typed.chars().count() < 60 => self.typed.push(c),
             _ => return,
@@ -417,7 +426,7 @@ impl Pad {
         let k = lerp(0.95, 1.0, v);
         let (cx, cy) = (surface.w as f32 * 0.5, surface.h as f32 * 0.5);
         ctx.shapes.clear();
-        ctx.shapes.push(Shape { cx, cy, hx: WIDE * 0.5 * s * k, hy: TALL * 0.5 * s * k, radius: 30.0 * s, fill: 0.0, lift: 0.0, opacity: 1.0 });
+        ctx.shapes.push(Shape { cx, cy, hx: WIDE * 0.5 * s * k, hy: self.tall * 0.5 * s * k, radius: 30.0 * s, fill: 0.0, lift: 0.0, opacity: 1.0 });
         let mut q = std::mem::take(&mut ctx.quads);
         q.clear();
         let (ink, a) = (surface.ink(), smooth(0.25, 0.95, v));

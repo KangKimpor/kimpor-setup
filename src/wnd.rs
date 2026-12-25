@@ -252,27 +252,40 @@ pub fn exclude_from_capture(hwnd: HWND, on: bool) {
     }
 }
 
-/// Brings another app's window to the front, although it was a key that asked and not a click on us.
-pub fn front(hwnd: HWND) {
-    // Whoever sent the last input may choose what is in front.
-    crate::hooks::tap(&[windows::Win32::UI::Input::KeyboardAndMouse::VIRTUAL_KEY(0xE8)]);
-    focus(hwnd);
+/// The text on the clipboard.
+pub fn pasted() -> String {
+    use windows::Win32::System::{DataExchange::*, Memory::*, Ole::CF_UNICODETEXT};
+    unsafe {
+        if OpenClipboard(None).is_err() {
+            return String::new();
+        }
+        let mut text = String::new();
+        if let Ok(h) = GetClipboardData(CF_UNICODETEXT.0 as u32) {
+            let h = HGLOBAL(h.0);
+            let p = GlobalLock(h).cast::<u16>();
+            if !p.is_null() {
+                let all = std::slice::from_raw_parts(p, (GlobalSize(h) / 2).min(400));
+                text = String::from_utf16_lossy(all.split(|c| *c == 0).next().unwrap_or_default());
+                let _ = GlobalUnlock(h);
+            }
+        }
+        let _ = CloseClipboard();
+        text
+    }
 }
 
-/// Takes the keyboard focus, which is also how popups learn that the user clicked elsewhere.
+/// Brings a window to the front, ours or another app's. Whoever sent the last input may do that, so
+/// where it was a key that asked and not a click on us, we send some. (Borrowing the input queue of
+/// the app in front would work too, but if that app hangs, so do we.)
 pub fn focus(hwnd: HWND) {
-    unsafe {
-        if SetForegroundWindow(hwnd).as_bool() && GetForegroundWindow() == hwnd {
-            return;
+    use windows::Win32::UI::Input::KeyboardAndMouse::VIRTUAL_KEY;
+    for _ in 0..3 {
+        unsafe {
+            if SetForegroundWindow(hwnd).as_bool() && GetForegroundWindow() == hwnd {
+                return;
+            }
         }
-        // Opened by keyboard: borrow the foreground thread's input state.
-        use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
-        let (me, other) = (GetCurrentThreadId(), GetWindowThreadProcessId(GetForegroundWindow(), None));
-        if other != 0 && other != me && AttachThreadInput(me, other, true).as_bool() {
-            let _ = BringWindowToTop(hwnd);
-            let _ = SetForegroundWindow(hwnd);
-            let _ = AttachThreadInput(me, other, false);
-        }
+        crate::hooks::tap(&[VIRTUAL_KEY(0xE8)]); // a key that means nothing
     }
 }
 
@@ -320,8 +333,17 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
         }
         WM_MOUSEWHEEL | WM_MOUSEHWHEEL => push(Event::Wheel(id, (wp.0 >> 16) as i16 as f32 / 120.0)),
         WM_KEYDOWN => push(Event::Key(id, wp.0 as u16)),
-        // One half of a character outside the basic plane says nothing by itself.
-        WM_CHAR => char::from_u32(wp.0 as u32).into_iter().for_each(|c| push(Event::Char(id, c))),
+        // Characters outside the basic plane come in halves.
+        WM_CHAR => {
+            static HIGH: AtomicU32 = AtomicU32::new(0);
+            let (unit, high) = (wp.0 as u16, HIGH.swap(0, Relaxed) as u16);
+            if (0xD800..0xDC00).contains(&unit) {
+                HIGH.store(unit as u32, Relaxed);
+            } else {
+                let pair = [high, unit];
+                char::decode_utf16(pair[(high == 0) as usize..].iter().copied()).flatten().for_each(|c| push(Event::Char(id, c)));
+            }
+        }
         WM_MOUSEACTIVATE if !matches!(id, Id::Panel | Id::Menu | Id::Pad) => return LRESULT(MA_NOACTIVATE as isize),
         WM_ACTIVATE if wp.0 & 0xffff == 0 => push(Event::Deactivated(id)),
         WM_DROPFILES => {
