@@ -1,0 +1,383 @@
+//! Notification area icons, without Explorer's notification area.
+//!
+//! Apps hand their icons to whatever window is called `Shell_TrayWnd`. Ours lies on top of Explorer's
+//! and hears of them first, then passes everything on unchanged. So Explorer always knows them too:
+//! notifications work as ever, and nothing is lost when we quit.
+
+use crate::icons;
+use crate::taskbar;
+use crate::wnd;
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering::Relaxed};
+use std::sync::Mutex;
+use std::time::Duration;
+use windows::core::{w, GUID, PCWSTR};
+use windows::Win32::Foundation::*;
+use windows::Win32::System::DataExchange::COPYDATASTRUCT;
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Threading::*;
+use windows::Win32::UI::Input::KeyboardAndMouse::GetDoubleClickTime;
+use windows::Win32::UI::Shell::*;
+use windows::Win32::UI::WindowsAndMessaging::*;
+
+pub struct Icon {
+    /// Ours, and good for as long as the icon is there.
+    pub key: u32,
+    window: isize,
+    id: u32,
+    guid: u128,
+    message: u32,
+    version: u32,
+    hidden: bool,
+    /// `size` x `size`, premultiplied BGRA.
+    pub px: Vec<u8>,
+}
+
+impl Icon {
+    pub fn seen(&self) -> bool {
+        !self.hidden && !self.px.is_empty() && !OURS.contains(&self.guid)
+    }
+}
+
+/// Volume, network, power and the action centre: the bar has its own.
+const OURS: [u128; 4] = [0x7820AE73_23E3_4229_82C1_E41CB67D5B9C, 0x7820AE74_23E3_4229_82C1_E41CB67D5B9C, 0x7820AE75_23E3_4229_82C1_E41CB67D5B9C, 0x7820AE76_23E3_4229_82C1_E41CB67D5B9C];
+
+static ICONS: Mutex<Vec<Icon>> = Mutex::new(vec![]);
+static WINDOW: AtomicIsize = AtomicIsize::new(0);
+static THREAD: AtomicU32 = AtomicU32::new(0);
+/// Icon size in pixels.
+static SIZE: AtomicU32 = AtomicU32::new(16);
+static PLACE: Mutex<Vec<(u32, RECT)>> = Mutex::new(vec![]);
+/// We are the ones who asked all apps for their icons, as Explorer does when it starts.
+static ASKED: AtomicBool = AtomicBool::new(false);
+
+const RAISE: u32 = WM_APP;
+
+/// Whether that news was our own doing.
+pub fn asked() -> bool {
+    ASKED.swap(false, Relaxed)
+}
+
+pub fn is_ours(h: HWND) -> bool {
+    !h.is_invalid() && h.0 as isize == WINDOW.load(Relaxed)
+}
+
+pub fn size() -> u32 {
+    SIZE.load(Relaxed)
+}
+
+pub fn running() -> bool {
+    WINDOW.load(Relaxed) != 0
+}
+
+pub fn with<T>(f: impl FnOnce(&[Icon]) -> T) -> T {
+    f(&ICONS.lock().unwrap_or_else(|e| e.into_inner()))
+}
+
+/// Where the icons are drawn, for apps that ask.
+pub fn placed(at: Vec<(u32, RECT)>) {
+    *PLACE.lock().unwrap_or_else(|e| e.into_inner()) = at;
+}
+
+pub fn start(size: u32) {
+    SIZE.store(size, Relaxed);
+    if cfg!(feature = "snapshot") || THREAD.load(Relaxed) != 0 {
+        return;
+    }
+    let _ = std::thread::Builder::new().name("tray".into()).stack_size(256 << 10).spawn(|| unsafe {
+        THREAD.store(GetCurrentThreadId(), Relaxed);
+        run();
+        THREAD.store(0, Relaxed);
+    });
+}
+
+/// Gives the name back, and waits until Explorer's window is the only one that has it.
+pub fn stop() {
+    let t = THREAD.load(Relaxed);
+    if t == 0 {
+        return;
+    }
+    let _ = unsafe { PostThreadMessageW(t, WM_QUIT, WPARAM(0), LPARAM(0)) };
+    for _ in 0..50 {
+        if THREAD.load(Relaxed) == 0 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// Explorer's window comes to the top now and then. Then icons would go past us.
+pub fn stay_first() {
+    let ours = WINDOW.load(Relaxed);
+    if ours != 0 {
+        unsafe {
+            if FindWindowW(w!("Shell_TrayWnd"), PCWSTR::null()).is_ok_and(|h| h.0 as isize != ours) {
+                let _ = PostMessageW(Some(HWND(ours as *mut _)), RAISE, WPARAM(0), LPARAM(0));
+            }
+        }
+        forget_dead();
+    }
+}
+
+/// Apps that crash do not take their icons with them.
+fn forget_dead() {
+    let mut all = ICONS.lock().unwrap_or_else(|e| e.into_inner());
+    let n = all.len();
+    all.retain(|i| unsafe { IsWindow(Some(HWND(i.window as *mut _))).as_bool() });
+    if all.len() != n {
+        wnd::post(wnd::WM_TRAY, 0);
+    }
+}
+
+unsafe fn run() {
+    let mut m = MSG::default();
+    let _ = PeekMessageW(&mut m, None, WM_USER, WM_USER, PM_NOREMOVE); // creates the queue
+    let Ok(module) = GetModuleHandleW(None) else { return };
+    let class = WNDCLASSW { lpfnWndProc: Some(proc), hInstance: module.into(), lpszClassName: w!("Shell_TrayWnd"), ..Default::default() };
+    RegisterClassW(&class);
+    loop {
+        // An Explorer that starts while there is a taskbar already may think it is not needed.
+        // So ours comes after its own, and goes when Explorer does.
+        let real = taskbar::tray();
+        let mut pid = 0;
+        GetWindowThreadProcessId(real, Some(&mut pid));
+        let explorer = if real.is_invalid() { Err(windows::core::Error::empty()) } else { OpenProcess(PROCESS_SYNCHRONIZE, false, pid) };
+        let Ok(explorer) = explorer else {
+            if !pump(None, 250) {
+                return;
+            }
+            continue;
+        };
+        let ex = WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE;
+        let window = CreateWindowExW(ex, w!("Shell_TrayWnd"), PCWSTR::null(), WS_POPUP, 0, 0, 0, 0, None, None, Some(module.into()), None);
+        let mut go_on = true;
+        if let Ok(h) = window {
+            WINDOW.store(h.0 as isize, Relaxed);
+            let _ = ChangeWindowMessageFilterEx(h, WM_COPYDATA, MSGFLT_ALLOW, None); // store apps, too
+            raise(h);
+            ASKED.store(true, Relaxed);
+            let _ = SendNotifyMessageW(HWND_BROADCAST, RegisterWindowMessageW(w!("TaskbarCreated")), WPARAM(0), LPARAM(0));
+            go_on = pump(Some(explorer), INFINITE);
+            WINDOW.store(0, Relaxed);
+            let _ = DestroyWindow(h);
+        }
+        let _ = CloseHandle(explorer);
+        ICONS.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        wnd::post(wnd::WM_TRAY, 0);
+        if !go_on || window.is_err() {
+            return;
+        }
+    }
+}
+
+/// Handles messages until the process ends or the time is up. False when it is time to stop.
+unsafe fn pump(until: Option<HANDLE>, ms: u32) -> bool {
+    let on = until.map(|h| vec![h]);
+    loop {
+        let r = MsgWaitForMultipleObjectsEx(on.as_deref(), ms, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+        if r == WAIT_TIMEOUT || r == WAIT_FAILED || on.is_some() && r == WAIT_OBJECT_0 {
+            return true;
+        }
+        let mut m = MSG::default();
+        while PeekMessageW(&mut m, None, 0, 0, PM_REMOVE).as_bool() {
+            if m.message == WM_QUIT {
+                return false;
+            }
+            DispatchMessageW(&m);
+        }
+    }
+}
+
+unsafe fn raise(h: HWND) {
+    let _ = SetWindowPos(h, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+}
+
+unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    match msg {
+        WM_COPYDATA if lp.0 != 0 => {
+            let c = &*(lp.0 as *const COPYDATASTRUCT);
+            let data = if c.lpData.is_null() { &[] } else { std::slice::from_raw_parts(c.lpData.cast::<u8>(), c.cbData as usize) };
+            if c.dwData == 3 {
+                if let Some(r) = place(data) {
+                    return LRESULT(r);
+                }
+            }
+            // Before Explorer gets it: by then the app may have destroyed the picture.
+            let known = if c.dwData == 1 { note(data) } else { false };
+            let theirs = forward(msg, wp, lp);
+            LRESULT(if known { 1 } else { theirs })
+        }
+        RAISE => {
+            raise(h);
+            LRESULT(0)
+        }
+        WM_CLOSE => LRESULT(0),
+        WM_USER..RAISE => LRESULT(forward(msg, wp, lp)),
+        _ => DefWindowProcW(h, msg, wp, lp),
+    }
+}
+
+unsafe fn forward(msg: u32, wp: WPARAM, lp: LPARAM) -> isize {
+    let mut out = 0;
+    let real = taskbar::tray();
+    if !real.is_invalid() {
+        SendMessageTimeoutW(real, msg, wp, lp, SMTO_ABORTIFHUNG, 3000, Some(&mut out));
+    }
+    out as isize
+}
+
+/// What an app says about an icon. Handles are 32 bits wide in there, whatever the app is.
+struct Word<'a>(&'a [u8]);
+
+impl Word<'_> {
+    fn u32(&self, at: usize) -> u32 {
+        self.0.get(at..at + 4).map_or(0, |b| u32::from_le_bytes(b.try_into().unwrap()))
+    }
+
+    fn guid(&self, at: usize) -> u128 {
+        let Some(b) = self.0.get(at..at + 16) else { return 0 };
+        GUID::from_values(self.u32(at), u16::from_le_bytes([b[4], b[5]]), u16::from_le_bytes([b[6], b[7]]), b[8..].try_into().unwrap()).to_u128()
+    }
+}
+
+const MAGIC: u32 = 0x3475_3423;
+
+/// Takes note of a new, changed or removed icon. True if it is one we know, or do now.
+fn note(data: &[u8]) -> bool {
+    let d = Word(data);
+    if d.u32(0) != MAGIC || data.len() < 32 {
+        return false;
+    }
+    let (what, window, id, flags) = (NOTIFY_ICON_MESSAGE(d.u32(4)), d.u32(12) as i32 as isize, d.u32(16), NOTIFY_ICON_DATA_FLAGS(d.u32(20)));
+    let guid = if flags.contains(NIF_GUID) { d.guid(944) } else { 0 };
+    let mut all = ICONS.lock().unwrap_or_else(|e| e.into_inner());
+    let at = all.iter().position(|i| if guid != 0 { i.guid == guid } else { i.window == window && i.id == id });
+    let changed = match what {
+        NIM_DELETE => {
+            at.map(|i| all.remove(i));
+            at.is_some()
+        }
+        NIM_SETVERSION => {
+            if let Some(i) = at {
+                all[i].version = d.u32(808);
+            }
+            return at.is_some();
+        }
+        NIM_ADD | NIM_MODIFY => {
+            // An app that has not heard of us yet changes an icon it added before.
+            let whole = flags.contains(NIF_ICON | NIF_MESSAGE);
+            if at.is_none() && what == NIM_MODIFY && !whole {
+                return false;
+            }
+            let i = at.unwrap_or_else(|| {
+                static NEXT: AtomicU32 = AtomicU32::new(1);
+                all.push(Icon { key: NEXT.fetch_add(1, Relaxed), window, id, guid, message: 0, version: 0, hidden: false, px: vec![] });
+                all.len() - 1
+            });
+            let icon = &mut all[i];
+            let before = (icon.hidden, icon.px.is_empty());
+            (icon.window, icon.id) = (window, id);
+            if flags.contains(NIF_MESSAGE) {
+                icon.message = d.u32(24);
+            }
+            if flags.contains(NIF_STATE) && d.u32(292) & NIS_HIDDEN.0 != 0 {
+                icon.hidden = d.u32(288) & NIS_HIDDEN.0 != 0;
+            }
+            let mut drawn = false;
+            if flags.contains(NIF_ICON) {
+                let px = icons::small(HICON(d.u32(28) as i32 as isize as *mut _), SIZE.load(Relaxed) as usize).unwrap_or_default();
+                drawn = px != icon.px;
+                icon.px = px;
+            }
+            drawn || before != (icon.hidden, icon.px.is_empty())
+        }
+        _ => return false,
+    };
+    if changed {
+        wnd::post(wnd::WM_TRAY, 0);
+    }
+    at.is_some() || what != NIM_DELETE
+}
+
+/// Answers an app that asks where its icon is: first the top left corner, then the size.
+fn place(data: &[u8]) -> Option<isize> {
+    let d = Word(data);
+    if d.u32(0) != MAGIC {
+        return None;
+    }
+    let (window, id, guid) = (d.u32(16) as i32 as isize, d.u32(20), d.guid(24));
+    let key = with(|all| all.iter().find(|i| if guid != 0 { i.guid == guid } else { i.window == window && i.id == id }).map(|i| i.key))?;
+    let r = PLACE.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|p| p.0 == key)?.1;
+    let pack = |x: i32, y: i32| (x as u16 as u32 | (y as u16 as u32) << 16) as i32 as isize;
+    match d.u32(4) {
+        1 => Some(pack(r.left, r.top)),
+        2 => Some(pack(r.right - r.left, r.bottom - r.top)),
+        _ => None,
+    }
+}
+
+/// Tells the app that its icon was clicked, the way Explorer would. `x, y` is on the icon.
+pub fn click(key: u32, right: bool, x: i32, y: i32) {
+    let found = with(|all| all.iter().find(|i| i.key == key).map(|i| (HWND(i.window as *mut _), i.id, i.message, i.version)));
+    let Some((window, id, message, version)) = found.filter(|f| f.2 != 0) else { return };
+    /// The last left click: which icon, and when.
+    static LAST: Mutex<(u32, u32)> = Mutex::new((0, 0));
+    unsafe {
+        let mut pid = 0;
+        GetWindowThreadProcessId(window, Some(&mut pid));
+        let _ = AllowSetForegroundWindow(pid); // for its menu
+        let send = |m: u32| {
+            let (wp, lp) = if version >= NOTIFYICON_VERSION_4 {
+                (x as u16 as usize | (y as u16 as usize) << 16, m | id << 16)
+            } else {
+                (id as usize, m)
+            };
+            let _ = PostMessageW(Some(window), message, WPARAM(wp), LPARAM(lp as i32 as isize));
+        };
+        if right {
+            send(WM_RBUTTONDOWN);
+            send(WM_RBUTTONUP);
+            if version >= NOTIFYICON_VERSION {
+                send(WM_CONTEXTMENU);
+            }
+            return;
+        }
+        let now = GetMessageTime() as u32;
+        let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+        let twice = last.0 == key && now.wrapping_sub(last.1) <= GetDoubleClickTime();
+        *last = if twice { (0, 0) } else { (key, now) };
+        send(if twice { WM_LBUTTONDBLCLK } else { WM_LBUTTONDOWN });
+        send(WM_LBUTTONUP);
+        if version >= NOTIFYICON_VERSION && !twice {
+            send(NIN_SELECT);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn word(what: NOTIFY_ICON_MESSAGE, window: u32, id: u32, flags: NOTIFY_ICON_DATA_FLAGS) -> Vec<u8> {
+        let mut v = vec![0u8; 964];
+        for (at, x) in [(0, MAGIC), (4, what.0), (8, 956), (12, window), (16, id), (20, flags.0), (24, 0x8001)] {
+            v[at..at + 4].copy_from_slice(&x.to_le_bytes());
+        }
+        v
+    }
+
+    #[test]
+    fn keeps_track_of_icons() {
+        let count = || with(|all| all.iter().filter(|i| i.window == 77).count());
+        assert!(!note(&word(NIM_MODIFY, 77, 1, NIF_TIP)), "nobody we know");
+        assert!(note(&word(NIM_ADD, 77, 1, NIF_MESSAGE)) && count() == 1);
+        assert!(note(&word(NIM_ADD, 77, 1, NIF_MESSAGE)) && count() == 1, "adding it again changes nothing");
+        assert!(note(&word(NIM_ADD, 77, 2, NIF_MESSAGE)) && count() == 2);
+        let mut version = word(NIM_SETVERSION, 77, 2, NIF_MESSAGE);
+        version[808] = 4;
+        assert!(note(&version) && with(|all| all.iter().any(|i| i.window == 77 && i.id == 2 && i.version == 4)));
+        assert!(note(&word(NIM_DELETE, 77, 1, NIF_MESSAGE)) && count() == 1);
+        assert!(!note(&word(NIM_DELETE, 77, 1, NIF_MESSAGE)));
+        assert!(!note(&[1, 2, 3]) && !note(&[0; 40]) && place(&[0; 8]).is_none());
+        assert!(note(&word(NIM_DELETE, 77, 2, NIF_MESSAGE)) && count() == 0);
+    }
+}

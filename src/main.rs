@@ -22,10 +22,12 @@ mod preview;
 mod reg;
 #[cfg(feature = "snapshot")]
 mod snapshot;
+mod switch;
 mod sys;
 mod taskbar;
 mod text;
 mod tiles;
+mod tray;
 mod wnd;
 
 use std::time::Instant;

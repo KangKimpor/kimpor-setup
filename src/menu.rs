@@ -31,6 +31,10 @@ pub enum Do {
     SetOutput(String),
     /// Opens something through the shell.
     Open(String),
+    /// Notification icons in the bar.
+    Tray,
+    /// Windows' own, for once.
+    Peek,
     Lock,
     Sleep,
     /// Asks before doing the next one.

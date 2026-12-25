@@ -17,6 +17,8 @@ pub struct Config {
     pub replace: bool,
     /// Keep our windows visible to screenshots and screen sharing. Glass then uses still frames.
     pub in_captures: bool,
+    /// Show notification icons in the bar.
+    pub tray: bool,
     pub pins: Vec<String>,
     /// Control Center tiles the user removed.
     pub hidden: Vec<String>,
@@ -35,6 +37,7 @@ impl Default for Config {
             clear_icons: false,
             replace: true,
             in_captures: false,
+            tray: true,
             pins: vec![],
             hidden: vec!["cast".into(), "settings".into(), "lock".into()],
             taskbar: None,
@@ -77,6 +80,7 @@ impl Config {
                 "clear_icons" => c.clear_icons = on,
                 "replace" => c.replace = on,
                 "in_captures" => c.in_captures = on,
+                "tray" => c.tray = on,
                 "pin" => c.pins.push(v.into()),
                 "hidden" => c.hidden.push(v.into()),
                 "taskbar" => c.taskbar = v.parse().ok(),
@@ -89,8 +93,8 @@ impl Config {
     fn format(&self) -> String {
         let b = |x: bool| x as u8;
         let mut s = format!(
-            "icon={}\nmagnify={}\nautohide={}\nfullscreen={}\nclear_icons={}\nreplace={}\nin_captures={}\n",
-            self.icon, self.magnify, b(self.autohide), b(self.fullscreen), b(self.clear_icons), b(self.replace), b(self.in_captures)
+            "icon={}\nmagnify={}\nautohide={}\nfullscreen={}\nclear_icons={}\nreplace={}\nin_captures={}\ntray={}\n",
+            self.icon, self.magnify, b(self.autohide), b(self.fullscreen), b(self.clear_icons), b(self.replace), b(self.in_captures), b(self.tray)
         );
         if let Some(t) = self.taskbar {
             s += &format!("taskbar={t}\n");

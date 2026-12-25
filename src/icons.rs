@@ -64,6 +64,52 @@ fn shell_image(path: &str) -> Result<Pixels> {
     }
 }
 
+/// A notification icon at the size it is shown, premultiplied BGRA.
+pub fn small(icon: HICON, n: usize) -> Option<Vec<u8>> {
+    if icon.is_invalid() {
+        return None;
+    }
+    unsafe {
+        let mut info = ICONINFO::default();
+        GetIconInfo(icon, &mut info).ok()?;
+        let mut b = BITMAP::default();
+        let ok = GetObjectW(info.hbmMask.into(), size_of::<BITMAP>() as i32, Some((&mut b as *mut BITMAP).cast())) != 0;
+        // Without colours the mask holds two pictures, one above the other.
+        let (w, h) = (b.bmWidth, if info.hbmColor.is_invalid() { b.bmHeight / 2 } else { b.bmHeight });
+        let _ = DeleteObject(info.hbmMask.into());
+        let _ = DeleteObject(info.hbmColor.into());
+        if !ok || !(1..=256).contains(&w) || !(1..=256).contains(&h) {
+            return None;
+        }
+        // Drawn on black and on white, the difference tells how much shines through, whatever kind
+        // of icon it is.
+        let head = BITMAPINFOHEADER { biSize: size_of::<BITMAPINFOHEADER>() as u32, biWidth: w, biHeight: -h, biPlanes: 1, biBitCount: 32, ..Default::default() };
+        let on = |ground: u8| -> Option<Vec<u8>> {
+            let mut bits = std::ptr::null_mut();
+            let bmp = CreateDIBSection(None, &BITMAPINFO { bmiHeader: head, ..Default::default() }, DIB_RGB_COLORS, &mut bits, None, 0).ok()?;
+            let px = std::slice::from_raw_parts_mut(bits.cast::<u8>(), (w * h * 4) as usize);
+            px.fill(ground);
+            let dc = CreateCompatibleDC(None);
+            let old = SelectObject(dc, bmp.into());
+            let ok = DrawIconEx(dc, 0, 0, icon, w, h, 0, None, DI_NORMAL).is_ok() && GdiFlush().as_bool();
+            let out = ok.then(|| px.to_vec());
+            SelectObject(dc, old);
+            let _ = DeleteDC(dc);
+            let _ = DeleteObject(bmp.into());
+            out
+        };
+        let (mut px, white) = (on(0)?, on(255)?);
+        for (b, w) in px.as_chunks_mut::<4>().0.iter_mut().zip(white.as_chunks::<4>().0) {
+            b[3] = 255 - (0..3).map(|c| w[c].saturating_sub(b[c])).min().unwrap_or(0);
+            (0..3).for_each(|c| b[c] = b[c].min(b[3]));
+        }
+        let p = Pixels { w: w as usize, h: h as usize, px };
+        let side = w.max(h) as f32;
+        let v = resample(&p, ((w as f32 - side) * 0.5, (h as f32 - side) * 0.5, side), n);
+        Some(v.iter().flat_map(|c| c.map(|x| (x * 255.0).round().clamp(0.0, 255.0) as u8)).collect())
+    }
+}
+
 /// Icons that only come small arrive in the middle of a large empty picture frame.
 fn framed(p: &Pixels) -> bool {
     let (mut frame, mut between) = (0, 0);

@@ -1,4 +1,4 @@
-//! The Windows key, Win+A and the volume keys.
+//! The Windows key, Alt+Tab, Win+A and the volume keys.
 //!
 //! Explorer already owns these, so they need a low-level hook. It lives on its own tiny thread:
 //! typing latency must never depend on what the UI is doing.
@@ -21,6 +21,17 @@ static WIN: AtomicU8 = AtomicU8::new(UP);
 const UP: u8 = 0;
 const ALONE: u8 = 1;
 const USED: u8 = 2;
+
+/// Whether the Windows key and Alt+Tab are ours; not while a game has the screen, for one.
+pub static OURS: AtomicBool = AtomicBool::new(false);
+/// Alt is down and the switcher is up.
+static SWITCHING: AtomicBool = AtomicBool::new(false);
+static TAB_SWALLOWED: AtomicBool = AtomicBool::new(false);
+
+/// The choice was made some other way.
+pub fn done_switching() {
+    SWITCHING.store(false, Relaxed);
+}
 
 /// Marks input we generate ourselves.
 const TAG: usize = 0x4b44_4f43;
@@ -83,11 +94,27 @@ fn handle(key: VIRTUAL_KEY, down: bool) -> bool {
     if down && !matches!(key, VK_LWIN | VK_RWIN) {
         WIN.store(USED, Relaxed);
     }
+    if key == VK_TAB && !down && TAB_SWALLOWED.swap(false, Relaxed) {
+        return true;
+    }
+    if SWITCHING.load(Relaxed) {
+        if let Some(swallow) = switching(key, down) {
+            return swallow;
+        }
+    }
     match key {
+        VK_TAB if down && OURS.load(Relaxed) && held(VK_MENU) && ![VK_CONTROL, VK_LWIN, VK_RWIN].into_iter().any(held) => {
+            TAB_SWALLOWED.store(true, Relaxed);
+            SWITCHING.store(true, Relaxed);
+            // Without another key press the app would open its menu when Alt is released.
+            tap(&[VIRTUAL_KEY(0xE8)]);
+            wnd::post(WM_HOOK, 6 + held(VK_SHIFT) as usize);
+            true
+        }
         VK_LWIN | VK_RWIN if down => {
             // Held keys repeat; only the first press counts.
             if !held(key) {
-                let alone = ![VK_CONTROL, VK_SHIFT, VK_MENU, VK_LBUTTON, VK_RBUTTON, VK_LWIN, VK_RWIN].into_iter().any(held);
+                let alone = OURS.load(Relaxed) && ![VK_CONTROL, VK_SHIFT, VK_MENU, VK_LBUTTON, VK_RBUTTON, VK_LWIN, VK_RWIN].into_iter().any(held);
                 WIN.store(if alone { ALONE } else { USED }, Relaxed);
                 if alone {
                     wnd::post(WM_HOOK, 5);
@@ -129,6 +156,40 @@ fn handle(key: VIRTUAL_KEY, down: bool) -> bool {
 }
 
 /// Asks Windows instead of tracking key-ups, which go missing when the PC is locked with Win+L.
+/// Keys while the switcher is up: whether to swallow them, or `None` if it is not up after all.
+fn switching(key: VIRTUAL_KEY, down: bool) -> Option<bool> {
+    if matches!(key, VK_MENU | VK_LMENU | VK_RMENU) {
+        if !down {
+            SWITCHING.store(false, Relaxed);
+            wnd::post(WM_HOOK, 8);
+        }
+        return Some(false);
+    }
+    if !held(VK_MENU) {
+        // Released where we could not see it, such as on the lock screen.
+        SWITCHING.store(false, Relaxed);
+        wnd::post(WM_HOOK, 9);
+        return None;
+    }
+    if matches!(key, VK_SHIFT | VK_LSHIFT | VK_RSHIFT) || !down {
+        return Some(false);
+    }
+    match key {
+        VK_TAB => {
+            TAB_SWALLOWED.store(true, Relaxed);
+            wnd::post(WM_HOOK, 6 + held(VK_SHIFT) as usize);
+        }
+        VK_RIGHT | VK_DOWN => wnd::post(WM_HOOK, 6),
+        VK_LEFT | VK_UP => wnd::post(WM_HOOK, 7),
+        VK_ESCAPE => {
+            SWITCHING.store(false, Relaxed);
+            wnd::post(WM_HOOK, 9);
+        }
+        _ => {}
+    }
+    Some(true)
+}
+
 fn held(k: VIRTUAL_KEY) -> bool {
     unsafe { GetAsyncKeyState(k.0 as i32) < 0 }
 }

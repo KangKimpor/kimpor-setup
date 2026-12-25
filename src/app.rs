@@ -9,18 +9,20 @@ use crate::dock::{Click, Dock, Item, Kind};
 use crate::gfx::{Gpu, Quads, Source, Surface};
 use crate::menu::{self, Do, Menu, Row};
 use crate::pad::{self, Pad};
+use crate::switch::{self, Switch};
 use crate::panel::{Action, Hud, Panel, State, Tile};
 use crate::preview::{self, Preview};
 use crate::sys::{Cmd, Poster, Reply, Worker};
 use crate::text::Text;
 use crate::wnd::{self, Event, HookKey, Id};
-use crate::{catalog, hooks, login, taskbar, tiles};
+use crate::{bar, catalog, hooks, login, taskbar, tiles, tray};
 use std::sync::mpsc::{channel, Receiver};
 use std::time::{Duration, Instant};
 use windows::core::Result;
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Dwm::DwmFlush;
 use std::os::windows::process::CommandExt;
+use std::sync::atomic::Ordering::Relaxed;
 use windows::Win32::System::Power::SetSuspendState;
 use windows::Win32::System::Shutdown::LockWorkStation;
 use windows::Win32::System::Memory::{HeapOptimizeResources, HeapSetInformation};
@@ -79,8 +81,14 @@ enum Timer {
     Front,
     /// See which apps are installed.
     Apps,
+    /// Notification icons changed. Some do several times a second.
+    Tray,
     /// The launcher was made ready for nothing.
     Unready,
+    /// Alt is still down after Alt+Tab: show what there is to choose from.
+    ShowSwitch,
+    /// See whether Alt is still down.
+    HeldAlt,
     /// The Recycle Bin changed; see which icon it needs.
     Trash,
 }
@@ -104,6 +112,9 @@ pub struct App {
     menu: Menu,
     preview: Preview,
     pad: Pad,
+    switch: Switch,
+    /// Windows in the order they were used, the latest first.
+    recent: Vec<HWND>,
     /// When the list of installed apps was last made.
     listed: Option<Instant>,
     /// Listens at the top of the screen while the bar is away.
@@ -183,6 +194,8 @@ impl App {
             menu: Menu::new()?,
             preview: Preview::new()?,
             pad: Pad::new()?,
+            switch: Switch::new()?,
+            recent: vec![],
             listed: None,
             edge: wnd::create(Id::Edge)?,
             edge_shown: false,
@@ -271,6 +284,12 @@ impl App {
         self.bar.resize(&self.ctx);
         wnd::show(self.edge, false); // it gets placed anew
         self.edge_shown = false;
+        let icon = bar::tray_icon(self.ctx.scale) as u32;
+        if tray::running() && tray::size() != icon {
+            // Pictures of another size have to come from the apps.
+            tray::stop();
+            tray::start(icon);
+        }
         self.reserve();
         Ok(())
     }
@@ -308,11 +327,13 @@ impl App {
         taskbar::watch(true);
         self.shell.hide();
         hooks::start();
+        tray::start(bar::tray_icon(self.ctx.scale) as u32);
     }
 
     fn give_back(&mut self) {
         taskbar::watch(false);
         hooks::stop();
+        tray::stop();
         self.peeking = None;
         if let Some(s) = self.ctx.cfg.taskbar.take() {
             self.shell.restore(s);
@@ -328,6 +349,7 @@ impl App {
         if self.ending_session && login::enabled() {
             taskbar::watch(false);
             hooks::stop();
+            tray::stop();
         } else {
             self.give_back();
         }
@@ -419,7 +441,21 @@ impl App {
                 }
                 Timer::Sleep => self.sleep(),
                 Timer::Trash => self.check_trash(),
+                Timer::Tray => self.bar.dirty = true,
                 Timer::Apps => self.list_apps(),
+                Timer::ShowSwitch => {
+                    if self.switch.surface.is_some() && self.switch.open {
+                        self.switch.show();
+                    }
+                }
+                Timer::HeldAlt => {
+                    if self.switch.open && !alt_held() {
+                        hooks::done_switching();
+                        self.switch_to();
+                    } else if self.switch.open {
+                        self.arm(Timer::HeldAlt, 150);
+                    }
+                }
                 Timer::Unready => {
                     if self.pad.ready() {
                         self.pad.vanish();
@@ -476,6 +512,7 @@ impl App {
         }
         self.check_over(&list);
         self.place_icons();
+        tray::stay_first();
     }
 
     // ------------------------------------------------------------------- glass
@@ -483,7 +520,7 @@ impl App {
     fn set_excluded(&mut self, on: bool) {
         if self.excluded != on {
             self.excluded = on;
-            for h in [self.dock.hwnd, self.bar.hwnd, self.panel.hwnd, self.hud.hwnd, self.menu.hwnd, self.preview.hwnd, self.pad.hwnd] {
+            for h in [self.dock.hwnd, self.bar.hwnd, self.panel.hwnd, self.hud.hwnd, self.menu.hwnd, self.preview.hwnd, self.pad.hwnd, self.switch.hwnd] {
                 wnd::exclude_from_capture(h, on);
             }
             if on {
@@ -501,13 +538,13 @@ impl App {
     }
 
     fn wants_live(&self) -> bool {
-        !self.unseen() && self.dock.visible && !self.ctx.cfg.in_captures && (self.covered || self.waits.0.is_some() || self.panel.visible() || self.pad.surface.is_some() || self.menu.surface.is_some() || self.hud.surface.is_some())
+        !self.unseen() && self.dock.visible && !self.ctx.cfg.in_captures && (self.covered || self.waits.0.is_some() || self.panel.visible() || self.pad.surface.is_some() || self.switch.surface.is_some() || self.menu.surface.is_some() || self.hud.surface.is_some())
     }
 
     /// Captures every glass surface once, then either stays live or goes back to costing nothing.
     fn still(&mut self) {
         // Out of sight behind an app there is nothing to look at. Coming back takes a new picture.
-        let popup = self.panel.surface.is_some() || self.pad.surface.is_some() || self.hud.surface.is_some() || self.menu.surface.is_some();
+        let popup = self.panel.surface.is_some() || self.pad.surface.is_some() || self.switch.surface.is_some() || self.hud.surface.is_some() || self.menu.surface.is_some();
         if self.dock.gone() && (self.bar.solid || self.bar.slide.to > 0.5) && !popup {
             return self.settle();
         }
@@ -534,7 +571,7 @@ impl App {
     /// Glass that has nothing behind it, because capturing failed or the device is new, is drawn
     /// dark rather than not at all.
     fn back_up(&mut self) {
-        for s in [&mut self.dock.surface, &mut self.panel.surface, &mut self.hud.surface, &mut self.menu.surface, &mut self.pad.surface].into_iter().flatten() {
+        for s in [&mut self.dock.surface, &mut self.panel.surface, &mut self.hud.surface, &mut self.menu.surface, &mut self.pad.surface, &mut self.switch.surface].into_iter().flatten() {
             if let Some(b) = &mut s.back {
                 let _ = b.panes(&self.ctx.g);
             }
@@ -587,6 +624,10 @@ impl App {
         if let Some(b) = self.pad.surface.as_mut().and_then(|s| s.back.as_mut()) {
             jobs.push(Job { at: self.pad.win, into: b, blur: 3, measure: all });
             dirty.push(&mut self.pad.dirty);
+        }
+        if let Some(b) = self.switch.surface.as_mut().and_then(|s| s.back.as_mut()) {
+            jobs.push(Job { at: self.switch.win, into: b, blur: 3, measure: all });
+            dirty.push(&mut self.switch.dirty);
         }
         if let Some(b) = self.menu.surface.as_mut().and_then(|s| s.back.as_mut()) {
             jobs.push(Job { at: self.menu.win, into: b, blur: 3, measure: all });
@@ -864,12 +905,18 @@ impl App {
         pid == std::process::id()
     }
 
+    /// The keys of what we replace belong to us for as long as we do.
+    fn claim_keys(&self) {
+        hooks::OURS.store(self.dock.visible && self.ctx.cfg.replace, Relaxed);
+    }
+
     fn set_visible(&mut self, on: bool) {
         if on == self.dock.visible {
             return;
         }
         self.dock.visible = on;
         self.bar.visible = on;
+        self.claim_keys();
         if on {
             let list = self.tracker.windows();
             self.check_over(&list);
@@ -881,6 +928,7 @@ impl App {
             self.menu.close();
             self.preview.close();
             self.pad.close();
+            self.switch.close();
             for t in [Timer::OpenPreview, Timer::ShowDock, Timer::ShowBar] {
                 self.cancel(t);
             }
@@ -898,6 +946,10 @@ impl App {
         let fg = unsafe { GetForegroundWindow() };
         if !fg.is_invalid() && !self.is_ours(fg) {
             self.front = fg;
+            if self.recent.first() != Some(&fg) {
+                self.recent.retain(|h| *h != fg && unsafe { IsWindow(Some(*h)).as_bool() });
+                self.recent.insert(0, fg);
+            }
         }
         let before: Vec<bool> = self.dock.items.iter().map(|i| i.windows.is_empty()).collect();
         self.dock.items.iter_mut().for_each(|i| i.windows.clear());
@@ -1127,6 +1179,51 @@ impl App {
         self.pad.draw(&mut self.ctx).is_ok()
     }
 
+    // ------------------------------------------------------------------ switcher
+
+    fn switch_step(&mut self, back: bool) {
+        if self.switch.open {
+            return self.switch.step(back);
+        }
+        let since = Instant::now();
+        self.close_panel();
+        self.menu.close();
+        self.preview.close();
+        self.pad.close();
+        self.sync_windows();
+        let mut list: Vec<HWND> = self.tracker.windows().iter().map(|w| w.hwnd).collect();
+        // Windows that nobody has been to since we started keep the order they lie in.
+        list.sort_by_key(|h| self.recent.iter().position(|r| r == h).unwrap_or(usize::MAX));
+        if list.is_empty() {
+            return hooks::done_switching();
+        }
+        let here = list[0] == unsafe { GetForegroundWindow() };
+        let first = if back { list.len() - 1 } else { here as usize };
+        let card = |h: HWND| {
+            let app = self.dock.items.iter().find(|i| i.windows.contains(&h));
+            switch::Card { window: h, title: apps::title(h), icon: app.and_then(|i| i.icon.clone()) }
+        };
+        let cards = list.into_iter().map(card).collect();
+        self.switch.start(cards, first);
+        self.arm(Timer::HeldAlt, 150);
+        if self.wake() && self.switch.prepare(&self.ctx).is_ok() && self.prime() {
+            let _ = self.switch.draw(&mut self.ctx);
+            // Whoever has let go by then knows where they are going.
+            self.arm(Timer::ShowSwitch, 45u64.saturating_sub(since.elapsed().as_millis() as u64));
+        }
+    }
+
+    fn switch_to(&mut self) {
+        self.cancel(Timer::ShowSwitch);
+        self.cancel(Timer::HeldAlt);
+        if let Some(h) = self.switch.finish() {
+            if unsafe { IsIconic(h).as_bool() } {
+                apps::activate(h);
+            }
+            wnd::front(h);
+        }
+    }
+
     fn list_apps(&mut self) {
         self.listed = Some(Instant::now());
         catalog::refresh(self.out.clone(), self.ctx.cfg.clear_icons);
@@ -1344,6 +1441,16 @@ impl App {
                     self.pad.close();
                 }
             }
+            Do::Tray => {
+                self.ctx.cfg.tray ^= true;
+                self.ctx.cfg.save();
+                self.bar.dirty = true;
+            }
+            Do::Peek => {
+                self.peeking = Some(Instant::now());
+                self.curtains();
+                self.shell.peek();
+            }
             Do::Lock => _ = unsafe { LockWorkStation() },
             Do::Sleep => _ = std::thread::spawn(|| unsafe { SetSuspendState(false, false, false) }),
             Do::Ask(what, how) => self.system_menu(vec![Row::Action(what.into(), Do::Leave(how)), Row::Action("Cancel".into(), Do::Nothing)]),
@@ -1385,6 +1492,7 @@ impl App {
             Do::Replace => {
                 self.ctx.cfg.replace ^= true;
                 if self.ctx.cfg.replace { self.take_over() } else { self.give_back() }
+                self.claim_keys();
                 self.ctx.cfg.save();
                 self.arm(Timer::Rebuild, 600);
             }
@@ -1555,11 +1663,15 @@ impl App {
                 let x = self.ctx.monitor.left as f32 + self.ctx.px(246.0);
                 self.open_menu(rows, x, self.bar.win.bottom as f32 + self.ctx.px(6.0), false);
             }
+            Spot::Icon(key) => {
+                let (x, y) = cursor();
+                tray::click(key, false, x as i32, y as i32);
+            }
             Spot::Tray => {
-                if self.ctx.cfg.replace {
-                    self.peeking = Some(Instant::now());
-                    self.curtains();
-                    self.shell.peek();
+                if tray::running() {
+                    self.run(Do::Tray);
+                } else if self.ctx.cfg.replace {
+                    self.run(Do::Peek);
                 } else {
                     hooks::tap(&[VK_LWIN, VK_B]);
                 }
@@ -1582,6 +1694,7 @@ impl App {
             self.menu.vanish();
             self.preview.vanish();
             self.pad.vanish();
+            self.switch.vanish();
             self.hud.vanish();
             self.settle();
             for t in [Timer::House, Timer::Front, Timer::AutoHide, Timer::HideBar, Timer::ShowDock, Timer::ShowBar] {
@@ -1729,9 +1842,13 @@ impl App {
                     self.click_bar(s);
                 }
             }
-            Event::RightUp(Id::Bar, x, _) => {
+            Event::RightUp(Id::Bar, x, y) => {
                 self.close_panel();
-                let rows = self.settings_rows();
+                let rows = match self.bar.spot_at(x) {
+                    Some(Spot::Icon(key)) => return tray::click(key, true, x as i32, y as i32),
+                    Some(Spot::Tray) if tray::running() => vec![Row::Check("Notification Icons".into(), self.ctx.cfg.tray, Do::Tray), Row::Action("Show Windows Tray".into(), Do::Peek)],
+                    _ => self.settings_rows(),
+                };
                 let x = x + self.ctx.px(120.0);
                 self.open_menu(rows, x, self.bar.win.bottom as f32 + self.ctx.px(6.0), false);
             }
@@ -1802,6 +1919,14 @@ impl App {
                 }
             }
 
+            Event::Move(Id::Switch, x, y) => self.switch.on_move(self.ctx.scale, x, y),
+            Event::Up(Id::Switch, x, y) => {
+                if self.switch.on_up(self.ctx.scale, x, y) {
+                    hooks::done_switching();
+                    self.switch_to();
+                }
+            }
+
             Event::Move(Id::Menu, x, y) => {
                 let out = self.menu.on_move(self.ctx.scale, x, y);
                 self.menu_out(out);
@@ -1861,6 +1986,9 @@ impl App {
                 match k {
                     HookKey::ControlCenter => self.toggle_panel(),
                     HookKey::Launcher => self.toggle_pad(),
+                    HookKey::Switch(back) => self.switch_step(back),
+                    HookKey::SwitchTo => self.switch_to(),
+                    HookKey::SwitchOff => self.switch.close(),
                     HookKey::GetReady => _ = self.ready_pad(),
                     HookKey::VolumeUp => self.ctx.worker.send(key(0.02)),
                     HookKey::VolumeDown => self.ctx.worker.send(key(-0.02)),
@@ -1907,6 +2035,7 @@ impl App {
                     self.seen_changed();
                 }
             }
+            Event::Tray => self.arm_once(Timer::Tray, 60),
             Event::ExplorerRestarted => {
                 if self.ctx.cfg.replace {
                     taskbar::hide_now();
@@ -2064,7 +2193,7 @@ impl App {
     /// showing what was drawn last.
     fn sleep(&mut self) {
         if self.ctx.g.awake() {
-            let popup = [&self.panel.surface, &self.hud.surface, &self.menu.surface, &self.preview.surface, &self.pad.surface].iter().any(|s| s.is_some());
+            let popup = [&self.panel.surface, &self.hud.surface, &self.menu.surface, &self.preview.surface, &self.pad.surface, &self.switch.surface].iter().any(|s| s.is_some());
             if !self.unseen() {
                 if popup || self.capture.active() {
                     return self.arm(Timer::Sleep, REST);
@@ -2101,11 +2230,11 @@ impl App {
     }
 
     fn surfaces(&mut self) -> impl Iterator<Item = &mut Surface> {
-        [&mut self.dock.surface, &mut self.panel.surface, &mut self.hud.surface, &mut self.menu.surface, &mut self.preview.surface, &mut self.pad.surface].into_iter().flatten()
+        [&mut self.dock.surface, &mut self.panel.surface, &mut self.hud.surface, &mut self.menu.surface, &mut self.preview.surface, &mut self.pad.surface, &mut self.switch.surface].into_iter().flatten()
     }
 
     fn all_dirty(&mut self) {
-        for d in [&mut self.dock.dirty, &mut self.bar.dirty, &mut self.panel.dirty, &mut self.hud.dirty, &mut self.menu.dirty, &mut self.preview.dirty, &mut self.pad.dirty] {
+        for d in [&mut self.dock.dirty, &mut self.bar.dirty, &mut self.panel.dirty, &mut self.hud.dirty, &mut self.menu.dirty, &mut self.preview.dirty, &mut self.pad.dirty, &mut self.switch.dirty] {
             *d = true;
         }
     }
@@ -2133,18 +2262,20 @@ impl App {
         let menu = self.menu.tick(dt);
         let preview = self.preview.tick(dt);
         let pad = self.pad.tick(dt);
+        let switch = self.switch.tick(dt);
         self.dock.dirty |= dock;
         self.panel.dirty |= panel;
         self.hud.dirty |= hud;
         self.menu.dirty |= menu;
         self.preview.dirty |= preview;
         self.pad.dirty |= pad;
+        self.switch.dirty |= switch;
         if self.pad.dirty && self.pad.surface.is_some() {
             self.fill_pad();
         }
         let drew = self.draw();
         self.curtains(); // after drawing, so that nothing old comes into view
-        dock | bar | panel | hud | menu | preview | pad | drew
+        dock | bar | panel | hud | menu | preview | pad | switch | drew
     }
 
     /// Repaints whatever changed, waking the graphics device if there is anything to paint.
@@ -2155,13 +2286,14 @@ impl App {
         self.menu.dirty &= self.menu.surface.is_some();
         self.preview.dirty &= self.preview.surface.is_some();
         self.pad.dirty &= self.pad.surface.is_some();
+        self.switch.dirty &= self.switch.surface.is_some();
         let bar = self.bar.dirty && self.bar.seen() && !self.unseen();
         if bar {
             let _ = self.bar.draw(&mut self.ctx, &self.st);
             self.arm_once(Timer::Sleep, self.rest()); // to let go of the fonts
         }
         let dock = self.dock.dirty && self.dock.seen();
-        if !(dock || self.panel.dirty || self.hud.dirty || self.menu.dirty || self.preview.dirty || self.pad.dirty) || !self.wake() {
+        if !(dock || self.panel.dirty || self.hud.dirty || self.menu.dirty || self.preview.dirty || self.pad.dirty || self.switch.dirty) || !self.wake() {
             return bar;
         }
         if dock && self.dock.surface.as_ref().and_then(|s| s.back.as_ref()).is_some_and(|b| b.panes.is_none()) {
@@ -2196,6 +2328,9 @@ impl App {
             if self.pad.dirty {
                 ok &= self.pad.draw(c).is_ok();
             }
+            if self.switch.dirty {
+                ok &= self.switch.draw(c).is_ok();
+            }
             if !c.g.crowded() {
                 break;
             }
@@ -2210,6 +2345,10 @@ impl App {
 }
 
 /// Whether a mouse button is down, or was since the last time.
+fn alt_held() -> bool {
+    cfg!(feature = "snapshot") || unsafe { GetAsyncKeyState(VK_MENU.0 as i32) < 0 }
+}
+
 #[cfg(not(feature = "snapshot"))]
 fn pressing() -> bool {
     [VK_LBUTTON, VK_RBUTTON, VK_MBUTTON].map(|k| unsafe { GetAsyncKeyState(k.0 as i32) }).into_iter().any(|s| s != 0)
@@ -2268,6 +2407,10 @@ impl App {
         (self.menu.open.then_some((self.menu.win.left, self.menu.win.top)), self.panel.open)
     }
 
+    pub fn switching(&self) -> bool {
+        self.switch.open
+    }
+
     pub fn pad_open(&self) -> bool {
         self.pad.open
     }
@@ -2292,6 +2435,7 @@ impl App {
             (&self.preview.surface, self.preview.win),
             (&self.panel.surface, self.panel.win),
             (&self.pad.surface, self.pad.win),
+            (&self.switch.surface, self.switch.win),
             (&self.hud.surface, self.hud.win),
             (&self.menu.surface, self.menu.win),
         ];

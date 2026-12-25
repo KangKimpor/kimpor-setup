@@ -118,7 +118,27 @@ fn regressions(app: &mut App) {
     run(app, 60);
     aside(app);
     launcher(app);
+    switcher(app);
     println!("regressions ok");
+}
+
+/// Forwards, backwards, by mouse, and giving up. What it ends on is not brought to the front.
+fn switcher(app: &mut App) {
+    for back in [false, true, true, false, false] {
+        app.handle(Event::Hook(HookKey::Switch(back)));
+        for _ in 0..3 {
+            std::thread::sleep(std::time::Duration::from_millis(15));
+            app.frame(DT);
+        }
+    }
+    if app.switching() {
+        [(900.0, 600.0), (960.0, 600.0), (0.0, 0.0)].into_iter().for_each(|(x, y)| app.handle(Event::Move(Id::Switch, x, y)));
+        app.handle(Event::Up(Id::Switch, 0.0, 0.0));
+        assert!(app.switching(), "a click next to it is no choice");
+    }
+    app.handle(Event::Hook(HookKey::SwitchOff));
+    (0..60).for_each(|_| _ = app.frame(DT));
+    assert!(!app.switching(), "the switcher did not close");
 }
 
 /// Opens, searches, chooses with the keyboard and closes. Nothing gets started.
@@ -334,6 +354,11 @@ pub fn run() -> Result<()> {
     wait(&mut app, 60);
     save(&app, "pad-search")?;
     app.handle(Event::Hook(HookKey::Launcher));
+    wait(&mut app, 60);
+    app.handle(Event::Hook(HookKey::Switch(false)));
+    wait(&mut app, 90);
+    save(&app, "switch")?;
+    app.handle(Event::Hook(HookKey::SwitchOff));
     wait(&mut app, 60);
     app.cover(false);
     regressions(&mut app);

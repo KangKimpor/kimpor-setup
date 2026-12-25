@@ -35,12 +35,14 @@ pub enum Id {
     Preview,
     /// The launcher.
     Pad,
+    /// The app switcher.
+    Switch,
 }
 
 impl Id {
     fn from(v: isize) -> Option<Self> {
         use Id::*;
-        [Main, Dock, DockInput, Bar, Edge, Panel, Hud, Menu, Preview, Pad].into_iter().find(|i| *i as isize == v)
+        [Main, Dock, DockInput, Bar, Edge, Panel, Hud, Menu, Preview, Pad, Switch].into_iter().find(|i| *i as isize == v)
     }
 }
 
@@ -56,6 +58,8 @@ pub enum Event {
     Wheel(Id, f32),
     Key(Id, u16),
     Char(Id, char),
+    /// Notification icons came, went or changed.
+    Tray,
     Deactivated(Id),
     CaptureLost(Id),
     Drop(Vec<String>),
@@ -87,11 +91,17 @@ pub enum HookKey {
     Launcher,
     /// It has gone down and may become that.
     GetReady,
+    /// Alt+Tab: on to the next window, or back.
+    Switch(bool),
+    /// Alt was released.
+    SwitchTo,
+    SwitchOff,
 }
 
 pub const WM_WAKE: u32 = WM_APP;
 pub const WM_HOOK: u32 = WM_APP + 1;
 pub const WM_APPBAR: u32 = WM_APP + 2;
+pub const WM_TRAY: u32 = WM_APP + 9;
 pub const WM_TOGGLE: u32 = WM_APP + 3;
 const WM_TRASH: u32 = WM_APP + 4;
 
@@ -242,6 +252,13 @@ pub fn exclude_from_capture(hwnd: HWND, on: bool) {
     }
 }
 
+/// Brings another app's window to the front, although it was a key that asked and not a click on us.
+pub fn front(hwnd: HWND) {
+    // Whoever sent the last input may choose what is in front.
+    crate::hooks::tap(&[windows::Win32::UI::Input::KeyboardAndMouse::VIRTUAL_KEY(0xE8)]);
+    focus(hwnd);
+}
+
 /// Takes the keyboard focus, which is also how popups learn that the user clicked elsewhere.
 pub fn focus(hwnd: HWND) {
     unsafe {
@@ -320,6 +337,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             DragFinish(drop);
             push(Event::Drop(files));
         }
+        WM_TRAY => push(Event::Tray),
         WM_APPBAR => push(Event::AppBar(id, wp.0 as u32, lp.0)),
         WM_HOOK => push(Event::Hook(match wp.0 {
             0 => HookKey::ControlCenter,
@@ -327,7 +345,11 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             2 => HookKey::VolumeDown,
             3 => HookKey::Mute,
             4 => HookKey::Launcher,
-            _ => HookKey::GetReady,
+            5 => HookKey::GetReady,
+            6 => HookKey::Switch(false),
+            7 => HookKey::Switch(true),
+            8 => HookKey::SwitchTo,
+            _ => HookKey::SwitchOff,
         })),
         WM_TRASH => {
             // The details arrive in shared memory that has to be released.
@@ -367,11 +389,11 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
         // The dock's input window has no surface; claiming the erase avoids needless work.
         WM_ERASEBKGND => return LRESULT(1),
         m if m == SHELL_MSG.load(Relaxed) && id == Id::Main => push(Event::Shell(wp.0 as u32, lp.0)),
-        m if m == TASKBAR_MSG.load(Relaxed) && id == Id::Main => push(Event::ExplorerRestarted),
+        m if m == TASKBAR_MSG.load(Relaxed) && id == Id::Main && !crate::tray::asked() => push(Event::ExplorerRestarted),
         _ => return DefWindowProcW(hwnd, msg, wp, lp),
     }
     match msg {
-        WM_MOUSEMOVE | WM_LBUTTONDOWN | WM_LBUTTONUP | WM_RBUTTONUP | WM_KEYDOWN | WM_APPBAR | WM_HOOK | WM_TOGGLE | WM_TRASH => LRESULT(0),
+        WM_MOUSEMOVE | WM_LBUTTONDOWN | WM_LBUTTONUP | WM_RBUTTONUP | WM_KEYDOWN | WM_APPBAR | WM_TRAY | WM_HOOK | WM_TOGGLE | WM_TRASH => LRESULT(0),
         _ => DefWindowProcW(hwnd, msg, wp, lp),
     }
 }

@@ -112,6 +112,19 @@ impl Paper<'_> {
         }
     }
 
+    /// An `n` x `n` picture, premultiplied BGRA, with its top left at `x, y`.
+    pub fn picture(&mut self, px: &[u8], n: usize, x: usize, y: usize) {
+        for (j, row) in px.as_chunks::<4>().0.chunks_exact(n.max(1)).enumerate() {
+            for (i, s) in row.iter().enumerate().filter(|(i, s)| s[3] > 0 && x + i < self.w && y + j < self.h) {
+                let through = 255 - s[3] as u32;
+                let d = &mut self.px[(y + j) * self.w + x + i];
+                for (d, s) in d.iter_mut().zip(s) {
+                    *d = s.saturating_add((*d as u32 * through / 255) as u8);
+                }
+            }
+        }
+    }
+
     pub fn mask_centered(&mut self, m: &Mask, cx: f32, cy: f32, c: Color) {
         self.mask(m, cx - m.w as f32 * 0.5, cy - m.h as f32 * 0.5, c);
     }

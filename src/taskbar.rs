@@ -28,8 +28,17 @@ fn data(hwnd: HWND) -> APPBARDATA {
     APPBARDATA { cbSize: size_of::<APPBARDATA>() as u32, hWnd: hwnd, uCallbackMessage: WM_APPBAR, ..Default::default() }
 }
 
-fn tray() -> HWND {
-    let h = unsafe { FindWindowW(w!("Shell_TrayWnd"), PCWSTR::null()).unwrap_or_default() };
+/// Explorer's own, not the one that we put in front of it.
+pub fn tray() -> HWND {
+    let mut h = HWND::default();
+    let mut prev = None;
+    while let Ok(next) = unsafe { FindWindowExW(None, prev, w!("Shell_TrayWnd"), PCWSTR::null()) } {
+        if !crate::tray::is_ours(next) {
+            h = next;
+            break;
+        }
+        prev = Some(next);
+    }
     if !h.is_invalid() {
         TRAY_HWND.store(h.0 as isize, Relaxed);
     }
@@ -51,6 +60,9 @@ fn each_taskbar(mut f: impl FnMut(HWND)) {
 }
 
 fn is_taskbar_window(hwnd: HWND) -> bool {
+    if crate::tray::is_ours(hwnd) {
+        return false;
+    }
     if hwnd.0 as isize == TRAY_HWND.load(Relaxed) && !hwnd.is_invalid() {
         return true;
     }
@@ -343,6 +355,7 @@ pub fn restore(state: u32) {
 /// Puts the taskbar back whatever state things are in, going by what was saved before we hid it.
 /// Used for crashes, failed starts, the end of the session and `--restore`.
 pub fn rescue(force: bool) {
+    crate::tray::stop();
     let mut cfg = crate::config::Config::load();
     let saved = cfg.taskbar.take();
     PEEKING.store(false, SeqCst);

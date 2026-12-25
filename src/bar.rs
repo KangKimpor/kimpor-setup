@@ -7,6 +7,7 @@ use crate::paper::{self, Paper};
 use crate::panel::{volume_icon, State};
 use crate::sys::power::{self, Power};
 use crate::text::Face;
+use crate::tray;
 use crate::wnd::{self, Id};
 use windows::core::{w, Result, PCWSTR};
 use windows::Win32::Foundation::*;
@@ -18,6 +19,8 @@ pub enum Spot {
     Start,
     App,
     Tray,
+    /// A notification icon.
+    Icon(u32),
     Volume,
     Wifi,
     Battery,
@@ -232,7 +235,7 @@ impl Bar {
             self.spots.push((Spot::Battery, x0, x));
             x = x0 - 2.0 * s;
         }
-        let icons = [(Spot::Wifi, if st.wifi == Some(false) { '\u{EB5E}' } else { '\u{E701}' }), (Spot::Volume, volume_icon(st.volume, st.muted)), (Spot::Tray, '\u{E70E}')];
+        let icons = [(Spot::Wifi, if st.wifi == Some(false) { '\u{EB5E}' } else { '\u{E701}' }), (Spot::Volume, volume_icon(st.volume, st.muted)), (Spot::Tray, if !tray::running() { '\u{E70E}' } else if ctx.cfg.tray { '\u{E76C}' } else { '\u{E76B}' })];
         for (spot, icon) in icons {
             let x0 = x - 30.0 * s;
             glow(q, spot, x0, x, right);
@@ -241,7 +244,33 @@ impl Bar {
             self.spots.push((spot, x0, x));
             x = x0 - 2.0 * s;
         }
+        let mut places = vec![];
+        if ctx.cfg.tray {
+            // Never into the name of the app.
+            let stop = self.spots.iter().find(|p| p.0 == Spot::App).map_or(44.0 * s, |p| p.2) + 12.0 * s;
+            let (n, wide) = (tray_icon(s), 26.0 * s);
+            tray::with(|all| {
+                for i in all.iter().filter(|i| i.seen() && i.px.len() == n * n * 4) {
+                    let x0 = x - wide;
+                    if x0 < stop {
+                        break;
+                    }
+                    glow(q, Spot::Icon(i.key), x0, x, right);
+                    q.picture(&i.px, n, ((x0 + x - n as f32) * 0.5).round() as usize, ((h - n as f32) * 0.5).round() as usize);
+                    self.spots.push((Spot::Icon(i.key), x0, x));
+                    let at = self.win;
+                    places.push((i.key, RECT { left: at.left + x0 as i32, right: at.left + x as i32, ..at }));
+                    x = x0;
+                }
+            });
+        }
+        tray::placed(places);
     }
+}
+
+/// Size of a notification icon in pixels.
+pub fn tray_icon(scale: f32) -> usize {
+    (16.0 * scale).round() as usize
 }
 
 fn clock() -> String {
