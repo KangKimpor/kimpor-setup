@@ -67,10 +67,17 @@ writes frames to disk without touching your desktop; see `src/snapshot.rs`.
 
 - One Direct3D 11 pass per surface draws the glass, and DirectComposition puts it on screen.
   Shaders are compiled at build time.
+- Over bright windows the glass turns light and its contents dark, decided once per opening.
 - At rest nothing is captured or drawn. The dock keeps one still of the wallpaper and only follows
   the screen while a window is behind it or a panel is open.
 - Closed panels free their surfaces. The system worker thread exits a few seconds after it is needed.
 - Window procedures only queue events and one loop handles them, so there is no locking in the UI.
+- Requests to Explorer, which can take seconds, run on their own thread.
+
+Measured on one laptop (Intel graphics, 1920x1200 at 165 Hz, December 2026): 0 % CPU at rest, about
+1.5 % of one core with live glass open, first window 0.4 s after launch, `Win+A` on screen in about
+30 ms. Resident memory falls to a few MB when idle and is about 26 MB private while in use; committed
+memory is about 45 MB, most of it the graphics driver's.
 
 | File | Job |
 | --- | --- |

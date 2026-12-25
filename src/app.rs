@@ -416,7 +416,10 @@ impl App {
             }
             let m = self.ctx.monitor;
             let covers = r.left <= m.left && r.top <= m.top && r.right >= m.right && r.bottom >= m.bottom;
-            covers && !matches!(taskbar::class(h).as_str(), "Progman" | "WorkerW" | "XamlExplorerHostIslandWindow" | "Windows.UI.Core.CoreWindow" | "ForegroundStaging" | "MultitaskingViewFrame")
+            // A maximised window overhangs the edges and covers everything for a moment whenever the
+            // work area changes; a fullscreen one matches the monitor exactly.
+            let maximised = IsZoomed(h).as_bool() && r.left < m.left && r.top < m.top;
+            covers && !maximised && !matches!(taskbar::class(h).as_str(), "Progman" | "WorkerW" | "XamlExplorerHostIslandWindow" | "Windows.UI.Core.CoreWindow" | "ForegroundStaging" | "MultitaskingViewFrame")
         }
     }
 
