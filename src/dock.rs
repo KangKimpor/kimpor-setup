@@ -259,9 +259,10 @@ impl Dock {
     }
 
     /// First row of the surface that glass can show up in or look at, refraction included.
-    pub fn glass_top(&self) -> u32 {
+    pub fn glass_top(&self, scale: f32) -> u32 {
         let h = (self.win.bottom - self.win.top) as f32;
-        (h - self.margin - self.plate_h() * 1.6).max(0.0) as u32
+        let look = (self.plate_h() * 0.6).max(20.0 * scale + 20.0); // refraction, then blur
+        (h - self.margin - self.plate_h() - look).max(0.0) as u32
     }
 
     fn place_input(&mut self, ctx: &Ctx, force: bool) {
@@ -402,8 +403,11 @@ impl Dock {
     }
 
     pub fn cancel_press(&mut self) {
-        if self.press.take().is_some_and(|p| p.dragging) {
-            self.on_leave();
+        if let Some(p) = self.press.take() {
+            self.dirty = true;
+            if p.dragging {
+                self.on_leave();
+            }
         }
     }
 

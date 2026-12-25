@@ -31,6 +31,7 @@ pub struct Job<'a> {
 impl Job<'_> {
     /// Everything that follows from a new sharp picture.
     pub fn finish(&mut self, g: &Gpu) -> Result<()> {
+        self.into.rest = None;
         let p = self.into.panes(g)?;
         g.blur(p, self.blur)?;
         if self.measure {

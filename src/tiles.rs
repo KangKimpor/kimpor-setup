@@ -12,6 +12,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use windows::Win32::Foundation::HWND;
 
@@ -95,18 +96,29 @@ fn store(path: &str, clear: bool, info: Option<&AppInfo>, px: &[u8]) {
     let to = file(path, clear);
     let _ = fs::create_dir_all(dir());
     // Another copy may be reading: swap the finished file in.
-    let tmp = to.with_extension(format!("{}", std::process::id()));
+    static N: AtomicU32 = AtomicU32::new(0);
+    let tmp = to.with_extension(format!("{}-{}", std::process::id(), N.fetch_add(1, Relaxed)));
     if fs::write(&tmp, data).is_ok() && fs::rename(&tmp, &to).is_err() {
         let _ = fs::remove_file(&tmp);
     }
 }
 
+/// How long the shell may take over one icon.
+const PATIENCE: Duration = Duration::from_secs(10);
+
 /// Makes tiles off the UI thread and reports each as it is ready. The windows, if any, are asked
 /// for their icon when the shell has none.
 pub fn fetch(out: Poster, clear: bool, want: Vec<(String, Option<isize>)>) {
     let _ = std::thread::Builder::new().name("tiles".into()).stack_size(256 << 10).spawn(move || {
-        // A command line holds 32k characters, which is some 100 paths.
-        for want in want.chunks(40) {
+        // A command line holds 32k characters.
+        let mut room = 0;
+        let starts_new = |a: &(String, _), _: &_| {
+            room += a.0.len() + 3;
+            let full = room > 24_000;
+            room *= !full as usize;
+            !full
+        };
+        for want in want.chunk_by(starts_new) {
             let mut left: Vec<_> = want.iter().collect();
             let done = |line: &str, left: &mut Vec<&(String, Option<isize>)>| {
                 let Some(i) = left.iter().position(|w| w.0 == line) else { return };
@@ -121,12 +133,14 @@ pub fn fetch(out: Poster, clear: bool, want: Vec<(String, Option<isize>)>) {
                 }
                 out.send(Reply::Tile(path.clone(), clear));
             };
-            if let Some(from) = helper(clear, want.iter().map(|w| w.0.as_str())) {
-                BufReader::new(from).lines().map_while(Result::ok).for_each(|l| done(&l, &mut left));
-            }
-            // Whatever the helper did not get to: it failed to start, or some shell extension crashed it.
-            while let Some(w) = left.first() {
-                done(&w.0, &mut left);
+            while !left.is_empty() {
+                if let Some(from) = helper(clear, left.iter().map(|w| w.0.as_str())) {
+                    BufReader::new(from).lines().map_while(Result::ok).for_each(|l| done(&l, &mut left));
+                }
+                // Some shell extension crashed or stalled it: go on without the one it was at.
+                if let Some(w) = left.first() {
+                    done(&w.0, &mut left);
+                }
             }
         }
     });
@@ -141,32 +155,49 @@ fn helper<'a>(clear: bool, paths: impl Iterator<Item = &'a str>) -> Option<std::
 
 /// The helper process: `--tiles <clear> <path>...`. Prints each path once its tile is written.
 pub fn make(mut args: impl Iterator<Item = String>) {
-    use windows::Win32::System::Com::*;
+    use windows::Win32::System::{Com::*, Threading::*};
     unsafe {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
     }
     let clear = args.next().as_deref() == Some("1");
+    static MADE: AtomicU32 = AtomicU32::new(0);
+    std::thread::spawn(|| {
+        let mut seen = u32::MAX;
+        while seen != MADE.load(Relaxed) {
+            seen = MADE.load(Relaxed);
+            std::thread::sleep(PATIENCE);
+        }
+        // Not a normal exit, which would wait for whatever is stuck.
+        unsafe { TerminateProcess(GetCurrentProcess(), 1) }
+    });
     for path in args {
         match path.as_str() {
             LAUNCHER => store(LAUNCHER, clear, None, &icons::launcher(clear)),
             TRASH_FULL | TRASH_EMPTY => {
-                let px = icons::load("shell:RecycleBinFolder", false, clear).unwrap_or_default();
                 // Filed under what the bin is now, which may no longer be what was asked for.
-                store(if apps::trash_full() { TRASH_FULL } else { TRASH_EMPTY }, clear, None, &px);
+                let now = if apps::trash_full() { TRASH_FULL } else { TRASH_EMPTY };
+                let px = icons::load("shell:RecycleBinFolder", false, clear).or_else(|| pixels(now, clear));
+                store(now, clear, None, &px.unwrap_or_default());
             }
-            p => store(p, clear, apps::resolve(p).as_ref(), &icons::load(p, true, clear).unwrap_or_default()),
+            p => {
+                let info = apps::resolve(p);
+                // An icon found earlier, perhaps on a window, beats none at all.
+                let px = icons::load(p, true, clear).or_else(|| info.as_ref().and_then(|_| pixels(p, clear)));
+                store(p, clear, info.as_ref(), &px.unwrap_or_default());
+            }
         }
         let mut out = std::io::stdout().lock();
         let _ = writeln!(out, "{path}").and_then(|_| out.flush());
+        MADE.fetch_add(1, Relaxed);
     }
     tidy();
 }
 
-/// Removes tiles nobody has asked for in a long time.
+/// Removes tiles nobody has asked for in a long time, and files a crash left unfinished.
 fn tidy() {
     for e in fs::read_dir(dir()).into_iter().flatten().flatten() {
-        let old = e.metadata().and_then(|m| m.modified()).is_ok_and(|t| t.elapsed().is_ok_and(|a| a > STALE * 6));
-        if old && Path::new(&e.file_name()).extension().is_some_and(|x| x == "tile") {
+        let limit = if Path::new(&e.file_name()).extension().is_some_and(|x| x == "tile") { STALE * 6 } else { Duration::from_secs(3600) };
+        if e.metadata().and_then(|m| m.modified()).is_ok_and(|t| t.elapsed().is_ok_and(|a| a > limit)) {
             let _ = fs::remove_file(e.path());
         }
     }

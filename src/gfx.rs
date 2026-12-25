@@ -228,6 +228,8 @@ pub struct Live {
     vb: ID3D11Buffer,
     /// The icon array and how many slices it has.
     icons: RefCell<Option<(ID3D11Texture2D, ID3D11ShaderResourceView, usize)>>,
+    /// Some icon still lacks its smaller versions.
+    unshrunk: Cell<bool>,
     masks: RefCell<Option<ID3D11Texture2D>>,
 }
 
@@ -311,7 +313,6 @@ impl Gpu {
                 let _ = self.fill_icons();
             } else {
                 l.put_icon(i, &icon.from);
-                l.shrink_icons();
             }
         }
         icon
@@ -320,7 +321,10 @@ impl Gpu {
     /// (Re)creates the icon array with room for every slot and uploads all of them.
     fn fill_icons(&self) -> Result<()> {
         let l = self.live()?;
-        let slots = self.slots.borrow();
+        let mut slots = self.slots.borrow_mut();
+        while slots.last().is_some_and(|s| s.strong_count() == 0) {
+            slots.pop();
+        }
         let n = slots.len().max(1).next_multiple_of(SLICES);
         l.new_icons(n)?;
         for (i, s) in slots.iter().enumerate() {
@@ -328,7 +332,6 @@ impl Gpu {
                 l.put_icon(i, &icon.from);
             }
         }
-        l.shrink_icons();
         Ok(())
     }
 
@@ -347,8 +350,8 @@ impl Gpu {
         let s = self.shelf.get();
         let height = if grow { (s.height * 2).min(4096) } else { s.height };
         self.shelf.set(Shelf { x: 0, y: 0, row: 0, height, full: false, age: s.age + 1 });
-        if let Some(l) = self.live.as_ref().filter(|_| height != s.height) {
-            l.masks.replace(None);
+        if let Some(l) = &self.live {
+            l.masks.replace(None); // no leftovers between the new ones
         }
     }
 
@@ -398,6 +401,7 @@ impl Gpu {
     /// Draws glass shapes and then quads into `rtv`.
     fn paint(&self, rtv: &ID3D11RenderTargetView, w: u32, h: u32, back: Option<&Backdrop>, optics: &Optics, shapes: &[Shape], quads: &Quads) -> Result<()> {
         let l = self.live()?;
+        l.shrink_icons();
         unsafe {
             l.bind_target(rtv, w, h);
             l.ctx.ClearRenderTargetView(rtv, &[0.0; 4]);
@@ -490,7 +494,7 @@ impl Gpu {
 fn cells(shapes: &[Shape], o: &Optics, w: u32, h: u32, out: &mut [[u32; 4]; MAX_CELLS]) -> usize {
     let blend = o.goo.max(0.0);
     let reach = 26.0 * o.scale + 2.0 * blend + 1.0;
-    let mut size = 40.0 * o.scale;
+    let mut size = (40.0 * o.scale).ceil(); // whole pixels, or the count below is off
     let all = shapes.iter().filter(|s| s.opacity > 0.001).fold([f32::MAX, f32::MAX, 0.0, 0.0], |r: [f32; 4], s| {
         [r[0].min(s.cx - s.hx - reach), r[1].min(s.cy - s.hy - reach), r[2].max(s.cx + s.hx + reach), r[3].max(s.cy + s.hy + reach)]
     });
@@ -503,7 +507,7 @@ fn cells(shapes: &[Shape], o: &Optics, w: u32, h: u32, out: &mut [[u32; 4]; MAX_
         size = f32::MAX;
     }
     while ((r - l) / size).ceil() * ((b - t) / size).ceil() > MAX_CELLS as f32 {
-        size *= 1.25;
+        size = (size * 1.25).ceil();
     }
     let mut n = 0;
     let mut y = t;
@@ -640,6 +644,7 @@ impl Live {
                 small,
                 vb,
                 icons: RefCell::new(None),
+                unshrunk: Cell::new(false),
                 masks: RefCell::new(None),
                 dev,
                 ctx,
@@ -698,12 +703,13 @@ impl Live {
         };
         if let (Some((tex, ..)), true) = (&*self.icons.borrow(), px.len() == ICON * ICON * 4) {
             unsafe { self.ctx.UpdateSubresource(tex, slot as u32 * 4, None::<*const D3D11_BOX>, px.as_ptr().cast(), ICON as u32 * 4, 0) };
+            self.unshrunk.set(true);
         }
     }
 
-    /// Builds the smaller versions of all icons.
+    /// Builds the smaller versions of all icons if any of them is new.
     fn shrink_icons(&self) {
-        if let Some((_, srv, _)) = &*self.icons.borrow() {
+        if let (Some((_, srv, _)), true) = (&*self.icons.borrow(), self.unshrunk.take()) {
             unsafe { self.ctx.GenerateMips(srv) };
         }
     }
@@ -725,14 +731,8 @@ impl Live {
             unsafe { self.ctx.PSSetShaderResources(3, Some(&[Some(srv)])) };
             *masks = Some(tex);
         }
-        // Blank the gap to the right as well: a reused shelf still has the old text in it.
-        let (gw, gh) = ((w + 1).min(SHELF_W - x), (h + 1).min(height - y));
-        let mut px = vec![0u8; (gw * gh) as usize];
-        for (d, s) in px.chunks_exact_mut(gw as usize).zip(a8.chunks_exact(w as usize)) {
-            d[..w as usize].copy_from_slice(s);
-        }
-        let b = D3D11_BOX { left: x, top: y, front: 0, right: x + gw, bottom: y + gh, back: 1 };
-        unsafe { self.ctx.UpdateSubresource(masks.as_ref().unwrap(), 0, Some(&b), px.as_ptr().cast(), gw, 0) };
+        let b = D3D11_BOX { left: x, top: y, front: 0, right: x + w, bottom: y + h, back: 1 };
+        unsafe { self.ctx.UpdateSubresource(masks.as_ref().unwrap(), 0, Some(&b), a8.as_ptr().cast(), w, 0) };
         Ok(())
     }
 
@@ -817,8 +817,8 @@ pub struct Backdrop {
     pub panes: Option<Panes>,
     /// Mean brightness of the left and right halves, 0..1.
     pub luma: (f32, f32),
-    /// The sharp picture from some row down, kept while the device is gone.
-    rest: Option<(u32, u32, Vec<u8>)>,
+    /// The sharp picture from some row down for when the device is gone, until there is a new one.
+    pub rest: Option<(u32, u32, Vec<u8>)>,
 }
 
 impl Backdrop {
@@ -842,7 +842,7 @@ impl Backdrop {
 
     /// Moves the picture out of the device. Only rows from `top` down will be needed again.
     fn stash(&mut self, g: &Gpu, top: u32, blur: u32) {
-        if let Some(p) = self.panes.take() {
+        if let (Some(p), None) = (self.panes.take(), &self.rest) {
             let top = top.min(self.h - 1);
             self.rest = g.read(&p.sharp, top).ok().map(|(px, w, h)| (top, blur, thin(&px, w, h)));
         }
@@ -850,9 +850,9 @@ impl Backdrop {
 
     /// Puts the picture back. Returns false if there is none, so a new one has to be taken.
     fn unstash(&mut self, g: &Gpu) -> bool {
-        let Some((top, blur, px)) = self.rest.take() else { return false };
-        let (w, h) = (self.w, self.h);
-        let px = thicken(&px, w as usize, (h - top) as usize);
+        let Some((top, blur, px)) = &self.rest else { return false };
+        let (w, h, top, blur) = (self.w, self.h, *top, *blur);
+        let px = thicken(px, w as usize, (h - top) as usize);
         (|| -> Result<()> {
             let p = self.panes(g)?;
             let b = D3D11_BOX { left: 0, top, front: 0, right: w, bottom: h, back: 1 };
@@ -897,6 +897,10 @@ fn thicken(v: &[u8], w: usize, h: usize) -> Vec<u8> {
     out
 }
 
+/// A copy of what was drawn: BGRA, width, height.
+#[cfg(feature = "snapshot")]
+pub type Shot = Option<(Vec<u8>, usize, usize)>;
+
 /// A composition surface: the compositor holds on to its last frame whether or not we do.
 struct Handle(HANDLE);
 
@@ -918,7 +922,7 @@ pub struct Surface {
     pub w: u32,
     pub h: u32,
     #[cfg(feature = "snapshot")]
-    pub shot: RefCell<Option<(Vec<u8>, usize, usize)>>,
+    pub shot: RefCell<Shot>,
 }
 
 impl Surface {
@@ -1008,10 +1012,16 @@ mod tests {
 
     #[test]
     fn cells_cover_every_pixel_near_a_shape_once() {
-        let o = Optics { scale: 1.25, goo: 20.0, frost: 0.0, refraction: 0.0, bevel: 1.0, tint: 0.0, opacity: 1.0, shadow: 0.0 };
+        for scale in [1.0, 1.1, 1.25, 1.33, 1.75, 2.5] {
+            cells_at(scale);
+        }
+    }
+
+    fn cells_at(scale: f32) {
+        let o = Optics { scale, goo: 20.0, frost: 0.0, refraction: 0.0, bevel: 1.0, tint: 0.0, opacity: 1.0, shadow: 0.0 };
         let shape = |cx, cy, hx, hy| Shape { cx, cy, hx, hy, opacity: 1.0, ..Default::default() };
         let shapes = [shape(100.3, 90.0, 40.0, 40.0), shape(330.0, 80.5, 95.0, 40.0), shape(260.0, 700.0, 250.0, 38.0), Shape { opacity: 0.0, ..shape(50.0, 400.0, 20.0, 20.0) }];
-        let (w, h) = (525u32, 900u32);
+        let (w, h) = ((420.0 * scale) as u32, (720.0 * scale) as u32);
         for shapes in [&shapes[..], &shapes[..1], &shapes[3..]] {
             let mut out = [[0; 4]; MAX_CELLS];
             let n = cells(shapes, &o, w, h, &mut out);

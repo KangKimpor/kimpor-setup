@@ -14,6 +14,7 @@ mod hooks;
 mod icons;
 mod menu;
 mod panel;
+mod paper;
 mod preview;
 mod reg;
 #[cfg(feature = "snapshot")]

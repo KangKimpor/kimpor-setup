@@ -165,6 +165,16 @@ impl Preview {
         Ok(())
     }
 
+    /// Gone at once.
+    pub fn vanish(&mut self) {
+        self.open = false;
+        self.cards.clear();
+        self.surface = None;
+        self.owner = None;
+        self.icon = None;
+        wnd::show(self.hwnd, false);
+    }
+
     pub fn close(&mut self) {
         self.open = false;
         self.vis.to = 0.0;
@@ -243,11 +253,7 @@ impl Preview {
             busy |= c.pick.step(dt) | c.tilt.step(dt);
         }
         if !self.open && self.vis.x < 0.02 {
-            self.cards.clear();
-            self.surface = None;
-            self.owner = None;
-            self.icon = None;
-            wnd::show(self.hwnd, false);
+            self.vanish();
             return false;
         }
         busy

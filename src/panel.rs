@@ -235,6 +235,14 @@ impl Panel {
         self.dirty = true;
     }
 
+    /// Gone at once, with the surface and its backdrop.
+    pub fn vanish(&mut self) {
+        self.open = false;
+        self.surface = None;
+        self.slots.clear();
+        wnd::show(self.hwnd, false);
+    }
+
     pub fn close(&mut self) {
         self.open = false;
         self.vis.to = 0.0;
@@ -463,10 +471,7 @@ impl Panel {
             }
         }
         if !self.open && self.vis.x < 0.02 {
-            // Closed panels keep nothing: surface, backdrop and art all go.
-            self.surface = None;
-            self.slots.clear();
-            wnd::show(self.hwnd, false);
+            self.vanish();
             return false;
         }
         busy
@@ -689,6 +694,11 @@ impl Hud {
         self.dirty = true;
     }
 
+    pub fn vanish(&mut self) {
+        self.surface = None;
+        wnd::show(self.hwnd, false);
+    }
+
     pub fn dismiss(&mut self) {
         self.until = Instant::now();
     }
@@ -706,8 +716,7 @@ impl Hud {
         }
         let busy = self.vis.step(dt) | self.level.step(dt);
         if self.vis.to == 0.0 && self.vis.x < 0.02 {
-            self.surface = None;
-            wnd::show(self.hwnd, false);
+            self.vanish();
             return false;
         }
         busy

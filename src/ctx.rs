@@ -3,7 +3,7 @@
 use crate::config::Config;
 use crate::gfx::*;
 use crate::sys::Worker;
-use crate::text::{Face, Text};
+use crate::text::{Face, Mask, Text};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::UI::HiDpi::*;
@@ -34,6 +34,15 @@ impl Ctx {
         let mut b = [0; 4];
         let px = size * self.scale;
         self.text.get(&self.g, code.encode_utf8(&mut b), Face::Icon, px, 0.0)
+    }
+
+    /// The same two without the graphics device.
+    pub fn text_mask(&mut self, s: &str, face: Face, size: f32, max: f32) -> Mask<'_> {
+        self.text.mask(s, face, size * self.scale, max * self.scale)
+    }
+
+    pub fn glyph_mask(&mut self, code: char, size: f32) -> Mask<'_> {
+        self.text.mask(code.encode_utf8(&mut [0; 4]), Face::Icon, size * self.scale, 0.0)
     }
 
     pub fn optics(&self) -> Optics {

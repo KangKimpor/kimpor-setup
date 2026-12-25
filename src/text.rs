@@ -38,6 +38,13 @@ pub struct Text {
     stamp: u32,
 }
 
+/// Coverage of a piece of text, for painting without the graphics device.
+pub struct Mask<'a> {
+    pub w: u32,
+    pub h: u32,
+    pub a8: &'a [u8],
+}
+
 /// DirectWrite, loaded for the first new piece of text and dropped again when the UI sleeps.
 struct Fonts {
     factory: IDWriteFactory,
@@ -64,6 +71,23 @@ impl Text {
     /// Rasterises `text` at `px` pixels per em, ellipsised to `max` pixels wide (0 = no limit).
     /// Text that cannot be drawn right now comes back empty.
     pub fn get(&mut self, g: &Gpu, text: &str, face: Face, px: f32, max: f32) -> Tex {
+        let Some(e) = self.entry(text, face, px, max) else { return Tex::default() };
+        if e.age != g.age() {
+            match g.mask(e.size.0, e.size.1, &e.a8) {
+                Some(t) => (e.at, e.age) = (t, g.age()),
+                // Still the right size, so that measuring works without a device.
+                None => return Tex::sized(e.size.0, e.size.1),
+            }
+        }
+        e.at
+    }
+
+    /// The same as plain pixels.
+    pub fn mask(&mut self, text: &str, face: Face, px: f32, max: f32) -> Mask<'_> {
+        self.entry(text, face, px, max).map_or(Mask { w: 0, h: 0, a8: &[] }, |e| Mask { w: e.size.0, h: e.size.1, a8: &e.a8 })
+    }
+
+    fn entry(&mut self, text: &str, face: Face, px: f32, max: f32) -> Option<&mut Entry> {
         let (key_px, key_max) = ((px * 16.0) as u32, max as u32);
         self.stamp += 1;
         let hit = self.cache.iter().position(|e| e.px == key_px && e.max == key_max && e.face == face && e.text == text);
@@ -79,21 +103,14 @@ impl Text {
                 if self.factory.is_none() {
                     self.factory = Fonts::new().ok();
                 }
-                let Some((w, h, a8)) = self.factory.as_ref().and_then(|f| f.raster(text, face, px, max).ok()) else { return Tex::default() };
+                let (w, h, a8) = self.factory.as_ref().and_then(|f| f.raster(text, face, px, max).ok())?;
                 self.cache.push(Entry { text: text.into(), face, px: key_px, max: key_max, used: 0, size: (w, h), a8, at: Tex::default(), age: 0 });
                 self.cache.len() - 1
             }
         };
         let e = &mut self.cache[i];
         e.used = self.stamp;
-        if e.age != g.age() {
-            match g.mask(e.size.0, e.size.1, &e.a8) {
-                Some(t) => (e.at, e.age) = (t, g.age()),
-                // Still the right size, so that measuring works without a device.
-                None => return Tex::sized(e.size.0, e.size.1),
-            }
-        }
-        e.at
+        Some(e)
     }
 
     pub fn clear(&mut self) {

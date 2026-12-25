@@ -141,8 +141,11 @@ pub fn register() -> Result<()> {
 }
 
 pub fn create(id: Id) -> Result<HWND> {
-    let mut ex = WS_EX_TOOLWINDOW | WS_EX_NOREDIRECTIONBITMAP;
-    ex |= match id {
+    let ex = WS_EX_TOOLWINDOW | match id {
+        // Painted by hand, see paper.rs.
+        Id::Bar => WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_LAYERED,
+        _ => WS_EX_NOREDIRECTIONBITMAP,
+    } | match id {
         Id::Main => WINDOW_EX_STYLE(0),
         Id::Panel | Id::Menu => WS_EX_TOPMOST,
         // Click-through: transparent for hit testing, layered so that applies across processes.
@@ -161,7 +164,7 @@ pub fn create(id: Id) -> Result<HWND> {
                 let _ = WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION);
             }
         }
-        if ex.contains(WS_EX_LAYERED) {
+        if ex.contains(WS_EX_LAYERED) && id != Id::Bar {
             SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA)?;
         }
         if id == Id::DockInput {
@@ -297,12 +300,14 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
         WM_TOGGLE => push(Event::Hook(HookKey::ControlCenter)),
         WM_DISPLAYCHANGE | WM_DPICHANGED if id == Id::Main => push(Event::DisplayChanged),
         WM_SETTINGCHANGE if id == Id::Main => push(if wp.0 as u32 == SPI_SETDESKWALLPAPER.0 { Event::WallpaperChanged } else { Event::SettingsChanged }),
-        WM_POWERBROADCAST if wp.0 as u32 == PBT_POWERSETTINGCHANGE => {
-            // The only setting asked for: 0 is off, 1 on, 2 dimmed.
-            let s = &*(lp.0 as *const POWERBROADCAST_SETTING);
-            push(Event::Screen(s.Data[0] != 0));
+        // Every window hears about power, one is enough.
+        WM_POWERBROADCAST if id == Id::Main && wp.0 as u32 == PBT_POWERSETTINGCHANGE => {
+            let s = lp.0 as *const POWERBROADCAST_SETTING;
+            if !s.is_null() && (*s).PowerSetting == GUID_CONSOLE_DISPLAY_STATE && (*s).DataLength >= 1 {
+                push(Event::Screen((*s).Data[0] != 0)); // 0 is off, 1 on, 2 dimmed
+            }
         }
-        WM_POWERBROADCAST => push(Event::PowerChanged),
+        WM_POWERBROADCAST if id == Id::Main => push(Event::PowerChanged),
         WM_WTSSESSION_CHANGE if wp.0 as u32 == WTS_SESSION_LOCK => push(Event::Locked(true)),
         WM_WTSSESSION_CHANGE if wp.0 as u32 == WTS_SESSION_UNLOCK => push(Event::Locked(false)),
         WM_ENDSESSION if id == Id::Main && wp.0 != 0 => {

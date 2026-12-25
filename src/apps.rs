@@ -125,7 +125,8 @@ fn identify(hwnd: HWND) -> Identity {
 unsafe fn store_aumid(s: &IPropertyStore) -> Option<String> {
     let v = s.GetValue(&PKEY_AppUserModel_ID).ok()?;
     let p = PropVariantToStringAlloc(&v).ok()?;
-    take(p).filter(|s| !s.is_empty())
+    // Any program can put anything here, and it ends up in line based files.
+    take(p).filter(|s| !s.is_empty() && !s.contains(char::is_control))
 }
 
 /// Converts and frees a shell-allocated string.

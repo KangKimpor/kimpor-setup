@@ -68,6 +68,7 @@ writes frames to disk without touching your desktop; see `src/snapshot.rs`.
 - **The graphics driver is only loaded while something moves.** It is by far the largest thing in the
   process, so a few seconds after the last change the Direct3D device is let go. Windows keeps
   showing the last frame, and the next movement brings the device back.
+- The top bar has no glass and is painted without the graphics driver, so the clock does not wake it.
 - Each surface takes one draw for its glass and one for everything on it. The glass is split into
   cells that only look at the shapes next to them. Shaders are compiled at build time.
 - Icon tiles are drawn once by a short-lived helper process (`--tiles`) and kept in
@@ -93,13 +94,13 @@ before these measures:
 | CPU per frame, opening and closing Control Center | 1.26 M cycles | 1.12 M cycles |
 
 About half of what remains at rest is address space that Intel's driver reserves and never touches.
-Once a minute the clock changes and the driver is back for a few seconds.
 
 | File | Job |
 | --- | --- |
 | `app.rs` | Decides everything: events in, actions and drawing out |
 | `dock.rs`, `bar.rs`, `panel.rs`, `menu.rs`, `preview.rs` | The surfaces |
 | `gfx.rs`, `shaders/glass.hlsl`, `capture.rs` | Glass rendering and what is behind it |
+| `paper.rs` | Painting the top bar |
 | `icons.rs`, `tiles.rs`, `text.rs` | Icon tiles, their cache, and text |
 | `taskbar.rs`, `hooks.rs` | Standing in for the taskbar, `Win+A` and the volume keys |
 | `sys/` | Audio, brightness, radios, media, Focus, night light, theme |

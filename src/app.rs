@@ -189,7 +189,7 @@ impl App {
     fn layout(&mut self) -> Result<()> {
         self.ctx.measure_monitor();
         self.dock.resize(&mut self.ctx)?;
-        self.bar.resize(&self.ctx)?;
+        self.bar.resize(&self.ctx);
         self.reserve();
         Ok(())
     }
@@ -366,10 +366,10 @@ impl App {
         self.settle();
     }
 
-    /// Fills a popup's backdrop before it is first shown.
-    fn prime(&mut self) {
+    /// Fills a popup's backdrop before it is first shown. False if there is nothing to draw it with.
+    fn prime(&mut self) -> bool {
         if !self.wake() {
-            return;
+            return false;
         }
         self.set_excluded(true);
         if self.capture.restart(&self.ctx.g).is_ok() {
@@ -378,6 +378,18 @@ impl App {
         self.quiet_polls = 0;
         if self.ctx.cfg.in_captures {
             self.settle(); // this one picture has to do
+        }
+        self.back_up();
+        true
+    }
+
+    /// Glass that has nothing behind it, because capturing failed or the device is new, is drawn
+    /// dark rather than not at all.
+    fn back_up(&mut self) {
+        for s in [&mut self.dock.surface, &mut self.panel.surface, &mut self.hud.surface, &mut self.menu.surface].into_iter().flatten() {
+            if let Some(b) = &mut s.back {
+                let _ = b.panes(&self.ctx.g);
+            }
         }
     }
 
@@ -406,8 +418,8 @@ impl App {
             jobs.push(Job { at: self.dock.win, into: b, blur: 1, measure: all });
             dirty.push(&mut self.dock.dirty);
         }
-        if let (Some(b), true) = (self.bar.surface.as_mut().and_then(|s| s.back.as_mut()), all) {
-            jobs.push(Job { at: self.bar.win, into: b, blur: 0, measure: true });
+        if all {
+            jobs.push(Job { at: self.bar.win, into: &mut self.bar.back, blur: 0, measure: true });
             dirty.push(&mut self.bar.dirty);
         }
         if let Some(b) = self.panel.surface.as_mut().and_then(|s| s.back.as_mut()) {
@@ -618,7 +630,9 @@ impl App {
             }
             let it = &mut self.dock.items[i];
             let Kind::App(a) = &mut it.kind else { continue };
-            match seen.as_ref().and_then(|s| s.info.as_ref()) {
+            // Without a tile the helper never got to it, which says nothing about the app.
+            let Some(seen) = &seen else { continue };
+            match &seen.info {
                 Some(info) => a.name = info.name.clone(),
                 None if !path.starts_with(apps::APPS) => {}
                 // Not something the shell can start by its id, so go by the executable instead.
@@ -664,10 +678,9 @@ impl App {
         self.preview.close();
         self.hud.dismiss();
         let anchor = self.bar.control_anchor();
-        if self.panel.prepare(&self.ctx, &self.st, anchor).is_err() {
-            return;
+        if self.panel.prepare(&self.ctx, &self.st, anchor).is_err() || !self.prime() {
+            return self.panel.vanish();
         }
-        self.prime();
         self.panel.reveal();
         let _ = self.panel.draw(&mut self.ctx, &self.st);
         wnd::show(self.panel.hwnd, true);
@@ -682,10 +695,9 @@ impl App {
         self.preview.close();
         self.hud.dismiss();
         self.cancel(Timer::OpenPreview);
-        if self.menu.prepare(&mut self.ctx, rows, x, y, up).is_err() {
-            return;
+        if self.menu.prepare(&mut self.ctx, rows, x, y, up).is_err() || !self.prime() {
+            return self.menu.vanish();
         }
-        self.prime();
         self.menu.reveal();
         let _ = self.menu.draw(&mut self.ctx);
         wnd::show(self.menu.hwnd, true);
@@ -753,6 +765,8 @@ impl App {
         if self.wake() && self.preview.show(&mut self.ctx, &owner, &windows, icon, anchor).is_ok() {
             let _ = self.preview.draw(&mut self.ctx);
             wnd::show(self.preview.hwnd, true);
+        } else {
+            self.preview.vanish();
         }
     }
 
@@ -763,7 +777,9 @@ impl App {
         let Some(i) = item else { return self.preview.close() };
         let (windows, icon) = (self.dock.items[i].windows.clone(), self.dock.items[i].icon.clone());
         let anchor = self.dock.anchor(&self.ctx, i);
-        let _ = self.preview.show(&mut self.ctx, &owner.unwrap_or_default(), &windows, icon, anchor);
+        if self.preview.show(&mut self.ctx, &owner.unwrap_or_default(), &windows, icon, anchor).is_err() {
+            self.preview.vanish();
+        }
     }
 
     /// The hovered dock item changed: move, open or schedule closing the preview.
@@ -1027,7 +1043,28 @@ impl App {
 
     // ----------------------------------------------------------------- events
 
+    fn seen_changed(&mut self) {
+        if self.unseen() {
+            self.close_panel();
+            self.menu.close();
+            self.preview.close();
+            self.hud.dismiss();
+            self.settle();
+            self.cancel(Timer::House);
+            self.arm(Timer::Sleep, 0);
+        } else {
+            self.all_dirty();
+            self.arm(Timer::House, 0);
+            self.arm(Timer::Still, 300);
+        }
+    }
+
     pub fn handle(&mut self, e: Event) {
+        if self.unseen() && matches!(e, Event::Down(..) | Event::Key(..)) {
+            // Somebody is there after all; do not depend on hearing about every unlock.
+            (self.dark, self.locked) = (false, false);
+            self.seen_changed();
+        }
         if matches!(e, Event::Move(..) | Event::Down(..) | Event::Up(..) | Event::Wheel(..) | Event::Key(..) | Event::Hook(_)) {
             self.last_input = Instant::now();
         }
@@ -1250,7 +1287,6 @@ impl App {
             }
             Event::PowerChanged => {
                 self.bar.update();
-                self.arm(Timer::Still, 1000);
             }
             Event::Screen(_) | Event::Locked(_) => {
                 let before = self.unseen();
@@ -1258,15 +1294,8 @@ impl App {
                     Event::Screen(on) => self.dark = !on,
                     _ => self.locked = matches!(e, Event::Locked(true)),
                 }
-                if self.unseen() == before {
-                } else if before {
-                    self.all_dirty();
-                    self.arm(Timer::Still, 300);
-                } else {
-                    self.close_panel();
-                    self.menu.close();
-                    self.preview.close();
-                    self.arm(Timer::Sleep, 0);
+                if self.unseen() != before {
+                    self.seen_changed();
                 }
             }
             Event::ExplorerRestarted => {
@@ -1361,10 +1390,9 @@ impl App {
         let new = self.hud.surface.is_none();
         if new {
             let level = if self.st.muted { 0.0 } else { self.st.volume };
-            if self.hud.prepare(&self.ctx, self.bar.win.bottom, level).is_err() {
-                return;
+            if self.hud.prepare(&self.ctx, self.bar.win.bottom, level).is_err() || !self.prime() {
+                return self.hud.vanish();
             }
-            self.prime();
         }
         self.hud.show(self.st.volume, self.st.muted);
         if new {
@@ -1409,22 +1437,28 @@ impl App {
     /// Lets go of the graphics device once nothing has moved for a while. The compositor keeps
     /// showing what was drawn last.
     fn sleep(&mut self) {
-        let still = self.last_draw.elapsed().as_millis() as u64;
-        let popup = [&self.panel.surface, &self.hud.surface, &self.menu.surface, &self.preview.surface].iter().any(|s| s.is_some());
-        if !self.ctx.g.awake() {
-            return;
+        if self.ctx.g.awake() {
+            let popup = [&self.panel.surface, &self.hud.surface, &self.menu.surface, &self.preview.surface].iter().any(|s| s.is_some());
+            if !self.unseen() {
+                if popup || self.capture.active() {
+                    return self.arm(Timer::Sleep, REST);
+                }
+                // Something may be about to be drawn: do not stop only to start again.
+                let still = self.last_draw.elapsed().as_millis() as u64;
+                if still < self.rest() || (self.dock.dirty && self.dock.visible) {
+                    return self.arm(Timer::Sleep, self.rest().saturating_sub(still).max(200));
+                }
+            }
+            let top = self.dock.glass_top(self.ctx.scale);
+            if let Some(s) = &mut self.dock.surface {
+                s.sleep(&self.ctx.g, top, 1);
+            }
+            // Popups on their way out while nobody is looking.
+            for s in self.surfaces().skip(1) {
+                s.forget();
+            }
+            self.ctx.g.sleep();
         }
-        if (still < self.rest() && !self.unseen()) || popup || self.capture.active() {
-            return self.arm(Timer::Sleep, self.rest().saturating_sub(still).max(200));
-        }
-        let top = self.dock.glass_top();
-        if let Some(s) = &mut self.dock.surface {
-            s.sleep(&self.ctx.g, top, 1);
-        }
-        if let Some(s) = &mut self.bar.surface {
-            s.sleep(&self.ctx.g, 0, 0);
-        }
-        self.ctx.g.sleep();
         self.ctx.text.sleep();
         unsafe {
             // Free memory inside the heaps goes back to Windows, then everything not in use.
@@ -1445,7 +1479,7 @@ impl App {
     }
 
     fn surfaces(&mut self) -> impl Iterator<Item = &mut Surface> {
-        [&mut self.dock.surface, &mut self.bar.surface, &mut self.panel.surface, &mut self.hud.surface, &mut self.menu.surface, &mut self.preview.surface].into_iter().flatten()
+        [&mut self.dock.surface, &mut self.panel.surface, &mut self.hud.surface, &mut self.menu.surface, &mut self.preview.surface].into_iter().flatten()
     }
 
     fn all_dirty(&mut self) {
@@ -1491,17 +1525,20 @@ impl App {
         self.hud.dirty &= self.hud.surface.is_some();
         self.menu.dirty &= self.menu.surface.is_some();
         self.preview.dirty &= self.preview.surface.is_some();
-        let (dock, bar) = (self.dock.dirty && self.dock.visible, self.bar.dirty && self.bar.visible);
-        if !(dock || bar || self.panel.dirty || self.hud.dirty || self.menu.dirty || self.preview.dirty) || !self.wake() {
-            return false;
+        let bar = self.bar.dirty && self.bar.visible && !self.unseen();
+        if bar {
+            let _ = self.bar.draw(&mut self.ctx, &self.st);
+            self.arm_once(Timer::Sleep, self.rest()); // to let go of the fonts
+        }
+        let dock = self.dock.dirty && self.dock.visible;
+        if !(dock || self.panel.dirty || self.hud.dirty || self.menu.dirty || self.preview.dirty) || !self.wake() {
+            return bar;
         }
         if dock && self.dock.surface.as_ref().and_then(|s| s.back.as_ref()).is_some_and(|b| b.panes.is_none()) {
-            // A new surface has nothing behind its glass yet. If capturing fails, dark glass will do.
+            // A new surface has nothing behind its glass yet.
             self.still();
-            if let Some(b) = self.dock.surface.as_mut().and_then(|s| s.back.as_mut()) {
-                let _ = b.panes(&self.ctx.g);
-            }
         }
+        self.back_up();
         let mut ok = true;
         for round in 0..4 {
             if self.ctx.g.crowded() {
@@ -1513,9 +1550,6 @@ impl App {
             let (active, c) = (self.active, &mut self.ctx);
             if self.dock.dirty && self.dock.visible {
                 ok &= self.dock.draw(c, active).is_ok();
-            }
-            if self.bar.dirty && self.bar.visible {
-                ok &= self.bar.draw(c, &self.st).is_ok();
             }
             if self.panel.dirty {
                 ok &= self.panel.draw(c, &self.st).is_ok();
@@ -1586,13 +1620,13 @@ impl App {
     pub fn composite(&self, file: &str) -> Result<()> {
         let layers = [
             (&self.dock.surface, self.dock.win),
-            (&self.bar.surface, self.bar.win),
             (&self.preview.surface, self.preview.win),
             (&self.panel.surface, self.panel.win),
             (&self.hud.surface, self.hud.win),
             (&self.menu.surface, self.menu.win),
         ];
-        let layers: Vec<_> = layers.iter().filter_map(|(s, r)| s.as_ref().map(|s| (s, *r))).collect();
+        let mut layers: Vec<_> = layers.iter().filter_map(|(s, r)| s.as_ref().map(|s| (s.shot.borrow().clone(), *r))).collect();
+        layers.insert(1, (self.bar.shot.clone(), self.bar.win));
         self.capture.fake.composite(&layers, file)
     }
 }

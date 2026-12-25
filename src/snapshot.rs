@@ -7,7 +7,7 @@
 
 use crate::app::App;
 use crate::capture::Job;
-use crate::gfx::{Gpu, Surface};
+use crate::gfx::{Gpu, Shot};
 use crate::wnd::{Event, HookKey, Id};
 use std::env::var;
 use windows::core::Result;
@@ -53,10 +53,9 @@ impl Desktop {
     }
 
     /// Premultiplied "over", the same blend the compositor does.
-    pub fn composite(&self, layers: &[(&Surface, RECT)], file: &str) -> Result<()> {
+    pub fn composite(&self, layers: &[(Shot, RECT)], file: &str) -> Result<()> {
         let mut out = self.px.clone();
-        for (s, at) in layers {
-            let shot = s.shot.borrow();
+        for (shot, at) in layers {
             let Some((px, w, h)) = shot.as_ref().map(|s| (&s.0, s.1, s.2)) else { continue };
             for y in 0..h {
                 for x in 0..w {

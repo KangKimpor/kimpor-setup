@@ -121,6 +121,14 @@ impl Menu {
         self.dirty = true;
     }
 
+    /// Gone at once.
+    pub fn vanish(&mut self) {
+        self.open = false;
+        self.surface = None;
+        self.rows.clear();
+        wnd::show(self.hwnd, false);
+    }
+
     pub fn close(&mut self) {
         self.open = false;
         self.drag = None;
@@ -247,9 +255,7 @@ impl Menu {
         self.knob.to = self.drag.is_some() as u32 as f32;
         let busy = self.vis.step(dt) | self.knob.step(dt);
         if !self.open && self.vis.x < 0.02 {
-            self.surface = None;
-            self.rows.clear();
-            wnd::show(self.hwnd, false);
+            self.vanish();
             return false;
         }
         busy
