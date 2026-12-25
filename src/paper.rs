@@ -96,6 +96,52 @@ impl Paper<'_> {
         self.shape(cx, cy, hx + blur, hy + blur, radius + blur, c, |d| smooth(0.0, 2.0 * blur, -d));
     }
 
+    /// Any shape, given its signed distance from a point relative to the centre. It lies within `r`.
+    pub fn sdf(&mut self, cx: f32, cy: f32, r: f32, c: Color, d: impl Fn(f32, f32) -> f32) {
+        let span = |c: f32, max: usize| ((c - r - 1.0).max(0.0) as usize, ((c + r + 1.0).ceil().max(0.0) as usize).min(max));
+        let ((x0, x1), (y0, y1)) = (span(cx, self.w), span(cy, self.h));
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let k = 0.5 - d(x as f32 + 0.5 - cx, y as f32 + 0.5 - cy);
+                if k > 0.0 {
+                    self.over(x, y, c, k.min(1.0));
+                }
+            }
+        }
+    }
+
+    /// One solid colour (BGR) per row, replacing what is there.
+    pub fn rows(&mut self, colors: &[[u8; 3]]) {
+        for (row, c) in self.px.chunks_exact_mut(self.w).zip(colors) {
+            row.fill([c[0], c[1], c[2], 255]);
+        }
+    }
+
+    /// Clears what a rounded top right corner leaves out. The corner itself is at `right, top`.
+    pub fn round_corner(&mut self, right: f32, top: f32, r: f32) {
+        for y in 0..self.h {
+            for x in 0..self.w {
+                let (dx, dy) = (x as f32 + 0.5 - (right - r), top + r - (y as f32 + 0.5));
+                if dx > 0.0 && dy > 0.0 {
+                    self.dim(x, y, r + 0.5 - dx.hypot(dy));
+                }
+            }
+        }
+    }
+
+    /// Everything, more or less see-through.
+    pub fn fade(&mut self, v: f32) {
+        for i in 0..self.px.len() {
+            self.dim(i % self.w, i / self.w, v);
+        }
+    }
+
+    fn dim(&mut self, x: usize, y: usize, v: f32) {
+        if v < 1.0 {
+            self.px[y * self.w + x].iter_mut().for_each(|c| *c = (*c as f32 * v.max(0.0)).round() as u8);
+        }
+    }
+
     pub fn disc(&mut self, cx: f32, cy: f32, r: f32, c: Color) {
         self.fill(cx, cy, r, r, r, c);
     }
@@ -159,6 +205,21 @@ mod tests {
         assert_eq!(px[5 * 20], [255; 4]);
         assert_eq!(px[5 * 20 + 8], [0, 0, 0, 128]);
         assert_eq!(px[19], [128, 128, 128, 192]);
+    }
+
+    #[test]
+    fn patches() {
+        let mut px = vec![[0u8; 4]; 20 * 10];
+        let mut p = Paper { px: &mut px, w: 20, h: 10 };
+        p.rows(&[[10, 20, 30]; 10]);
+        p.round_corner(20.0, 0.0, 6.0);
+        p.sdf(5.0, 5.0, 2.0, WHITE, |x, y| x.hypot(y) - 2.0);
+        assert_eq!(px[19], [0; 4], "outside the corner");
+        assert_eq!(px[13], [10, 20, 30, 255], "beside it");
+        assert_eq!(px[9 * 20 + 19], [10, 20, 30, 255], "below it");
+        assert_eq!(px[5 * 20 + 5], [255; 4]);
+        Paper { px: &mut px, w: 20, h: 10 }.fade(0.5);
+        assert_eq!(px[13], [5, 10, 15, 128]);
     }
 
     #[test]

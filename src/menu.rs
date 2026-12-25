@@ -23,6 +23,8 @@ pub enum Do {
     AutoHide,
     FullScreen,
     ClearIcons,
+    /// Traffic lights on windows.
+    Lights,
     Replace,
     InCaptures,
     AtLogin,
