@@ -21,11 +21,16 @@ ones, opened from here. Quitting puts the taskbar back the way it was.
 
 Run `kimpors-dock.exe`. The first start copies the apps pinned to your taskbar.
 
+- **Apps fill the whole screen**, like full-screen apps on a Mac. An app is maximised the first time
+  it comes to the front; if you make it smaller after that, it stays that way. The dock and the top
+  bar slide away while a window reaches them, and stay on the empty desktop.
+- **Push the pointer against the bottom edge** for the dock, **against the top edge** for the bar.
+  Clicks on the topmost row of pixels still reach the tabs and buttons of the app.
 - **Click** an app to open it, bring it forward, cycle its windows or minimise it.
 - **Hover** a running app for previews; scroll to move between them.
 - **Drag** to reorder, drag far off the dock to remove, drop a shortcut or `.exe` on it to add.
 - **Right-click** an app for its windows, or an empty part of the dock (or the top bar) for settings:
-  size, magnification, auto-hide, clear glass icons, open at login, quit.
+  size, magnification, full screen apps, auto-hide, clear glass icons, open at login, quit.
 - **Control Center**: `Win+A` or the switches in the top bar. *Edit Controls* adds and removes tiles.
 - **Tray icons**: the arrow in the top bar brings the real taskbar back for a moment.
 
@@ -48,6 +53,8 @@ Settings are in `%APPDATA%\KimporsDock\config.ini`.
 - **Undocumented Windows features** are used for Focus, night light, choosing the audio output and
   window previews. A Windows update can break those; each one falls back to its Settings page or is
   left out.
+- **Games and full-screen video** are left alone: neither edge reacts until they are done.
+- While *Full Screen Apps* is on, the desktop icons are moved down a little to make room for the bar.
 - It lives on the primary monitor. Taskbars on other monitors are hidden too.
 - Brightness covers built-in displays only.
 
@@ -78,6 +85,9 @@ writes frames to disk without touching your desktop; see `src/snapshot.rs`.
 - At rest nothing is captured or drawn, and nothing at all while the display is off or the PC is
   locked. The dock keeps one small still of the wallpaper and only follows the screen while a window
   is behind it or a panel is open.
+- Behind an app the dock and the bar are not only moved out of the way but hidden, so the compositor
+  has one window to show and not three. Two invisible strips, one and two pixels high, wait for the
+  pointer; no mouse hook runs and nothing polls.
 - Closed panels free their surfaces. The system worker thread exits a few seconds after it is needed.
 - Window procedures only queue events and one loop handles them, so there is no locking in the UI.
 - Requests to Explorer, which can take seconds, run on their own thread.

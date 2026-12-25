@@ -123,6 +123,8 @@ pub struct Dock {
     pub dirty: bool,
     pub suppress_label: bool,
     pub visible: bool,
+    /// Whether the window is there at all; it goes once the dock has slid out of sight.
+    pub shown: bool,
     /// Accepting input across the magnified area rather than just the plate.
     wide: bool,
 }
@@ -146,7 +148,7 @@ impl Dock {
             amp: Spring::new(0.0, 26.0, 0.95),
             label: Spring::new(0.0, 28.0, 1.0),
             label_text: String::new(),
-            hide: Spring::new(0.0, 16.0, 0.95),
+            hide: Spring::new(0.0, 21.0, 0.95),
             hover: None,
             press: None,
             layout: Layout::default(),
@@ -154,6 +156,7 @@ impl Dock {
             dirty: true,
             suppress_label: false,
             visible: false,
+            shown: false,
             wide: false,
         })
     }
@@ -273,7 +276,7 @@ impl Dock {
         let mon = ctx.monitor;
         let r = if self.hide.to > 0.5 {
             // Hidden: only a hair at the screen edge listens.
-            RECT { left: mon.left + (mon.right - mon.left) / 5, right: mon.right - (mon.right - mon.left) / 5, top: mon.bottom - 2, bottom: mon.bottom }
+            RECT { top: mon.bottom - 2, ..mon }
         } else {
             // Down to the very edge, so flinging the cursor to the bottom still lands.
             RECT {
@@ -289,6 +292,23 @@ impl Dock {
             self.input_rect = r;
             wnd::place(self.input, r);
         }
+    }
+
+    /// Slides out of sight.
+    pub fn tuck(&mut self, ctx: &Ctx) {
+        self.hide.to = 1.0;
+        self.dirty = true;
+        self.place_input(ctx, true);
+    }
+
+    /// Slid all the way out: nothing to draw, nothing to look at.
+    pub fn gone(&self) -> bool {
+        self.hide.to > 0.5 && self.hide.resting()
+    }
+
+    /// Drawn whenever it changes.
+    pub fn seen(&self) -> bool {
+        self.visible && !self.gone()
     }
 
     fn hit(&self, x: f32, y: f32) -> (bool, Option<usize>) {

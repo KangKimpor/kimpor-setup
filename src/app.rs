@@ -18,18 +18,27 @@ use std::sync::mpsc::{channel, Receiver};
 use std::time::{Duration, Instant};
 use windows::core::Result;
 use windows::Win32::Foundation::*;
-use windows::Win32::Graphics::Dwm::{DwmFlush, DwmGetWindowAttribute, DWMWA_EXTENDED_FRAME_BOUNDS};
+use windows::Win32::Graphics::Dwm::DwmFlush;
 use windows::Win32::System::Shutdown::LockWorkStation;
 use windows::Win32::System::Memory::{HeapOptimizeResources, HeapSetInformation};
 use windows::Win32::System::Threading::{GetCurrentProcess, SetProcessWorkingSetSize};
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
-use windows::Win32::UI::Shell::ABN_FULLSCREENAPP;
-use windows::Win32::UI::Shell::ABN_POSCHANGED;
+use windows::Win32::Graphics::Gdi::{MonitorFromPoint, MonitorFromWindow, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY};
+use windows::Win32::UI::Shell::{ABE_BOTTOM, ABE_TOP, ABN_FULLSCREENAPP, ABN_POSCHANGED};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 const TRASH: &str = "shell:RecycleBinFolder";
 /// How long nothing may change before the graphics device goes, ms.
 const REST: u64 = 4000;
+/// How long the pointer has to stay on an edge to bring the dock or bar in, ms. Long enough not to
+/// answer to one that is only passing, short enough not to be noticed.
+const DWELL: u64 = 70;
+/// At the top there are things to click right on the edge, such as tabs, ...
+const DWELL_TOP: u64 = 160;
+/// ... and in the corner sits the close button of whatever fills the screen.
+const DWELL_CORNER: u64 = 420;
+/// How long both stay after the pointer has left, ms.
+const LINGER: u64 = 260;
 
 /// Things that happen a little later. Each kind has at most one pending deadline.
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -43,7 +52,15 @@ enum Timer {
     /// Take a fresh still of what is behind the dock and bar.
     Still,
     Still2,
+    /// The dock may go, unless something still holds it.
     AutoHide,
+    /// The same for the bar.
+    HideBar,
+    /// The pointer has rested on an edge for long enough to mean it.
+    ShowDock,
+    ShowBar,
+    /// A click went through the top edge; listen there again.
+    Edge,
     /// Poll media and volume while the panel is open.
     Poll,
     /// Let go of the graphics device.
@@ -67,6 +84,9 @@ pub struct App {
     hud: Hud,
     menu: Menu,
     preview: Preview,
+    /// Listens at the top of the screen while the bar is away.
+    edge: HWND,
+    edge_shown: bool,
     st: State,
     tracker: Tracker,
     capture: Capture,
@@ -78,8 +98,12 @@ pub struct App {
     front: HWND,
     shortcut: Vec<VIRTUAL_KEY>,
     excluded: bool,
-    /// Another window is over (under) the dock, so its glass must be live.
+    /// Apps reach under where the bar and the dock belong.
+    over: (bool, bool),
+    /// That goes for the dock while it is in view, so its glass must be live.
     covered: bool,
+    /// Windows that had their chance to fill the screen. What the user does with them after that stays.
+    grown: Vec<HWND>,
     /// The display is off, the session is locked: either way there is nobody to draw for.
     dark: bool,
     locked: bool,
@@ -132,6 +156,8 @@ impl App {
             hud: Hud::new()?,
             menu: Menu::new()?,
             preview: Preview::new()?,
+            edge: wnd::create(Id::Edge)?,
+            edge_shown: false,
             st: State::default(),
             tracker: Tracker::default(),
             capture: Capture::default(),
@@ -140,7 +166,9 @@ impl App {
             front: HWND::default(),
             shortcut: vec![],
             excluded: false,
+            over: (false, false),
             covered: false,
+            grown: vec![],
             dark: false,
             locked: false,
             quiet_polls: 0,
@@ -183,10 +211,17 @@ impl App {
             self.ctx.cfg.save();
         }
         self.bar.update();
+        self.st.dark = crate::sys::theme::is_dark();
         self.ctx.worker.send(Cmd::Glance);
         self.layout()?;
+        let over = self.overlaps();
+        self.over_is(over);
+        // Whatever starts out of the way was never in it.
+        self.dock.hide.set(self.dock.hide.to);
+        self.bar.slide.set(self.bar.slide.to);
         self.still();
         self.set_visible(!self.fullscreen());
+        self.place_icons();
         self.arm(Timer::House, 2000);
         self.arm(Timer::Sleep, REST);
         self.arm(Timer::Still, 700); // the taskbar has finished sliding away by then
@@ -198,16 +233,30 @@ impl App {
         self.ctx.measure_monitor();
         self.dock.resize(&mut self.ctx)?;
         self.bar.resize(&self.ctx);
+        self.edge_shown = false; // so that it gets placed anew
         self.reserve();
         Ok(())
     }
 
     fn reserve(&mut self) {
         let m = self.ctx.monitor;
-        self.shell.reserve(self.bar.hwnd, Id::Bar, m, self.bar.win.bottom - self.bar.win.top);
-        let px = if self.ctx.cfg.autohide { 0 } else { self.dock.reserved(&self.ctx) };
+        let bar = if self.ctx.cfg.fullscreen { 0 } else { self.bar.win.bottom - self.bar.win.top };
+        self.shell.reserve(self.bar.hwnd, Id::Bar, m, bar);
+        let px = self.dock_space();
         self.shell.reserve(self.dock.input, Id::DockInput, m, px);
         self.space = px;
+    }
+
+    /// The desktop's icons stay clear of the bar even where windows do not.
+    fn place_icons(&self) {
+        if self.dock.visible {
+            taskbar::lower_icons(if self.ctx.cfg.fullscreen { self.bar.win.bottom - self.bar.win.top } else { 0 });
+        }
+    }
+
+    /// Screen space that windows have to leave to the dock.
+    fn dock_space(&self) -> i32 {
+        if self.ctx.cfg.autohide || self.ctx.cfg.fullscreen { 0 } else { self.dock.reserved(&self.ctx) }
     }
 
     fn take_over(&mut self) {
@@ -248,6 +297,7 @@ impl App {
     }
 
     fn release_space(&self) {
+        taskbar::lower_icons(0);
         let m = self.ctx.monitor;
         self.shell.reserve(self.bar.hwnd, Id::Bar, m, 0);
         self.shell.reserve(self.dock.input, Id::DockInput, m, 0);
@@ -297,13 +347,35 @@ impl App {
                         self.preview.close();
                     }
                 }
-                Timer::Still | Timer::Still2 => self.still(),
+                Timer::Still | Timer::Still2 => {
+                    self.still();
+                    self.place_icons();
+                }
                 Timer::AutoHide => {
-                    if self.preview.open || self.menu.open || self.dock.dragging() {
-                        self.arm(Timer::AutoHide, 450);
-                    } else if self.ctx.cfg.autohide && self.dock.hover.is_none() {
-                        self.dock.hide.to = 1.0;
-                        self.dock.dirty = true;
+                    if self.dock_tucks() && self.dock.hide.to < 0.5 {
+                        self.hide_dock();
+                    }
+                }
+                Timer::HideBar => {
+                    if self.bar_tucks() && self.bar.slide.to < 0.5 {
+                        self.hide_bar();
+                    }
+                }
+                Timer::ShowDock => {
+                    if self.dock.hide.to > 0.5 && self.at_edge(ABE_BOTTOM) {
+                        self.show_dock();
+                        let (x, y) = cursor();
+                        self.handle(Event::Move(Id::DockInput, x, y));
+                    }
+                }
+                Timer::ShowBar => {
+                    if self.bar.slide.to > 0.5 && self.at_edge(ABE_TOP) && !pressing() {
+                        self.show_bar();
+                    }
+                }
+                Timer::Edge => {
+                    if self.at_edge(ABE_TOP) {
+                        self.arm(Timer::Edge, 300); // it would be in the way of the next click
                     }
                 }
                 Timer::Poll => {
@@ -332,8 +404,12 @@ impl App {
     fn housekeeping(&mut self) {
         self.arm(Timer::House, 2000);
         self.bar.update();
-        if self.ctx.cfg.autohide && self.dock.hide.to < 0.5 && self.dock.hover.is_none() {
-            self.arm_once(Timer::AutoHide, 450); // whatever kept it up is over
+        // Whatever kept them up may be over.
+        if self.dock_tucks() && self.dock.hide.to < 0.5 && self.dock.hover.is_none() {
+            self.arm_once(Timer::AutoHide, LINGER);
+        }
+        if self.bar_tucks() && self.bar.slide.to < 0.5 {
+            self.arm_once(Timer::HideBar, LINGER);
         }
         self.set_visible(!self.fullscreen());
         if self.ctx.cfg.replace {
@@ -347,7 +423,8 @@ impl App {
                 self.shell.hide();
             }
         }
-        self.check_covered();
+        self.check_over();
+        self.place_icons();
     }
 
     // ------------------------------------------------------------------- glass
@@ -378,6 +455,11 @@ impl App {
 
     /// Captures every glass surface once, then either stays live or goes back to costing nothing.
     fn still(&mut self) {
+        // Out of sight behind an app there is nothing to look at. Coming back takes a new picture.
+        let popup = self.panel.surface.is_some() || self.hud.surface.is_some() || self.menu.surface.is_some();
+        if self.dock.gone() && (self.bar.solid || self.bar.slide.to > 0.5) && !popup {
+            return self.settle();
+        }
         if !self.wake() {
             return;
         }
@@ -442,7 +524,8 @@ impl App {
             jobs.push(Job { at: self.dock.win, into: b, blur: 1, measure: all });
             dirty.push(&mut self.dock.dirty);
         }
-        if all {
+        // Text over an app does not depend on it, and the wallpaper has not changed meanwhile.
+        if all && !self.bar.solid && self.bar.slide.to < 0.5 {
             jobs.push(Job { at: self.bar.win, into: &mut self.bar.back, blur: 0, measure: true });
             dirty.push(&mut self.bar.dirty);
         }
@@ -470,20 +553,168 @@ impl App {
         Ok(())
     }
 
-    /// Checks whether another window sits behind the dock.
+    // ---------------------------------------------------------------- stepping aside
+
+    /// Whether the dock and the bar belong out of sight until somebody asks for them.
+    fn dock_tucks(&self) -> bool {
+        self.ctx.cfg.autohide || self.ctx.cfg.fullscreen && self.over.1
+    }
+
+    fn bar_tucks(&self) -> bool {
+        self.ctx.cfg.fullscreen && self.over.0
+    }
+
+    /// Whether any app reaches under the bar and under the dock.
+    #[cfg(not(feature = "snapshot"))]
+    fn overlaps(&mut self) -> (bool, bool) {
+        let (bar, dock) = (self.bar.win, self.dock.plate());
+        let mut over = (false, false);
+        for r in self.tracker.windows().iter().filter_map(|w| apps::bounds(w.hwnd)) {
+            // A pixel or two is a neighbour, not a visitor.
+            let meets = |b: RECT| r.left < b.right && r.right > b.left && r.top < b.bottom - 2 && r.bottom > b.top + 2;
+            over = (over.0 | meets(bar), over.1 | meets(dock));
+        }
+        over
+    }
+
+    /// The test bench has no other windows.
+    #[cfg(feature = "snapshot")]
+    fn overlaps(&mut self) -> (bool, bool) {
+        self.over
+    }
+
+    /// Looks where the apps are now, and makes room for them or comes back.
+    fn check_over(&mut self) {
+        // Nothing of ours is out while a game or video has the screen.
+        if self.dock.visible {
+            let over = self.overlaps();
+            self.over_is(over);
+        }
+    }
+
+    fn over_is(&mut self, over: (bool, bool)) {
+        let was = (self.bar_tucks(), self.dock_tucks());
+        self.over = over;
+        let now = (self.bar_tucks(), self.dock_tucks());
+        if now.1 != was.1 {
+            if now.1 { self.hide_dock() } else { self.show_dock() }
+        }
+        if now.0 != was.0 {
+            if now.0 { self.hide_bar() } else { self.show_bar() }
+        }
+        if was.0 && !now.0 {
+            // The wallpaper is back, once the window that hid it has finished leaving.
+            self.arm(Timer::Still, 300);
+            self.arm(Timer::Still2, 900);
+        }
+        self.check_covered();
+    }
+
     fn check_covered(&mut self) {
-        let p = self.dock.plate();
-        let covered = self.dock.visible
-            && self.dock.hide.to < 0.5
-            && self.tracker.windows().iter().any(|w| unsafe {
-                let mut r = RECT::default();
-                // Without the invisible resize border, which on dense displays reaches the dock.
-                let seen = DwmGetWindowAttribute(w.hwnd, DWMWA_EXTENDED_FRAME_BOUNDS, (&mut r as *mut RECT).cast(), size_of::<RECT>() as u32).is_ok() || GetWindowRect(w.hwnd, &mut r).is_ok();
-                seen && !IsIconic(w.hwnd).as_bool() && r.left < p.right && r.right > p.left && r.top < p.bottom && r.bottom > p.top + 2
-            });
+        let covered = self.over.1 && self.dock.visible && self.dock.hide.to < 0.5;
         if covered != self.covered {
             self.covered = covered;
-            self.still();
+            // On its way out the dock keeps the picture it has.
+            if self.dock.hide.to < 0.5 { self.still() } else { self.settle() }
+        }
+    }
+
+    /// Whether the pointer is on the first or last row of the screen.
+    fn at_edge(&self, edge: u32) -> bool {
+        let ((x, y), m) = (cursor(), self.ctx.monitor);
+        let (x, y) = (x as i32, y as i32);
+        x >= m.left && x < m.right && if edge == ABE_TOP { (m.top..m.top + 1).contains(&y) } else { (m.bottom - 2..m.bottom).contains(&y) }
+    }
+
+    fn show_dock(&mut self) {
+        self.cancel(Timer::ShowDock);
+        self.dock.hide.to = 0.0;
+        let _ = self.dock.resize(&mut self.ctx);
+        self.covered = self.over.1 && self.dock.visible;
+        self.still();
+        if self.dock_tucks() {
+            self.arm(Timer::AutoHide, 900); // in case the pointer is gone already
+        }
+    }
+
+    /// Slides the dock away, or tries again shortly if it is in use.
+    fn hide_dock(&mut self) {
+        let used = self.preview.open || self.menu.open || self.dock.dragging() || self.dock.hover.is_some();
+        if used || self.dock.shown && self.at_edge(ABE_BOTTOM) {
+            return self.arm(Timer::AutoHide, 300);
+        }
+        self.cancel(Timer::AutoHide);
+        self.dock.tuck(&self.ctx);
+        self.check_covered();
+    }
+
+    fn show_bar(&mut self) {
+        self.cancel(Timer::ShowBar);
+        self.cancel(Timer::Edge);
+        self.bar.slide.to = 0.0;
+        self.bar.solid = self.bar_tucks();
+        self.bar.update();
+        self.bar.dirty = true;
+        if self.bar_tucks() {
+            self.arm(Timer::HideBar, 900);
+        }
+    }
+
+    fn hide_bar(&mut self) {
+        let (x, y) = cursor();
+        let r = self.bar.win;
+        let inside = x >= r.left as f32 && x < r.right as f32 && y >= r.top as f32 && y < r.bottom as f32;
+        if self.bar.shown && (inside || self.panel.open || self.menu.open || self.peeking.is_some()) {
+            self.bar.dirty |= !self.bar.solid;
+            self.bar.solid = true;
+            return self.arm(Timer::HideBar, 300);
+        }
+        self.cancel(Timer::HideBar);
+        self.bar.slide.to = 1.0;
+        self.bar.on_leave();
+    }
+
+    /// Shows and hides the windows themselves. What has slid out of sight is not left for the
+    /// compositor to deal with, which matters most for whatever fills the screen underneath.
+    fn curtains(&mut self) {
+        let (dock, bar) = (self.dock.seen(), self.bar.seen());
+        if dock != self.dock.shown {
+            self.dock.shown = dock;
+            if dock {
+                wnd::raise_topmost(self.dock.hwnd);
+                wnd::raise_topmost(self.dock.input);
+            }
+            wnd::show(self.dock.hwnd, dock);
+        }
+        if bar != self.bar.shown {
+            self.bar.shown = bar;
+            if bar {
+                wnd::raise_topmost(self.bar.hwnd);
+            }
+            wnd::show(self.bar.hwnd, bar);
+        }
+        let edge = self.bar.visible && self.bar.slide.to > 0.5 && !bar && !self.timers.iter().any(|t| t.0 == Timer::Edge);
+        if edge != self.edge_shown {
+            self.edge_shown = edge;
+            if edge {
+                let m = self.ctx.monitor;
+                wnd::place(self.edge, RECT { bottom: m.top + 1, ..m });
+            }
+            wnd::show(self.edge, edge);
+        }
+    }
+
+    /// Gives a window the whole screen the first time it comes to the front.
+    fn grow(&mut self, front: HWND) {
+        self.grown.retain(|h| unsafe { IsWindow(Some(*h)).as_bool() });
+        if self.grown.contains(&front) || unsafe { IsIconic(front).as_bool() } {
+            return;
+        }
+        self.grown.push(front);
+        let ours = unsafe { MonitorFromWindow(front, MONITOR_DEFAULTTONEAREST) == MonitorFromPoint(POINT::default(), MONITOR_DEFAULTTOPRIMARY) };
+        if ours && apps::can_fill(front) {
+            apps::maximize(front);
+            self.arm(Timer::Sync, 120);
         }
     }
 
@@ -498,9 +729,10 @@ impl App {
             }
             let m = self.ctx.monitor;
             let covers = r.left <= m.left && r.top <= m.top && r.right >= m.right && r.bottom >= m.bottom;
-            // A maximised window overhangs the edges and covers everything for a moment whenever the
-            // work area changes; a fullscreen one matches the monitor exactly.
-            let maximised = IsZoomed(h).as_bool() && r.left < m.left && r.top < m.top;
+            // A maximised window is as large, but most overhang the edges and all keep their frame. A
+            // fullscreen one matches the monitor exactly and has none.
+            let framed = GetWindowLongPtrW(h, GWL_STYLE) as u32 & WS_THICKFRAME.0 != 0;
+            let maximised = IsZoomed(h).as_bool() && (framed || r.left < m.left && r.top < m.top);
             covers && !maximised && !matches!(taskbar::class(h).as_str(), "Progman" | "WorkerW" | "XamlExplorerHostIslandWindow" | "Windows.UI.Core.CoreWindow" | "ForegroundStaging" | "MultitaskingViewFrame")
         }
     }
@@ -518,6 +750,7 @@ impl App {
         self.dock.visible = on;
         self.bar.visible = on;
         if on {
+            self.check_over();
             self.dock.dirty = true;
             self.bar.dirty = true;
             self.draw();
@@ -526,9 +759,8 @@ impl App {
             self.menu.close();
             self.preview.close();
         }
-        for h in [self.dock.hwnd, self.dock.input, self.bar.hwnd] {
-            wnd::show(h, on);
-        }
+        self.curtains();
+        wnd::show(self.dock.input, on);
         self.settle();
         if on {
             self.arm(Timer::Still, 250);
@@ -590,8 +822,13 @@ impl App {
         let same = before.iter().copied().eq(self.dock.items.iter().map(|i| i.windows.is_empty()));
         self.dock.dirty |= fresh || !same || self.active != self.active_item();
         self.name_front();
+        if self.ctx.cfg.fullscreen && !cfg!(feature = "snapshot") && list.iter().any(|w| w.hwnd == fg) && !self.fullscreen() {
+            self.grow(fg);
+        }
         self.set_visible(!self.fullscreen());
-        self.check_covered();
+        if self.dock.surface.is_some() {
+            self.check_over();
+        }
     }
 
     fn active_item(&self) -> Option<usize> {
@@ -703,6 +940,11 @@ impl App {
         self.menu.close();
         self.preview.close();
         self.hud.dismiss();
+        if self.bar.slide.to > 0.5 {
+            // It hangs from the bar, so the bar comes along.
+            self.show_bar();
+            let _ = self.bar.draw(&mut self.ctx, &self.st);
+        }
         let anchor = self.bar.control_anchor();
         if self.panel.prepare(&self.ctx, &self.st, anchor).is_err() || !self.prime() {
             return self.panel.vanish();
@@ -736,6 +978,7 @@ impl App {
             Row::Slider("Size", (c.icon - 32.0) / 40.0, Do::Size),
             Row::Slider("Magnification", c.magnify - 1.0, Do::Magnify),
             Row::Line,
+            Row::Check("Full Screen Apps".into(), c.fullscreen, Do::FullScreen),
             Row::Check("Automatically Hide Dock".into(), c.autohide, Do::AutoHide),
             Row::Check("Clear Glass Icons".into(), c.clear_icons, Do::ClearIcons),
             Row::Check("Replace Windows Taskbar".into(), c.replace, Do::Replace),
@@ -821,10 +1064,10 @@ impl App {
                 self.arm(Timer::ClosePreview, 220);
             }
         }
-        if self.ctx.cfg.autohide {
+        if self.dock_tucks() {
             match self.dock.hover {
                 Some(_) => self.cancel(Timer::AutoHide),
-                None => self.arm(Timer::AutoHide, 450),
+                None => self.arm(Timer::AutoHide, LINGER),
             }
         }
     }
@@ -884,13 +1127,19 @@ impl App {
             Do::AutoHide => {
                 self.ctx.cfg.autohide ^= true;
                 self.ctx.cfg.save();
-                self.dock.hide.to = 0.0;
                 self.reserve();
-                if self.ctx.cfg.autohide {
-                    self.arm(Timer::AutoHide, 900);
-                }
-                let _ = self.dock.resize(&mut self.ctx);
+                self.show_dock();
                 self.arm(Timer::Still, 500);
+            }
+            Do::FullScreen => {
+                self.ctx.cfg.fullscreen ^= true;
+                self.ctx.cfg.save();
+                self.reserve();
+                self.show_dock();
+                self.show_bar();
+                self.place_icons();
+                self.arm(Timer::Still, 500);
+                self.arm(Timer::Sync, 600); // once windows have adapted
             }
             Do::ClearIcons => {
                 self.ctx.cfg.clear_icons ^= true;
@@ -1086,7 +1335,7 @@ impl App {
                 self.shell.hide();
             }
             if self.dock.visible {
-                for h in [self.dock.hwnd, self.dock.input, self.bar.hwnd] {
+                for h in [self.dock.hwnd, self.dock.input, self.bar.hwnd, self.edge] {
                     wnd::raise_topmost(h);
                 }
             }
@@ -1097,6 +1346,10 @@ impl App {
     }
 
     pub fn handle(&mut self, e: Event) {
+        #[cfg(feature = "snapshot")]
+        if let Event::Move(_, x, y) = e {
+            *POINTER.lock().unwrap() = (x, y);
+        }
         if self.unseen() && matches!(e, Event::Down(..) | Event::RightUp(..) | Event::Wheel(..) | Event::Key(..) | Event::Hook(HookKey::ControlCenter)) {
             // Somebody is there after all; do not depend on hearing about every unlock.
             (self.dark, self.locked) = (false, false);
@@ -1106,12 +1359,12 @@ impl App {
             self.last_input = Instant::now();
         }
         match e {
+            Event::Move(Id::DockInput, ..) if self.dock.hide.to > 0.5 => {
+                self.wake(); // it takes a moment, and is probably about to be needed
+                self.arm_once(Timer::ShowDock, DWELL);
+            }
             Event::Move(Id::DockInput, x, y) => {
                 self.cancel(Timer::AutoHide);
-                if self.dock.hide.to > 0.5 {
-                    self.dock.hide.to = 0.0;
-                    let _ = self.dock.resize(&mut self.ctx);
-                }
                 let before = self.dock.hover;
                 self.dock.on_move(&self.ctx, x, y);
                 if before != self.dock.hover {
@@ -1124,10 +1377,12 @@ impl App {
             Event::Leave(Id::DockInput) => {
                 let before = self.dock.hover;
                 self.dock.on_leave();
-                if before.is_some() || self.ctx.cfg.autohide {
+                self.cancel(Timer::ShowDock);
+                if before.is_some() || self.dock_tucks() {
                     self.hover_changed();
                 }
             }
+            Event::Down(Id::DockInput, ..) if self.dock.hide.to > 0.5 => self.show_dock(),
             Event::Down(Id::DockInput, x, y) => {
                 self.menu.close();
                 if self.panel.open {
@@ -1142,6 +1397,7 @@ impl App {
                 Click::None => {}
             },
             Event::CaptureLost(Id::DockInput) => self.dock.cancel_press(),
+            Event::RightUp(Id::DockInput, ..) if self.dock.hide.to > 0.5 => self.show_dock(),
             Event::RightUp(Id::DockInput, x, y) => {
                 self.close_panel();
                 self.dock_menu(x, y);
@@ -1191,8 +1447,27 @@ impl App {
                 None => self.preview.close(),
             },
 
-            Event::Move(Id::Bar, x, _) => self.bar.on_move(x),
-            Event::Leave(Id::Bar) => self.bar.on_leave(),
+            Event::Move(Id::Edge, x, _) => {
+                let corner = x > self.ctx.monitor.right as f32 - self.ctx.px(140.0);
+                self.arm_once(Timer::ShowBar, if corner { DWELL_CORNER } else { DWELL_TOP });
+            }
+            Event::Leave(Id::Edge) => self.cancel(Timer::ShowBar),
+            Event::Down(Id::Edge, ..) => {
+                // Went to the window below, and the edge with it.
+                self.cancel(Timer::ShowBar);
+                self.edge_shown = false;
+                self.arm(Timer::Edge, 700);
+            }
+            Event::Move(Id::Bar, x, _) => {
+                self.cancel(Timer::HideBar);
+                self.bar.on_move(x);
+            }
+            Event::Leave(Id::Bar) => {
+                self.bar.on_leave();
+                if self.bar_tucks() {
+                    self.arm(Timer::HideBar, LINGER);
+                }
+            }
             Event::Down(Id::Bar, x, _) => {
                 self.menu.close();
                 self.bar.down = self.bar.spot_at(x);
@@ -1239,8 +1514,10 @@ impl App {
             }
             Event::Key(Id::Panel, k) if k == VK_ESCAPE.0 => self.close_panel(),
             Event::Deactivated(Id::Panel) => {
-                // Our own output-device menu taking focus is not "clicking elsewhere".
-                if self.panel.open && unsafe { GetForegroundWindow() } != self.menu.hwnd {
+                // Our own output-device menu taking focus is not "clicking elsewhere", and neither is
+                // the back and forth while the panel is getting it.
+                let fg = unsafe { GetForegroundWindow() };
+                if self.panel.open && fg != self.menu.hwnd && fg != self.panel.hwnd {
                     self.close_panel();
                 }
             }
@@ -1258,7 +1535,7 @@ impl App {
                 let out = self.menu.on_up(self.ctx.scale, x, y);
                 self.menu_out(out);
                 self.ctx.cfg.save();
-                if !self.ctx.cfg.autohide && self.space != self.dock.reserved(&self.ctx) {
+                if self.space != self.dock_space() {
                     self.reserve(); // the size slider was let go
                 }
                 self.focus_panel();
@@ -1270,10 +1547,10 @@ impl App {
             }
             Event::CaptureLost(Id::Menu) => self.menu.cancel_drag(),
             Event::Deactivated(Id::Menu) => {
-                if self.menu.open {
+                let fg = unsafe { GetForegroundWindow() };
+                if self.menu.open && fg != self.menu.hwnd {
                     self.menu.close();
                 }
-                let fg = unsafe { GetForegroundWindow() };
                 if self.panel.open && fg != self.panel.hwnd && fg != self.menu.hwnd {
                     self.close_panel();
                 }
@@ -1320,6 +1597,7 @@ impl App {
             }
             Event::WallpaperChanged | Event::SettingsChanged => {
                 self.st.dark = crate::sys::theme::is_dark();
+                self.bar.dirty |= self.bar.solid;
                 self.panel.sync(&self.st);
                 // Wallpapers cross-fade for about a second.
                 self.arm(Timer::Still, 350);
@@ -1423,7 +1701,10 @@ impl App {
                 }
                 Reply::Night(n) => self.st.night = n,
                 Reply::Focus(f) => self.st.focus = f,
-                Reply::Dark(d) => self.st.dark = d,
+                Reply::Dark(d) => {
+                    self.bar.dirty |= self.bar.solid && self.st.dark != d;
+                    self.st.dark = d;
+                }
                 Reply::Media(mut m) => {
                     match &mut m {
                         Some(m) if m.art.is_some() => self.st.art = m.art.take().map(|a| self.ctx.g.icon(Source::Pixels(a))),
@@ -1496,7 +1777,7 @@ impl App {
                 }
                 // Something may be about to be drawn: do not stop only to start again.
                 let still = self.last_draw.elapsed().as_millis() as u64;
-                if still < self.rest() || (self.dock.dirty && self.dock.visible) {
+                if still < self.rest() || (self.dock.dirty && self.dock.seen()) {
                     return self.arm(Timer::Sleep, self.rest().saturating_sub(still).max(200));
                 }
             }
@@ -1552,6 +1833,7 @@ impl App {
 
         self.dock.suppress_label = self.preview.open || self.menu.open;
         let dock = self.dock.tick(&mut self.ctx, dt);
+        let bar = self.bar.tick(dt);
         let panel = self.panel.tick(dt);
         let hud = self.hud.tick(dt);
         let menu = self.menu.tick(dt);
@@ -1562,7 +1844,8 @@ impl App {
         self.menu.dirty |= menu;
         self.preview.dirty |= preview;
         let drew = self.draw();
-        dock | panel | hud | menu | preview | drew
+        self.curtains(); // after drawing, so that nothing old comes into view
+        dock | bar | panel | hud | menu | preview | drew
     }
 
     /// Repaints whatever changed, waking the graphics device if there is anything to paint.
@@ -1572,12 +1855,12 @@ impl App {
         self.hud.dirty &= self.hud.surface.is_some();
         self.menu.dirty &= self.menu.surface.is_some();
         self.preview.dirty &= self.preview.surface.is_some();
-        let bar = self.bar.dirty && self.bar.visible && !self.unseen();
+        let bar = self.bar.dirty && self.bar.seen() && !self.unseen();
         if bar {
             let _ = self.bar.draw(&mut self.ctx, &self.st);
             self.arm_once(Timer::Sleep, self.rest()); // to let go of the fonts
         }
-        let dock = self.dock.dirty && self.dock.visible;
+        let dock = self.dock.dirty && self.dock.seen();
         if !(dock || self.panel.dirty || self.hud.dirty || self.menu.dirty || self.preview.dirty) || !self.wake() {
             return bar;
         }
@@ -1595,7 +1878,7 @@ impl App {
             }
             self.active = self.active_item();
             let (active, c) = (self.active, &mut self.ctx);
-            if self.dock.dirty && self.dock.visible {
+            if self.dock.dirty && self.dock.seen() {
                 ok &= self.dock.draw(c, active).is_ok();
             }
             if self.panel.dirty {
@@ -1623,6 +1906,20 @@ impl App {
     }
 }
 
+fn pressing() -> bool {
+    [VK_LBUTTON, VK_RBUTTON, VK_MBUTTON].into_iter().any(|k| unsafe { GetAsyncKeyState(k.0 as i32) } < 0)
+}
+
+/// The test bench moves a pointer of its own.
+#[cfg(feature = "snapshot")]
+static POINTER: std::sync::Mutex<(f32, f32)> = std::sync::Mutex::new((0.0, 500.0));
+
+#[cfg(feature = "snapshot")]
+fn cursor() -> (f32, f32) {
+    *POINTER.lock().unwrap()
+}
+
+#[cfg(not(feature = "snapshot"))]
 fn cursor() -> (f32, f32) {
     let mut p = POINT::default();
     let _ = unsafe { GetCursorPos(&mut p) };
@@ -1660,6 +1957,16 @@ impl App {
         (self.menu.open.then_some((self.menu.win.left, self.menu.win.top)), self.panel.open)
     }
 
+    /// Puts an app under the bar and the dock, or takes it away.
+    pub fn cover(&mut self, on: bool) {
+        self.over_is((on, on));
+    }
+
+    /// Whether the bar and the dock are in view.
+    pub fn in_view(&self) -> (bool, bool) {
+        (self.bar.shown, self.dock.shown)
+    }
+
     pub fn clear_icons(&mut self) {
         self.run(Do::ClearIcons);
     }
@@ -1673,7 +1980,9 @@ impl App {
             (&self.menu.surface, self.menu.win),
         ];
         let mut layers: Vec<_> = layers.iter().filter_map(|(s, r)| s.as_ref().map(|s| (s.shot.borrow().clone(), *r))).collect();
-        layers.insert(1, (self.bar.shot.clone(), self.bar.win));
+        if self.bar.shown {
+            layers.insert(1, (self.bar.shot.clone(), self.bar.win));
+        }
         self.capture.fake.composite(&layers, file)
     }
 }

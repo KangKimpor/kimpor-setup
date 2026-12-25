@@ -9,6 +9,8 @@ pub struct Config {
     /// Peak magnification, 1 = off.
     pub magnify: f32,
     pub autohide: bool,
+    /// Apps get the whole display; the dock and bar step aside and return at the screen edges.
+    pub fullscreen: bool,
     /// White glass icons on see-through tiles instead of full colour.
     pub clear_icons: bool,
     /// Hide the Windows taskbar and take over Win+A and the volume keys.
@@ -29,6 +31,7 @@ impl Default for Config {
             icon: 48.0,
             magnify: 1.5,
             autohide: false,
+            fullscreen: true,
             clear_icons: false,
             replace: true,
             in_captures: false,
@@ -70,6 +73,7 @@ impl Config {
                 "icon" => c.icon = v.parse().ok().filter(|x: &f32| x.is_finite()).unwrap_or(c.icon).clamp(28.0, 80.0),
                 "magnify" => c.magnify = v.parse().ok().filter(|x: &f32| x.is_finite()).unwrap_or(c.magnify).clamp(1.0, 2.2),
                 "autohide" => c.autohide = on,
+                "fullscreen" => c.fullscreen = on,
                 "clear_icons" => c.clear_icons = on,
                 "replace" => c.replace = on,
                 "in_captures" => c.in_captures = on,
@@ -85,8 +89,8 @@ impl Config {
     fn format(&self) -> String {
         let b = |x: bool| x as u8;
         let mut s = format!(
-            "icon={}\nmagnify={}\nautohide={}\nclear_icons={}\nreplace={}\nin_captures={}\n",
-            self.icon, self.magnify, b(self.autohide), b(self.clear_icons), b(self.replace), b(self.in_captures)
+            "icon={}\nmagnify={}\nautohide={}\nfullscreen={}\nclear_icons={}\nreplace={}\nin_captures={}\n",
+            self.icon, self.magnify, b(self.autohide), b(self.fullscreen), b(self.clear_icons), b(self.replace), b(self.in_captures)
         );
         if let Some(t) = self.taskbar {
             s += &format!("taskbar={t}\n");
@@ -107,7 +111,7 @@ mod tests {
 
     #[test]
     fn round_trips() {
-        let c = Config { icon: 52.0, autohide: true, clear_icons: true, replace: false, taskbar: Some(2), pins: vec!["C:\\a b=c.lnk".into()], first_run: false, ..Default::default() };
+        let c = Config { icon: 52.0, autohide: true, fullscreen: false, clear_icons: true, replace: false, taskbar: Some(2), pins: vec!["C:\\a b=c.lnk".into()], first_run: false, ..Default::default() };
         assert_eq!(Config::parse(&c.format()), c);
     }
 
@@ -115,5 +119,6 @@ mod tests {
     fn clamps_bad_values() {
         let c = Config::parse("icon=9999\nmagnify=NaN\nnonsense\n=\n");
         assert_eq!((c.icon, c.magnify), (80.0, 1.5));
+        assert!(c.fullscreen, "settings from before it existed get it too");
     }
 }

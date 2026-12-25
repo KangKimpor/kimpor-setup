@@ -116,7 +116,61 @@ fn regressions(app: &mut App) {
     app.handle(Event::Wheel(Id::Panel, 0.0));
     app.handle(Event::Key(Id::Panel, 0x1b));
     run(app, 60);
+    aside(app);
     println!("regressions ok");
+}
+
+/// Stepping aside for an app, and coming back at the edges of the screen.
+fn aside(app: &mut App) {
+    // Timers go by the clock, animations by the frame.
+    let pass = |app: &mut App, ms: u64| (0..ms / 10).for_each(|_| {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        app.frame(DT);
+        app.frame(DT);
+    });
+    let (w, h) = app.size();
+    let away = |app: &mut App| app.handle(Event::Move(Id::Main, w * 0.5, h * 0.5));
+    away(app);
+    app.handle(Event::Leave(Id::DockInput));
+    pass(app, 600);
+    assert_eq!(app.in_view(), (true, true), "not there on the desktop");
+    app.cover(true);
+    pass(app, 700);
+    assert_eq!(app.in_view(), (false, false), "in the way of an app");
+
+    app.handle(Event::Move(Id::DockInput, w * 0.5, h - 1.0));
+    app.frame(DT);
+    app.handle(Event::Leave(Id::DockInput));
+    away(app);
+    pass(app, 200);
+    assert_eq!(app.in_view(), (false, false), "answered to a pointer passing by");
+    app.handle(Event::Move(Id::DockInput, w * 0.5, h - 1.0));
+    pass(app, 500);
+    assert_eq!(app.in_view(), (false, true), "the dock did not come");
+    app.handle(Event::Leave(Id::DockInput));
+    away(app);
+    pass(app, 900);
+    assert_eq!(app.in_view(), (false, false), "the dock did not leave");
+
+    app.handle(Event::Move(Id::Edge, w * 0.5, 0.0));
+    pass(app, 500);
+    assert_eq!(app.in_view(), (true, false), "the bar did not come");
+    pass(app, 1200);
+    assert_eq!(app.in_view(), (true, false), "the bar left from under the pointer");
+    app.handle(Event::Leave(Id::Bar));
+    away(app);
+    pass(app, 900);
+    assert_eq!(app.in_view(), (false, false), "the bar did not leave");
+
+    app.handle(Event::Hook(HookKey::ControlCenter));
+    pass(app, 1200);
+    assert_eq!((app.in_view().0, app.popups().1), (true, true), "Control Center without its bar");
+    app.handle(Event::Key(Id::Panel, 0x1b));
+    pass(app, 1000);
+    assert_eq!(app.in_view(), (false, false), "the bar outstayed Control Center");
+    app.cover(false);
+    pass(app, 500);
+    assert_eq!(app.in_view(), (true, true), "not back on the desktop");
 }
 
 /// Speed test (`KIMPOR_BENCH=1`): the same scripted input for every version, in CPU cycles.
@@ -229,6 +283,23 @@ pub fn run() -> Result<()> {
         std::thread::sleep(std::time::Duration::from_millis(16));
     }
     save(&app, "dock-clear")?;
+    app.clear_icons();
+    app.handle(Event::Key(Id::Menu, 0x1b));
+    app.handle(Event::Leave(Id::DockInput));
+    app.cover(true);
+    let wait = |app: &mut App, n: usize| (0..n).for_each(|_| {
+        std::thread::sleep(std::time::Duration::from_millis(8));
+        app.frame(DT);
+    });
+    wait(&mut app, 100);
+    app.handle(Event::Move(Id::DockInput, w * 0.5, h - 1.0));
+    wait(&mut app, 16);
+    save(&app, "aside-dock-coming")?;
+    wait(&mut app, 60);
+    app.handle(Event::Move(Id::Edge, w * 0.5, 0.0));
+    wait(&mut app, 60);
+    save(&app, "aside-both")?;
+    app.cover(false);
     regressions(&mut app);
     app.shutdown();
     Ok(())

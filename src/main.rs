@@ -55,7 +55,8 @@ fn main() {
     if arg == "--tiles" {
         return tiles::make(std::env::args().skip(2));
     }
-    if let Some(h) = running_instance() {
+    // The test bench keeps to itself.
+    if let Some(h) = running_instance().filter(|_| !cfg!(feature = "snapshot")) {
         if arg == "--autostart" {
             return;
         }

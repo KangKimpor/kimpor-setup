@@ -12,6 +12,7 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Power::{RegisterPowerSettingNotification, POWERBROADCAST_SETTING};
 use windows::Win32::System::RemoteDesktop::{WTSRegisterSessionNotification, NOTIFY_FOR_THIS_SESSION};
 use windows::Win32::System::SystemServices::GUID_CONSOLE_DISPLAY_STATE;
+use windows::Win32::UI::Accessibility::{SetWinEventHook, HWINEVENTHOOK};
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::Shell::*;
@@ -26,6 +27,8 @@ pub enum Id {
     /// Invisible window that takes the dock's mouse input.
     DockInput,
     Bar,
+    /// A hair along the top of the screen that notices the pointer while the bar is away.
+    Edge,
     Panel,
     Hud,
     Menu,
@@ -35,7 +38,7 @@ pub enum Id {
 impl Id {
     fn from(v: isize) -> Option<Self> {
         use Id::*;
-        [Main, Dock, DockInput, Bar, Panel, Hud, Menu, Preview].into_iter().find(|i| *i as isize == v)
+        [Main, Dock, DockInput, Bar, Edge, Panel, Hud, Menu, Preview].into_iter().find(|i| *i as isize == v)
     }
 }
 
@@ -158,6 +161,7 @@ pub fn create(id: Id) -> Result<HWND> {
             MAIN.store(hwnd.0 as isize, Relaxed);
             let _ = RegisterShellHookWindow(hwnd);
             watch_trash(hwnd);
+            watch_moves();
             // The offscreen test bench has to draw whether or not anyone is there.
             if !cfg!(feature = "snapshot") {
                 let _ = RegisterPowerSettingNotification(HANDLE(hwnd.0), &GUID_CONSOLE_DISPLAY_STATE, DEVICE_NOTIFY_WINDOW_HANDLE);
@@ -183,9 +187,28 @@ unsafe fn watch_trash(hwnd: HWND) {
     }
 }
 
+/// The shell hook says nothing when a window has been moved, sized or minimised by hand.
+unsafe fn watch_moves() {
+    for (from, to) in [(EVENT_SYSTEM_MOVESIZEEND, EVENT_SYSTEM_MOVESIZEEND), (EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZEEND)] {
+        // Lives as long as the process does.
+        let _ = SetWinEventHook(from, to, None, Some(on_moved), 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
+    }
+}
+
+unsafe extern "system" fn on_moved(_: HWINEVENTHOOK, _: u32, _: HWND, _: i32, _: i32, _: u32, _: u32) {
+    push(Event::Shell(0, 0));
+}
+
 pub fn place(hwnd: HWND, r: RECT) {
     unsafe {
         let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+    }
+}
+
+/// Moves a window and leaves everything else about it alone.
+pub fn shift(hwnd: HWND, x: i32, y: i32) {
+    unsafe {
+        let _ = SetWindowPos(hwnd, None, x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_NOREDRAW);
     }
 }
 
@@ -229,6 +252,40 @@ pub fn focus(hwnd: HWND) {
     }
 }
 
+/// Gives what was just pressed or scrolled on the edge window to whatever is under it: tabs and close
+/// buttons reach up to the first row of pixels, and have to keep working there.
+unsafe fn pass_on(hwnd: HWND, msg: u32, wp: WPARAM) {
+    show(hwnd, false);
+    // Input is injected as the physical button, which Windows may then swap.
+    let swapped = GetSystemMetrics(SM_SWAPBUTTON) != 0;
+    let left = (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, VK_LBUTTON);
+    let right = (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, VK_RBUTTON);
+    let high = (wp.0 >> 16) as u16;
+    let (down, up, key) = match msg {
+        WM_LBUTTONDOWN => if swapped { right } else { left },
+        WM_RBUTTONDOWN => if swapped { left } else { right },
+        WM_MBUTTONDOWN => (MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, VK_MBUTTON),
+        WM_XBUTTONDOWN => (MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, if high == 1 { VK_XBUTTON1 } else { VK_XBUTTON2 }),
+        WM_MOUSEWHEEL => (MOUSEEVENTF_WHEEL, MOUSE_EVENT_FLAGS(0), VIRTUAL_KEY(0)),
+        _ => (MOUSEEVENTF_HWHEEL, MOUSE_EVENT_FLAGS(0), VIRTUAL_KEY(0)),
+    };
+    let data = match msg {
+        WM_XBUTTONDOWN => high as u32,
+        WM_MOUSEWHEEL | WM_MOUSEHWHEEL => high as i16 as i32 as u32,
+        _ => 0,
+    };
+    let input = |flags| INPUT { r#type: INPUT_MOUSE, Anonymous: INPUT_0 { mi: MOUSEINPUT { mouseData: data, dwFlags: flags, ..Default::default() } } };
+    let all = match up.0 != 0 {
+        false => vec![input(down)],
+        // We were too slow and it is over already.
+        true if GetAsyncKeyState(key.0 as i32) >= 0 => vec![input(down), input(up)],
+        // Until the button is released everything goes to the window it was pressed on, which is
+        // this one. So release it here and press it there; the real release then follows by itself.
+        true => vec![input(up), input(down)],
+    };
+    SendInput(&all, size_of::<INPUT>() as i32);
+}
+
 unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     if msg == WM_NCCREATE {
         let cs = &*(lp.0 as *const CREATESTRUCTW);
@@ -242,6 +299,11 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
         let _ = windows::Win32::Graphics::Gdi::ClientToScreen(hwnd, &mut p);
         (p.x as f32, p.y as f32)
     };
+    if id == Id::Edge && matches!(msg, WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_XBUTTONDOWN | WM_MOUSEWHEEL | WM_MOUSEHWHEEL) {
+        pass_on(hwnd, msg, wp);
+        push(Event::Down(id, 0.0, 0.0));
+        return LRESULT(0);
+    }
     match msg {
         WM_MOUSEMOVE => {
             let key = hwnd.0 as isize;

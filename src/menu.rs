@@ -21,6 +21,7 @@ pub enum Do {
     OpenTrash,
     EmptyTrash,
     AutoHide,
+    FullScreen,
     ClearIcons,
     Replace,
     InCaptures,

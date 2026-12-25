@@ -284,6 +284,30 @@ fn run(a: Ask, active: &mut Vec<isize>) {
     }
 }
 
+/// Starts the desktop's icons `px` further down, out from under the bar, without taking that space
+/// from windows. Explorer undoes it whenever the desktop is rearranged, so this is called again and
+/// again; most of the time there is nothing to do.
+pub fn lower_icons(px: i32) {
+    if cfg!(feature = "snapshot") {
+        return;
+    }
+    unsafe {
+        let view = |h: HWND| FindWindowExW(Some(h), None, w!("SHELLDLL_DefView"), PCWSTR::null()).ok().map(|v| (h, v));
+        let mut found = FindWindowW(w!("Progman"), PCWSTR::null()).ok().and_then(view);
+        let mut prev = None;
+        // Some wallpaper programs make Explorer move the icons to another window.
+        while let (None, Ok(h)) = (found, FindWindowExW(None, prev, w!("WorkerW"), PCWSTR::null())) {
+            (found, prev) = (view(h), Some(h));
+        }
+        let Some((desk, view)) = found else { return };
+        let (mut all, mut now) = (RECT::default(), RECT::default());
+        if GetWindowRect(desk, &mut all).is_ok() && GetWindowRect(view, &mut now).is_ok() && now.top - all.top != px {
+            // Asynchronous: Explorer may be busy, and we are not going to wait for it.
+            let _ = SetWindowPos(view, None, 0, px, all.right - all.left, all.bottom - all.top - px, SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
+        }
+    }
+}
+
 /// Explorer shows the primary or a secondary taskbar again on its own at times.
 pub fn is_showing() -> bool {
     let mut shown = false;
@@ -319,6 +343,7 @@ pub fn rescue(force: bool) {
     let mut cfg = crate::config::Config::load();
     let saved = cfg.taskbar.take();
     PEEKING.store(false, SeqCst);
+    lower_icons(0);
     if HIDDEN.swap(false, SeqCst) || saved.is_some() || force {
         restore(saved.unwrap_or(0));
     }

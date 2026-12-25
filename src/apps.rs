@@ -299,6 +299,34 @@ pub fn activate(hwnd: HWND) {
     }
 }
 
+/// Where a window is seen to be: without the invisible resize border, which on dense displays
+/// reaches far. `None` if it is minimised or lets everything through.
+#[cfg_attr(feature = "snapshot", allow(dead_code))]
+pub fn bounds(hwnd: HWND) -> Option<RECT> {
+    let mut r = RECT::default();
+    unsafe {
+        let seen = DwmGetWindowAttribute(hwnd, DWMWA_EXTENDED_FRAME_BOUNDS, (&mut r as *mut RECT).cast(), size_of::<RECT>() as u32).is_ok() || GetWindowRect(hwnd, &mut r).is_ok();
+        let ghost = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_TRANSPARENT.0 != 0;
+        (seen && !ghost && !IsIconic(hwnd).as_bool()).then_some(r)
+    }
+}
+
+/// Whether a window is one to maximise: made for it, not yet, and not put next to another one.
+pub fn can_fill(hwnd: HWND) -> bool {
+    unsafe {
+        let style = WINDOW_STYLE(GetWindowLongPtrW(hwnd, GWL_STYLE) as u32);
+        let ex = WINDOW_EX_STYLE(GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32);
+        let owned = GetWindow(hwnd, GW_OWNER).is_ok_and(|o| !o.is_invalid());
+        style.contains(WS_MAXIMIZEBOX | WS_THICKFRAME) && !ex.contains(WS_EX_TOPMOST) && !owned && !IsZoomed(hwnd).as_bool() && !IsWindowArranged(hwnd).as_bool()
+    }
+}
+
+pub fn maximize(hwnd: HWND) {
+    unsafe {
+        let _ = ShowWindowAsync(hwnd, SW_MAXIMIZE);
+    }
+}
+
 pub fn minimize(hwnd: HWND) {
     unsafe {
         let _ = ShowWindowAsync(hwnd, SW_MINIMIZE);

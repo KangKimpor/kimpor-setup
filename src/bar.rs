@@ -1,5 +1,6 @@
 //! The slim bar along the top: active app, status icons, Control Center button and clock.
 
+use crate::anim::Spring;
 use crate::ctx::Ctx;
 use crate::gfx::*;
 use crate::paper::{self, Paper};
@@ -10,6 +11,7 @@ use crate::wnd::{self, Id};
 use windows::core::{w, Result, PCWSTR};
 use windows::Win32::Foundation::*;
 use windows::Win32::Globalization::*;
+use windows::Win32::Graphics::Gdi::{MonitorFromPoint, MONITOR_DEFAULTTONULL};
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Spot {
@@ -39,13 +41,21 @@ pub struct Bar {
     pub control_open: bool,
     pub dirty: bool,
     pub visible: bool,
+    /// Whether the window is there at all; it goes once the bar has slid out of sight.
+    pub shown: bool,
+    /// 0 in place, 1 above the top of the screen.
+    pub slide: Spring,
+    /// Over an app rather than the wallpaper, so it brings its own background.
+    pub solid: bool,
+    /// Another display sits on top of this one, and the bar must not slide through it.
+    roof: bool,
     #[cfg(feature = "snapshot")]
     pub shot: Shot,
 }
 
 impl Bar {
     pub fn new() -> Result<Self> {
-        Ok(Self { hwnd: wnd::create(Id::Bar)?, back: Backdrop::new(1, 1), win: RECT::default(), spots: vec![], hover: None, down: None, app: String::new(), clock: String::new(), power: power::status(), control_open: false, dirty: true, visible: false, #[cfg(feature = "snapshot")] shot: None })
+        Ok(Self { hwnd: wnd::create(Id::Bar)?, back: Backdrop::new(1, 1), win: RECT::default(), spots: vec![], hover: None, down: None, app: String::new(), clock: String::new(), power: power::status(), control_open: false, dirty: true, visible: false, shown: false, slide: Spring::new(0.0, 30.0, 1.0), solid: false, roof: false, #[cfg(feature = "snapshot")] shot: None })
     }
 
     pub fn resize(&mut self, ctx: &Ctx) {
@@ -55,8 +65,43 @@ impl Bar {
         if (self.back.w, self.back.h) != (w, h) {
             self.back = Backdrop::new(w, h);
         }
-        wnd::place(self.hwnd, self.win);
+        let above = POINT { x: (m.left + m.right) / 2, y: m.top - 1 };
+        self.roof = !unsafe { MonitorFromPoint(above, MONITOR_DEFAULTTONULL) }.is_invalid();
+        wnd::place(self.hwnd, self.at());
         self.dirty = true;
+    }
+
+    /// Where it is right now, on its way in or out.
+    fn at(&self) -> RECT {
+        let up = ((self.win.bottom - self.win.top) as f32 * self.slide.x.clamp(0.0, 1.0)).round() as i32;
+        RECT { top: self.win.top - up, bottom: self.win.bottom - up, ..self.win }
+    }
+
+    /// Slid all the way out.
+    pub fn gone(&self) -> bool {
+        self.slide.to > 0.5 && self.slide.resting()
+    }
+
+    /// Drawn whenever it changes.
+    pub fn seen(&self) -> bool {
+        self.visible && !self.gone()
+    }
+
+    /// Advances the slide. Returns true while still moving.
+    pub fn tick(&mut self, dt: f32) -> bool {
+        if self.slide.resting() {
+            return false;
+        }
+        let was = self.at().top;
+        if self.roof {
+            self.slide.set(self.slide.to);
+        }
+        self.slide.step(dt);
+        let at = self.at();
+        if at.top != was {
+            wnd::shift(self.hwnd, at.left, at.top);
+        }
+        true
     }
 
     /// Refreshes the clock and battery. Returns true if something changed.
@@ -93,7 +138,7 @@ impl Bar {
 
     pub fn draw(&mut self, ctx: &mut Ctx, st: &State) -> Result<()> {
         self.dirty = false;
-        paper::paint(self.hwnd, self.win, |q| {
+        paper::paint(self.hwnd, self.at(), |q| {
             self.lay(q, ctx, st);
             #[cfg(feature = "snapshot")]
             {
@@ -106,7 +151,12 @@ impl Bar {
         let s = ctx.scale;
         let (w, h) = (q.w as f32, q.h as f32);
         let cy = h * 0.5;
-        let luma = self.back.luma;
+        // Over an app: the colour of the system, near enough solid, for whatever is behind it.
+        let luma = match (self.solid, st.dark) {
+            (false, _) => self.back.luma,
+            (true, true) => (0.1, 0.1),
+            (true, false) => (0.9, 0.9),
+        };
         let ink = |l: f32| -> Color { if l > 0.60 { [0.0, 0.0, 0.0, 0.88] } else { [1.0, 1.0, 1.0, 0.96] } };
         let (left, right) = (ink(luma.0), ink(luma.1));
         self.spots.clear();
@@ -114,6 +164,10 @@ impl Bar {
         let shade = |l: f32| if l > 0.60 { [1.0, 1.0, 1.0, 0.10] } else { [0.0, 0.0, 0.0, 0.12] };
         q.wash(0, q.w / 2, shade(luma.0));
         q.wash(q.w / 2, q.w, shade(luma.1));
+        if self.solid {
+            q.wash(0, q.w, if st.dark { [0.10, 0.10, 0.11, 0.94] } else { [0.96, 0.96, 0.97, 0.94] });
+            q.fill(w * 0.5, h, w * 0.5, 0.5 * s, 0.0, alpha(left, 0.16));
+        }
 
         let hover = self.hover;
         let open = self.control_open;
