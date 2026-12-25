@@ -13,8 +13,6 @@ mod dock;
 mod gfx;
 mod hooks;
 mod icons;
-#[cfg_attr(feature = "snapshot", allow(dead_code))]
-mod lights;
 mod login;
 mod menu;
 mod panel;

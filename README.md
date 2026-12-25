@@ -13,7 +13,6 @@ Native Rust, one small executable, no browser engine and no runtime to install.
 | Taskbar | A magnifying dock with bounce, drag to reorder, running dots and live window previews |
 | Start menu and search (`Windows` key) | A launcher with every app, the ones you use most first, and search as you type |
 | `Alt+Tab` | A switcher with a big icon per window, the last one used first |
-| Minimise, maximise and close buttons | Red, yellow and green lights, on nearly every app |
 | Notification icons | In the bar, with their own menus |
 | Power menu | Lock, sleep, restart, shut down and sign out, on the first button of the bar |
 | Clock, battery and network area | A slim bar along the top |
@@ -37,17 +36,12 @@ Run `kimpors-dock.exe`. The first start copies the apps pinned to your taskbar.
 - **Hover** a running app for previews; scroll to move between them.
 - **Drag** to reorder, drag far off the dock to remove, drop a shortcut or `.exe` on it to add.
 - **Right-click** an app for its windows, or an empty part of the dock (or the top bar) for settings:
-  size, magnification, full screen apps, auto-hide, traffic lights, clear glass icons, open at
-  login, quit.
+  size, magnification, full screen apps, auto-hide, clear glass icons, open at login, quit.
 - **`Windows` key**: the launcher. Type to search, arrows and Enter to choose, Esc to leave. Initials
   work ("vsc"), and so do left-out letters ("phtshp"). Right-click an app to keep it in the dock. The
   last two results look for files and on the web. Shortcuts such as `Win+E` work as before.
 - **`Alt+Tab`**: hold Alt and press Tab, `Shift+Tab`, the arrows or use the mouse; Esc stays where you
   are. While a game has the screen, both keys are left to Windows.
-- **Traffic lights** sit where an app has its own three buttons: red closes, yellow minimises, green
-  switches between full size and not. They are grey on windows that are not in front. Apps running
-  with higher privileges than the dock, or that do not say where their buttons are, keep the ones
-  they have. `Win+Z` still opens the snap layouts. *Traffic Lights* in the settings turns the lights off.
 - **Control Center**: `Win+A` or the switches in the top bar. *Edit Controls* adds and removes tiles.
 - **Notification icons**: rest the pointer on one for its name. The arrow in the top bar puts them away
   and brings them back; right-click it for Windows' own tray.
@@ -109,9 +103,6 @@ writes frames to disk without touching your desktop; see `src/snapshot.rs`.
   has one window to show and not three. Two invisible strips, one and two pixels high, wait for the
   pointer; no mouse hook runs. Four times a second the dock looks whether the window in front has
   changed shape, which takes microseconds.
-- Traffic lights are small windows painted like the bar, one right above each app window. No code goes
-  into other programs: they get asked where their buttons are, which takes a few milliseconds, on a
-  thread of its own. An app that hangs can keep other lights waiting for a moment, but not the dock.
 - The launcher does its work while the key is still going down, so letting go only has to show it.
 - Closed panels free their surfaces. The system worker thread exits a few seconds after it is needed.
 - Window procedures only queue events and one loop handles them, so there is no locking in the UI.
@@ -145,8 +136,7 @@ About half of what remains at rest is address space that Intel's driver reserves
 | `app.rs` | Decides everything: events in, actions and drawing out |
 | `dock.rs`, `bar.rs`, `panel.rs`, `menu.rs`, `preview.rs`, `pad.rs`, `switch.rs`, `tip.rs` | The surfaces |
 | `gfx.rs`, `shaders/glass.hlsl`, `capture.rs` | Glass rendering and what is behind it |
-| `paper.rs` | Painting the top bar and the traffic lights |
-| `lights.rs` | Traffic lights: finding every app's buttons, covering them, passing clicks on |
+| `paper.rs` | Painting the top bar |
 | `icons.rs`, `tiles.rs`, `text.rs` | Icon tiles, their cache, and text |
 | `catalog.rs` | Installed apps, how often they are used, and search |
 | `taskbar.rs`, `tray.rs`, `hooks.rs`, `login.rs` | Standing in for the taskbar, its icons and keys, and instant login |

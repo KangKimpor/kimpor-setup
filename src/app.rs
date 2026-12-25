@@ -16,7 +16,7 @@ use crate::sys::{Cmd, Poster, Reply, Worker};
 use crate::text::Text;
 use crate::tip::Tip;
 use crate::wnd::{self, Event, HookKey, Id};
-use crate::{bar, catalog, hooks, lights, login, taskbar, tiles, tray};
+use crate::{bar, catalog, hooks, login, taskbar, tiles, tray};
 use std::sync::mpsc::{channel, Receiver};
 use std::time::{Duration, Instant};
 use windows::core::Result;
@@ -348,7 +348,6 @@ impl App {
         if self.timers.iter().any(|t| t.0 == Timer::Save) {
             self.ctx.cfg.save();
         }
-        lights::stop();
         self.release_space();
         if self.ending_session && login::enabled() {
             taskbar::watch(false);
@@ -895,10 +894,18 @@ impl App {
     }
 
     fn takes_all(&self, h: HWND, m: RECT) -> bool {
-        !h.is_invalid()
-            && !self.is_ours(h)
-            && apps::fills(h, m)
-            && !matches!(taskbar::class(h).as_str(), "Progman" | "WorkerW" | "XamlExplorerHostIslandWindow" | "Windows.UI.Core.CoreWindow" | "ForegroundStaging" | "MultitaskingViewFrame")
+        unsafe {
+            let mut r = RECT::default();
+            if h.is_invalid() || GetWindowRect(h, &mut r).is_err() || self.is_ours(h) {
+                return false;
+            }
+            let covers = r.left <= m.left && r.top <= m.top && r.right >= m.right && r.bottom >= m.bottom;
+            // A maximised window is as large, but most overhang the edges and all keep their frame. A
+            // fullscreen one matches the monitor exactly and has none.
+            let framed = GetWindowLongPtrW(h, GWL_STYLE) as u32 & WS_THICKFRAME.0 != 0;
+            let maximised = IsZoomed(h).as_bool() && (framed || r.left < m.left && r.top < m.top);
+            covers && !maximised && !matches!(taskbar::class(h).as_str(), "Progman" | "WorkerW" | "XamlExplorerHostIslandWindow" | "Windows.UI.Core.CoreWindow" | "ForegroundStaging" | "MultitaskingViewFrame")
+        }
     }
 
     fn is_ours(&self, h: HWND) -> bool {
@@ -919,19 +926,6 @@ impl App {
         hooks::OURS.store(self.dock.visible && self.ctx.cfg.replace && !self.takes_all(front, i.rcMonitor), Relaxed);
     }
 
-    /// Windows have traffic lights unless a game or video has the screen or nobody is looking.
-    fn light(&self) {
-        if cfg!(feature = "snapshot") {
-            return;
-        }
-        if self.ctx.cfg.lights {
-            lights::start();
-            lights::pause(!self.dock.visible || self.unseen());
-        } else {
-            lights::stop();
-        }
-    }
-
     fn set_visible(&mut self, on: bool) {
         if on == self.dock.visible {
             return;
@@ -939,7 +933,6 @@ impl App {
         self.dock.visible = on;
         self.bar.visible = on;
         self.claim_keys();
-        self.light();
         if on {
             let list = self.tracker.windows();
             self.check_over(&list);
@@ -1360,7 +1353,6 @@ impl App {
             Row::Line,
             Row::Check("Full Screen Apps".into(), c.fullscreen, Do::FullScreen),
             Row::Check("Automatically Hide Dock".into(), c.autohide, Do::AutoHide),
-            Row::Check("Traffic Lights".into(), c.lights, Do::Lights),
             Row::Check("Clear Glass Icons".into(), c.clear_icons, Do::ClearIcons),
             Row::Check("Replace Windows Taskbar".into(), c.replace, Do::Replace),
             Row::Check("Show in Screenshots".into(), c.in_captures, Do::InCaptures),
@@ -1559,11 +1551,6 @@ impl App {
                 self.ctx.cfg.save();
                 self.load_icons(true);
             }
-            Do::Lights => {
-                self.ctx.cfg.lights ^= true;
-                self.ctx.cfg.save();
-                self.light();
-            }
             Do::Replace => {
                 self.ctx.cfg.replace ^= true;
                 if self.ctx.cfg.replace { self.take_over() } else { self.give_back() }
@@ -1760,7 +1747,6 @@ impl App {
     // ----------------------------------------------------------------- events
 
     fn seen_changed(&mut self) {
-        self.light();
         if self.unseen() {
             // At once: nobody sees them fade, and the device is about to go.
             self.waits = (None, None);

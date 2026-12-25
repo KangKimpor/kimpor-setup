@@ -341,22 +341,6 @@ pub fn bounds(hwnd: HWND) -> Option<RECT> {
     }
 }
 
-/// Whether a window covers all of a display `m`, as games and videos do, and is not just maximised.
-pub fn fills(h: HWND, m: RECT) -> bool {
-    unsafe {
-        let mut r = RECT::default();
-        if GetWindowRect(h, &mut r).is_err() {
-            return false;
-        }
-        let covers = r.left <= m.left && r.top <= m.top && r.right >= m.right && r.bottom >= m.bottom;
-        // A maximised window is as large, but most overhang the edges and all keep their frame. A
-        // fullscreen one matches the monitor exactly and has none.
-        let framed = GetWindowLongPtrW(h, GWL_STYLE) as u32 & WS_THICKFRAME.0 != 0;
-        let maximised = IsZoomed(h).as_bool() && (framed || r.left < m.left && r.top < m.top);
-        covers && !maximised
-    }
-}
-
 /// Whether a window is one to maximise: made for it, not yet, and not put next to another one.
 pub fn can_fill(hwnd: HWND) -> bool {
     unsafe {
