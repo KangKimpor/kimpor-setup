@@ -48,7 +48,10 @@ fn now() -> u64 {
 /// Every app in alphabetical order.
 pub fn load() -> Vec<Entry> {
     let used = fs::read_to_string(file("used.txt")).unwrap_or_default();
-    let list = fs::read_to_string(file("apps.txt")).unwrap_or_default();
+    let mut list = fs::read_to_string(file("apps.txt")).unwrap_or_default();
+    if let Some(path) = apps::files() {
+        list.push_str(&format!("\n{path}\tKimpor's Files\n"));
+    }
     parse(&list, &used, now())
 }
 
@@ -82,30 +85,75 @@ pub fn count(path: &str) {
 }
 
 /// How well a name answers what was typed, lower is better. Both in lower case.
-fn rank(name: &str, typed: &str) -> Option<u32> {
-    let words = || name.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty());
+fn rank(name: &str, typed: &str, typed_chars: usize, all_alnum: bool, first: Option<char>) -> Option<u32> {
     if name.starts_with(typed) {
-        Some(0)
-    } else if name.match_indices(typed).any(|(i, _)| name[..i].chars().next_back().is_some_and(|c| !c.is_alphanumeric())) {
-        Some(1)
-    } else if words().filter_map(|w| w.chars().next()).collect::<String>().starts_with(typed) && typed.chars().count() > 1 {
-        Some(2)
-    } else if typed.chars().count() > 2 && name.contains(typed) {
-        Some(3)
-    } else {
-        // All letters in order, starting with the right one: "phtshp".
-        let mut left = typed.chars().filter(|c| !c.is_whitespace()).peekable();
-        let first = left.peek().copied();
-        name.chars().for_each(|c| _ = left.next_if_eq(&c));
-        (typed.chars().count() > 2 && left.peek().is_none() && name.chars().next() == first).then_some(4)
+        return Some(0);
     }
+    let mut found = false;
+    if name.len() > typed.len() && typed.as_bytes().first().is_some_and(|b| name.as_bytes()[1..].contains(b)) {
+        for (i, _) in name.match_indices(typed) {
+            found = true;
+            if name[..i].chars().next_back().is_some_and(|c| !c.is_alphanumeric()) {
+                return Some(1);
+            }
+        }
+    }
+    if typed_chars > 1 && all_alnum && name.len() >= typed.len() && acronym_starts_with(name, typed) {
+        return Some(2);
+    }
+    if typed_chars > 2 && found {
+        return Some(3);
+    }
+    // All letters in order, starting with the right one: "phtshp".
+    if typed_chars > 2 && name.chars().next() == first {
+        let mut left = typed.chars().filter(|c| !c.is_whitespace());
+        let Some(mut need) = left.next() else { return Some(4) };
+        for c in name.chars() {
+            if c == need {
+                let Some(next) = left.next() else { return Some(4) };
+                need = next;
+            }
+        }
+    }
+    None
+}
+
+fn acronym_starts_with(name: &str, typed: &str) -> bool {
+    let mut want = typed.chars();
+    let Some(mut next) = want.next() else { return true };
+    let mut in_word = false;
+    for c in name.chars() {
+        if c.is_alphanumeric() {
+            if !in_word {
+                if c != next {
+                    return false;
+                }
+                let Some(w) = want.next() else { return true };
+                next = w;
+                in_word = true;
+            }
+        } else {
+            in_word = false;
+        }
+    }
+    false
 }
 
 /// The apps that answer to `typed`, best first, as positions in `all`.
 pub fn search(all: &[Entry], typed: &str) -> Vec<usize> {
-    let typed = typed.trim().to_lowercase();
-    let mut hits: Vec<(u32, usize)> = all.iter().enumerate().filter_map(|(i, e)| Some((rank(&e.key, &typed)?, i))).collect();
-    hits.sort_by(|a, b| a.0.cmp(&b.0).then(all[b.1].weight.total_cmp(&all[a.1].weight)).then(all[a.1].key.len().cmp(&all[b.1].key.len())).then(a.1.cmp(&b.1)));
+    let trimmed = typed.trim();
+    let owned;
+    let typed = if trimmed.bytes().all(|b| b.is_ascii() && !b.is_ascii_uppercase()) {
+        trimmed
+    } else {
+        owned = trimmed.to_lowercase();
+        &owned
+    };
+    let typed_chars = typed.chars().count();
+    let all_alnum = typed.chars().all(char::is_alphanumeric);
+    let first = typed.chars().find(|c| !c.is_whitespace());
+    let mut hits: Vec<(u32, usize)> = all.iter().enumerate().filter_map(|(i, e)| Some((rank(&e.key, typed, typed_chars, all_alnum, first)?, i))).collect();
+    hits.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| all[b.1].weight.total_cmp(&all[a.1].weight)).then_with(|| all[a.1].key.len().cmp(&all[b.1].key.len())).then_with(|| a.1.cmp(&b.1)));
     hits.into_iter().map(|h| h.1).collect()
 }
 
@@ -219,5 +267,73 @@ mod tests {
         assert!(!wanted("Foo Manual", "x", "c:\\foo\\manual.PDF"));
         assert!(!wanted("Foo Website", "http://foo.example", ""));
         assert!(!wanted("a\tb", "x", ""));
+    }
+
+    fn search_baseline(all: &[Entry], typed: &str) -> Vec<usize> {
+        let typed = typed.trim().to_lowercase();
+        let rank_orig = |name: &str| {
+            let words = || name.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty());
+            if name.starts_with(&typed) { Some(0) }
+            else if name.match_indices(&typed).any(|(i, _)| name[..i].chars().next_back().is_some_and(|c| !c.is_alphanumeric())) { Some(1) }
+            else if words().filter_map(|w| w.chars().next()).collect::<String>().starts_with(&typed) && typed.chars().count() > 1 { Some(2) }
+            else if typed.chars().count() > 2 && name.contains(&typed) { Some(3) }
+            else {
+                let mut left = typed.chars().filter(|c| !c.is_whitespace()).peekable();
+                let first = left.peek().copied();
+                name.chars().for_each(|c| _ = left.next_if_eq(&c));
+                (typed.chars().count() > 2 && left.peek().is_none() && name.chars().next() == first).then_some(4)
+            }
+        };
+        let mut hits: Vec<(u32, usize)> = all.iter().enumerate().filter_map(|(i, e)| Some((rank_orig(&e.key)?, i))).collect();
+        hits.sort_by(|a, b| a.0.cmp(&b.0).then(all[b.1].weight.total_cmp(&all[a.1].weight)).then(all[a.1].key.len().cmp(&all[b.1].key.len())).then(a.1.cmp(&b.1)));
+        hits.into_iter().map(|h| h.1).collect()
+    }
+
+    fn sample_catalog() -> Vec<Entry> {
+        let base = [
+            "Adobe Photoshop 2025", "Adobe Illustrator 2025", "Android Studio", "Blender 4.3", "Calculator", "Command Prompt", "Discord", "Docker Desktop",
+            "File Explorer", "Firefox Developer Edition", "Git Bash", "Google Chrome", "IntelliJ IDEA", "Microsoft Edge", "Microsoft Excel", "Microsoft Teams",
+            "Microsoft Word", "Notepad", "Notepad++", "OBS Studio", "PowerShell 7", "PowerToys", "Spotify", "Steam", "Sublime Text", "Task Manager",
+            "Telegram Desktop", "Visual Studio Code", "VLC media player", "Windows Terminal", "7-Zip File Manager", "Café Studio Pro", "Über Notes App", "日本語入力 IME", "Кириллица Редактор", "Ελληνικά Λεξικό",
+        ];
+        let mut out: Vec<Entry> = (0..10).flat_map(|n| base.iter().enumerate().map(move |(i, &b)| {
+            let name = if n == 0 { b.to_string() } else { format!("{b} {n}") };
+            Entry { key: name.to_lowercase(), path: format!("p:{n}:{i}"), name, weight: if n == 0 && i % 5 == 0 { (i % 7 + 1) as f32 } else { 0.0 } }
+        })).collect();
+        out.sort_by(|a, b| a.key.cmp(&b.key));
+        out
+    }
+
+    #[test]
+    fn preserves_unicode_and_edge_cases() {
+        let mut all = sample_catalog();
+        for (i, extra) in ["", "ba-a-a", "foobar bar", "🚀rocket", "caférocket", "Café Über Studio", "İstanbul Map", "Straße Guide", "ΟΣ Terminal", "a\u{0301} b", "abc"].into_iter().enumerate() {
+            all.push(Entry { key: extra.to_lowercase(), path: format!("x:{i}"), name: extra.into(), weight: (i % 3) as f32 });
+        }
+        for q in ["", "  ", "\u{00A0}", "c", "co", "cod", "code", "vsc", "vs c", "PHOTO", "sptfy", "phtshp", "ot", "xyz", "a-a", "bar", "a b c", "7z", "n++", "café", "CAFÉ", "cü", "übe", "日本", "кир", "ΟΣ", "İ", "ß", "rocket", "🚀"] {
+            assert_eq!(search(&all, q), search_baseline(&all, q), "mismatch for {q:?}");
+        }
+    }
+
+    #[test]
+    #[ignore = "reproducible perf comparison; run with --release -- --ignored --nocapture"]
+    fn bench_search_performance() {
+        let all = sample_catalog();
+        let queries = ["c", "co", "cod", "code", "v", "vs", "vsc", "photo", "PHOTO", "  code  ", "note", "sptfy", "phtshp", "shop", "xyz", "ot", "café", "übe", "日本", "кир", "cü"];
+        let iters = 2_000usize;
+        let run = |f: fn(&[Entry], &str) -> Vec<usize>| {
+            let t = std::time::Instant::now();
+            let mut hits = 0usize;
+            for _ in 0..iters {
+                for &q in &queries { hits += std::hint::black_box(f(std::hint::black_box(&all), std::hint::black_box(q))).len(); }
+            }
+            (t.elapsed(), hits)
+        };
+        let ((base_dt, base_hits), (opt_dt, opt_hits)) = (run(search_baseline), run(search));
+        assert_eq!(base_hits, opt_hits);
+        let n = (iters * queries.len()) as f64;
+        let (base_us, opt_us) = (base_dt.as_secs_f64() * 1e6 / n, opt_dt.as_secs_f64() * 1e6 / n);
+        eprintln!("catalog::search ({} apps, {} runs): baseline {:.2} us/q | optimized {:.2} us/q | {:.1}% less ({:.2}x)", all.len(), iters * queries.len(), base_us, opt_us, (1.0 - opt_us / base_us) * 100.0, base_us / opt_us);
+        assert!(opt_dt * 2 < base_dt, "expected >=50% less time");
     }
 }

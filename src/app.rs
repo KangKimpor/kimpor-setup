@@ -190,6 +190,9 @@ impl App {
         if cfg.first_run {
             cfg.pins = apps::default_pins();
         }
+        if apps::files().is_some_and(|p| cfg.pair_files(p)) && !cfg.first_run {
+            cfg.save();
+        }
         let mut g = Gpu::new()?;
         g.wake()?; // no point in starting without one
         let mut app = Self {
@@ -923,7 +926,9 @@ impl App {
             let _ = GetMonitorInfoW(MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST), &mut i);
             h
         };
-        hooks::OURS.store(self.dock.visible && self.ctx.cfg.replace && !self.takes_all(front, i.rcMonitor), Relaxed);
+        let ours = self.dock.visible && self.ctx.cfg.replace && !self.takes_all(front, i.rcMonitor);
+        hooks::OURS.store(ours, Relaxed);
+        hooks::FILES_WIN_E.store(ours && apps::files().is_some() && apps::files_is_default(), Relaxed);
     }
 
     fn set_visible(&mut self, on: bool) {
@@ -1265,6 +1270,7 @@ impl App {
                 apps::launch(&p);
                 catalog::count(&p);
             }
+            pad::Out::Home(t) => apps::search_files(&t),
             pad::Out::Files(t) => apps::launch(&format!("search-ms:query={}", apps::escape(&t))),
             pad::Out::Web(t) => apps::launch(&format!("https://www.google.com/search?q={}", apps::escape(&t))),
             pad::Out::Close => {}
@@ -1379,6 +1385,10 @@ impl App {
                     rows.push(Row::Line);
                 }
                 rows.push(Row::Action(if it.windows.is_empty() { "Open" } else { "New Window" }.into(), Do::NewWindow(app())));
+                if apps::is_files(&a.path) {
+                    rows.push(Row::Action("This PC".into(), Do::Files("shell:MyComputerFolder")));
+                    rows.push(Row::Action("Recycle Bin".into(), Do::Files(TRASH)));
+                }
                 rows.push(if it.pinned { Row::Action("Remove from Dock".into(), Do::Unpin(app())) } else { Row::Action("Keep in Dock".into(), Do::Pin(app())) });
                 match it.windows.len() {
                     0 => {}
@@ -1477,8 +1487,9 @@ impl App {
     fn run(&mut self, d: Do) {
         match d {
             Do::Raise(h) => apps::activate(HWND(h as *mut _)),
+            Do::Files(uri) => apps::open_files(uri.into()),
             Do::NewWindow(p) => {
-                apps::launch(&p);
+                apps::new_window(&p);
                 if let Some(i) = self.item_of(&p) {
                     self.dock.items[i].start_bounce(3);
                 }
@@ -1785,7 +1796,7 @@ impl App {
         if let Event::Move(_, x, y) = e {
             *POINTER.lock().unwrap() = (x, y);
         }
-        if self.unseen() && matches!(e, Event::Down(..) | Event::RightUp(..) | Event::Wheel(..) | Event::Key(..) | Event::Hook(HookKey::ControlCenter | HookKey::Launcher | HookKey::Switch(_))) {
+        if self.unseen() && matches!(e, Event::Down(..) | Event::RightUp(..) | Event::Wheel(..) | Event::Key(..) | Event::Hook(HookKey::ControlCenter | HookKey::Launcher | HookKey::Switch(_) | HookKey::Files)) {
             // Somebody is there after all; do not depend on hearing about every unlock.
             (self.dark, self.locked) = (false, false);
             self.seen_changed();
@@ -2050,6 +2061,15 @@ impl App {
                 match k {
                     HookKey::ControlCenter => self.toggle_panel(),
                     HookKey::Launcher => self.toggle_pad(),
+                    HookKey::Files => {
+                        self.close_panel();
+                        self.menu.close();
+                        self.preview.close();
+                        self.pad.close();
+                        if let Some(p) = apps::files() {
+                            apps::new_window(&p);
+                        }
+                    }
                     HookKey::Switch(back) => self.switch_step(back),
                     HookKey::SwitchTo => self.switch_to(),
                     HookKey::SwitchOff => self.switch.close(),

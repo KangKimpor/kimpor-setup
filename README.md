@@ -2,7 +2,8 @@
 
 A Liquid Glass dock, menu bar, launcher, app switcher and Control Center that take the place of the
 Windows 11 taskbar, Start menu, `Alt+Tab` and tray.
-Native Rust, one small executable, no browser engine and no runtime to install.
+The Dock runs as a small native Rust executable. Its optional file manager, Kimpor's Files,
+starts on demand and shares this repository.
 
 ![The dock with colour icons and with clear glass icons](docs/dock.png)
 
@@ -19,7 +20,7 @@ Native Rust, one small executable, no browser engine and no runtime to install.
 | Quick Settings (`Win+A`) | A Control Center that opens like a drop splitting into tiles |
 | Volume pop-up | A glass volume pill (volume keys) |
 
-Task View, notifications, projecting, casting, file search and the Snipping Tool are still the Windows
+Task View, notifications, projecting, casting and the Snipping Tool are still the Windows
 ones, opened from here. Explorer keeps running underneath, unseen: it draws the desktop, opens folders
 and shows notifications, and store apps depend on it. Quitting puts the taskbar back the way it was.
 
@@ -39,7 +40,7 @@ Run `kimpors-dock.exe`. The first start copies the apps pinned to your taskbar.
   size, magnification, full screen apps, auto-hide, clear glass icons, open at login, quit.
 - **`Windows` key**: the launcher. Type to search, arrows and Enter to choose, Esc to leave. Initials
   work ("vsc"), and so do left-out letters ("phtshp"). Right-click an app to keep it in the dock. The
-  last two results look for files and on the web. Shortcuts such as `Win+E` work as before.
+  search actions include Windows file search and web search. Shortcuts such as `Win+E` work as before.
 - **`Alt+Tab`**: hold Alt and press Tab, `Shift+Tab`, the arrows or use the mouse; Esc stays where you
   are. While a game has the screen, both keys are left to Windows.
 - **Control Center**: `Win+A` or the switches in the top bar. *Edit Controls* adds and removes tiles.
@@ -72,10 +73,30 @@ Settings are in `%APPDATA%\KimporsDock\config.ini`.
 - It lives on the primary monitor. Taskbars on other monitors are hidden too.
 - Brightness covers built-in displays only.
 
+## Kimpor's Files
+
+Keep `kimpors-files.exe` beside `kimpors-dock.exe`. The first time the Dock finds Files, it
+pins it next to the launcher. Existing pins stay in order. Remove it like any other app and it
+stays unpinned. To bring it back, search for **Kimpor's Files** and choose **Keep in Dock**.
+Right-click its Dock icon to open **This PC** or **Recycle Bin** in Files.
+
+In the launcher, **Search Home** searches your Windows profile in Files. **Search Files** keeps
+the wider Windows search. Files uses a Finder-style sidebar and tabs, with the standard Windows buttons.
+Its settings live in `%LOCALAPPDATA%\KimporsDock\Files`. It closes with the last window once
+file operations finish. Background mode and automatic DirectLook startup are off by default.
+
+The [Files source](files/) is based on [rustyfiles at 8d063b5](https://github.com/gelenmedya/rustyfiles/tree/8d063b59f6e300ff5f1bd616e659057346f22797).
+The [MIT license](files/LICENSE) and [third-party notices](files/THIRD-PARTY-NOTICES.md) ship with the bundle.
+
 ## Building
 
 Needs [Rust](https://rustup.rs) and the *Desktop development with C++* workload of the Visual Studio
 Build Tools.
+
+Run `./build-bundle.ps1` from PowerShell for both programs in `dist\`. Use `-Fast` for the
+Files development profile. The bundle builds the file manager and Dock. Optional system-wide
+Open/Save dialog replacement and the upstream shell replacement are outside this bundle.
+For the Dock alone, run
 
 ```
 cargo build --release

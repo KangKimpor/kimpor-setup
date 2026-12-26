@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256">
+  <defs>
+    <linearGradient id="tab" x2="0" y2="1">
+      <stop stop-color="#55bdfc"/><stop offset="1" stop-color="#0752c5"/>
+    </linearGradient>
+    <linearGradient id="cover" x2=".16" y2="1">
+      <stop stop-color="#94eaff"/><stop offset=".46" stop-color="#48baff"/><stop offset="1" stop-color="#1375ed"/>
+    </linearGradient>
+  </defs>
+  <path d="M14 58Q14 34 38 34H88C107 34 110 54 129 54H218Q242 54 242 78V198Q242 222 218 222H38Q14 222 14 198Z" fill="url(#tab)"/>
+  <rect x="27" y="69" width="202" height="115" rx="12" fill="#bddefc"/>
+  <rect x="22" y="76" width="212" height="114" rx="12" fill="white"/>
+  <rect x="10" y="87" width="236" height="138" rx="24" fill="#0b50b0"/>
+  <rect x="10" y="84" width="236" height="138" rx="24" fill="url(#cover)" stroke="#b0eaff" stroke-width="2"/>
+  <path d="M155 115L111 155 155 194M105 116V194" stroke="#0856b6" opacity=".35" stroke-width="16" stroke-linejoin="round" stroke-linecap="round" fill="none"/>
+  <path d="M155 112L111 152 155 191M105 113V191" stroke="white" stroke-width="16" stroke-linejoin="round" stroke-linecap="round" fill="none"/>
+</svg>

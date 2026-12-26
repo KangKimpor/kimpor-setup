@@ -50,6 +50,16 @@ pub fn exists(key: &str, name: &str) -> bool {
     read(key, name, RRF_RT_ANY).is_some()
 }
 
+pub fn string(key: &str, name: &str) -> Option<String> {
+    let bytes = read(key, name, RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ)?;
+    if bytes.len() % 2 != 0 {
+        return None;
+    }
+    let words: Vec<u16> = bytes.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+    let end = words.iter().position(|&w| w == 0).unwrap_or(words.len());
+    Some(String::from_utf16_lossy(&words[..end]))
+}
+
 pub fn set_string(key: &str, name: &str, v: &str) {
     let wide: Vec<u8> = v.encode_utf16().chain([0]).flat_map(u16::to_le_bytes).collect();
     write(key, name, REG_SZ, &wide);

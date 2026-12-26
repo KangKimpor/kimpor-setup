@@ -15,6 +15,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 /// The turn, which goes up with every start and stop, and the thread whose turn it is (0 = none).
 static STATE: Mutex<(u32, u32)> = Mutex::new((0, 0));
 static A_SWALLOWED: AtomicBool = AtomicBool::new(false);
+static E_SWALLOWED: AtomicBool = AtomicBool::new(false);
 
 /// The Windows key: up, down by itself so far, or down as part of a shortcut.
 static WIN: AtomicU8 = AtomicU8::new(UP);
@@ -24,6 +25,8 @@ const USED: u8 = 2;
 
 /// Whether the Windows key and Alt+Tab are ours; not while a game has the screen, for one.
 pub static OURS: AtomicBool = AtomicBool::new(false);
+/// Whether Win+E should open Kimpor's Files directly (when Files is registered as default file manager).
+pub static FILES_WIN_E: AtomicBool = AtomicBool::new(false);
 /// Alt is down and the switcher is up.
 static SWITCHING: AtomicBool = AtomicBool::new(false);
 
@@ -69,6 +72,8 @@ fn next() -> u32 {
     let mut s = STATE.lock().unwrap();
     s.0 += 1;
     SWITCHING.store(false, Relaxed);
+    A_SWALLOWED.store(false, Relaxed);
+    E_SWALLOWED.store(false, Relaxed);
     WIN.store(UP, Relaxed);
     let old = std::mem::take(&mut s.1);
     if old != 0 {
@@ -150,6 +155,22 @@ fn handle(key: VIRTUAL_KEY, down: bool) -> bool {
         VK_A => {
             // This press reaches the app, so its release has to as well.
             A_SWALLOWED.store(false, Relaxed);
+            false
+        }
+        VK_E if down && (E_SWALLOWED.load(Relaxed) || (FILES_WIN_E.load(Relaxed) && (held(VK_LWIN) || held(VK_RWIN)) && ![VK_CONTROL, VK_SHIFT, VK_MENU].into_iter().any(held))) => {
+            if !E_SWALLOWED.swap(true, Relaxed) {
+                if send(&[(VIRTUAL_KEY(0xE8), false), (VIRTUAL_KEY(0xE8), true)]) {
+                    wnd::post(WM_HOOK, 11);
+                } else {
+                    E_SWALLOWED.store(false, Relaxed);
+                    return false;
+                }
+            }
+            true
+        }
+        VK_E if !down => E_SWALLOWED.swap(false, Relaxed),
+        VK_E => {
+            E_SWALLOWED.store(false, Relaxed);
             false
         }
         VK_VOLUME_UP | VK_VOLUME_DOWN | VK_VOLUME_MUTE => {

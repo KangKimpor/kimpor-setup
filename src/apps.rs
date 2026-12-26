@@ -369,6 +369,68 @@ pub fn close(hwnd: HWND) {
     }
 }
 
+const FILES_EXE: &str = "kimpors-files.exe";
+
+pub fn is_files(path: &str) -> bool {
+    Path::new(path).file_name().is_some_and(|n| n.eq_ignore_ascii_case(FILES_EXE))
+}
+
+fn command_program(cmd: &str) -> Option<&str> {
+    let s = cmd.trim();
+    if let Some(rest) = s.strip_prefix('"') {
+        rest.split('"').next().filter(|p| !p.is_empty())
+    } else {
+        s.split_whitespace().next()
+    }
+}
+
+/// True when the user's HKCU Folder open verb points at this Dock's adjacent Kimpor's Files binary.
+pub fn files_is_default() -> bool {
+    let Some(ours) = files() else { return false };
+    crate::reg::string(r"Software\Classes\Folder\shell\open\command", "")
+        .as_deref()
+        .and_then(command_program)
+        .is_some_and(|p| p.eq_ignore_ascii_case(&ours))
+}
+
+/// Only the companion next to this Dock, never a program on PATH.
+pub fn files() -> Option<String> {
+    let exe = std::env::current_exe().ok()?.with_file_name(FILES_EXE);
+    if !exe.is_file() {
+        return None;
+    }
+    exe.into_os_string().into_string().ok()
+}
+
+/// Open a folder or a scoped search in the companion. Windows handles the same URI if it is gone.
+pub fn open_files(uri: String) {
+    let _ = std::thread::Builder::new().spawn(move || {
+        if files().is_none_or(|exe| std::process::Command::new(exe).arg(&uri).spawn().is_err()) {
+            launch(&uri);
+        }
+    });
+}
+
+pub fn search_files(query: &str) {
+    let uri = format!("search-ms:query={}", escape(query));
+    match std::env::var("USERPROFILE") {
+        Ok(home) if Path::new(&home).is_absolute() => open_files(format!("{uri}&crumb=location:{}", escape(&home))),
+        _ => launch(&uri),
+    }
+}
+
+pub fn new_window(path: &str) {
+    if !is_files(path) {
+        return launch(path);
+    }
+    let path = path.to_owned();
+    let _ = std::thread::Builder::new().spawn(move || {
+        if std::process::Command::new(&path).arg("--new-window").spawn().is_err() {
+            launch(&path);
+        }
+    });
+}
+
 /// Starts something through the shell on a throwaway thread, because the shell may block.
 pub fn launch(path: &str) {
     let path = HSTRING::from(path);
@@ -429,6 +491,16 @@ mod tests {
 
     fn id(aumid: &str, exe: &str) -> Identity {
         Identity { aumid: aumid.into(), exe: exe.into() }
+    }
+
+    #[test]
+    fn only_the_companion_is_files() {
+        assert!(is_files(r"C:\Kimpor's Dock\KIMPORS-FILES.EXE"));
+        assert!(!is_files(r"C:\kimpors-files.exe\other.exe"));
+        assert!(!is_files(r"C:\not-kimpors-files.exe"));
+        assert_eq!(command_program(r#""C:\App\kimpors-files.exe" "%1""#), Some(r"C:\App\kimpors-files.exe"));
+        assert_eq!(command_program(r"C:\App\kimpors-files.exe %1"), Some(r"C:\App\kimpors-files.exe"));
+        assert_eq!(command_program(""), None);
     }
 
     #[test]

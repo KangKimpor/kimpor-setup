@@ -99,6 +99,8 @@ pub enum HookKey {
     Switch(bool),
     /// Alt was released.
     SwitchTo,
+    /// Win+E when Kimpor's Files is the default file manager.
+    Files,
     SwitchOff,
 }
 
@@ -380,6 +382,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             7 => HookKey::Switch(true),
             8 => HookKey::SwitchTo,
             10 => HookKey::NeverMind,
+            11 => HookKey::Files,
             _ => HookKey::SwitchOff,
         })),
         WM_TRASH => {
