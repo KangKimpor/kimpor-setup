@@ -150,46 +150,78 @@ fn coalesce(q: &mut VecDeque<Cmd>) {
 #[derive(Default)]
 struct State {
     media: media::Player,
+    audio_enum: Option<windows::Win32::Media::Audio::IMMDeviceEnumerator>,
 }
 
 impl State {
+    fn audio_enum(&mut self) -> Option<&windows::Win32::Media::Audio::IMMDeviceEnumerator> {
+        if self.audio_enum.is_none() {
+            self.audio_enum = audio::enumerator().ok();
+        }
+        self.audio_enum.as_ref()
+    }
+
+    fn volume(&mut self, out: &Poster, from_keys: bool) {
+        let res = match self.audio_enum() {
+            Some(en) => audio::get_with(en),
+            None => audio::get(),
+        };
+        if let Ok((level, muted)) = res {
+            out.send(Reply::Volume { level, muted, from_keys });
+        }
+    }
+
+    fn outputs(&mut self) -> Vec<Output> {
+        match self.audio_enum() {
+            Some(en) => audio::outputs_with(en).unwrap_or_default(),
+            None => audio::outputs().unwrap_or_default(),
+        }
+    }
+
     fn handle(&mut self, cmd: Cmd, out: &Poster) {
         match cmd {
             Cmd::Refresh => {
                 out.send(Reply::Dark(theme::is_dark()));
                 out.send(Reply::Night(nightlight::get()));
-                volume(out, false);
+                self.volume(out, false);
                 out.send(Reply::Brightness(brightness::get()));
                 out.send(Reply::Focus(focus::get()));
                 self.radios(out);
                 out.send(Reply::Media(self.media.read(true)));
-                out.send(Reply::Outputs(audio::outputs().unwrap_or_default()));
+                out.send(Reply::Outputs(self.outputs()));
             }
             Cmd::Glance => {
-                volume(out, false);
+                self.volume(out, false);
                 out.send(Reply::WifiOn(radio::wifi_on()));
                 out.send(Reply::Brightness(brightness::get()));
             }
             Cmd::Poll => {
-                volume(out, false);
+                self.volume(out, false);
                 if let Some(m) = self.media.changed() {
                     out.send(Reply::Media(m));
                 }
             }
             Cmd::Volume(v) => {
-                let _ = audio::set(v, Some(false));
+                let _ = match self.audio_enum() {
+                    Some(en) => audio::set_with(en, v, Some(false)),
+                    None => audio::set(v, Some(false)),
+                };
             }
             Cmd::VolumeStep(d) => {
-                if let Ok((v, muted)) = audio::get() {
-                    let _ = if d == 0.0 { audio::set(v, Some(!muted)) } else { audio::set(((v + d) * 50.0).round() / 50.0, Some(false)) };
+                if let Some(en) = self.audio_enum() {
+                    if let Ok((v, muted)) = audio::get_with(en) {
+                        let _ = if d == 0.0 { audio::set_with(en, v, Some(!muted)) } else { audio::set_with(en, ((v + d) * 50.0).round() / 50.0, Some(false)) };
+                    }
                 }
-                volume(out, true);
+                self.volume(out, true);
             }
             Cmd::ToggleMute => {
-                if let Ok((v, muted)) = audio::get() {
-                    let _ = audio::set(v, Some(!muted));
+                if let Some(en) = self.audio_enum() {
+                    if let Ok((v, muted)) = audio::get_with(en) {
+                        let _ = audio::set_with(en, v, Some(!muted));
+                    }
                 }
-                volume(out, false);
+                self.volume(out, false);
             }
             Cmd::Brightness(v) => brightness::set(v),
             Cmd::Bluetooth(on) => {
@@ -219,8 +251,8 @@ impl State {
             }
             Cmd::Output(id) => {
                 let _ = audio::set_output(&id);
-                volume(out, false);
-                out.send(Reply::Outputs(audio::outputs().unwrap_or_default()));
+                self.volume(out, false);
+                out.send(Reply::Outputs(self.outputs()));
             }
         }
     }
@@ -229,12 +261,6 @@ impl State {
         let r = radio::get();
         out.send(Reply::Bluetooth(r.bluetooth));
         out.send(Reply::Wifi(r.wifi, radio::network_name()));
-    }
-}
-
-fn volume(out: &Poster, from_keys: bool) {
-    if let Ok((level, muted)) = audio::get() {
-        out.send(Reply::Volume { level, muted, from_keys });
     }
 }
 

@@ -15,24 +15,28 @@ pub struct Output {
     pub current: bool,
 }
 
-fn devices() -> Result<IMMDeviceEnumerator> {
+pub fn enumerator() -> Result<IMMDeviceEnumerator> {
     unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) }
 }
 
-fn endpoint() -> Result<IAudioEndpointVolume> {
-    unsafe { devices()?.GetDefaultAudioEndpoint(eRender, eMultimedia)?.Activate(CLSCTX_ALL, None) }
+fn endpoint(en: &IMMDeviceEnumerator) -> Result<IAudioEndpointVolume> {
+    unsafe { en.GetDefaultAudioEndpoint(eRender, eMultimedia)?.Activate(CLSCTX_ALL, None) }
 }
 
-pub fn get() -> Result<(f32, bool)> {
+pub fn get_with(en: &IMMDeviceEnumerator) -> Result<(f32, bool)> {
     unsafe {
-        let e = endpoint()?;
+        let e = endpoint(en)?;
         Ok((e.GetMasterVolumeLevelScalar()?, e.GetMute()?.as_bool()))
     }
 }
 
-pub fn set(level: f32, mute: Option<bool>) -> Result<()> {
+pub fn get() -> Result<(f32, bool)> {
+    get_with(&enumerator()?)
+}
+
+pub fn set_with(en: &IMMDeviceEnumerator, level: f32, mute: Option<bool>) -> Result<()> {
     unsafe {
-        let e = endpoint()?;
+        let e = endpoint(en)?;
         e.SetMasterVolumeLevelScalar(level.clamp(0.0, 1.0), std::ptr::null())?;
         if let Some(m) = mute {
             e.SetMute(m, std::ptr::null())?;
@@ -41,13 +45,17 @@ pub fn set(level: f32, mute: Option<bool>) -> Result<()> {
     }
 }
 
-pub fn outputs() -> Result<Vec<Output>> {
+pub fn set(level: f32, mute: Option<bool>) -> Result<()> {
+    set_with(&enumerator()?, level, mute)
+}
+
+pub fn outputs_with(en: &IMMDeviceEnumerator) -> Result<Vec<Output>> {
     unsafe {
-        let en = devices()?;
         let current = en.GetDefaultAudioEndpoint(eRender, eMultimedia).and_then(|d| d.GetId()).ok().and_then(|p| take(p)).unwrap_or_default();
         let list = en.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE)?;
-        let mut out = vec![];
-        for i in 0..list.GetCount()? {
+        let count = list.GetCount()?;
+        let mut out = Vec::with_capacity(count as usize);
+        for i in 0..count {
             let d = list.Item(i)?;
             let Some(id) = take(d.GetId()?) else { continue };
             let value = d.OpenPropertyStore(STGM_READ)?.GetValue(&PKEY_Device_FriendlyName)?;
@@ -56,6 +64,10 @@ pub fn outputs() -> Result<Vec<Output>> {
         }
         Ok(out)
     }
+}
+
+pub fn outputs() -> Result<Vec<Output>> {
+    outputs_with(&enumerator()?)
 }
 
 // The interface the Windows sound settings use to change the default device. It is not in the
