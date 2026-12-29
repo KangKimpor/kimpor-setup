@@ -58,6 +58,15 @@ static SESSION_ENDING: AtomicBool = AtomicBool::new(false);
 fn main() {
     let arg = std::env::args().nth(1).unwrap_or_default();
     match arg.as_str() {
+        "--self-test" => {
+            // Side-effect-free readiness check for install.ps1 pre-flight validation (S1).
+            // Never touches the registry, console, logs, windows, Explorer, or ShellAppRuntime.
+            let mut machine = guard_core::GuardMachine::new(Duration::from_secs(60), 3);
+            let action = machine.on_shell_exit(ShellExit::Exited(1), Duration::from_secs(1));
+            let module_ok = unsafe { GetModuleHandleW(None).is_ok() };
+            let ok = module_ok && matches!(action, guard_core::Action::RestartShell { .. });
+            std::process::exit(if ok { 0 } else { 1 });
+        }
         "--status" => {
             attach_parent_console();
             let snap = collect_status();
