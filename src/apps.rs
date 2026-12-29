@@ -85,21 +85,21 @@ unsafe extern "system" fn collect(hwnd: HWND, out: LPARAM) -> BOOL {
     true.into()
 }
 
+const SHELL_CLASSES: [&str; 7] = [
+    "Progman",
+    "WorkerW",
+    "XamlExplorerHostIslandWindow",
+    "Windows.UI.Core.CoreWindow",
+    "ForegroundStaging",
+    "MultitaskingViewFrame",
+    "KimporShellHost",
+];
+
 /// Whether a window belongs to the desktop shell (Explorer or Kimpor shell) and should never be
 /// treated as an ordinary app window or a fullscreen game.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn is_shell_desktop_window(is_shell_window: bool, same_pid_as_shell_host: bool, has_caption: bool, class: &str) -> bool {
-    is_shell_window
-        || matches!(
-            class,
-            "Progman"
-                | "WorkerW"
-                | "XamlExplorerHostIslandWindow"
-                | "Windows.UI.Core.CoreWindow"
-                | "ForegroundStaging"
-                | "MultitaskingViewFrame"
-                | "KimporShellHost"
-        )
-        || (same_pid_as_shell_host && !has_caption)
+    is_shell_window || SHELL_CLASSES.contains(&class) || (same_pid_as_shell_host && !has_caption)
 }
 
 pub fn is_shell_window(hwnd: HWND) -> bool {
@@ -128,16 +128,7 @@ fn is_shell_window_pid(hwnd: HWND, pid: u32) -> bool {
 }
 
 fn is_shell_class_u16(cls: &[u16]) -> bool {
-    const NAMES: [&str; 7] = [
-        "Progman",
-        "WorkerW",
-        "XamlExplorerHostIslandWindow",
-        "Windows.UI.Core.CoreWindow",
-        "ForegroundStaging",
-        "MultitaskingViewFrame",
-        "KimporShellHost",
-    ];
-    NAMES.iter().any(|name| name.len() == cls.len() && name.bytes().zip(cls).all(|(a, &b)| a as u16 == b))
+    SHELL_CLASSES.iter().any(|name| name.len() == cls.len() && name.bytes().zip(cls).all(|(a, &b)| a as u16 == b))
 }
 
 fn is_app_window(hwnd: HWND) -> bool {
