@@ -2320,15 +2320,19 @@ impl ExplorerWindow {
         let gen = self.tabs[self.active_tab].load_gen;
         if let Some(media) = &self.media {
             for (key, parsing_name, is_dir) in icon_requests {
-                if !renderer.has_bitmap(&key) && self.requested_icons.insert(key.clone()) {
-                    if let Some(evicted) = media.request_icon(IconRequest {
-                        key,
-                        parsing_name,
-                        is_dir,
-                        generation: gen,
-                    }) {
-                        self.requested_icons.remove(&evicted);
-                    }
+                // Requests are only queued when `draw_bitmap` missed, so the renderer cannot
+                // already hold this bitmap. Skip the clone/hash for icons already in flight.
+                if self.requested_icons.contains(&key) {
+                    continue;
+                }
+                self.requested_icons.insert(key.clone());
+                if let Some(evicted) = media.request_icon(IconRequest {
+                    key,
+                    parsing_name,
+                    is_dir,
+                    generation: gen,
+                }) {
+                    self.requested_icons.remove(&evicted);
                 }
             }
         }

@@ -904,7 +904,9 @@ fn paint_file_list(r: &mut Renderer, ctx: &mut PaintContext<'_>) -> f32 {
                     r.stroke_rounded_rect(er, 5.0, t.border, 1.0);
                 }
 
-                let is_cut = ctx.cut_paths.contains(&entry.key.to_ascii_lowercase());
+                let is_cut = !ctx.cut_paths.is_empty()
+                    && (ctx.cut_paths.contains(entry.key.as_str())
+                        || ctx.cut_paths.contains(&entry.key.to_ascii_lowercase()));
                 let opacity = if is_cut || entry.is_hidden { 0.52 } else { 1.0 };
                 let hiding_name = ctx.renaming_key == Some(entry.key.as_str());
 
@@ -959,14 +961,18 @@ fn paint_entry_cell(
 
     let display_name = entry.display_name(show_extensions);
     let mut draw_icon = |r: &mut Renderer, box_r: D2D_RECT_F| {
-        let ik = IconKey {
-            id: entry.key.clone(),
-            size: icon_size,
-            thumbnail: use_thumbnail && !entry.is_dir,
-        };
-        if !r.draw_bitmap(&ik, box_r, opacity) {
+        let thumbnail = use_thumbnail && !entry.is_dir;
+        if !r.draw_bitmap_id(&entry.key, icon_size, thumbnail, box_r, opacity) {
             if icon_requests.len() < 48 {
-                icon_requests.push((ik, entry.parsing_name.clone(), entry.is_dir));
+                icon_requests.push((
+                    IconKey {
+                        id: entry.key.clone(),
+                        size: icon_size,
+                        thumbnail,
+                    },
+                    entry.parsing_name.clone(),
+                    entry.is_dir,
+                ));
             }
             let fallback = if entry.is_dir {
                 '\u{E8B7}'

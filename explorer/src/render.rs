@@ -6,6 +6,7 @@
 use crate::icons::IconKey;
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::sync::Arc;
 use windows::core::{w, Interface, Result, HSTRING};
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Direct2D::Common::{
@@ -153,7 +154,9 @@ pub struct Renderer {
     measures: RefCell<HashMap<(u32, u8), HashMap<String, f32>>>,
     measure_entries: std::cell::Cell<usize>,
     utf16_scratch: RefCell<Vec<u16>>,
-    bitmaps: HashMap<IconKey, CachedBitmap>,
+    /// Bitmaps keyed by (icon size, thumbnail flag) then item id, so drawing can look up an
+    /// icon by borrowed `&str` without allocating an owned `IconKey` each frame.
+    bitmaps: HashMap<(u32, bool), HashMap<Arc<str>, CachedBitmap>>,
     preview_bmp: Option<(ID2D1Bitmap, u32, u32)>,
     frame_tick: u64,
     /// Incremented whenever bitmaps are evicted or cleared so callers reload visible icons (fixes #25).
@@ -613,6 +616,56 @@ impl Renderer {
         out.extend(text.encode_utf16());
     }
 
+    /// Returns a cached DirectWrite layout for `text` in the given box, creating and shaping it
+    /// on first use. `sign` enables character ellipsis trimming when present.
+    fn layout_for(
+        &self,
+        text: &str,
+        shape: LayoutShape,
+        fmt: &IDWriteTextFormat,
+        sign: Option<&IDWriteInlineObject>,
+        max_w: f32,
+        max_h: f32,
+    ) -> Option<IDWriteTextLayout> {
+        if let Some(l) = self
+            .layouts
+            .borrow()
+            .by_shape
+            .get(&shape)
+            .and_then(|m| m.get(text))
+        {
+            return Some(l.clone());
+        }
+        let created = unsafe {
+            let mut scratch = self.utf16_scratch.borrow_mut();
+            self.encode_utf16_into(text, &mut scratch);
+            let layout = self
+                .dwrite
+                .CreateTextLayout(&scratch, fmt, max_w, max_h)
+                .ok()?;
+            if let Some(sign) = sign {
+                let trim = DWRITE_TRIMMING {
+                    granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER,
+                    delimiter: 0,
+                    delimiterCount: 0,
+                };
+                let _ = layout.SetTrimming(&trim, sign);
+            }
+            layout
+        };
+        let mut caches = self.layouts.borrow_mut();
+        if caches.entries >= 2048 {
+            caches.by_shape.clear();
+            caches.entries = 0;
+        }
+        let map = caches.by_shape.entry(shape).or_default();
+        let inserted = map.insert(text.to_string(), created.clone());
+        if inserted.is_none() {
+            caches.entries += 1;
+        }
+        Some(created)
+    }
+
     /// Draws Unicode text with full DirectWrite complex script shaping (Khmer, Chinese, emoji)
     /// and automatic character-ellipsis trimming. Caches formats, layouts, and trimming signs.
     pub fn draw_text(
@@ -641,43 +694,8 @@ impl Renderer {
             max_w_bits: max_w.to_bits(),
             max_h_bits: max_h.to_bits(),
         };
-        let cached = self
-            .layouts
-            .borrow()
-            .by_shape
-            .get(&shape)
-            .and_then(|m| m.get(text))
-            .cloned();
-        let layout = if let Some(l) = cached {
-            l
-        } else {
-            let created = unsafe {
-                let mut scratch = self.utf16_scratch.borrow_mut();
-                self.encode_utf16_into(text, &mut scratch);
-                let Ok(layout) = self.dwrite.CreateTextLayout(&scratch, &fmt, max_w, max_h) else {
-                    return;
-                };
-                if let Some(sign) = &sign {
-                    let trim = DWRITE_TRIMMING {
-                        granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER,
-                        delimiter: 0,
-                        delimiterCount: 0,
-                    };
-                    let _ = layout.SetTrimming(&trim, sign);
-                }
-                layout
-            };
-            let mut caches = self.layouts.borrow_mut();
-            if caches.entries >= 2048 {
-                caches.by_shape.clear();
-                caches.entries = 0;
-            }
-            let map = caches.by_shape.entry(shape).or_default();
-            let inserted = map.insert(text.to_string(), created.clone());
-            if inserted.is_none() {
-                caches.entries += 1;
-            }
-            created
+        let Some(layout) = self.layout_for(text, shape, &fmt, sign.as_ref(), max_w, max_h) else {
+            return;
         };
         unsafe {
             self.rt().DrawTextLayout(
@@ -691,6 +709,9 @@ impl Renderer {
 
     /// Draws a single Segoe Fluent Icons glyph centered inside `r`.
     pub fn draw_glyph(&self, glyph: char, r: D2D_RECT_F, size: f32, color: D2D1_COLOR_F) {
+        if r.right <= r.left || r.bottom <= r.top {
+            return;
+        }
         let Some(b) = self.brush_with(color) else { return };
         let key = FormatKey::new(true, size, TextWeight::Normal, TextAlign::Center, true, false);
         let Some((fmt, _)) =
@@ -698,11 +719,25 @@ impl Renderer {
         else {
             return;
         };
-        let mut buf = [0u16; 2];
-        let slice = glyph.encode_utf16(&mut buf);
+        let max_w = r.right - r.left;
+        let max_h = r.bottom - r.top;
+        let shape = LayoutShape {
+            fmt: key,
+            max_w_bits: max_w.to_bits(),
+            max_h_bits: max_h.to_bits(),
+        };
+        let mut buf = [0u8; 4];
+        let text: &str = glyph.encode_utf8(&mut buf);
+        let Some(layout) = self.layout_for(text, shape, &fmt, None, max_w, max_h) else {
+            return;
+        };
         unsafe {
-            self.rt()
-                .DrawText(slice, &fmt, &r, b, D2D1_DRAW_TEXT_OPTIONS_CLIP, Default::default());
+            self.rt().DrawTextLayout(
+                Vector2 { X: r.left, Y: r.top },
+                &layout,
+                b,
+                D2D1_DRAW_TEXT_OPTIONS_CLIP,
+            );
         }
     }
 
@@ -754,18 +789,19 @@ impl Renderer {
         w
     }
 
-    pub fn has_bitmap(&self, key: &IconKey) -> bool {
-        self.bitmaps.contains_key(key)
-    }
-
     pub fn upload_bitmap(&mut self, key: IconKey, width: u32, height: u32, pbgra: &[u8]) {
         if width == 0 || height == 0 || pbgra.len() < (width * height * 4) as usize {
             return;
         }
-        if self.bitmaps.len() >= 600 {
+        let total: usize = self.bitmaps.values().map(|m| m.len()).sum();
+        if total >= 600 {
             let cutoff = self.frame_tick.saturating_sub(8);
-            self.bitmaps.retain(|_, v| v.last_used >= cutoff);
-            if self.bitmaps.len() >= 550 {
+            for m in self.bitmaps.values_mut() {
+                m.retain(|_, v| v.last_used >= cutoff);
+            }
+            self.bitmaps.retain(|_, m| !m.is_empty());
+            let remaining: usize = self.bitmaps.values().map(|m| m.len()).sum();
+            if remaining >= 550 {
                 self.bitmaps.clear();
             }
             self.eviction_epoch = self.eviction_epoch.wrapping_add(1);
@@ -785,24 +821,43 @@ impl Renderer {
                 width * 4,
                 &props,
             ) {
-                self.bitmaps.insert(
-                    key,
-                    CachedBitmap {
-                        bmp,
-                        width,
-                        height,
-                        last_used: self.frame_tick,
-                    },
-                );
+                self.bitmaps
+                    .entry((key.size, key.thumbnail))
+                    .or_default()
+                    .insert(
+                        Arc::from(key.id),
+                        CachedBitmap {
+                            bmp,
+                            width,
+                            height,
+                            last_used: self.frame_tick,
+                        },
+                    );
             }
         }
     }
 
     /// Draws an icon/thumbnail aspect-fitted inside `box_rect`. Returns `true` if drawn.
     pub fn draw_bitmap(&mut self, key: &IconKey, box_rect: D2D_RECT_F, opacity: f32) -> bool {
+        self.draw_bitmap_id(&key.id, key.size, key.thumbnail, box_rect, opacity)
+    }
+
+    /// Draws an icon/thumbnail by borrowed item id without allocating an `IconKey`.
+    pub fn draw_bitmap_id(
+        &mut self,
+        id: &str,
+        size: u32,
+        thumbnail: bool,
+        box_rect: D2D_RECT_F,
+        opacity: f32,
+    ) -> bool {
         let tick = self.frame_tick;
         let rt = &self.rt_cache;
-        let Some(entry) = self.bitmaps.get_mut(key) else {
+        let Some(entry) = self
+            .bitmaps
+            .get_mut(&(size, thumbnail))
+            .and_then(|m| m.get_mut(id))
+        else {
             return false;
         };
         entry.last_used = tick;
