@@ -103,6 +103,7 @@ pub(super) fn set_preview_position(cx: &mut App, pos: pp::PreviewPos) {
     crate::settings::update(cx, |s| {
         s.preview_position = pos;
         s.preview_open = true;
+        s.details_pane_open = false;
     });
 }
 

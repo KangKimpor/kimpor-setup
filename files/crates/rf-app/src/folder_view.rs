@@ -4967,7 +4967,7 @@ impl FolderView {
                             let mut es = Vec::new();
                             let mut ps: Vec<Arc<std::path::Path>> = Vec::new();
                             for (e, p) in hits {
-                                if chip_matcher.as_ref().is_none_or(|m| m.matches(&e)) {
+                                if chip_matcher.as_ref().is_none_or(|m| m.accepts(&e)) {
                                     es.push(e);
                                     ps.push(p.into());
                                     if es.len() >= max_results {
@@ -5058,7 +5058,7 @@ impl FolderView {
                                     if seen2.as_ref().is_some_and(|s| s.contains(&h.path.to_string_lossy().to_lowercase())) {
                                         continue;
                                     }
-                                    if chip2.as_ref().is_some_and(|m| !m.matches(&h.entry)) {
+                                    if chip2.as_ref().is_some_and(|m| !m.accepts(&h.entry)) {
                                         continue;
                                     }
                                     let parent: Arc<std::path::Path> = h.path.parent().unwrap_or(&h.path).into();
@@ -5118,7 +5118,7 @@ impl FolderView {
                             if kept_walk.get() >= max_results {
                                 break;
                             }
-                            if chip_matcher.as_ref().is_some_and(|m| !m.matches(&h.entry)) {
+                            if chip_matcher.as_ref().is_some_and(|m| !m.accepts(&h.entry)) {
                                 continue;
                             }
                             let parent: Arc<std::path::Path> = h.path.parent().unwrap_or(&h.path).into();
@@ -6349,12 +6349,13 @@ fn folder_layout_for(p: &Path, s: &crate::settings::Settings, cx: &mut App) -> (
             // so there is no post-list relayout flash (content-based templates still run once listed).
             None if s.default_view == crate::settings::DefaultView::Adaptive && s.folder_auto_templates && detect_template(p, &[], known_dirs()) != FolderTemplate::General => {
                 let template = detect_template(p, &[], known_dirs());
+                let desc = template.layout().sort_desc;
                 let base = crate::layouts::FolderLayout {
                     view: 0,
                     sort: s.default_sort,
                     desc: s.default_sort_desc,
-                    dirs_first: folder_order(s, s.default_sort_desc).0,
-                    files_first: folder_order(s, s.default_sort_desc).1,
+                    dirs_first: folder_order(s, desc).0,
+                    files_first: folder_order(s, desc).1,
                     row_size: s.default_row_size.min(ROW_SIZES.len() as u8 - 1),
                     grid_size: s.default_grid_size.min(GRID_SIZES.len() as u8 - 1),
                     group: crate::settings_view::group_ix(&s.default_group) as u8,
@@ -17169,7 +17170,7 @@ fn send_index_hits(
         };
         let mut entry = Entry::new(&name, kind, if m.is_dir() { 0 } else { m.len() }, ms(m.modified()), ms(m.created()), attrs);
         entry.link = is_link;
-        if matcher.is_some_and(|m| !m.matches(&entry)) {
+        if matcher.is_some_and(|m| !m.accepts(&entry)) {
             return None;
         }
         Some((entry, parent))

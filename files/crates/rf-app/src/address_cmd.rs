@@ -540,7 +540,7 @@ mod tests {
         assert!(before.contains("fn submit_address"), "enter_address_text is only called from submit_address");
         // submit_address itself has exactly two callers (plus its own `fn submit_address(` definition):
         // the address field's Enter handler (from_completion = false) and `submit_suggestion` (from_completion = true).
-        let calls: Vec<usize> = ws.match_indices("self.submit_address(").map(|(i, _)| i).collect();
+        let calls: Vec<usize> = ws.match_indices(".submit_address(").map(|(i, _)| i).collect();
         assert_eq!(calls.len(), 2, "submit_address has exactly two callers");
         let mut saw_enter = false;
         let mut saw_suggestion = false;

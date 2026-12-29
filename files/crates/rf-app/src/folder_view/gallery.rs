@@ -98,14 +98,15 @@ fn scan(roots: Vec<PathBuf>, hidden: bool, cancelled: &dyn Fn() -> bool, found: 
                     } else if is_gallery_media(&e) {
                         if heap.len() < MOST {
                             let slot = kept.len();
-                            heap.push(Reverse((e.modified, slot)));
+                            heap.push(Reverse((e.modified_ms, slot)));
                             kept.push(Some((e, parent.clone())));
                         } else if let Some(&Reverse((oldest_ms, slot))) = heap.peek()
-                            && e.modified > oldest_ms
+                            && e.modified_ms > oldest_ms
                         {
                             heap.pop();
+                            let modified_ms = e.modified_ms;
                             kept[slot] = Some((e, parent.clone()));
-                            heap.push(Reverse((kept[slot].as_ref().unwrap().0.modified, slot)));
+                            heap.push(Reverse((modified_ms, slot)));
                         }
                     }
                 }

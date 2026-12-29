@@ -218,7 +218,7 @@ mod tests {
     }
 
     fn used_for(days: i64, starts: u32) -> Settings {
-        Settings { first_start_ms: NOW - days * DAY_MS, starts, quick_setup_closed: true, ..Default::default() }
+        Settings { first_start_ms: NOW - days * DAY_MS, starts, quick_setup_closed: true, run_in_background: true, ..Default::default() }
     }
 
     fn at(now_ms: i64) -> Facts {
