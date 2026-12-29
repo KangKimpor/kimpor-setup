@@ -1,3 +1,44 @@
 #![windows_subsystem = "windows"]
 
-fn main() {}
+mod address;
+mod cli;
+mod clipboard;
+mod config;
+mod context_menu;
+mod dnd;
+mod file_ops;
+mod fs_enum;
+mod history;
+mod icons;
+mod layout;
+mod model;
+mod paint;
+mod render;
+mod selection;
+mod sort;
+mod tab;
+mod theme;
+mod watcher;
+mod window;
+
+use windows::Win32::System::Ole::{OleInitialize, OleUninitialize};
+use windows::Win32::UI::HiDpi::{SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2};
+
+fn main() {
+    // Manifest already sets PerMonitorV2, and we reinforce it here for dev/test invocations.
+    unsafe {
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        let _ = OleInitialize(None);
+    }
+
+    let req = cli::parse_args(std::env::args());
+
+    // Single-instance handoff: unless `--new-window` is specified, open in the existing window.
+    if !window::try_hand_off_to_existing(&req) {
+        window::run_app(req);
+    }
+
+    unsafe {
+        OleUninitialize();
+    }
+}

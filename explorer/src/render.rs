@@ -1,0 +1,746 @@
+//! Direct2D 1.1 + DirectWrite renderer backed by Direct3D11 + DirectComposition
+//! (so real Windows 11 Mica Alt shines through transparent titlebar regions while child native
+//! Win32 EDIT controls sit crisply on top via `CreateTargetForHwnd(hwnd, false)`),
+//! with automatic fallback to `ID2D1HwndRenderTarget`.
+
+use crate::icons::IconKey;
+use std::collections::HashMap;
+use windows::core::{w, Interface, Result, HSTRING};
+use windows::Win32::Foundation::HWND;
+use windows::Win32::Graphics::Direct2D::Common::{
+    D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_END_CLOSED,
+    D2D1_PIXEL_FORMAT, D2D_RECT_F, D2D_SIZE_F, D2D_SIZE_U,
+};
+use windows_numerics::Vector2;
+use windows::Win32::Graphics::Direct2D::{
+    D2D1CreateFactory, ID2D1Bitmap, ID2D1Bitmap1, ID2D1Device, ID2D1DeviceContext, ID2D1Factory1,
+    ID2D1HwndRenderTarget, ID2D1RenderTarget, ID2D1SolidColorBrush, D2D1_ARC_SEGMENT,
+    D2D1_ARC_SIZE_SMALL, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
+    D2D1_BITMAP_OPTIONS_TARGET, D2D1_BITMAP_PROPERTIES, D2D1_BITMAP_PROPERTIES1,
+    D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
+    D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_HWND_RENDER_TARGET_PROPERTIES,
+    D2D1_PRESENT_OPTIONS_NONE, D2D1_RENDER_TARGET_PROPERTIES,
+    D2D1_ROUNDED_RECT, D2D1_SWEEP_DIRECTION_CLOCKWISE, D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
+};
+use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP};
+use windows::Win32::Graphics::Direct3D11::{
+    D3D11CreateDevice, ID3D11Device, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SDK_VERSION,
+};
+use windows::Win32::Graphics::DirectComposition::{
+    DCompositionCreateDevice, IDCompositionDevice, IDCompositionTarget, IDCompositionVisual,
+};
+use windows::Win32::Graphics::DirectWrite::{
+    DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat, DWRITE_FACTORY_TYPE_SHARED,
+    DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT,
+    DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+    DWRITE_PARAGRAPH_ALIGNMENT_NEAR, DWRITE_TEXT_ALIGNMENT, DWRITE_TEXT_ALIGNMENT_CENTER,
+    DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_TEXT_METRICS,
+    DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_WORD_WRAPPING_NO_WRAP,
+    DWRITE_WORD_WRAPPING_WRAP,
+};
+use windows::Win32::Graphics::Dxgi::Common::{
+    DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC,
+};
+use windows::Win32::Graphics::Dxgi::{
+    IDXGIDevice, IDXGIFactory2, IDXGISurface, IDXGISwapChain1, DXGI_SCALING_STRETCH,
+    DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL, DXGI_USAGE_RENDER_TARGET_OUTPUT,
+};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TextAlign {
+    Left,
+    Center,
+    Right,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TextWeight {
+    Normal,
+    SemiBold,
+}
+
+enum Backend {
+    DComp {
+        _d3d: ID3D11Device,
+        _d2d_device: ID2D1Device,
+        dc: ID2D1DeviceContext,
+        swap_chain: IDXGISwapChain1,
+        dcomp: IDCompositionDevice,
+        _target: IDCompositionTarget,
+        _visual: IDCompositionVisual,
+        _back_bmp: Option<ID2D1Bitmap1>,
+    },
+    Hwnd {
+        rt: ID2D1HwndRenderTarget,
+    },
+}
+
+struct CachedBitmap {
+    bmp: ID2D1Bitmap,
+    width: u32,
+    height: u32,
+    last_used: u64,
+}
+
+pub struct Renderer {
+    hwnd: HWND,
+    factory: ID2D1Factory1,
+    dwrite: IDWriteFactory,
+    backend: Backend,
+    brush: Option<ID2D1SolidColorBrush>,
+    bitmaps: HashMap<IconKey, CachedBitmap>,
+    preview_bmp: Option<(ID2D1Bitmap, u32, u32)>,
+    frame_tick: u64,
+    pub dpi: f32,
+    pub width_px: u32,
+    pub height_px: u32,
+    pub transparent_backdrop: bool,
+}
+
+impl Renderer {
+    pub fn new(hwnd: HWND, width_px: u32, height_px: u32, dpi: f32, mica_ok: bool) -> Result<Self> {
+        let w = width_px.max(1);
+        let h = height_px.max(1);
+        unsafe {
+            let factory: ID2D1Factory1 = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
+            let dwrite: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
+
+            let (backend, transparent_backdrop) = match Self::create_dcomp(&factory, hwnd, w, h, dpi) {
+                Ok(b) => (b, mica_ok),
+                Err(_) => (Self::create_hwnd_rt(&factory, hwnd, w, h, dpi)?, false),
+            };
+
+            let mut r = Self {
+                hwnd,
+                factory,
+                dwrite,
+                backend,
+                brush: None,
+                bitmaps: HashMap::new(),
+                preview_bmp: None,
+                frame_tick: 0,
+                dpi,
+                width_px: w,
+                height_px: h,
+                transparent_backdrop,
+            };
+            r.ensure_brush();
+            Ok(r)
+        }
+    }
+
+    unsafe fn create_dcomp(
+        factory: &ID2D1Factory1,
+        hwnd: HWND,
+        w: u32,
+        h: u32,
+        dpi: f32,
+    ) -> Result<Backend> {
+        let flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT;
+        let mut d3d = None;
+        let hr = D3D11CreateDevice(
+            None,
+            D3D_DRIVER_TYPE_HARDWARE,
+            Default::default(),
+            flags,
+            None,
+            D3D11_SDK_VERSION,
+            Some(&mut d3d),
+            None,
+            None,
+        );
+        if hr.is_err() {
+            D3D11CreateDevice(
+                None,
+                D3D_DRIVER_TYPE_WARP,
+                Default::default(),
+                flags,
+                None,
+                D3D11_SDK_VERSION,
+                Some(&mut d3d),
+                None,
+                None,
+            )?;
+        }
+        let d3d = d3d.unwrap();
+        let dxgi_dev: IDXGIDevice = d3d.cast()?;
+        let adapter = dxgi_dev.GetAdapter()?;
+        let dxgi_factory: IDXGIFactory2 = adapter.GetParent()?;
+
+        let desc = DXGI_SWAP_CHAIN_DESC1 {
+            Width: w,
+            Height: h,
+            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            Stereo: false.into(),
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
+            BufferCount: 2,
+            Scaling: DXGI_SCALING_STRETCH,
+            SwapEffect: DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
+            AlphaMode: DXGI_ALPHA_MODE_PREMULTIPLIED,
+            Flags: 0,
+        };
+        let swap_chain = dxgi_factory.CreateSwapChainForComposition(&dxgi_dev, &desc, None)?;
+
+        let d2d_device = factory.CreateDevice(&dxgi_dev)?;
+        let dc = d2d_device.CreateDeviceContext(Default::default())?;
+        dc.SetDpi(dpi, dpi);
+        dc.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+
+        let dcomp: IDCompositionDevice = DCompositionCreateDevice(&dxgi_dev)?;
+        // `topmost = false` keeps our Direct2D surface BEHIND native WS_CHILD EDIT windows!
+        let target = dcomp.CreateTargetForHwnd(hwnd, false)?;
+        let visual = dcomp.CreateVisual()?;
+        visual.SetContent(&swap_chain)?;
+        target.SetRoot(&visual)?;
+        dcomp.Commit()?;
+
+        let back_bmp = Self::bind_back_buffer(&dc, &swap_chain, dpi)?;
+        Ok(Backend::DComp {
+            _d3d: d3d,
+            _d2d_device: d2d_device,
+            dc,
+            swap_chain,
+            dcomp,
+            _target: target,
+            _visual: visual,
+            _back_bmp: Some(back_bmp),
+        })
+    }
+
+    unsafe fn bind_back_buffer(
+        dc: &ID2D1DeviceContext,
+        swap_chain: &IDXGISwapChain1,
+        dpi: f32,
+    ) -> Result<ID2D1Bitmap1> {
+        let surface: IDXGISurface = swap_chain.GetBuffer(0)?;
+        let props = D2D1_BITMAP_PROPERTIES1 {
+            pixelFormat: D2D1_PIXEL_FORMAT {
+                format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+            },
+            dpiX: dpi,
+            dpiY: dpi,
+            bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
+            ..Default::default()
+        };
+        let bmp = dc.CreateBitmapFromDxgiSurface(&surface, Some(&props))?;
+        dc.SetTarget(&bmp);
+        Ok(bmp)
+    }
+
+    unsafe fn create_hwnd_rt(
+        factory: &ID2D1Factory1,
+        hwnd: HWND,
+        w: u32,
+        h: u32,
+        dpi: f32,
+    ) -> Result<Backend> {
+        let rt_props = D2D1_RENDER_TARGET_PROPERTIES {
+            pixelFormat: D2D1_PIXEL_FORMAT {
+                format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+            },
+            dpiX: dpi,
+            dpiY: dpi,
+            ..Default::default()
+        };
+        let hwnd_props = D2D1_HWND_RENDER_TARGET_PROPERTIES {
+            hwnd,
+            pixelSize: D2D_SIZE_U { width: w, height: h },
+            presentOptions: D2D1_PRESENT_OPTIONS_NONE,
+        };
+        let rt = factory.CreateHwndRenderTarget(&rt_props, &hwnd_props)?;
+        rt.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+        Ok(Backend::Hwnd { rt })
+    }
+
+    fn rt(&self) -> ID2D1RenderTarget {
+        match &self.backend {
+            Backend::DComp { dc, .. } => dc.cast().unwrap(),
+            Backend::Hwnd { rt } => rt.cast().unwrap(),
+        }
+    }
+
+    fn ensure_brush(&mut self) {
+        if self.brush.is_none() {
+            let color = D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 1.0 };
+            self.brush = unsafe { self.rt().CreateSolidColorBrush(&color, None).ok() };
+        }
+    }
+
+    pub fn resize(&mut self, width_px: u32, height_px: u32, dpi: f32) {
+        let w = width_px.max(1);
+        let h = height_px.max(1);
+        if w == self.width_px && h == self.height_px && (dpi - self.dpi).abs() < 0.01 {
+            return;
+        }
+        self.width_px = w;
+        self.height_px = h;
+        self.dpi = dpi;
+        unsafe {
+            match &mut self.backend {
+                Backend::DComp {
+                    dc,
+                    swap_chain,
+                    dcomp,
+                    _back_bmp,
+                    ..
+                } => {
+                    dc.SetTarget(None);
+                    *_back_bmp = None;
+                    if swap_chain
+                        .ResizeBuffers(2, w, h, DXGI_FORMAT_B8G8R8A8_UNORM, Default::default())
+                        .is_ok()
+                    {
+                        dc.SetDpi(dpi, dpi);
+                        if let Ok(bmp) = Self::bind_back_buffer(dc, swap_chain, dpi) {
+                            *_back_bmp = Some(bmp);
+                            let _ = dcomp.Commit();
+                        }
+                    }
+                }
+                Backend::Hwnd { rt } => {
+                    rt.SetDpi(dpi, dpi);
+                    let _ = rt.Resize(&D2D_SIZE_U { width: w, height: h });
+                }
+            }
+        }
+    }
+
+    pub fn recreate(&mut self) {
+        self.brush = None;
+        self.bitmaps.clear();
+        self.preview_bmp = None;
+        let w = self.width_px.max(1);
+        let h = self.height_px.max(1);
+        unsafe {
+            if let Ok(b) = Self::create_dcomp(&self.factory, self.hwnd, w, h, self.dpi) {
+                self.backend = b;
+            } else if let Ok(b) = Self::create_hwnd_rt(&self.factory, self.hwnd, w, h, self.dpi) {
+                self.backend = b;
+                self.transparent_backdrop = false;
+            }
+        }
+        self.ensure_brush();
+    }
+
+    pub fn begin_draw(&mut self) {
+        self.frame_tick = self.frame_tick.wrapping_add(1);
+        self.ensure_brush();
+        unsafe {
+            self.rt().BeginDraw();
+        }
+    }
+
+    pub fn end_draw(&mut self) {
+        let hr = unsafe { self.rt().EndDraw(None, None) };
+        if hr.is_err() {
+            self.recreate();
+            return;
+        }
+        if let Backend::DComp { swap_chain, dcomp, .. } = &self.backend {
+            unsafe {
+                let res = swap_chain.Present(1, Default::default());
+                if res.is_err() {
+                    self.recreate();
+                } else {
+                    let _ = dcomp.Commit();
+                }
+            }
+        }
+    }
+
+    pub fn clear(&self, color: D2D1_COLOR_F) {
+        unsafe {
+            self.rt().Clear(Some(&color));
+        }
+    }
+
+    fn brush_with(&self, color: D2D1_COLOR_F) -> Option<&ID2D1SolidColorBrush> {
+        let b = self.brush.as_ref()?;
+        unsafe {
+            b.SetColor(&color);
+        }
+        Some(b)
+    }
+
+    pub fn fill_rect(&self, r: D2D_RECT_F, color: D2D1_COLOR_F) {
+        if let Some(b) = self.brush_with(color) {
+            unsafe { self.rt().FillRectangle(&r, b) };
+        }
+    }
+
+    pub fn stroke_rect(&self, r: D2D_RECT_F, color: D2D1_COLOR_F, width: f32) {
+        if let Some(b) = self.brush_with(color) {
+            unsafe { self.rt().DrawRectangle(&r, b, width, None) };
+        }
+    }
+
+    pub fn fill_rounded_rect(&self, r: D2D_RECT_F, radius: f32, color: D2D1_COLOR_F) {
+        if let Some(b) = self.brush_with(color) {
+            let rr = D2D1_ROUNDED_RECT { rect: r, radiusX: radius, radiusY: radius };
+            unsafe { self.rt().FillRoundedRectangle(&rr, b) };
+        }
+    }
+
+    pub fn stroke_rounded_rect(&self, r: D2D_RECT_F, radius: f32, color: D2D1_COLOR_F, width: f32) {
+        if let Some(b) = self.brush_with(color) {
+            let rr = D2D1_ROUNDED_RECT { rect: r, radiusX: radius, radiusY: radius };
+            unsafe { self.rt().DrawRoundedRectangle(&rr, b, width, None) };
+        }
+    }
+
+    /// Draws an authentic Windows 11 active tab shape (rounded top corners, square bottom edge).
+    pub fn fill_top_rounded_rect(&self, r: D2D_RECT_F, radius: f32, color: D2D1_COLOR_F) {
+        let Some(b) = self.brush_with(color) else { return };
+        let rad = radius.min((r.right - r.left) * 0.5).min(r.bottom - r.top);
+        unsafe {
+            let Ok(geo) = self.factory.CreatePathGeometry() else {
+                self.fill_rounded_rect(r, rad, color);
+                return;
+            };
+            let Ok(sink) = geo.Open() else { return };
+            sink.BeginFigure(Vector2 { X: r.left, Y: r.bottom }, D2D1_FIGURE_BEGIN_FILLED);
+            sink.AddLine(Vector2 { X: r.left, Y: r.top + rad });
+            sink.AddArc(&D2D1_ARC_SEGMENT {
+                point: Vector2 { X: r.left + rad, Y: r.top },
+                size: D2D_SIZE_F { width: rad, height: rad },
+                rotationAngle: 0.0,
+                sweepDirection: D2D1_SWEEP_DIRECTION_CLOCKWISE,
+                arcSize: D2D1_ARC_SIZE_SMALL,
+            });
+            sink.AddLine(Vector2 { X: r.right - rad, Y: r.top });
+            sink.AddArc(&D2D1_ARC_SEGMENT {
+                point: Vector2 { X: r.right, Y: r.top + rad },
+                size: D2D_SIZE_F { width: rad, height: rad },
+                rotationAngle: 0.0,
+                sweepDirection: D2D1_SWEEP_DIRECTION_CLOCKWISE,
+                arcSize: D2D1_ARC_SIZE_SMALL,
+            });
+            sink.AddLine(Vector2 { X: r.right, Y: r.bottom });
+            sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+            let _ = sink.Close();
+            self.rt().FillGeometry(&geo, b, None);
+        }
+    }
+
+    pub fn draw_line(&self, x0: f32, y0: f32, x1: f32, y1: f32, color: D2D1_COLOR_F, width: f32) {
+        if let Some(b) = self.brush_with(color) {
+            unsafe {
+                self.rt()
+                    .DrawLine(Vector2 { X: x0, Y: y0 }, Vector2 { X: x1, Y: y1 }, b, width, None);
+            }
+        }
+    }
+
+    pub fn push_clip(&self, r: D2D_RECT_F) {
+        unsafe {
+            self.rt()
+                .PushAxisAlignedClip(&r, windows::Win32::Graphics::Direct2D::D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+        }
+    }
+
+    pub fn pop_clip(&self) {
+        unsafe {
+            self.rt().PopAxisAlignedClip();
+        }
+    }
+
+    fn make_text_format(
+        &self,
+        family: &HSTRING,
+        size: f32,
+        weight: DWRITE_FONT_WEIGHT,
+        align: DWRITE_TEXT_ALIGNMENT,
+        vcenter: bool,
+        wrap: bool,
+    ) -> Option<IDWriteTextFormat> {
+        unsafe {
+            let fmt = self
+                .dwrite
+                .CreateTextFormat(
+                    family,
+                    None,
+                    weight,
+                    DWRITE_FONT_STYLE_NORMAL,
+                    DWRITE_FONT_STRETCH_NORMAL,
+                    size,
+                    w!("en-us"),
+                )
+                .ok()?;
+            let _ = fmt.SetTextAlignment(align);
+            let _ = fmt.SetParagraphAlignment(if vcenter {
+                DWRITE_PARAGRAPH_ALIGNMENT_CENTER
+            } else {
+                DWRITE_PARAGRAPH_ALIGNMENT_NEAR
+            });
+            let _ = fmt.SetWordWrapping(if wrap {
+                DWRITE_WORD_WRAPPING_WRAP
+            } else {
+                DWRITE_WORD_WRAPPING_NO_WRAP
+            });
+            Some(fmt)
+        }
+    }
+
+    /// Draws Unicode text with full DirectWrite complex script shaping (Khmer, Chinese, emoji)
+    /// and automatic character-ellipsis trimming.
+    pub fn draw_text(
+        &self,
+        text: &str,
+        r: D2D_RECT_F,
+        size: f32,
+        weight: TextWeight,
+        color: D2D1_COLOR_F,
+        align: TextAlign,
+        wrap: bool,
+        vcenter: bool,
+    ) {
+        if text.is_empty() || r.right <= r.left || r.bottom <= r.top {
+            return;
+        }
+        let Some(b) = self.brush_with(color) else { return };
+        let w_enum = match weight {
+            TextWeight::Normal => DWRITE_FONT_WEIGHT_NORMAL,
+            TextWeight::SemiBold => DWRITE_FONT_WEIGHT_SEMI_BOLD,
+        };
+        let a_enum = match align {
+            TextAlign::Left => DWRITE_TEXT_ALIGNMENT_LEADING,
+            TextAlign::Center => DWRITE_TEXT_ALIGNMENT_CENTER,
+            TextAlign::Right => DWRITE_TEXT_ALIGNMENT_TRAILING,
+        };
+        let family = HSTRING::from("Segoe UI Variable Text");
+        let Some(fmt) = self.make_text_format(&family, size, w_enum, a_enum, vcenter, wrap) else {
+            return;
+        };
+        let utf16: Vec<u16> = text.encode_utf16().collect();
+        unsafe {
+            let max_w = (r.right - r.left).max(1.0);
+            let max_h = (r.bottom - r.top).max(1.0);
+            let Ok(layout) = self.dwrite.CreateTextLayout(&utf16, &fmt, max_w, max_h) else {
+                return;
+            };
+            if let Ok(sign) = self.dwrite.CreateEllipsisTrimmingSign(&fmt) {
+                let trim = DWRITE_TRIMMING {
+                    granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER,
+                    delimiter: 0,
+                    delimiterCount: 0,
+                };
+                let _ = layout.SetTrimming(&trim, &sign);
+            }
+            self.rt().DrawTextLayout(
+                Vector2 { X: r.left, Y: r.top },
+                &layout,
+                b,
+                D2D1_DRAW_TEXT_OPTIONS_CLIP | D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
+            );
+        }
+    }
+
+    /// Draws a single Segoe Fluent Icons glyph centered inside `r`.
+    pub fn draw_glyph(&self, glyph: char, r: D2D_RECT_F, size: f32, color: D2D1_COLOR_F) {
+        let Some(b) = self.brush_with(color) else { return };
+        let family = HSTRING::from("Segoe Fluent Icons");
+        let Some(fmt) = self.make_text_format(
+            &family,
+            size,
+            DWRITE_FONT_WEIGHT_NORMAL,
+            DWRITE_TEXT_ALIGNMENT_CENTER,
+            true,
+            false,
+        ) else {
+            return;
+        };
+        let mut buf = [0u16; 2];
+        let slice = glyph.encode_utf16(&mut buf);
+        unsafe {
+            self.rt()
+                .DrawText(slice, &fmt, &r, b, D2D1_DRAW_TEXT_OPTIONS_CLIP, Default::default());
+        }
+    }
+
+    pub fn measure_text_width(&self, text: &str, size: f32, weight: TextWeight) -> f32 {
+        if text.is_empty() {
+            return 0.0;
+        }
+        let w_enum = match weight {
+            TextWeight::Normal => DWRITE_FONT_WEIGHT_NORMAL,
+            TextWeight::SemiBold => DWRITE_FONT_WEIGHT_SEMI_BOLD,
+        };
+        let family = HSTRING::from("Segoe UI Variable Text");
+        let Some(fmt) = self.make_text_format(
+            &family,
+            size,
+            w_enum,
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+            false,
+            false,
+        ) else {
+            return text.len() as f32 * size * 0.55;
+        };
+        let utf16: Vec<u16> = text.encode_utf16().collect();
+        unsafe {
+            let Ok(layout) = self.dwrite.CreateTextLayout(&utf16, &fmt, 4096.0, 256.0) else {
+                return text.len() as f32 * size * 0.55;
+            };
+            let mut m = DWRITE_TEXT_METRICS::default();
+            if layout.GetMetrics(&mut m).is_ok() {
+                m.widthIncludingTrailingWhitespace.ceil()
+            } else {
+                text.len() as f32 * size * 0.55
+            }
+        }
+    }
+
+    pub fn has_bitmap(&self, key: &IconKey) -> bool {
+        self.bitmaps.contains_key(key)
+    }
+
+    pub fn upload_bitmap(&mut self, key: IconKey, width: u32, height: u32, pbgra: &[u8]) {
+        if width == 0 || height == 0 || pbgra.len() < (width * height * 4) as usize {
+            return;
+        }
+        if self.bitmaps.len() >= 600 {
+            let cutoff = self.frame_tick.saturating_sub(8);
+            self.bitmaps.retain(|_, v| v.last_used >= cutoff);
+            if self.bitmaps.len() >= 550 {
+                self.bitmaps.clear();
+            }
+        }
+        let props = D2D1_BITMAP_PROPERTIES {
+            pixelFormat: D2D1_PIXEL_FORMAT {
+                format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+            },
+            dpiX: 96.0,
+            dpiY: 96.0,
+        };
+        unsafe {
+            if let Ok(bmp) = self.rt().CreateBitmap(
+                D2D_SIZE_U { width, height },
+                Some(pbgra.as_ptr().cast()),
+                width * 4,
+                &props,
+            ) {
+                self.bitmaps.insert(
+                    key,
+                    CachedBitmap {
+                        bmp,
+                        width,
+                        height,
+                        last_used: self.frame_tick,
+                    },
+                );
+            }
+        }
+    }
+
+    /// Draws an icon/thumbnail aspect-fitted inside `box_rect`. Returns `true` if drawn.
+    pub fn draw_bitmap(&mut self, key: &IconKey, box_rect: D2D_RECT_F, opacity: f32) -> bool {
+        let tick = self.frame_tick;
+        let rt = self.rt();
+        let Some(entry) = self.bitmaps.get_mut(key) else {
+            return false;
+        };
+        entry.last_used = tick;
+        let bw = entry.width as f32;
+        let bh = entry.height as f32;
+        let avail_w = (box_rect.right - box_rect.left).max(1.0);
+        let avail_h = (box_rect.bottom - box_rect.top).max(1.0);
+        let scale = (avail_w / bw).min(avail_h / bh).min(1.0);
+        let dw = bw * scale;
+        let dh = bh * scale;
+        let dst = D2D_RECT_F {
+            left: box_rect.left + (avail_w - dw) * 0.5,
+            top: box_rect.top + (avail_h - dh) * 0.5,
+            right: box_rect.left + (avail_w + dw) * 0.5,
+            bottom: box_rect.top + (avail_h + dh) * 0.5,
+        };
+        unsafe {
+            rt.DrawBitmap(
+                &entry.bmp,
+                Some(&dst),
+                opacity,
+                D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                None,
+            );
+        }
+        true
+    }
+
+    pub fn set_preview_bitmap(&mut self, width: u32, height: u32, pbgra: &[u8]) {
+        self.preview_bmp = None;
+        if width == 0 || height == 0 || pbgra.len() < (width * height * 4) as usize {
+            return;
+        }
+        let props = D2D1_BITMAP_PROPERTIES {
+            pixelFormat: D2D1_PIXEL_FORMAT {
+                format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+            },
+            dpiX: 96.0,
+            dpiY: 96.0,
+        };
+        unsafe {
+            if let Ok(bmp) = self.rt().CreateBitmap(
+                D2D_SIZE_U { width, height },
+                Some(pbgra.as_ptr().cast()),
+                width * 4,
+                &props,
+            ) {
+                self.preview_bmp = Some((bmp, width, height));
+            }
+        }
+    }
+
+    pub fn clear_preview_bitmap(&mut self) {
+        self.preview_bmp = None;
+    }
+
+    pub fn draw_preview_bitmap(&self, box_rect: D2D_RECT_F) -> bool {
+        let Some((bmp, w, h)) = &self.preview_bmp else {
+            return false;
+        };
+        let bw = *w as f32;
+        let bh = *h as f32;
+        let avail_w = (box_rect.right - box_rect.left).max(1.0);
+        let avail_h = (box_rect.bottom - box_rect.top).max(1.0);
+        let scale = (avail_w / bw).min(avail_h / bh).min(1.0);
+        let dw = bw * scale;
+        let dh = bh * scale;
+        let dst = D2D_RECT_F {
+            left: box_rect.left + (avail_w - dw) * 0.5,
+            top: box_rect.top + (avail_h - dh) * 0.5,
+            right: box_rect.left + (avail_w + dw) * 0.5,
+            bottom: box_rect.top + (avail_h + dh) * 0.5,
+        };
+        unsafe {
+            self.rt().DrawBitmap(
+                bmp,
+                Some(&dst),
+                1.0,
+                D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                None,
+            );
+        }
+        true
+    }
+}
+
+pub const fn rect(x: f32, y: f32, w: f32, h: f32) -> D2D_RECT_F {
+    D2D_RECT_F {
+        left: x,
+        top: y,
+        right: x + w,
+        bottom: y + h,
+    }
+}
+
+pub fn pt_in_rect(x: f32, y: f32, r: D2D_RECT_F) -> bool {
+    x >= r.left && x < r.right && y >= r.top && y < r.bottom
+}
+
+pub fn rects_intersect(a: D2D_RECT_F, b: D2D_RECT_F) -> bool {
+    a.left < b.right && a.right > b.left && a.top < b.bottom && a.bottom > b.top
+}
