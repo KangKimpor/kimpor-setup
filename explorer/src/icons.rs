@@ -145,14 +145,12 @@ impl MediaWorker {
         q.icon_jobs.retain(|r| r.generation == gen);
     }
 
-    pub fn request_icon(&self, req: IconRequest) {
+    pub fn request_icon(&self, req: IconRequest) -> Option<IconKey> {
         let (lock, cv) = &*self.state;
         let mut q = lock.lock().unwrap();
-        if q.icon_jobs.len() > 256 {
-            q.icon_jobs.pop_front();
-        }
-        q.icon_jobs.push_back(req);
+        let evicted = enqueue_icon_job(&mut q.icon_jobs, req, 256);
         cv.notify_one();
+        evicted
     }
 
     pub fn drain_icon_results(&self) -> Vec<IconResult> {
@@ -173,6 +171,23 @@ impl MediaWorker {
         let mut q = lock.lock().unwrap();
         q.preview_result.take()
     }
+}
+
+/// Enqueues an icon request into a bounded queue, returning the evicted `IconKey` if an older
+/// queued job had to be dropped so the UI can remove it from `requested_icons` and re-request it
+/// when scrolled back into view.
+pub fn enqueue_icon_job(
+    queue: &mut VecDeque<IconRequest>,
+    req: IconRequest,
+    max_jobs: usize,
+) -> Option<IconKey> {
+    let evicted = if queue.len() >= max_jobs {
+        queue.pop_front().map(|old| old.key)
+    } else {
+        None
+    };
+    queue.push_back(req);
+    evicted
 }
 
 impl Drop for MediaWorker {
@@ -571,5 +586,43 @@ fn decode_image_wic(path: &Path, max_w: u32, max_h: u32) -> Option<PreviewConten
             orig_height: orig_h,
             bgra,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn regression_medium_icon_queue_eviction_reports_evicted_key() {
+        let mut q = VecDeque::new();
+        let mut requested = std::collections::HashSet::new();
+        for i in 0..4u32 {
+            let key = IconKey {
+                id: format!("item_{i}"),
+                size: 32,
+                thumbnail: true,
+            };
+            requested.insert(key.clone());
+            let evicted = enqueue_icon_job(
+                &mut q,
+                IconRequest {
+                    key,
+                    parsing_name: format!("C:\\tmp\\item_{i}"),
+                    is_dir: false,
+                    generation: 1,
+                },
+                3,
+            );
+            if let Some(ev) = evicted {
+                requested.remove(&ev);
+            }
+        }
+        assert_eq!(q.len(), 3);
+        let first = IconKey { id: "item_0".into(), size: 32, thumbnail: true };
+        assert!(
+            !requested.contains(&first),
+            "evicted queue job must be removed from requested_icons so it can reload later"
+        );
     }
 }

@@ -1502,43 +1502,65 @@ impl UndoStack {
     pub fn is_empty(&self) -> bool {
         self.stack.is_empty()
     }
+
+    /// Re-queues an undo record when an undo execution was cancelled/aborted by the user.
+    pub fn restore_if_aborted(&mut self, remaining: Option<UndoAction>) {
+        if let Some(action) = remaining {
+            self.push(action);
+        }
+    }
 }
 
 /// Executes an `UndoAction` off the UI thread after verifying file identities and content guards.
-/// Returns `Ok(true)` if undone, `Ok(false)` if user aborted, or `Err(msg)` if refused/failed.
-pub fn execute_undo(action: UndoAction, opts: OpOptions) -> Result<bool, String> {
+/// Returns `Ok(None)` when fully undone, `Ok(Some(remaining))` when user aborted so the caller
+/// preserves the undo record, or `Err(msg)` when refused/failed.
+pub fn execute_undo(action: UndoAction, opts: OpOptions) -> Result<Option<UndoAction>, String> {
     match action {
         UndoAction::Rename { target, old_name } => {
             target.verify_unchanged()?;
-            rename_item(&target.path, &old_name, opts).map(|_| true)
+            rename_item(&target.path, &old_name, opts).map(|_| None)
         }
         UndoAction::Move { items } => {
             for (cur, _) in &items {
                 cur.verify_unchanged()?;
             }
-            for (cur, orig_parent) in items {
-                let out = move_items(&[cur.path.to_string_lossy().into_owned()], &orig_parent, opts)?;
+            for (idx, (cur, orig_parent)) in items.iter().enumerate() {
+                let out = move_items(&[cur.path.to_string_lossy().into_owned()], orig_parent, opts)?;
                 if out.aborted {
-                    return Ok(false);
+                    return Ok(Some(UndoAction::Move {
+                        items: items[idx..].to_vec(),
+                    }));
                 }
             }
-            Ok(true)
+            Ok(None)
         }
         UndoAction::Copy { created } => {
             for vp in &created {
                 vp.verify_unchanged()?;
             }
             let targets: Vec<String> = created
-                .into_iter()
+                .iter()
                 .map(|vp| vp.path.to_string_lossy().into_owned())
                 .collect();
             let out = delete_items(&targets, false, opts)?;
-            Ok(!out.aborted)
+            if out.aborted {
+                let remaining: Vec<VerifiedPath> = created
+                    .into_iter()
+                    .filter(|vp| to_long_path(&vp.path).exists())
+                    .collect();
+                if !remaining.is_empty() {
+                    return Ok(Some(UndoAction::Copy { created: remaining }));
+                }
+            }
+            Ok(None)
         }
         UndoAction::Create { target } => {
             target.verify_unchanged()?;
             let out = delete_items(&[target.path.to_string_lossy().into_owned()], false, opts)?;
-            Ok(!out.aborted)
+            if out.aborted && to_long_path(&target.path).exists() {
+                return Ok(Some(UndoAction::Create { target }));
+            }
+            Ok(None)
         }
         UndoAction::Recycle { items } => {
             for r in &items {
@@ -1549,9 +1571,9 @@ pub fn execute_undo(action: UndoAction, opts: OpOptions) -> Result<bool, String>
                     ));
                 }
             }
-            let names: Vec<String> = items.into_iter().map(|r| r.bin_parsing_name).collect();
+            let names: Vec<String> = items.iter().map(|r| r.bin_parsing_name.clone()).collect();
             restore_from_recycle_bin(opts.hwnd.unwrap_or_default(), &names)?;
-            Ok(true)
+            Ok(None)
         }
     }
 }
@@ -1878,5 +1900,28 @@ mod tests {
 
         let _ = std::fs::remove_dir(&child_junc_long);
         let _ = remove_dir_no_follow(&to_long_path(&root));
+    }
+
+    #[test]
+    fn regression_medium_aborted_undo_preserves_record_on_stack() {
+        let mut stack = UndoStack::default();
+        let action = UndoAction::Create {
+            target: VerifiedPath {
+                path: PathBuf::from(r"C:\Temp\aborted_item.txt"),
+                identity: Some(FileIdentity { volume_serial: 1, index_high: 0, index_low: 42 }),
+                forbidden_identity: None,
+                guard: ContentGuard::UnmodifiedFile { size: 0, modified: 100 },
+            },
+        };
+        stack.push(action.clone());
+        let popped = stack.pop().unwrap();
+        assert!(stack.is_empty());
+        // Simulate aborted undo returning Some(remaining)
+        stack.restore_if_aborted(Some(popped));
+        assert!(!stack.is_empty(), "aborted undo must preserve its record on UndoStack");
+        // Simulate completed undo returning None
+        let _ = stack.pop();
+        stack.restore_if_aborted(None);
+        assert!(stack.is_empty());
     }
 }

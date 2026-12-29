@@ -670,8 +670,20 @@ pub fn search_recursive<F>(
     }
 }
 
+fn should_visit_shell_container(
+    visited: &mut std::collections::HashSet<String>,
+    parsing_name: &str,
+    limit: usize,
+) -> bool {
+    let key = parsing_name.trim().to_ascii_lowercase();
+    if key.is_empty() || visited.len() >= limit {
+        return false;
+    }
+    visited.insert(key)
+}
+
 /// Searches strictly inside a virtual shell container (Recycle Bin, Network, `.zip`, MTP)
-/// without ever falling back to `%USERPROFILE%` (fixes #22).
+/// without ever falling back to `%USERPROFILE%` (fixes #22) and guarding against cycles.
 pub fn search_shell_location<F>(
     loc: &Location,
     query: &str,
@@ -686,6 +698,10 @@ pub fn search_shell_location<F>(
         return;
     }
     let recurse_children = matches!(loc, Location::Shell { .. });
+    let mut visited = std::collections::HashSet::new();
+    if let Location::Shell { parsing_name, .. } = loc {
+        visited.insert(parsing_name.trim().to_ascii_lowercase());
+    }
     let mut stack = vec![loc.clone()];
     let mut batch = Vec::with_capacity(64);
 
@@ -700,7 +716,11 @@ pub fn search_shell_location<F>(
             if cancel.load(Ordering::Relaxed) {
                 return;
             }
-            if recurse_children && e.is_dir && !e.parsing_name.is_empty() {
+            if recurse_children
+                && e.is_dir
+                && !e.is_reparse_point
+                && should_visit_shell_container(&mut visited, &e.parsing_name, 4096)
+            {
                 stack.push(Location::Shell {
                     display_name: e.name.clone(),
                     parsing_name: e.parsing_name.clone(),
@@ -772,12 +792,29 @@ mod tests {
         // Create an NTFS junction inside `root` pointing to `outside` (and a loop junction to `root`).
         let junc = root.join("link_to_out");
         let loop_junc = sub.join("loop_to_root");
-        let _ = std::process::Command::new("cmd")
+        let out1 = std::process::Command::new("cmd")
             .args(["/C", "mklink", "/J", &junc.to_string_lossy(), &outside.to_string_lossy()])
-            .output();
-        let _ = std::process::Command::new("cmd")
+            .output()
+            .expect("invoke mklink /J for outside junction");
+        assert!(
+            out1.status.success(),
+            "mklink /J failed: {}",
+            String::from_utf8_lossy(&out1.stderr)
+        );
+        let out2 = std::process::Command::new("cmd")
             .args(["/C", "mklink", "/J", &loop_junc.to_string_lossy(), &root.to_string_lossy()])
-            .output();
+            .output()
+            .expect("invoke mklink /J for loop junction");
+        assert!(
+            out2.status.success(),
+            "mklink /J loop failed: {}",
+            String::from_utf8_lossy(&out2.stderr)
+        );
+        // Verify both junctions were actually created as NTFS reparse points.
+        let m1 = std::fs::symlink_metadata(&junc).expect("junc metadata");
+        let m2 = std::fs::symlink_metadata(&loop_junc).expect("loop_junc metadata");
+        assert_ne!(m1.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0, 0);
+        assert_ne!(m2.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0, 0);
 
         let cancel = AtomicBool::new(false);
         let mut found = Vec::new();
@@ -791,5 +828,15 @@ mod tests {
 
         let names: Vec<&str> = found.iter().map(|e| e.name.as_str()).collect();
         assert_eq!(names, vec!["target_in_sub.txt"]);
+    }
+
+    #[test]
+    fn regression_medium_virtual_search_visited_set_blocks_cycles() {
+        let mut visited = std::collections::HashSet::new();
+        assert!(should_visit_shell_container(&mut visited, ":::{CLSID}\\FolderA", 16));
+        // Duplicate / different case must be rejected to prevent virtual container cycles
+        assert!(!should_visit_shell_container(&mut visited, ":::{clsid}\\foldera", 16));
+        assert!(!should_visit_shell_container(&mut visited, "", 16));
+        assert!(should_visit_shell_container(&mut visited, ":::{CLSID}\\FolderB", 16));
     }
 }

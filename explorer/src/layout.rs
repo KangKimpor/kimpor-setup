@@ -73,6 +73,7 @@ pub struct WindowLayout {
 
     pub cmd_bar: D2D_RECT_F,
     pub cmd_buttons: Vec<CmdButton>,
+    pub overflow_buttons: Vec<CmdButton>,
 
     pub nav_pane: D2D_RECT_F,
     pub nav_splitter: D2D_RECT_F,
@@ -151,10 +152,10 @@ impl WindowLayout {
         let addr_w = (search_bar.left - 8.0 - addr_x).max(120.0);
         let address_bar = rect(addr_x, by, addr_w, 32.0);
 
-        // Command bar
+        // Command bar (with overflow tracking so no button ever vanishes on narrow windows!)
         let cmd_y = nav_y + NAV_BAR_H;
         let cmd_bar = rect(0.0, cmd_y, w, CMD_BAR_H);
-        let cmd_buttons = build_command_buttons(w, cmd_y, cmd_state);
+        let (cmd_buttons, overflow_buttons) = build_command_buttons(w, cmd_y, cmd_state);
 
         // Main body
         let body_top = cmd_y + CMD_BAR_H;
@@ -220,6 +221,7 @@ impl WindowLayout {
             search_clear_btn,
             cmd_bar,
             cmd_buttons,
+            overflow_buttons,
             nav_pane,
             nav_splitter,
             col_header_bar,
@@ -234,8 +236,9 @@ impl WindowLayout {
     }
 }
 
-fn build_command_buttons(w: f32, cmd_y: f32, st: CmdState) -> Vec<CmdButton> {
+fn build_command_buttons(w: f32, cmd_y: f32, st: CmdState) -> (Vec<CmdButton>, Vec<CmdButton>) {
     let mut btns = Vec::new();
+    let mut overflow = Vec::new();
     let y = cmd_y + 8.0;
     let h = 32.0;
     let mut x = 10.0;
@@ -246,9 +249,12 @@ fn build_command_buttons(w: f32, cmd_y: f32, st: CmdState) -> Vec<CmdButton> {
     let details_x = w - details_w - 10.0;
     let preview_x = details_x - preview_w - 6.0;
     let left_limit = preview_x - 10.0;
+    // Always reserve space for the `More` (...) overflow button so narrow windows never lose commands!
+    let more_w = 34.0;
+    let items_limit = (left_limit - more_w - 4.0).max(10.0);
 
     let mut push = |x: &mut f32, id, glyph, label, width: f32, has_chevron, enabled, active, primary| {
-        if *x + width <= left_limit {
+        if *x + width <= items_limit {
             btns.push(CmdButton {
                 id,
                 rect: rect(*x, y, width, h),
@@ -260,6 +266,17 @@ fn build_command_buttons(w: f32, cmd_y: f32, st: CmdState) -> Vec<CmdButton> {
                 primary,
             });
             *x += width + 4.0;
+        } else {
+            overflow.push(CmdButton {
+                id,
+                rect: rect(0.0, 0.0, 0.0, 0.0),
+                glyph,
+                label,
+                has_chevron,
+                enabled,
+                active,
+                primary,
+            });
         }
     };
 
@@ -281,7 +298,19 @@ fn build_command_buttons(w: f32, cmd_y: f32, st: CmdState) -> Vec<CmdButton> {
 
     push(&mut x, CmdId::Sort, '\u{E8CB}', "Sort", 76.0, true, true, false, false);
     push(&mut x, CmdId::View, '\u{E80A}', "View", 78.0, true, true, false, false);
-    push(&mut x, CmdId::More, '\u{E712}', "", 34.0, false, true, false, false);
+
+    // Always place `More` (...) within bounds so overflowed buttons remain reachable!
+    let more_x = x.min((left_limit - more_w).max(10.0));
+    btns.push(CmdButton {
+        id: CmdId::More,
+        rect: rect(more_x, y, more_w, h),
+        glyph: '\u{E712}',
+        label: "",
+        has_chevron: false,
+        enabled: true,
+        active: false,
+        primary: false,
+    });
 
     btns.push(CmdButton {
         id: CmdId::PreviewPane,
@@ -304,7 +333,7 @@ fn build_command_buttons(w: f32, cmd_y: f32, st: CmdState) -> Vec<CmdButton> {
         primary: false,
     });
 
-    btns
+    (btns, overflow)
 }
 
 /// Virtualized content item geometry computed for the current view mode & display list.
@@ -670,5 +699,36 @@ mod tests {
         assert!(total_h > 2_900_000.0);
         assert!(vis.len() <= 25, "expected <= 25 visible rows, got {}", vis.len());
         assert!(!vis.is_empty());
+    }
+
+    #[test]
+    fn regression_medium_narrow_window_puts_hidden_commands_in_overflow_and_keeps_more() {
+        let st = CmdState {
+            can_write: true,
+            has_selection: true,
+            single_selection: true,
+            has_clipboard: true,
+            is_recycle_bin: false,
+            has_items: true,
+            right_pane: RightPane::None,
+        };
+        let wide = WindowLayout::compute(1280.0, 760.0, 1, 224.0, RightPane::None, 300.0, true, st);
+        assert!(wide.overflow_buttons.is_empty());
+        assert!(wide.cmd_buttons.iter().any(|b| b.id == CmdId::More));
+
+        let narrow = WindowLayout::compute(560.0, 760.0, 1, 224.0, RightPane::None, 300.0, true, st);
+        assert!(
+            narrow.cmd_buttons.iter().any(|b| b.id == CmdId::More),
+            "More (...) overflow trigger must remain visible on narrow windows"
+        );
+        assert!(
+            !narrow.overflow_buttons.is_empty(),
+            "commands that do not fit on narrow windows must move into overflow_buttons"
+        );
+        assert_eq!(
+            narrow.cmd_buttons.len() + narrow.overflow_buttons.len(),
+            wide.cmd_buttons.len(),
+            "zero command-bar buttons may silently vanish"
+        );
     }
 }

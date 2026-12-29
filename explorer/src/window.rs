@@ -154,6 +154,9 @@ const ACT_SORT_ASC: u32 = 210;
 const ACT_SORT_DESC: u32 = 211;
 const ACT_GROUP_BASE: u32 = 220;
 const ACT_VIEW_BASE: u32 = 240;
+const ACT_OVERFLOW_NEW: u32 = 260;
+const ACT_OVERFLOW_SORT: u32 = 261;
+const ACT_OVERFLOW_VIEW: u32 = 262;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum EditRole {
@@ -314,8 +317,42 @@ pub fn resolve_shortcut(vk: u16, ctrl: bool, shift: bool, alt: bool) -> Option<S
     None
 }
 
+/// Snapshot of selected entries captured BEFORE opening a modal menu so background reloads,
+/// watcher events, or IPC handoffs cannot redirect menu actions to different items!
+#[derive(Clone, Debug)]
+pub struct ItemMenuSnapshot {
+    pub tab_id: u64,
+    pub load_gen: u64,
+    pub location: Location,
+    pub entries: Vec<FileEntry>,
+}
+
+/// Snapshot of folder context captured BEFORE opening a background modal menu.
+#[derive(Clone, Debug)]
+struct BgMenuSnapshot {
+    tab_id: u64,
+    location: Location,
+}
+
+/// Resolves the inline-rename index from a pre-modal snapshot ONLY if the active tab,
+/// load generation, and entry identity still match!
+pub fn resolve_snapshot_rename_index(
+    snap: &ItemMenuSnapshot,
+    active_tab_id: u64,
+    active_load_gen: u64,
+    current_entries: &[FileEntry],
+) -> Option<usize> {
+    if snap.tab_id != active_tab_id || snap.load_gen != active_load_gen {
+        return None;
+    }
+    let first = snap.entries.first()?;
+    current_entries.iter().position(|e| e.key == first.key)
+}
+
 enum MenuKind {
     Standard,
+    ItemContext(ItemMenuSnapshot),
+    BackgroundContext(BgMenuSnapshot),
     Location(Location),
     HomeRecent(FileEntry),
 }
@@ -947,6 +984,8 @@ fn run_pending_modals(rc: &SharedWindow, hwnd: HWND) {
                         if !win.destroyed {
                             match kind {
                                 MenuKind::Standard => win.dispatch_menu_action(id, sx, sy),
+                                MenuKind::ItemContext(snap) => win.dispatch_item_menu_action(snap, id, sx, sy),
+                                MenuKind::BackgroundContext(snap) => win.dispatch_background_menu_action(snap, id, sx, sy),
                                 MenuKind::Location(loc) => win.dispatch_location_menu_action(&loc, id),
                                 MenuKind::HomeRecent(entry) => win.dispatch_recent_menu_action(&entry, id, sx, sy),
                             }
@@ -1862,6 +1901,14 @@ impl ExplorerWindow {
         let q = self.bg_queue.clone();
         let hwnd_raw = self.hwnd.0 as usize;
 
+        // Sync icon worker generation with the search's new load_gen so search icons aren't dropped!
+        if tab_idx == self.active_tab {
+            self.requested_icons.clear();
+            if let Some(m) = &self.media {
+                m.set_generation(gen);
+            }
+        }
+
         // Scope search strictly to the current location (fixes #22: never falls back to USERPROFILE!).
         match loc {
             Location::Home => {
@@ -2229,12 +2276,14 @@ impl ExplorerWindow {
         if let Some(media) = &self.media {
             for (key, parsing_name, is_dir) in icon_requests {
                 if !renderer.has_bitmap(&key) && self.requested_icons.insert(key.clone()) {
-                    media.request_icon(IconRequest {
+                    if let Some(evicted) = media.request_icon(IconRequest {
                         key,
                         parsing_name,
                         is_dir,
                         generation: gen,
-                    });
+                    }) {
+                        self.requested_icons.remove(&evicted);
+                    }
                 }
             }
         }
@@ -3661,21 +3710,60 @@ impl ExplorerWindow {
                 });
             }
             CmdId::More => {
-                let has_sel = !self.tabs[self.active_tab].selected_entries().is_empty();
-                let spec = PopupMenuSpec {
-                    top_icons: vec![],
-                    entries: vec![
-                        MenuEntry::Item { id: ACT_SELECT_ALL, glyph: Some('\u{E8B3}'), label: "Select all".into(), shortcut: "Ctrl+A", checked: false, enabled: true },
-                        MenuEntry::Item { id: ACT_SELECT_NONE, glyph: None, label: "Select none".into(), shortcut: "Esc", checked: false, enabled: has_sel },
-                        MenuEntry::Item { id: ACT_INVERT_SEL, glyph: None, label: "Invert selection".into(), shortcut: "", checked: false, enabled: true },
-                        MenuEntry::Separator,
-                        MenuEntry::Item { id: ACT_UNDO, glyph: Some('\u{E7A7}'), label: "Undo".into(), shortcut: "Ctrl+Z", checked: false, enabled: !self.undo.is_empty() },
-                        MenuEntry::Item { id: ACT_COPY_PATH, glyph: Some('\u{E71B}'), label: "Copy as path".into(), shortcut: "Ctrl+Shift+C", checked: false, enabled: has_sel },
-                        MenuEntry::Separator,
-                        MenuEntry::Item { id: ACT_PROPERTIES, glyph: Some('\u{E946}'), label: "Properties".into(), shortcut: "Alt+Enter", checked: false, enabled: true },
-                    ],
+                let tab = &self.tabs[self.active_tab];
+                let snap = ItemMenuSnapshot {
+                    tab_id: tab.id,
+                    load_gen: tab.load_gen,
+                    location: tab.location.clone(),
+                    entries: tab.selected_entries().into_iter().cloned().collect(),
                 };
-                self.pending_modal = Some(PendingModal::Win11Menu { spec, sx: spt.x, sy: spt.y, kind: MenuKind::Standard });
+                let has_sel = !snap.entries.is_empty();
+                let mut entries = Vec::new();
+                // Surface any command-bar buttons hidden on narrow windows in the More (...) overflow menu!
+                if !self.layout.overflow_buttons.is_empty() {
+                    for ob in &self.layout.overflow_buttons {
+                        let (id, label, shortcut) = match ob.id {
+                            CmdId::New => (ACT_OVERFLOW_NEW, "New...", ""),
+                            CmdId::Cut => (ACT_CUT, "Cut", "Ctrl+X"),
+                            CmdId::Copy => (ACT_COPY, "Copy", "Ctrl+C"),
+                            CmdId::Paste => (ACT_PASTE, "Paste", "Ctrl+V"),
+                            CmdId::Rename => (ACT_RENAME, "Rename", "F2"),
+                            CmdId::Share => (ACT_SHARE, "Share", ""),
+                            CmdId::Delete => (ACT_DELETE, "Delete", "Del"),
+                            CmdId::Sort => (ACT_OVERFLOW_SORT, "Sort...", ""),
+                            CmdId::View => (ACT_OVERFLOW_VIEW, "View...", ""),
+                            CmdId::Restore => (ACT_RESTORE_BIN, "Restore", ""),
+                            CmdId::EmptyBin => (ACT_EMPTY_BIN, "Empty Recycle Bin", ""),
+                            _ => continue,
+                        };
+                        entries.push(MenuEntry::Item {
+                            id,
+                            glyph: Some(ob.glyph),
+                            label: label.into(),
+                            shortcut,
+                            checked: false,
+                            enabled: ob.enabled,
+                        });
+                    }
+                    entries.push(MenuEntry::Separator);
+                }
+                entries.extend([
+                    MenuEntry::Item { id: ACT_SELECT_ALL, glyph: Some('\u{E8B3}'), label: "Select all".into(), shortcut: "Ctrl+A", checked: false, enabled: true },
+                    MenuEntry::Item { id: ACT_SELECT_NONE, glyph: None, label: "Select none".into(), shortcut: "Esc", checked: false, enabled: has_sel },
+                    MenuEntry::Item { id: ACT_INVERT_SEL, glyph: None, label: "Invert selection".into(), shortcut: "", checked: false, enabled: true },
+                    MenuEntry::Separator,
+                    MenuEntry::Item { id: ACT_UNDO, glyph: Some('\u{E7A7}'), label: "Undo".into(), shortcut: "Ctrl+Z", checked: false, enabled: !self.undo.is_empty() },
+                    MenuEntry::Item { id: ACT_COPY_PATH, glyph: Some('\u{E71B}'), label: "Copy as path".into(), shortcut: "Ctrl+Shift+C", checked: false, enabled: has_sel },
+                    MenuEntry::Separator,
+                    MenuEntry::Item { id: ACT_PROPERTIES, glyph: Some('\u{E946}'), label: "Properties".into(), shortcut: "Alt+Enter", checked: false, enabled: true },
+                ]);
+                let spec = PopupMenuSpec { top_icons: vec![], entries };
+                self.pending_modal = Some(PendingModal::Win11Menu {
+                    spec,
+                    sx: spt.x,
+                    sy: spt.y,
+                    kind: MenuKind::ItemContext(snap),
+                });
             }
             CmdId::PreviewPane => self.toggle_right_pane(RightPane::Preview),
             CmdId::DetailsPane => self.toggle_right_pane(RightPane::Details),
@@ -3684,14 +3772,20 @@ impl ExplorerWindow {
 
     fn queue_item_context_menu(&mut self, sx: i32, sy: i32) {
         let tab = &self.tabs[self.active_tab];
-        let sel = tab.selected_entries();
+        let sel: Vec<FileEntry> = tab.selected_entries().into_iter().cloned().collect();
         if sel.is_empty() {
             return;
         }
         let is_recycle = tab.location == Location::RecycleBin;
         let can_write = matches!(tab.location, Location::Path(_));
         let single = sel.len() == 1;
-        let first = sel[0];
+        let first = &sel[0];
+        let snap = ItemMenuSnapshot {
+            tab_id: tab.id,
+            load_gen: tab.load_gen,
+            location: tab.location.clone(),
+            entries: sel.clone(),
+        };
 
         if is_recycle {
             let spec = PopupMenuSpec {
@@ -3704,7 +3798,12 @@ impl ExplorerWindow {
                     MenuEntry::Item { id: ACT_SHOW_MORE, glyph: Some('\u{E8A7}'), label: "Show more options".into(), shortcut: "Shift+F10", checked: false, enabled: true },
                 ],
             };
-            self.pending_modal = Some(PendingModal::Win11Menu { spec, sx, sy, kind: MenuKind::Standard });
+            self.pending_modal = Some(PendingModal::Win11Menu {
+                spec,
+                sx,
+                sy,
+                kind: MenuKind::ItemContext(snap),
+            });
             return;
         }
 
@@ -3746,7 +3845,7 @@ impl ExplorerWindow {
             spec: PopupMenuSpec { top_icons, entries },
             sx,
             sy,
-            kind: MenuKind::Standard,
+            kind: MenuKind::ItemContext(snap),
         });
     }
 
@@ -3805,11 +3904,15 @@ impl ExplorerWindow {
             entries.push(MenuEntry::Item { id: ACT_SHOW_MORE_BG, glyph: Some('\u{E8A7}'), label: "Show more options".into(), shortcut: "Shift+F10", checked: false, enabled: true });
         }
 
+        let snap = BgMenuSnapshot {
+            tab_id: self.tabs[self.active_tab].id,
+            location: self.tabs[self.active_tab].location.clone(),
+        };
         self.pending_modal = Some(PendingModal::Win11Menu {
             spec: PopupMenuSpec { top_icons: vec![], entries },
             sx,
             sy,
-            kind: MenuKind::Standard,
+            kind: MenuKind::BackgroundContext(snap),
         });
     }
 
@@ -3915,6 +4018,238 @@ impl ExplorerWindow {
                 self.pending_modal = Some(PendingModal::SystemItemMenu { targets: vec![target], sx, sy });
             }
             _ => {}
+        }
+    }
+
+    /// Dispatches an item context menu (or More overflow menu) action strictly against the
+    /// entries snapshotted BEFORE the modal menu opened, never re-reading mutated selection!
+    fn dispatch_item_menu_action(&mut self, snap: ItemMenuSnapshot, id: u32, sx: i32, sy: i32) {
+        let targets_of = |entries: &[FileEntry]| -> Vec<String> {
+            entries
+                .iter()
+                .map(|e| {
+                    if !e.parsing_name.is_empty() {
+                        e.parsing_name.clone()
+                    } else {
+                        e.path.to_string_lossy().into_owned()
+                    }
+                })
+                .filter(|s| !s.is_empty())
+                .collect()
+        };
+
+        match id {
+            ACT_OPEN => {
+                if let Some(first) = snap.entries.first() {
+                    if let Some(loc) = entry_container_location(first) {
+                        self.navigate_active(loc, true);
+                    } else {
+                        launch_item(self.hwnd, first);
+                    }
+                }
+            }
+            ACT_OPEN_NEW_TAB => {
+                if let Some(first) = snap.entries.first() {
+                    if let Some(loc) = entry_container_location(first) {
+                        self.add_tab(loc, true);
+                    }
+                }
+            }
+            ACT_OPEN_WITH => {
+                if let Some(first) = snap.entries.first() {
+                    self.pending_modal = Some(PendingModal::OpenWith { path: first.path.clone() });
+                }
+            }
+            ACT_CUT => {
+                if !matches!(snap.location, Location::Path(_)) || snap.entries.is_empty() {
+                    return;
+                }
+                let targets = targets_of(&snap.entries);
+                if !targets.is_empty() {
+                    if set_clipboard_items(self.hwnd, &targets, true) {
+                        self.cut_paths = snap.entries.iter().map(|e| e.key.to_ascii_lowercase()).collect();
+                    }
+                    self.recompute_layout();
+                    self.invalidate();
+                }
+            }
+            ACT_COPY => {
+                let targets = targets_of(&snap.entries);
+                if !targets.is_empty() {
+                    self.cut_paths.clear();
+                    let _ = set_clipboard_items(self.hwnd, &targets, false);
+                    self.recompute_layout();
+                    self.invalidate();
+                }
+            }
+            ACT_RENAME => {
+                let active = &self.tabs[self.active_tab];
+                if matches!(active.location, Location::Path(_)) {
+                    if let Some(idx) =
+                        resolve_snapshot_rename_index(&snap, active.id, active.load_gen, &active.entries)
+                    {
+                        self.begin_inline_rename(idx);
+                    }
+                }
+            }
+            ACT_SHARE => {
+                let paths: Vec<PathBuf> = snap
+                    .entries
+                    .iter()
+                    .filter(|e| !e.path.as_os_str().is_empty())
+                    .map(|e| e.path.clone())
+                    .collect();
+                if !paths.is_empty() && !share_items(self.hwnd, &paths) {
+                    let refs: Vec<&Path> = paths.iter().map(PathBuf::as_path).collect();
+                    set_clipboard_text(self.hwnd, &format_copy_as_path(&refs));
+                    self.tabs[self.active_tab].status_hint =
+                        Some("Share unavailable; copied path to clipboard".into());
+                    self.invalidate();
+                }
+            }
+            ACT_DELETE | ACT_DELETE_PERM => {
+                let is_recycle = snap.location == Location::RecycleBin;
+                if (!matches!(snap.location, Location::Path(_)) && !is_recycle) || snap.entries.is_empty() {
+                    return;
+                }
+                let really_permanent = (id == ACT_DELETE_PERM) || is_recycle;
+                let first_name = snap.entries[0].name.clone();
+                let sources = targets_of(&snap.entries);
+                if sources.is_empty() {
+                    return;
+                }
+                if really_permanent {
+                    self.pending_modal = Some(PendingModal::ConfirmPermanentDelete { sources, first_name });
+                } else {
+                    self.spawn_delete(sources, false);
+                }
+            }
+            ACT_COPY_PATH => {
+                let paths: Vec<PathBuf> = snap
+                    .entries
+                    .iter()
+                    .map(|e| {
+                        if !e.path.as_os_str().is_empty() {
+                            e.path.clone()
+                        } else {
+                            PathBuf::from(&e.parsing_name)
+                        }
+                    })
+                    .collect();
+                if !paths.is_empty() {
+                    let refs: Vec<&Path> = paths.iter().map(PathBuf::as_path).collect();
+                    set_clipboard_text(self.hwnd, &format_copy_as_path(&refs));
+                    self.tabs[self.active_tab].status_hint = Some("Copied path".into());
+                    self.invalidate();
+                }
+            }
+            ACT_PIN_TOGGLE => {
+                if let Some(first) = snap.entries.first() {
+                    if !first.path.as_os_str().is_empty() {
+                        self.config.toggle_pin(first.path.clone());
+                        self.config.save();
+                        self.rebuild_nav_items();
+                        self.invalidate();
+                    }
+                }
+            }
+            ACT_PROPERTIES => {
+                if let Some(first) = snap.entries.first() {
+                    let target = if !first.parsing_name.is_empty() {
+                        first.parsing_name.clone()
+                    } else {
+                        first.path.to_string_lossy().into_owned()
+                    };
+                    self.pending_modal = Some(PendingModal::Properties { target });
+                } else if let Location::Path(p) = &snap.location {
+                    self.pending_modal = Some(PendingModal::Properties {
+                        target: p.to_string_lossy().into_owned(),
+                    });
+                }
+            }
+            ACT_SHOW_MORE => {
+                let targets = targets_of(&snap.entries);
+                if !targets.is_empty() {
+                    self.pending_modal = Some(PendingModal::SystemItemMenu { targets, sx, sy });
+                }
+            }
+            ACT_RESTORE_BIN => {
+                let names = targets_of(&snap.entries);
+                if !names.is_empty() {
+                    self.spawn_restore_bin(names);
+                }
+            }
+            ACT_OVERFLOW_NEW => {
+                let spec = PopupMenuSpec {
+                    top_icons: vec![],
+                    entries: vec![
+                        MenuEntry::Item { id: ACT_NEW_FOLDER, glyph: Some('\u{E8F4}'), label: "Folder".into(), shortcut: "Ctrl+Shift+N", checked: false, enabled: true },
+                        MenuEntry::Separator,
+                        MenuEntry::Item { id: ACT_NEW_TEXT, glyph: Some('\u{E8A5}'), label: "Text Document (.txt)".into(), shortcut: "", checked: false, enabled: true },
+                        MenuEntry::Item { id: ACT_NEW_MD, glyph: Some('\u{E70B}'), label: "Markdown File (.md)".into(), shortcut: "", checked: false, enabled: true },
+                    ],
+                };
+                self.pending_modal = Some(PendingModal::Win11Menu { spec, sx, sy, kind: MenuKind::Standard });
+            }
+            ACT_OVERFLOW_SORT => {
+                let btn = crate::layout::CmdButton {
+                    id: CmdId::Sort,
+                    rect: rect(0.0, 0.0, 0.0, 0.0),
+                    glyph: '\u{E8CB}',
+                    label: "Sort",
+                    has_chevron: true,
+                    enabled: true,
+                    active: false,
+                    primary: false,
+                };
+                self.handle_command_button(&btn);
+            }
+            ACT_OVERFLOW_VIEW => {
+                let btn = crate::layout::CmdButton {
+                    id: CmdId::View,
+                    rect: rect(0.0, 0.0, 0.0, 0.0),
+                    glyph: '\u{E80A}',
+                    label: "View",
+                    has_chevron: true,
+                    enabled: true,
+                    active: false,
+                    primary: false,
+                };
+                self.handle_command_button(&btn);
+            }
+            _ => self.dispatch_menu_action(id, sx, sy),
+        }
+    }
+
+    fn dispatch_background_menu_action(&mut self, snap: BgMenuSnapshot, id: u32, sx: i32, sy: i32) {
+        match id {
+            ACT_SHOW_MORE_BG => {
+                if let Location::Path(p) = &snap.location {
+                    self.pending_modal = Some(PendingModal::SystemBackgroundMenu {
+                        folder: p.to_string_lossy().into_owned(),
+                        sx,
+                        sy,
+                    });
+                }
+            }
+            ACT_PROPERTIES => {
+                if let Location::Path(p) = &snap.location {
+                    self.pending_modal = Some(PendingModal::Properties {
+                        target: p.to_string_lossy().into_owned(),
+                    });
+                }
+            }
+            ACT_REFRESH => {
+                if let Some(idx) = self.tabs.iter().position(|t| t.id == snap.tab_id) {
+                    self.reload_tab(idx, true);
+                }
+            }
+            _ => {
+                // Only execute mutating background actions if the snapped tab is still at the same location.
+                if self.tabs.get(self.active_tab).map(|t| t.id == snap.tab_id && t.location == snap.location).unwrap_or(false) {
+                    self.dispatch_menu_action(id, sx, sy);
+                }
+            }
         }
     }
 
@@ -4439,26 +4774,14 @@ impl ExplorerWindow {
         let q = self.bg_queue.clone();
         let _ = thread::Builder::new().name("explorer-undo".into()).spawn(move || {
             let opts = OpOptions { hwnd: Some(HWND(hwnd_raw as *mut _)), silent: false };
-            let backup = action.clone();
             let ev = match execute_undo(action, opts) {
-                Ok(true) => BgEvent::OpDone {
+                Ok(remaining) => BgEvent::OpDone {
                     tab_id,
                     op_dir: None,
                     op_load_gen: None,
                     pending: None,
-                    undo: None,
-                    error: None,
-                    refresh_all_bins: true,
-                    clear_cut: false,
-                    aborted: false,
-                },
-                // Preserve the undo record if the user cancelled/aborted the undo operation!
-                Ok(false) => BgEvent::OpDone {
-                    tab_id,
-                    op_dir: None,
-                    op_load_gen: None,
-                    pending: None,
-                    undo: Some(backup),
+                    // Preserve any remaining undo record if user aborted/cancelled undo!
+                    undo: remaining,
                     error: None,
                     refresh_all_bins: true,
                     clear_cut: false,
@@ -4491,9 +4814,12 @@ impl ExplorerWindow {
             .into_iter()
             .map(|e| e.parsing_name.clone())
             .collect();
-        if names.is_empty() {
-            return;
+        if !names.is_empty() {
+            self.spawn_restore_bin(names);
         }
+    }
+
+    fn spawn_restore_bin(&mut self, names: Vec<String>) {
         let tab_id = self.tabs[self.active_tab].id;
         let hwnd_raw = self.hwnd.0 as usize;
         let q = self.bg_queue.clone();
@@ -4917,6 +5243,27 @@ mod tests {
             windows::Win32::System::Ole::OleUninitialize();
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn regression_medium_menu_snapshot_ignores_post_modal_selection_change() {
+        let a = mk(r"C:\Folder\a.txt", "a.txt");
+        let b = mk(r"C:\Folder\b.txt", "b.txt");
+        let snap = ItemMenuSnapshot {
+            tab_id: 1,
+            load_gen: 4,
+            location: Location::Path(PathBuf::from(r"C:\Folder")),
+            entries: vec![a.clone()],
+        };
+        let current = vec![a.clone(), b.clone()];
+        // Exact match resolves a.txt (index 0)
+        assert_eq!(resolve_snapshot_rename_index(&snap, 1, 4, &current), Some(0));
+        // If directory reloaded while modal menu was open, rename must NOT fire on stale index
+        assert_eq!(resolve_snapshot_rename_index(&snap, 1, 5, &current), None);
+        // If active tab changed (e.g. IPC handoff) while modal menu was open, rename must NOT fire
+        assert_eq!(resolve_snapshot_rename_index(&snap, 2, 4, &current), None);
+        // If snapped item disappeared, rename must NOT fall back to another file
+        assert_eq!(resolve_snapshot_rename_index(&snap, 1, 4, &[b]), None);
     }
 
     /// Regression test for #26: Alt+F4 must NOT open address editor; must pass through to close window.
