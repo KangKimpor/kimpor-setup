@@ -142,7 +142,12 @@ impl MediaWorker {
         let (lock, _) = &*self.state;
         let mut q = lock.lock().unwrap();
         q.current_icon_gen = gen;
-        q.icon_jobs.retain(|r| r.generation == gen);
+        q.icon_jobs.retain(|r| r.generation == 0 || r.generation == gen);
+    }
+
+    pub fn current_generation(&self) -> u64 {
+        let (lock, _) = &*self.state;
+        lock.lock().unwrap().current_icon_gen
     }
 
     pub fn request_icon(&self, req: IconRequest) -> Option<IconKey> {

@@ -1807,8 +1807,9 @@ impl ExplorerWindow {
             tab.watcher = None;
         }
 
-        if let Some(m) = &self.media {
-            if tab_idx == self.active_tab {
+        if tab_idx == self.active_tab {
+            self.requested_icons.clear();
+            if let Some(m) = &self.media {
                 m.set_generation(gen);
             }
         }
@@ -3292,6 +3293,9 @@ impl ExplorerWindow {
             self.active_tab = self.tabs.len() - 1;
         }
         self.requested_icons.clear();
+        if let Some(m) = &self.media {
+            m.set_generation(self.tabs[self.active_tab].load_gen);
+        }
         self.update_window_title();
         self.recompute_layout();
         self.request_preview_for_selection();
@@ -5264,6 +5268,75 @@ mod tests {
         assert_eq!(resolve_snapshot_rename_index(&snap, 2, 4, &current), None);
         // If snapped item disappeared, rename must NOT fall back to another file
         assert_eq!(resolve_snapshot_rename_index(&snap, 1, 4, &[b]), None);
+    }
+
+    #[test]
+    fn regression_medium_search_syncs_icon_worker_generation() {
+        let dir = std::env::temp_dir().join(format!("kimpor-reg-med-icon-gen-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("alpha.txt"), "hello").unwrap();
+
+        unsafe {
+            let _ = windows::Win32::System::Ole::OleInitialize(None);
+            let hinst = GetModuleHandleW(None).unwrap_or_default();
+            let test_class = w!("KimporExplorerHiddenTestWindow");
+            let wc = WNDCLASSEXW {
+                cbSize: size_of::<WNDCLASSEXW>() as u32,
+                style: CS_HREDRAW | CS_VREDRAW | CS_DBLCLKS,
+                lpfnWndProc: Some(main_wnd_proc),
+                hInstance: hinst.into(),
+                hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
+                hbrBackground: HBRUSH(GetStockObject(BLACK_BRUSH).0),
+                lpszClassName: test_class,
+                ..Default::default()
+            };
+            let _ = RegisterClassExW(&wc);
+
+            let init_ptr = Box::into_raw(Box::new(LaunchRequest {
+                new_window: true,
+                location: Location::Path(dir.clone()),
+                select_item: None,
+            }));
+
+            let hwnd = CreateWindowExW(
+                WS_EX_APPWINDOW,
+                test_class,
+                w!("Kimpor Search Icon Gen Test"),
+                WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
+                -32000,
+                -32000,
+                900,
+                600,
+                None,
+                None,
+                Some(hinst.into()),
+                Some(init_ptr.cast()),
+            )
+            .expect("create hidden test window");
+
+            let rc = borrow_window_rc(hwnd).expect("window state");
+            {
+                let mut win = rc.borrow_mut();
+                win.persist_config = false;
+                let before_gen = win.tabs[win.active_tab].load_gen;
+                win.start_search("alpha".into());
+                let search_gen = win.tabs[win.active_tab].load_gen;
+                assert!(search_gen > before_gen, "search must bump load_gen");
+                let worker_gen = win.media.as_ref().expect("media worker").current_generation();
+                assert_eq!(
+                    worker_gen, search_gen,
+                    "icon worker generation must sync with search load_gen so search icons are not dropped"
+                );
+                assert!(win.requested_icons.is_empty(), "requested_icons must reset on search");
+            }
+
+            SendMessageW(hwnd, WM_CLOSE, Some(WPARAM(0)), Some(LPARAM(0)));
+            let mut msg = MSG::default();
+            while PeekMessageW(&mut msg, None, WM_QUIT, WM_QUIT, PM_REMOVE).as_bool() {}
+            windows::Win32::System::Ole::OleUninitialize();
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Regression test for #26: Alt+F4 must NOT open address editor; must pass through to close window.
