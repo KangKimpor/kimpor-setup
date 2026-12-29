@@ -48,6 +48,38 @@ pub fn config_dir() -> PathBuf {
     PathBuf::from(std::env::var_os("APPDATA").unwrap_or_default()).join("KimporsDock")
 }
 
+/// An explicit style applies to both programs. With no choice, each uses its original style.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Style {
+    MacGlass,
+    Windows11,
+}
+
+impl Style {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::MacGlass => "macos-glass",
+            Self::Windows11 => "windows11",
+        }
+    }
+
+    pub fn from_config(config: &str) -> Option<Self> {
+        let choice = config.lines().filter_map(|line| {
+            let (key, value) = line.split_once('=')?;
+            (key.trim() == "style").then_some(value.trim())
+        }).last();
+        match choice {
+            Some("macos-glass") => Some(Self::MacGlass),
+            Some("windows11") => Some(Self::Windows11),
+            _ => None,
+        }
+    }
+}
+
+pub fn read_style(dir: &Path) -> Option<Style> {
+    Style::from_config(&std::fs::read_to_string(dir.join("config.ini")).ok()?)
+}
+
 fn shell_ini(dir: &Path) -> PathBuf {
     dir.join("shell.ini")
 }
@@ -139,6 +171,21 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("kimpor-common-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         dir
+    }
+
+    #[test]
+    fn explicit_styles_round_trip_and_old_configs_keep_the_default() {
+        let dir = temp("style");
+        assert_eq!(read_style(&dir), None);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.ini");
+        for style in [Style::MacGlass, Style::Windows11] {
+            std::fs::write(&path, format!("replace=0\nstyle = {}\npin=C:\\App.exe\n", style.name())).unwrap();
+            assert_eq!(read_style(&dir), Some(style));
+        }
+        std::fs::write(path, "style=unknown\n").unwrap();
+        assert_eq!(read_style(&dir), None);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

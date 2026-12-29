@@ -194,7 +194,7 @@ pub fn show_win11_menu(
             return None;
         };
 
-        let _ = apply_window_backdrop(hwnd, theme.dark);
+        let _ = apply_window_backdrop(hwnd, theme);
         let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
         let _ = SetForegroundWindow(hwnd);
         let _ = windows::Win32::Graphics::Gdi::InvalidateRect(Some(hwnd), None, false);
