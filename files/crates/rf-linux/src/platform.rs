@@ -1009,6 +1009,7 @@ pub mod dialogs {
             assert!(!autostart_is_on(&format!("{entry}Hidden = true\n")));
         }
     }
+    pub const DIRECTLOOK_RUN_VALUE: &str = "KimporsDock.DirectLook";
     pub fn set_sign_in_task(_exe: &Path, _on: bool) -> std::io::Result<()> { Ok(()) }
     pub fn set_start_with_windows_as(_name: &str, _exe: &Path, _args: &[&str], _on: bool) -> anyhow::Result<()> { Ok(()) }
 }

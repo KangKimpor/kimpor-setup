@@ -4906,11 +4906,13 @@ impl FolderView {
             let include_hidden = self.filter.show_hidden;
             let use_index = cx.global::<crate::settings::Settings>().search_index;
             let max_results = cx.global::<crate::settings::Settings>().search_max_results.max(1);
-            // The chips are not words of a name: the searches get the rest, and `apply` checks each hit against them. They may
-            // then look further than the results that are kept, or a narrow chip would find little.
+            // The chips are not words of a name: the searches get the rest, and the worker checks each hit against the chips so
+            // `max_results` counts kept hits rather than flooding the UI thread with unmatched entries.
             let (name, chips) = split_query(&query);
             let own = own_pattern(&name, chips.as_ref());
-            let max_results = if chips.is_some() { max_results.saturating_mul(10) } else { max_results };
+            let chip_now_ms = now_ms();
+            let chip_matcher = chips.as_ref().map(|c| c.matcher(chip_now_ms));
+            let scan_limit = if chip_matcher.is_some() { max_results.saturating_mul(10) } else { max_results };
             // "tag:Kırmızı" / "etiket:kırmızı": tagged items under this folder (Files' tag: query)
             let tag_paths: Option<Vec<PathBuf>> = {
                 let lower = rf_core::entry::fold_case(&without_chips(&query));
@@ -4961,10 +4963,22 @@ impl FolderView {
                     if let Some((archive, inner)) = crate::archive_view::split(&root) {
                         let (archive, inner) = crate::archive_view::resolved(archive, inner);
                         let matcher = rf_win::search::Matcher::new(&own);
-                        let r = crate::archive_view::search_inside(&archive, &inner, &root, &|n| matcher.is_match(n), max_results).map(|hits| {
-                            let n = hits.len();
-                            let (es, ps): (Vec<_>, Vec<Arc<std::path::Path>>) = hits.into_iter().map(|(e, p)| (e, p.into())).unzip();
-                            let _ = tx.unbounded_send(Msg::Hits(es, ps));
+                        let r = crate::archive_view::search_inside(&archive, &inner, &root, &|n| matcher.is_match(n), scan_limit).map(|hits| {
+                            let mut es = Vec::new();
+                            let mut ps: Vec<Arc<std::path::Path>> = Vec::new();
+                            for (e, p) in hits {
+                                if chip_matcher.as_ref().is_none_or(|m| m.matches(&e)) {
+                                    es.push(e);
+                                    ps.push(p.into());
+                                    if es.len() >= max_results {
+                                        break;
+                                    }
+                                }
+                            }
+                            let n = es.len();
+                            if !es.is_empty() {
+                                let _ = tx.unbounded_send(Msg::Hits(es, ps));
+                            }
                             n
                         });
                         let _ = tx.unbounded_send(Msg::Done(r.map_err(|e| format!("{e:#}"))));
@@ -4984,21 +4998,21 @@ impl FolderView {
                         let mut paths = Vec::new();
                         for (drive, state, _, _) in rf_win::indexer::status() {
                             if state == rf_win::indexer::State::Ready
-                                && let Some(found) = rf_win::indexer::search(&own, &drive, include_hidden, max_results.saturating_sub(paths.len()))
+                                && let Some(found) = rf_win::indexer::search(&own, &drive, include_hidden, scan_limit.saturating_sub(paths.len()))
                             {
                                 paths.extend(found);
                             }
                         }
-                        let n = send_index_hits(&paths, &tx, &cancel);
+                        let n = send_index_hits(&paths, chip_matcher.as_ref(), max_results, &tx, &cancel);
                         log::info!("search: \"{query}\" on every indexed drive: {n} hits in {:?}", t_index.elapsed());
                         let _ = tx.unbounded_send(Msg::Done(Ok(n)));
                         return;
                     }
                     // (Windows Search gave up on: the walk keeps saying so)
                     let mut windows_silent = false;
-                    if let Some(paths) = rf_win::indexer::search(&own, &root, include_hidden, max_results) {
+                    if let Some(paths) = rf_win::indexer::search(&own, &root, include_hidden, scan_limit) {
                         let looked_up = t_index.elapsed();
-                        found = send_index_hits(&paths, &tx, &cancel);
+                        found = send_index_hits(&paths, chip_matcher.as_ref(), max_results, &tx, &cancel);
                         log::info!("search: the index answered \"{query}\" in {} with {} hits ({looked_up:?} to find, {:?} with details)", root.display(), found, t_index.elapsed());
                         seen = Some(paths.iter().map(|p| p.to_string_lossy().to_lowercase()).collect());
                     }
@@ -5019,6 +5033,7 @@ impl FolderView {
                         let tx2 = tx.clone();
                         let seen2 = seen.clone();
                         let (root2, query2, cancel2) = (root.clone(), name.clone(), cancel.clone());
+                        let chip2 = chips.as_ref().map(|c| c.matcher(chip_now_ms));
                         // its own stop, so that a search that gives nothing for long can be left
                         let given_up = Arc::new(AtomicBool::new(false));
                         let given_up2 = given_up.clone();
@@ -5027,24 +5042,35 @@ impl FolderView {
                         let (done_tx, done_rx) = std::sync::mpsc::channel();
                         let _ = std::thread::Builder::new().name("rf-wsearch".into()).spawn(move || {
                             let stop = || cancel2.load(Ordering::Relaxed) || given_up2.load(Ordering::Relaxed);
-                            let r = rf_win::wsearch::search(&root2, &query2, max_results, &stop, &mut |hits| {
+                            let mut kept = 0usize;
+                            let r = rf_win::wsearch::search(&root2, &query2, scan_limit, &stop, &mut |hits| {
                                 delivered2.fetch_add(hits.len().max(1), Ordering::Relaxed);
                                 let mut es = Vec::with_capacity(hits.len());
                                 let mut ps = Vec::with_capacity(hits.len());
                                 for h in hits {
+                                    if kept >= max_results {
+                                        given_up2.store(true, Ordering::Relaxed);
+                                        break;
+                                    }
                                     if !include_hidden && h.entry.is_hidden() {
                                         continue;
                                     }
                                     if seen2.as_ref().is_some_and(|s| s.contains(&h.path.to_string_lossy().to_lowercase())) {
                                         continue;
                                     }
+                                    if chip2.as_ref().is_some_and(|m| !m.matches(&h.entry)) {
+                                        continue;
+                                    }
                                     let parent: Arc<std::path::Path> = h.path.parent().unwrap_or(&h.path).into();
                                     ps.push(parent);
                                     es.push(h.entry);
+                                    kept += 1;
                                 }
-                                let _ = tx2.unbounded_send(Msg::Hits(es, ps));
+                                if !es.is_empty() {
+                                    let _ = tx2.unbounded_send(Msg::Hits(es, ps));
+                                }
                             });
-                            let _ = done_tx.send(r.map(|n| n as usize).map_err(|e| format!("{e:#}")));
+                            let _ = done_tx.send(r.map(|_| kept).map_err(|e| format!("{e:#}")));
                         });
                         let started = std::time::Instant::now();
                         let r = loop {
@@ -5082,19 +5108,29 @@ impl FolderView {
                     if !windows_silent {
                         let _ = tx.unbounded_send(Msg::Stage(SearchStage::Walk));
                     }
-                    let q = rf_win::search::SearchQuery { root, pattern: own, include_hidden, max_results };
+                    let q = rf_win::search::SearchQuery { root, pattern: own, include_hidden, max_results: if chip_matcher.is_some() { usize::MAX } else { max_results } };
                     let tx2 = tx.clone();
-                    let r = rf_win::search::search(&q, &|| cancel.load(Ordering::Relaxed), &mut |hits| {
+                    let kept_walk = std::cell::Cell::new(0usize);
+                    let r = rf_win::search::search(&q, &|| cancel.load(Ordering::Relaxed) || kept_walk.get() >= max_results, &mut |hits| {
                         let mut es = Vec::with_capacity(hits.len());
                         let mut ps = Vec::with_capacity(hits.len());
                         for h in hits {
+                            if kept_walk.get() >= max_results {
+                                break;
+                            }
+                            if chip_matcher.as_ref().is_some_and(|m| !m.matches(&h.entry)) {
+                                continue;
+                            }
                             let parent: Arc<std::path::Path> = h.path.parent().unwrap_or(&h.path).into();
                             ps.push(parent);
                             es.push(h.entry);
+                            kept_walk.set(kept_walk.get() + 1);
                         }
-                        let _ = tx2.unbounded_send(Msg::Hits(es, ps));
+                        if !es.is_empty() {
+                            let _ = tx2.unbounded_send(Msg::Hits(es, ps));
+                        }
                     });
-                    let _ = tx.unbounded_send(Msg::Done(r.map(|s| s.hits as usize).map_err(|e| e.to_string())));
+                    let _ = tx.unbounded_send(Msg::Done(r.map(|_| kept_walk.get()).map_err(|e| e.to_string())));
                 })
                 .ok();
         } else {
@@ -6254,8 +6290,13 @@ impl FolderView {
     /// its own, is laid out for that. Looked at once its listing is in.
     fn apply_folder_template(&mut self, cx: &mut Context<Self>) {
         let s = cx.global::<crate::settings::Settings>();
-        // (one layout for every folder, or walking the tree in columns: the folder's kind has no say)
-        if !s.folder_auto_templates || s.sync_layout || self.view_mode == ViewMode::Columns || self.layout_before_auto.is_some() {
+        // (one layout for every folder, an explicit non-Adaptive default view, or walking the tree in columns: the folder's kind has no say)
+        if !s.folder_auto_templates
+            || s.default_view != crate::settings::DefaultView::Adaptive
+            || s.sync_layout
+            || self.view_mode == ViewMode::Columns
+            || self.layout_before_auto.is_some()
+        {
             return;
         }
         let Location::Path(dir) = self.location().clone() else { return };
@@ -6267,8 +6308,16 @@ impl FolderView {
             return;
         }
         self.adaptive_pending = false;
-        let l = template_layout(self.layout_now(), template);
+        let now = self.layout_now();
+        let l = template_layout(now.clone(), template);
+        if l == now {
+            return;
+        }
+        let saved_folds = (l.group == now.group).then(|| std::mem::take(&mut self.collapsed));
         self.apply_auto_layout(l, cx);
+        if let Some(folds) = saved_folds {
+            self.collapsed = folds;
+        }
     }
 
     fn restore_layout_properties(&mut self, cx: &mut Context<Self>) {
@@ -6296,8 +6345,26 @@ enum KnownKind {
 fn folder_layout_for(p: &Path, s: &crate::settings::Settings, cx: &mut App) -> (crate::layouts::FolderLayout, bool) {
     match crate::layouts::get(p, cx) {
             Some(l) => (l, false),
-            // Adaptive, like Explorer's folder types: Pictures and Videos as a grid, Downloads
-            // newest first in date groups (the rest is decided once the folder is listed)
+            // Adaptive, like Explorer's folder types: known folders open directly in their template layout before listing
+            // so there is no post-list relayout flash (content-based templates still run once listed).
+            None if s.default_view == crate::settings::DefaultView::Adaptive && s.folder_auto_templates && detect_template(p, &[], known_dirs()) != FolderTemplate::General => {
+                let template = detect_template(p, &[], known_dirs());
+                let base = crate::layouts::FolderLayout {
+                    view: 0,
+                    sort: s.default_sort,
+                    desc: s.default_sort_desc,
+                    dirs_first: folder_order(s, s.default_sort_desc).0,
+                    files_first: folder_order(s, s.default_sort_desc).1,
+                    row_size: s.default_row_size.min(ROW_SIZES.len() as u8 - 1),
+                    grid_size: s.default_grid_size.min(GRID_SIZES.len() as u8 - 1),
+                    group: crate::settings_view::group_ix(&s.default_group) as u8,
+                    then: SortThen::from_list(s.default_sort, &s.default_sort_then),
+                    sort_property: None,
+                    group_property: None,
+                    photo_group_off: false,
+                };
+                (template_layout(base, template), false)
+            }
             None if s.default_view == crate::settings::DefaultView::Adaptive && known_kind(p).is_some() => {
                 let grid = known_kind(p) != Some(KnownKind::Downloads);
                 (
@@ -17071,7 +17138,13 @@ mod tagged_hit_tests {
 /// Name-index hits to rows: each path is looked up (size, dates, attributes) on 8 threads, 2 000
 /// at a time, and sent in order; paths gone since they were indexed are left out. Returns how
 /// many were sent.
-fn send_index_hits(paths: &[PathBuf], tx: &mpsc::UnboundedSender<Msg>, cancel: &AtomicBool) -> usize {
+fn send_index_hits(
+    paths: &[PathBuf],
+    matcher: Option<&rf_core::search_query::SearchMatcher>,
+    max_results: usize,
+    tx: &mpsc::UnboundedSender<Msg>,
+    cancel: &AtomicBool,
+) -> usize {
     #[cfg(windows)]
     use std::os::windows::fs::MetadataExt;
     let ms = |t: std::io::Result<std::time::SystemTime>| t.ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_millis() as i64);
@@ -17096,11 +17169,14 @@ fn send_index_hits(paths: &[PathBuf], tx: &mpsc::UnboundedSender<Msg>, cancel: &
         };
         let mut entry = Entry::new(&name, kind, if m.is_dir() { 0 } else { m.len() }, ms(m.modified()), ms(m.created()), attrs);
         entry.link = is_link;
+        if matcher.is_some_and(|m| !m.matches(&entry)) {
+            return None;
+        }
         Some((entry, parent))
     };
     let mut sent = 0usize;
     for batch in paths.chunks(2000) {
-        if cancel.load(Ordering::Relaxed) {
+        if cancel.load(Ordering::Relaxed) || sent >= max_results {
             break;
         }
         let per = batch.len().div_ceil(8).max(1);
@@ -17108,9 +17184,12 @@ fn send_index_hits(paths: &[PathBuf], tx: &mpsc::UnboundedSender<Msg>, cancel: &
             let handles: Vec<_> = batch.chunks(per).map(|c| s.spawn(move || c.iter().filter_map(row).collect::<Vec<_>>())).collect();
             handles.into_iter().map(|h| h.join().unwrap_or_default()).collect()
         });
-        let (es, ps): (Vec<Entry>, Vec<Arc<std::path::Path>>) = parts.into_iter().flatten().unzip();
-        sent += es.len();
-        let _ = tx.unbounded_send(Msg::Hits(es, ps));
+        let remaining = max_results.saturating_sub(sent);
+        let (es, ps): (Vec<Entry>, Vec<Arc<std::path::Path>>) = parts.into_iter().flatten().take(remaining).unzip();
+        if !es.is_empty() {
+            sent += es.len();
+            let _ = tx.unbounded_send(Msg::Hits(es, ps));
+        }
     }
     sent
 }

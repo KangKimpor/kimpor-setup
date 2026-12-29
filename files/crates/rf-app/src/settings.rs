@@ -1704,14 +1704,14 @@ dock_own_notifications = 3
     }
 
     #[test]
-    fn backspace_defaults_to_parent_and_history_mode_round_trips() {
-        assert!(Settings::default().backspace_to_parent);
+    fn backspace_defaults_to_history_and_parent_mode_round_trips() {
+        assert!(!Settings::default().backspace_to_parent);
         let older = Settings::parse_lenient("theme = \"dark\"\n").unwrap();
-        assert!(older.backspace_to_parent);
+        assert!(!older.backspace_to_parent);
 
-        let custom = Settings { backspace_to_parent: false, ..Default::default() };
+        let custom = Settings { backspace_to_parent: true, ..Default::default() };
         let text = toml::to_string_pretty(&custom).unwrap();
-        assert!(!Settings::parse_lenient(&text).unwrap().backspace_to_parent);
+        assert!(Settings::parse_lenient(&text).unwrap().backspace_to_parent);
     }
 
     /// Opening Home instead of This PC is the default (also for a settings file written before the switch existed), and a user

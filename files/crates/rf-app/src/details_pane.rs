@@ -4,8 +4,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
 
 use gpui::*;
-use rf_core::{Entry, EntryKind, entry::attr, format};
-use rf_ui::{Icon, IconName as L, h_flex, tokens::icon, v_flex};
+use rf_core::{Entry, EntryKind, entry::attrs as attr, format};
+use rf_ui::{FluentBuilder as _, Icon, IconName as L, h_flex, tokens::icon, v_flex};
 
 use crate::fluent_menu::{self, Item, Menu, MenuIcon};
 use crate::icons::{self, Category};

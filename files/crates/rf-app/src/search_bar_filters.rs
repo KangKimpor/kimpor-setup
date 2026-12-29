@@ -4,7 +4,7 @@ use std::{cell::Cell, rc::Rc};
 
 use gpui::*;
 use rf_core::{Location, search_query::{SearchDate, SearchKind, SearchScope, SearchSize, StructuredSearch}};
-use rf_ui::{Icon, IconName as L, h_flex, tokens::icon};
+use rf_ui::{FluentBuilder as _, Icon, IconName as L, h_flex, tokens::icon};
 
 use super::{Workspace, bar_menu_pos};
 use crate::fluent_menu::{self, Item, Menu, MenuIcon};

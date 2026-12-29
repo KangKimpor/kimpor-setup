@@ -526,18 +526,44 @@ mod tests {
             // no module next to workspace.rs (they can all see a `pub(super)` method) may call the Enter handler's entry point
             if name != "workspace.rs" {
                 assert!(!text.contains("enter_address_text("), "{name} calls enter_address_text");
+                assert!(!text.contains("submit_address("), "{name} calls submit_address");
             }
         }
         let (_, ws) = all.iter().find(|(p, _)| p.file_name().is_some_and(|n| n == "workspace.rs")).expect("workspace.rs");
-        assert_eq!(ws.matches("enter_address_text(").count(), 1, "one caller");
+        assert_eq!(ws.matches("enter_address_text(").count(), 1, "one caller inside submit_address");
         let at = ws.find("enter_address_text(").unwrap();
-        // the source has multi-byte text: move the start of the slice back to a character boundary
         let mut start = at.saturating_sub(2500);
         while !ws.is_char_boundary(start) {
             start -= 1;
         }
         let before = &ws[start..at];
-        assert!(before.contains("InputEvent::PressEnter"), "the caller is the address field's Enter handler");
+        assert!(before.contains("fn submit_address"), "enter_address_text is only called from submit_address");
+        // submit_address itself has exactly two callers (plus its own `fn submit_address(` definition):
+        // the address field's Enter handler (from_completion = false) and `submit_suggestion` (from_completion = true).
+        let calls: Vec<usize> = ws.match_indices("self.submit_address(").map(|(i, _)| i).collect();
+        assert_eq!(calls.len(), 2, "submit_address has exactly two callers");
+        let mut saw_enter = false;
+        let mut saw_suggestion = false;
+        for pos in calls {
+            let mut s = pos.saturating_sub(1500);
+            while !ws.is_char_boundary(s) {
+                s -= 1;
+            }
+            let ctx = &ws[s..pos];
+            let end = (pos + 120).min(ws.len());
+            let mut e = end;
+            while !ws.is_char_boundary(e) {
+                e -= 1;
+            }
+            let call = &ws[pos..e];
+            if ctx.contains("InputEvent::PressEnter") && call.contains(", false,") {
+                saw_enter = true;
+            } else if ctx.contains("fn submit_suggestion") && call.contains(", true,") {
+                saw_suggestion = true;
+            }
+        }
+        assert!(saw_enter, "the Enter handler must call submit_address with from_completion = false");
+        assert!(saw_suggestion, "submit_suggestion must call submit_address with from_completion = true");
         // the pure place parsers know nothing of programs
         let parse = &ws[ws.find("fn parse_location").unwrap()..ws.find("fn expand_env").unwrap()];
         assert!(!parse.contains("address_cmd") && !parse.contains("runcmd") && !parse.contains("spawn"));

@@ -277,10 +277,20 @@ $dockWasRunning = Stop-InstalledDock $dockInstalled
 try {
     Copy-FileWithRetry $distDock $dockInstalled
     Copy-FileWithRetry $distFiles $filesInstalled
-    foreach ($extra in @('LICENSE-rustyfiles.txt', 'THIRD-PARTY-NOTICES.md', $dialogName)) {
+    foreach ($extra in @('LICENSE-rustyfiles.txt', 'THIRD-PARTY-NOTICES.md')) {
         $srcExtra = Join-Path $distDir $extra
         if (Test-Path -LiteralPath $srcExtra) {
             Copy-FileWithRetry $srcExtra (Join-Path $InstallDir $extra)
+        }
+    }
+    $srcDialog = Join-Path $distDir $dialogName
+    $dstDialog = Join-Path $InstallDir $dialogName
+    if (Test-Path -LiteralPath $srcDialog) {
+        Copy-FileWithRetry $srcDialog $dstDialog
+    } else {
+        Remove-OurDialogRegistration
+        if (Test-Path -LiteralPath $dstDialog) {
+            Remove-Item -LiteralPath $dstDialog -Force -ErrorAction SilentlyContinue
         }
     }
 

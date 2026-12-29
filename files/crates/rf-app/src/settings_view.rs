@@ -5224,13 +5224,23 @@ fn appearance(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
         Some(t!("Klasörün listelenme süresi ve çizim yöntemi (GPU / CPU)")),
         sw("perf-info", p, s.show_perf_info, |s, v| s.show_perf_info = v),
     )));
-    v.push((ag(AppearanceGroup::Preview), card(p, L::PanelRight, t!("Önizleme paneli"), Some("Alt+P"), sw("preview", p, s.preview_open, |s, v| s.preview_open = v))));
+    v.push((ag(AppearanceGroup::Preview), card(p, L::PanelRight, t!("Önizleme paneli"), Some("Alt+P"), sw("preview", p, s.preview_open, |s, v| {
+        s.preview_open = v;
+        if v {
+            s.details_pane_open = false;
+        }
+    }))));
     v.push((ag(AppearanceGroup::Preview), card(
         p,
         L::Info,
         t!("Ayrıntılar paneli"),
         Some(t!("Önizleme panelinden bağımsız olarak dosya ayrıntılarını sağda gösterir")),
-        sw("details-pane", p, s.details_pane_open, |s, v| s.details_pane_open = v),
+        sw("details-pane", p, s.details_pane_open, |s, v| {
+            s.details_pane_open = v;
+            if v {
+                s.preview_open = false;
+            }
+        }),
     )));
     v.push((ag(AppearanceGroup::Preview), card(
         p,
@@ -8654,6 +8664,9 @@ fn advanced(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
             .child(turn_on_line(p, "catch-explorer-background", 50., line, t!("Şimdi aç"), |_, cx| settings::update(cx, |s| s.run_in_background = true)))
             .into_any_element()
     };
+    // Explorer-window interception stays disabled in Kimpor's Files (`background::sync_explorer_catch`),
+    // so keep the dead toggle out of Settings.
+    let _ = catch_explorer;
     // Default file manager (per-user HKCU via KimporsDock.Files, matching set-default-files.ps1).
     let dfm_title = t!("Klasörler, Win+E ve Dosya Gezgini rustyfiles'ta açılsın");
     let dfm_desc = t!("Klasörler, Win+E ve Dosya Gezgini'nin kendisi rustyfiles'ta açılır, yalnızca bu Windows kullanıcısı için. Dosya Gezgini'ni geri almak için kapatın.");
@@ -8669,7 +8682,6 @@ fn advanced(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
         v_flex()
             .gap_2()
             .child(card(p, L::FolderOpen, dfm_title, Some(dfm_desc), dfm_switch))
-            .child(catch_explorer)
             .into_any_element(),
     );
     if dfm_on && let Some(other) = rf_win::default_fm::other_folder_handler(rf_win::default_fm::CLASSES) {

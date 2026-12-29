@@ -123,8 +123,18 @@ fn value_and_control(id: &'static str, p: &Palette, s: &Settings, cx: &mut App) 
         "windows_file_explorer_theme" => (on_off(s.windows_file_explorer_theme).to_string(), Some(sw("ov-explorer-theme", p, s.windows_file_explorer_theme, |s, v| s.windows_file_explorer_theme = v))),
         "preset:glass" => (glass_preset_name(crate::glass_preset::of(s)).to_string(), Some(glass_preset_select(p, s))),
         "sidebar_tree" => (on_off(s.sidebar_tree).to_string(), Some(sw("ov-sidebar-tree", p, s.sidebar_tree, |s, v| s.sidebar_tree = v))),
-        "preview_open" => (on_off(s.preview_open).to_string(), Some(sw("ov-preview-open", p, s.preview_open, |s, v| s.preview_open = v))),
-        "details_pane_open" => (on_off(s.details_pane_open).to_string(), Some(sw("ov-details-pane", p, s.details_pane_open, |s, v| s.details_pane_open = v))),
+        "preview_open" => (on_off(s.preview_open).to_string(), Some(sw("ov-preview-open", p, s.preview_open, |s, v| {
+            s.preview_open = v;
+            if v {
+                s.details_pane_open = false;
+            }
+        }))),
+        "details_pane_open" => (on_off(s.details_pane_open).to_string(), Some(sw("ov-details-pane", p, s.details_pane_open, |s, v| {
+            s.details_pane_open = v;
+            if v {
+                s.preview_open = false;
+            }
+        }))),
         "address_autocomplete" => (on_off(s.address_autocomplete).to_string(), Some(sw("ov-addr-autocomplete", p, s.address_autocomplete, |s, v| s.address_autocomplete = v))),
         "folder_auto_templates" => (on_off(s.folder_auto_templates).to_string(), Some(sw("ov-folder-templates", p, s.folder_auto_templates, |s, v| s.folder_auto_templates = v))),
         "search_index" => (on_off(s.search_index).to_string(), Some(sw("ov-search-index", p, s.search_index, |s, v| s.search_index = v))),
@@ -298,8 +308,18 @@ fn set_feature(id: &'static str, on: bool, window: &mut Window, cx: &mut App) {
     match id {
         "windows_file_explorer_theme" => settings::update(cx, |s| s.windows_file_explorer_theme = on),
         "sidebar_tree" => settings::update(cx, |s| s.sidebar_tree = on),
-        "preview_open" => settings::update(cx, |s| s.preview_open = on),
-        "details_pane_open" => settings::update(cx, |s| s.details_pane_open = on),
+        "preview_open" => settings::update(cx, |s| {
+            s.preview_open = on;
+            if on {
+                s.details_pane_open = false;
+            }
+        }),
+        "details_pane_open" => settings::update(cx, |s| {
+            s.details_pane_open = on;
+            if on {
+                s.preview_open = false;
+            }
+        }),
         "directlook_enabled" => crate::settings_view::set_directlook(on, window, cx),
         "quick_search" => settings::update(cx, |s| s.quick_search = on),
         "ferry_enabled" => settings::update(cx, |s| s.ferry_enabled = on),

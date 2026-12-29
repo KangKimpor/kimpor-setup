@@ -7,7 +7,7 @@ pub const NEW_WINDOW: &str = "--new-window";
 pub const WIN_SETTINGS: &str = "--settings=windows/explorer";
 
 pub fn refresh_due(last: Option<Instant>, now: Instant) -> bool {
-    last.is_none_or(|last| now.duration_since(last) >= Duration::from_secs(3))
+    last.is_none_or(|last| now.duration_since(last) >= Duration::from_secs(30))
 }
 
 pub fn command_program(command: &str) -> Option<&str> {
@@ -192,8 +192,8 @@ mod tests {
     fn absent_snapshots_and_expired_snapshots_are_due() {
         let read = Instant::now();
         assert!(refresh_due(None, read));
-        assert!(!refresh_due(Some(read), read + Duration::from_millis(2999)));
-        assert!(refresh_due(Some(read), read + Duration::from_secs(3)));
+        assert!(!refresh_due(Some(read), read + Duration::from_millis(29_999)));
+        assert!(refresh_due(Some(read), read + Duration::from_secs(30)));
     }
 
     #[test]

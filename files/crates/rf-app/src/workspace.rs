@@ -6007,8 +6007,9 @@ impl Workspace {
             }).await;
             let _ = this.update(cx, |ws, cx| {
                 if ws.editing_address && cx.global::<crate::settings::Settings>().address_autocomplete {
+                    let prev_insert = ws.addr_sel.and_then(|i| ws.addr_suggest.get(i)).map(|r| r.insert_text.clone());
                     ws.addr_suggest = list;
-                    ws.addr_sel = None;
+                    ws.addr_sel = prev_insert.and_then(|prev| ws.addr_suggest.iter().position(|r| r.insert_text == prev));
                     cx.notify();
                 }
             });
@@ -6099,7 +6100,15 @@ impl Workspace {
                     }).collect();
                     path_complete::longest_common_prefix(&names).filter(|prefix| prefix.chars().count() > input.trim_start().chars().count())
                 }
-                rows => path_complete::tab_complete(input.as_ref(), rows),
+                rows => path_complete::tab_complete(input.as_ref(), rows).or_else(|| {
+                    rows.first().map(|row| {
+                        if matches!(row.kind, SuggestionKind::Folder | SuggestionKind::RecentFolder) {
+                            path_complete::with_trailing_separator(&row.insert_text)
+                        } else {
+                            row.insert_text.clone()
+                        }
+                    })
+                }),
             },
         };
         if let Some(text) = text {

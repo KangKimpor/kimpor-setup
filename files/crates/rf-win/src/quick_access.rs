@@ -2,8 +2,9 @@
 
 use std::os::windows::ffi::OsStringExt;
 use std::path::PathBuf;
+use std::sync::mpsc;
 use std::time::Duration;
-use windows::Win32::System::Com::CoTaskMemFree;
+use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx, CoTaskMemFree, CoUninitialize};
 use windows::Win32::UI::Shell::{
     BHID_EnumItems, BHID_SFUIObject, CMF_NORMAL, GCS_VERBA, IContextMenu, IEnumShellItems, IShellItem,
     SHCreateItemFromParsingName, SIGDN_FILESYSPATH,
@@ -11,11 +12,30 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::{CreatePopupMenu, DestroyMenu};
 use windows::core::{PSTR, w};
 
+struct ComGuard(bool);
+
+impl Drop for ComGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            unsafe { CoUninitialize() };
+        }
+    }
+}
+
 /// Reads the pinned filesystem folders, including Windows' own default pins, without checking
-/// whether their destinations are online. Call on a worker. COM runs on the shell STA.
+/// whether their destinations are online. Runs on its own bounded STA thread so an offline pin
+/// querying context menus can never stall the shared shell STA thread.
 pub fn pinned_folders() -> anyhow::Result<Vec<PathBuf>> {
-    crate::sta::call(Duration::from_secs(5), read_pins)
-        .ok_or_else(|| anyhow::anyhow!("Explorer Quick Access did not respond"))?
+    let (tx, rx) = mpsc::channel();
+    std::thread::Builder::new()
+        .name("rf-quick-access".into())
+        .spawn(move || {
+            let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) };
+            let _guard = ComGuard(hr.is_ok());
+            let _ = tx.send(read_pins());
+        })?;
+    rx.recv_timeout(Duration::from_secs(5))
+        .map_err(|_| anyhow::anyhow!("Explorer Quick Access did not respond"))?
         .map_err(Into::into)
 }
 

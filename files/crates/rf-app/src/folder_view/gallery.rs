@@ -71,17 +71,22 @@ fn outermost(mut dirs: Vec<PathBuf>) -> Vec<PathBuf> {
     out
 }
 
-/// Reads `roots` level by level and hands over the pictures folder by folder, with the folder each is in. Returns how many.
+/// Reads `roots` level by level and keeps the newest `MOST` pictures by modified time so deep or large folders never drop recent photos.
 fn scan(roots: Vec<PathBuf>, hidden: bool, cancelled: &dyn Fn() -> bool, found: &mut dyn FnMut(Vec<Entry>, Vec<Arc<Path>>)) -> usize {
+    use std::cmp::Reverse;
+    use std::collections::BinaryHeap;
+
     let mut level = roots;
-    let mut total = 0;
+    let mut kept: Vec<Option<(Entry, Arc<Path>)>> = Vec::new();
+    // Min-heap of `(modified_ms, slot)` so the oldest retained photo is evicted once we exceed `MOST`.
+    let mut heap: BinaryHeap<Reverse<(i64, usize)>> = BinaryHeap::new();
     for _ in 0..DEPTH {
         let mut deeper = Vec::new();
         for dir in level {
-            if cancelled() || total >= MOST {
-                return total;
+            if cancelled() {
+                break;
             }
-            let mut pictures = Vec::new();
+            let parent: Arc<Path> = dir.clone().into();
             // (a folder that cannot be read is left out: the others still show)
             let _ = rf_win::list_dir(&dir, 512, cancelled, &mut |batch| {
                 for e in batch {
@@ -91,19 +96,35 @@ fn scan(roots: Vec<PathBuf>, hidden: bool, cancelled: &dyn Fn() -> bool, found: 
                             deeper.push(dir.join(&*e.name));
                         }
                     } else if is_gallery_media(&e) {
-                        pictures.push(e);
+                        if heap.len() < MOST {
+                            let slot = kept.len();
+                            heap.push(Reverse((e.modified, slot)));
+                            kept.push(Some((e, parent.clone())));
+                        } else if let Some(&Reverse((oldest_ms, slot))) = heap.peek()
+                            && e.modified > oldest_ms
+                        {
+                            heap.pop();
+                            kept[slot] = Some((e, parent.clone()));
+                            heap.push(Reverse((kept[slot].as_ref().unwrap().0.modified, slot)));
+                        }
                     }
                 }
             });
-            pictures.truncate(MOST - total);
-            if !pictures.is_empty() {
-                total += pictures.len();
-                let parent: Arc<Path> = dir.into();
-                let parents = vec![parent; pictures.len()];
-                found(pictures, parents);
-            }
+        }
+        if cancelled() {
+            break;
         }
         level = deeper;
+    }
+    let mut pictures: Vec<Entry> = Vec::with_capacity(heap.len());
+    let mut parents: Vec<Arc<Path>> = Vec::with_capacity(heap.len());
+    for item in kept.into_iter().flatten() {
+        pictures.push(item.0);
+        parents.push(item.1);
+    }
+    let total = pictures.len();
+    if total > 0 && !cancelled() {
+        found(pictures, parents);
     }
     total
 }

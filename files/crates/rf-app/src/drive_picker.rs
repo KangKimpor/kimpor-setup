@@ -164,7 +164,7 @@ impl Workspace {
     /// A drive (or device) chosen in the list of Alt+F1 / Alt+F2: that pane goes to it and gets the keyboard.
     fn drive_picked(&mut self, right: bool, target: Location, window: &mut Window, cx: &mut Context<Self>) {
         log::debug!("drive picker: {} pane to {target:?}", if right { "right" } else { "left" });
-        self.set_active_pane(right, cx);
+        self.set_active_pane(right, window, cx);
         self.navigate(target, window, cx);
         self.focus_active(window, cx);
         cx.notify();

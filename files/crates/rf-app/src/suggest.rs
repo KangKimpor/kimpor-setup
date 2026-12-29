@@ -64,7 +64,8 @@ fn settled(t: Tip, s: &Settings, f: &Facts) -> bool {
     s.tips_done.iter().any(|d| d == t.key())
         || match t {
             Tip::FileManager => f.file_manager,
-            Tip::CatchExplorer => s.catch_explorer_windows,
+            // Explorer-window interception is intentionally disabled in Kimpor's Files.
+            Tip::CatchExplorer => true,
             Tip::Archives => s.quick_setup_clicked.iter().any(|k| k == "archives"),
             Tip::Admin => f.admin,
             // Kimpor's Dock already owns the dock, taskbar, top bar, launcher, and Alt+Tab.
@@ -236,9 +237,8 @@ mod tests {
         assert_eq!(due(&used_for(0, 3), &at(NOW)), None, "a new install has Quick setup, no tip");
         assert_eq!(due(&used_for(2, 5), &at(NOW)), Some(Tip::FileManager));
         let f = Facts { file_manager: true, ..at(NOW) };
-        assert_eq!(due(&used_for(2, 5), &f), Some(Tip::CatchExplorer), "folders open here: the Explorer windows next");
-        let mut s = used_for(3, 12);
-        s.catch_explorer_windows = true;
+        assert_eq!(due(&used_for(2, 5), &f), None, "catch-explorer and dock tips are silenced in Kimpor's Files");
+        let s = used_for(3, 12);
         assert_eq!(due(&s, &f), None, "dock tip is silenced in Kimpor's Files");
     }
 
@@ -401,7 +401,7 @@ impl Item {
             return false;
         }
         match self {
-            Item::Dock => return false,
+            Item::Dock | Item::CatchExplorer => return false,
             Item::Dialogs => n.has_dialog_dll || n.dialogs,
             Item::Admin => crate::admin_helper::OFFERED || n.admin,
             _ => true,
@@ -512,7 +512,6 @@ fn turn_asked(item: Item, on: bool, window: &mut Window, cx: &mut App) {
 #[cfg(windows)]
 pub(crate) fn open_folders_in_rustyfiles(dialogs: bool, window: &mut Window, cx: &mut App) {
     turn_asked(Item::FileManager, true, window, cx);
-    turn(Item::CatchExplorer, true, cx);
     if dialogs {
         turn(Item::Dialogs, true, cx);
     }
