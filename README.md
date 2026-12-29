@@ -2,8 +2,8 @@
 
 A Liquid Glass dock, menu bar, launcher, app switcher and Control Center that take the place of the
 Windows 11 taskbar, Start menu, `Alt+Tab` and tray.
-The Dock runs as a small native Rust executable. Its optional file manager, Kimpor's Files,
-starts on demand and shares this repository.
+The Dock runs as a small native Rust executable, either over Windows Explorer or as the taskbar of
+Kimpor's own shell (`kimpor-shell`, `kimpor-guard` and `kimpor-explorer` share this repository).
 
 ![The dock with colour icons and with clear glass icons](docs/dock.png)
 
@@ -20,9 +20,11 @@ starts on demand and shares this repository.
 | Quick Settings (`Win+A`) | A Control Center that opens like a drop splitting into tiles |
 | Volume pop-up | A glass volume pill (volume keys) |
 
-Task View, notifications, projecting, casting and the Snipping Tool are still the Windows
-ones, opened from here. Explorer keeps running underneath, unseen: it draws the desktop, opens folders
-and shows notifications, and store apps depend on it. Quitting puts the taskbar back the way it was.
+When Explorer is the shell, Task View, notifications, projecting, casting and the Snipping Tool are
+still the Windows ones, opened from here. Explorer keeps running underneath, unseen, and quitting
+puts its taskbar back the way it was. When running under `kimpor-shell` with no `explorer.exe`, the
+dock hosts `Shell_TrayWnd` on its own, updates the monitor work area directly, hides controls that
+need Explorer, and opens folders with `kimpor-explorer.exe` when it sits beside the dock.
 
 ## Using it
 
@@ -37,7 +39,9 @@ Run `kimpors-dock.exe`. The first start copies the apps pinned to your taskbar.
 - **Hover** a running app for previews; scroll to move between them.
 - **Drag** to reorder, drag far off the dock to remove, drop a shortcut or `.exe` on it to add.
 - **Right-click** an app for its windows, or an empty part of the dock (or the top bar) for settings:
-  size, magnification, full screen apps, auto-hide, clear glass icons, open at login, quit.
+  size, magnification, full screen apps, auto-hide, clear glass icons, open at login, quit. Under
+  `kimpor-shell`, **Windows 11 Taskbar** switches `shell.ini` back to the shell's taskbar, notifies
+  the shell and quits the dock.
 - **`Windows` key**: the launcher. Type to search, arrows and Enter to choose, Esc to leave. Initials
   work ("vsc"), and so do left-out letters ("phtshp"). Right-click an app to keep it in the dock. The
   search actions include Windows file search and web search. Shortcuts such as `Win+E` work as before.
@@ -50,11 +54,12 @@ Run `kimpors-dock.exe`. The first start copies the apps pinned to your taskbar.
 | Command | Effect |
 | --- | --- |
 | `kimpors-dock.exe` | Start, or toggle Control Center if already running |
-| `kimpors-dock.exe --autostart` | Start at login (does nothing if already running) |
+| `kimpors-dock.exe --autostart` | Start at login (does nothing if already running; under `kimpor-shell`, writes nothing new at sign-in) |
 | `kimpors-dock.exe --quit` | Quit and restore the taskbar |
 | `kimpors-dock.exe --restore` | Only restore the taskbar, for example after ending the process in Task Manager |
 
-Settings are in `%APPDATA%\KimporsDock\config.ini`.
+Settings are in `%APPDATA%\KimporsDock\config.ini`. The shell taskbar choice (`taskbar=windows11|kimpor`)
+lives in `%APPDATA%\KimporsDock\shell.ini`.
 
 ## Good to know
 
@@ -73,34 +78,34 @@ Settings are in `%APPDATA%\KimporsDock\config.ini`.
 - It lives on the primary monitor. Taskbars on other monitors are hidden too.
 - Brightness covers built-in displays only.
 
-## Kimpor's Files
+## Kimpor shell and Explorer
 
-Keep `kimpors-files.exe` beside `kimpors-dock.exe`. The first time the Dock finds Files, it
-pins it next to the launcher. Existing pins stay in order. Remove it like any other app and it
-stays unpinned. To bring it back, search for **Kimpor's Files** and choose **Keep in Dock**.
-Right-click its Dock icon to open **This PC** or **Recycle Bin** in Files.
+This workspace also contains `kimpor-explorer`, `kimpor-shell`, `kimpor-guard` and the shared
+`crates/kimpor-common` contract; see [the implementation plan](docs/superpowers/plans/2026-12-29-kimpor-shell.md)
+and [the design spec](docs/superpowers/specs/2026-12-29-kimpor-shell-design.md) for how those
+programs work and are installed.
 
-In the launcher, **Search Home** searches your Windows profile in Files. **Search Files** keeps
-the wider Windows search. Files uses a Finder-style sidebar and tabs, with the standard Windows buttons.
-Its settings live in `%LOCALAPPDATA%\KimporsDock\Files`. It closes with the last window once
-file operations finish. Background mode and automatic DirectLook startup are off by default.
+From the Dock's side:
 
-The [Files source](files/) is based on [rustyfiles at 8d063b5](https://github.com/gelenmedya/rustyfiles/tree/8d063b59f6e300ff5f1bd616e659057346f22797).
-The [MIT license](files/LICENSE) and [third-party notices](files/THIRD-PARTY-NOTICES.md) ship with the bundle.
+- When `kimpor-shell` is running (`KimporShellHost`) and `kimpor-explorer.exe` sits next to
+  `kimpors-dock.exe`, folders opened from the dock (including the Recycle Bin), the launcher and
+  `Win+E` launch `kimpor-explorer.exe`; otherwise Windows handles them as before.
+- Choosing **Windows 11 Taskbar** in the dock's settings menu writes `taskbar=windows11` to
+  `shell.ini`, releases the dock's tray host, hooks and work area, notifies `KimporShellHost` and
+  quits the dock.
 
 ## Building
 
 Needs [Rust](https://rustup.rs) and the *Desktop development with C++* workload of the Visual Studio
 Build Tools.
 
-Run `./build-bundle.ps1` from PowerShell for both programs in `dist\`. Use `-Fast` for the
-Files development profile. The bundle builds the file manager and Dock. Optional system-wide
-Open/Save dialog replacement and the upstream shell replacement are outside this bundle.
-For the Dock alone, run
+Run `./build-bundle.ps1` from PowerShell to build `kimpors-dock`, `kimpor-explorer`, `kimpor-shell`
+and `kimpor-guard` into `dist\` along with `shell\install.ps1` (pass `-Target aarch64-pc-windows-msvc`
+for ARM64). For the Dock alone, run
 
 ```
-cargo build --release
-cargo test
+cargo build --release -p kimpors-dock
+cargo test -p kimpors-dock
 ```
 
 `cargo build --features snapshot` builds a test bench that runs the real app against a picture and
