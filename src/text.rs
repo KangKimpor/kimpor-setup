@@ -3,6 +3,7 @@
 
 use crate::gfx::{Gpu, Tex};
 
+use std::cell::RefCell;
 use std::ffi::c_void;
 use windows::core::{implement, w, Interface, Ref, Result, BOOL, IUnknown, PCWSTR};
 use windows::Win32::Foundation::*;
@@ -18,12 +19,16 @@ pub enum Face {
     Icon,
 }
 
+const BUCKETS: usize = 256;
+
 /// One rasterised piece of text. The coverage stays here so a new device needs no DirectWrite.
 struct Entry {
     text: String,
     face: Face,
     px: u32,
     max: u32,
+    hash: u64,
+    next: u16,
     used: u32,
     size: (u32, u32),
     a8: Vec<u8>,
@@ -35,6 +40,8 @@ struct Entry {
 pub struct Text {
     factory: Option<Fonts>,
     cache: Vec<Entry>,
+    /// 1-based head index into `cache` per hash bucket (0 = empty).
+    buckets: [u16; BUCKETS],
     stamp: u32,
 }
 
@@ -45,11 +52,23 @@ pub struct Mask<'a> {
     pub a8: &'a [u8],
 }
 
+/// Cached scratch render target so DirectWrite does not create a DIBSection per string.
+struct Scratch {
+    brt: IDWriteBitmapRenderTarget,
+    dc: HDC,
+    bits: *const u8,
+    stride: usize,
+    w: u32,
+    h: u32,
+}
+
 /// DirectWrite, loaded for the first new piece of text and dropped again when the UI sleeps.
 struct Fonts {
     factory: IDWriteFactory,
     interop: IDWriteGdiInterop,
     params: IDWriteRenderingParams,
+    formats: RefCell<Vec<(Face, u32, IDWriteTextFormat, IDWriteInlineObject)>>,
+    scratch: RefCell<Option<Scratch>>,
 }
 
 impl Fonts {
@@ -58,14 +77,39 @@ impl Fonts {
             let factory: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
             let interop = factory.GetGdiInterop()?;
             let params = factory.CreateCustomRenderingParams(1.4, 0.0, 0.0, DWRITE_PIXEL_GEOMETRY_FLAT, DWRITE_RENDERING_MODE_NATURAL_SYMMETRIC)?;
-            Ok(Self { factory, interop, params })
+            Ok(Self { factory, interop, params, formats: RefCell::new(vec![]), scratch: RefCell::new(None) })
         }
     }
 }
 
+fn entry_hash(text: &str, face: Face, px: u32, max: u32) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    let mix = |h: &mut u64, b: u8| *h = (*h ^ b as u64).wrapping_mul(0x100_0000_01b3);
+    mix(&mut h, face as u8);
+    for b in px.to_le_bytes() {
+        mix(&mut h, b);
+    }
+    for b in max.to_le_bytes() {
+        mix(&mut h, b);
+    }
+    for b in text.bytes() {
+        mix(&mut h, b);
+    }
+    h
+}
+
 impl Text {
     pub fn new() -> Self {
-        Self { factory: None, cache: vec![], stamp: 0 }
+        Self { factory: None, cache: vec![], buckets: [0; BUCKETS], stamp: 0 }
+    }
+
+    fn rebuild_buckets(&mut self) {
+        self.buckets = [0; BUCKETS];
+        for (i, e) in self.cache.iter_mut().enumerate() {
+            let b = (e.hash as usize) & (BUCKETS - 1);
+            e.next = self.buckets[b];
+            self.buckets[b] = (i + 1) as u16;
+        }
     }
 
     /// Rasterises `text` at `px` pixels per em, ellipsised to `max` pixels wide (0 = no limit).
@@ -89,8 +133,20 @@ impl Text {
 
     fn entry(&mut self, text: &str, face: Face, px: f32, max: f32) -> Option<&mut Entry> {
         let (key_px, key_max) = ((px * 16.0) as u32, max as u32);
+        let hash = entry_hash(text, face, key_px, key_max);
+        let b = (hash as usize) & (BUCKETS - 1);
         self.stamp += 1;
-        let hit = self.cache.iter().position(|e| e.px == key_px && e.max == key_max && e.face == face && e.text == text);
+        let mut cur = self.buckets[b];
+        let mut hit = None;
+        while cur != 0 {
+            let idx = (cur - 1) as usize;
+            let e = &self.cache[idx];
+            if e.hash == hash && e.px == key_px && e.max == key_max && e.face == face && e.text == text {
+                hit = Some(idx);
+                break;
+            }
+            cur = e.next;
+        }
         let i = match hit {
             Some(i) => i,
             None => {
@@ -99,13 +155,17 @@ impl Text {
                     let mut used: Vec<u32> = self.cache.iter().map(|e| e.used).collect();
                     let cut = *used.select_nth_unstable(80).1;
                     self.cache.retain(|e| e.used > cut);
+                    self.rebuild_buckets();
                 }
                 if self.factory.is_none() {
                     self.factory = Fonts::new().ok();
                 }
-                let (w, h, a8) = self.factory.as_ref().and_then(|f| f.raster(text, face, px, max).ok())?;
-                self.cache.push(Entry { text: text.into(), face, px: key_px, max: key_max, used: 0, size: (w, h), a8, at: Tex::default(), age: 0 });
-                self.cache.len() - 1
+                let (w, h, a8) = self.factory.as_ref().and_then(|f| f.raster(text, face, px, key_px, max).ok())?;
+                let next = self.buckets[b];
+                let idx = self.cache.len();
+                self.cache.push(Entry { text: text.into(), face, px: key_px, max: key_max, hash, next, used: 0, size: (w, h), a8, at: Tex::default(), age: 0 });
+                self.buckets[b] = (idx + 1) as u16;
+                idx
             }
         };
         let e = &mut self.cache[i];
@@ -115,6 +175,7 @@ impl Text {
 
     pub fn clear(&mut self) {
         self.cache.clear();
+        self.buckets = [0; BUCKETS];
     }
 
     /// Lets go of DirectWrite; what has been rasterised stays.
@@ -124,7 +185,10 @@ impl Text {
 }
 
 impl Fonts {
-    fn raster(&self, text: &str, face: Face, px: f32, max: f32) -> Result<(u32, u32, Vec<u8>)> {
+    fn format(&self, face: Face, px: f32, key_px: u32) -> Result<(IDWriteTextFormat, IDWriteInlineObject)> {
+        if let Some((_, _, fmt, sign)) = self.formats.borrow().iter().find(|(f, k, _, _)| *f == face && *k == key_px) {
+            return Ok((fmt.clone(), sign.clone()));
+        }
         unsafe {
             let (family, weight): (PCWSTR, _) = match face {
                 Face::Regular => (w!("Segoe UI Variable Text"), DWRITE_FONT_WEIGHT_MEDIUM),
@@ -133,42 +197,74 @@ impl Fonts {
             };
             let format = self.factory.CreateTextFormat(family, None, weight, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, px, w!("en-us"))?;
             format.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
-            let utf16: Vec<u16> = text.chars().map(|c| if c.is_control() { ' ' } else { c }).collect::<String>().encode_utf16().take(512).collect();
+            let sign = self.factory.CreateEllipsisTrimmingSign(&format)?;
+            let mut formats = self.formats.borrow_mut();
+            if formats.len() >= 32 {
+                formats.remove(0);
+            }
+            formats.push((face, key_px, format.clone(), sign.clone()));
+            Ok((format, sign))
+        }
+    }
+
+    fn raster(&self, text: &str, face: Face, px: f32, key_px: u32, max: f32) -> Result<(u32, u32, Vec<u8>)> {
+        unsafe {
+            let (format, sign) = self.format(face, px, key_px)?;
+            let mut utf16 = [0u16; 512];
+            let mut n16 = 0usize;
+            for c in text.chars() {
+                let c = if c.is_control() { ' ' } else { c };
+                let mut tmp = [0u16; 2];
+                let enc = c.encode_utf16(&mut tmp);
+                if n16 + enc.len() > utf16.len() {
+                    break;
+                }
+                utf16[n16..n16 + enc.len()].copy_from_slice(enc);
+                n16 += enc.len();
+            }
             // Whatever the scale, a piece of text has to fit the shared texture.
             let max = if max > 0.0 { max.min(1000.0) } else { 1000.0 };
-            let layout = self.factory.CreateTextLayout(&utf16, &format, max, 512.0)?;
-            {
-                let sign = self.factory.CreateEllipsisTrimmingSign(&format)?;
-                let trim = DWRITE_TRIMMING { granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER, delimiter: 0, delimiterCount: 0 };
-                layout.SetTrimming(&trim, &sign)?;
-            }
+            let layout = self.factory.CreateTextLayout(&utf16[..n16], &format, max, 512.0)?;
+            let trim = DWRITE_TRIMMING { granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER, delimiter: 0, delimiterCount: 0 };
+            layout.SetTrimming(&trim, &sign)?;
             let mut m = DWRITE_TEXT_METRICS::default();
             layout.GetMetrics(&mut m)?;
             // Side bearings may overhang the advance box, so rasterise with a pixel of slack.
-            let w = (m.widthIncludingTrailingWhitespace.min(max).ceil() as i32 + 2).max(1);
-            let h = (m.height.ceil() as i32).max(1);
+            let w = (m.widthIncludingTrailingWhitespace.min(max).ceil() as i32 + 2).max(1) as u32;
+            let h = (m.height.ceil() as i32).max(1) as u32;
 
-            let brt = self.interop.CreateBitmapRenderTarget(None, w as u32, h as u32)?;
-            brt.SetPixelsPerDip(1.0)?;
-            brt.cast::<IDWriteBitmapRenderTarget1>()?.SetTextAntialiasMode(DWRITE_TEXT_ANTIALIAS_MODE_GRAYSCALE)?;
-            let dc = brt.GetMemoryDC();
-            let _ = PatBlt(dc, 0, 0, w, h, BLACKNESS);
-            let sink: IDWriteTextRenderer = Sink { brt: brt.clone(), params: self.params.clone() }.into();
+            let mut scratch = self.scratch.borrow_mut();
+            let need_new = scratch.as_ref().is_none_or(|s| s.w < w || s.h < h);
+            if need_new {
+                let bw = scratch.as_ref().map_or(256, |s| s.w).max(w.next_power_of_two()).min(1024).max(w);
+                let bh = scratch.as_ref().map_or(64, |s| s.h).max(h.next_power_of_two()).min(512).max(h);
+                let brt = self.interop.CreateBitmapRenderTarget(None, bw, bh)?;
+                brt.SetPixelsPerDip(1.0)?;
+                brt.cast::<IDWriteBitmapRenderTarget1>()?.SetTextAntialiasMode(DWRITE_TEXT_ANTIALIAS_MODE_GRAYSCALE)?;
+                let dc = brt.GetMemoryDC();
+                let bmp = GetCurrentObject(dc, OBJ_BITMAP);
+                let mut ds = DIBSECTION::default();
+                if GetObjectW(bmp, size_of::<DIBSECTION>() as i32, Some((&mut ds as *mut DIBSECTION).cast())) == 0 || ds.dsBm.bmBits.is_null() {
+                    return Err(E_FAIL.into());
+                }
+                *scratch = Some(Scratch { brt, dc, bits: ds.dsBm.bmBits.cast::<u8>(), stride: ds.dsBm.bmWidthBytes as usize, w: bw, h: bh });
+            }
+            let sc = scratch.as_ref().unwrap();
+            let _ = PatBlt(sc.dc, 0, 0, w as i32, h as i32, BLACKNESS);
+            let sink: IDWriteTextRenderer = Sink { brt: sc.brt.clone(), params: self.params.clone() }.into();
             layout.Draw(None, &sink, 1.0, 0.0)?;
-
-            let bmp = GetCurrentObject(dc, OBJ_BITMAP);
-            let mut ds = DIBSECTION::default();
-            if GetObjectW(bmp, size_of::<DIBSECTION>() as i32, Some((&mut ds as *mut DIBSECTION).cast())) == 0 || ds.dsBm.bmBits.is_null() {
-                return Err(E_FAIL.into());
-            }
             let _ = GdiFlush();
-            let stride = ds.dsBm.bmWidthBytes as usize;
-            let bits = std::slice::from_raw_parts(ds.dsBm.bmBits.cast::<u8>(), stride * h as usize);
-            let mut a8 = Vec::with_capacity((w * h) as usize);
-            for y in 0..h as usize {
-                a8.extend((0..w as usize).map(|x| bits[y * stride + x * 4 + 1]));
+
+            let (wu, hu) = (w as usize, h as usize);
+            let mut a8 = vec![0u8; wu * hu];
+            for y in 0..hu {
+                let row = std::slice::from_raw_parts(sc.bits.add(y * sc.stride), wu * 4);
+                let dst = &mut a8[y * wu..(y + 1) * wu];
+                for x in 0..wu {
+                    dst[x] = row[x * 4 + 1];
+                }
             }
-            Ok((w as u32, h as u32, a8))
+            Ok((w, h, a8))
         }
     }
 }
