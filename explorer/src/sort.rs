@@ -6,6 +6,7 @@ use std::cmp::Ordering;
 /// Natural logical string comparison: embedded ASCII digit runs compare numerically
 /// (`file2.txt` < `file10.txt`), non-digits compare case-insensitively across Unicode.
 /// Allocation-free: digit runs are compared in place and ASCII text takes a byte fast path.
+#[inline]
 pub fn natural_cmp(a: &str, b: &str) -> Ordering {
     let mut a = a;
     let mut b = b;
@@ -81,6 +82,7 @@ pub fn natural_cmp(a: &str, b: &str) -> Ordering {
 
 /// Case-insensitive lowercase-prefix match without allocating a lowercased copy of `name`.
 /// `needle_lower` must already be lowercased (matches `name.to_lowercase().starts_with(needle_lower)`).
+#[inline]
 pub fn lowercase_starts_with(name: &str, needle_lower: &str) -> bool {
     let mut needle = needle_lower.chars();
     let mut want = needle.next();
@@ -98,26 +100,30 @@ pub fn lowercase_starts_with(name: &str, needle_lower: &str) -> bool {
 
 /// Sorts entries in place with folders always before files (Windows Explorer behavior).
 pub fn sort_entries(entries: &mut [FileEntry], column: SortColumn, order: SortOrder) {
+    let desc = order == SortOrder::Descending;
+    // Folders always come first regardless of sort direction.
+    if column == SortColumn::Name {
+        entries.sort_by(|a, b| {
+            if a.is_dir != b.is_dir {
+                return if a.is_dir { Ordering::Less } else { Ordering::Greater };
+            }
+            let ord = natural_cmp(&a.name, &b.name);
+            if desc { ord.reverse() } else { ord }
+        });
+        return;
+    }
     entries.sort_by(|a, b| {
-        // Folders always come first regardless of sort direction.
         if a.is_dir != b.is_dir {
             return if a.is_dir { Ordering::Less } else { Ordering::Greater };
         }
         let primary = match column {
-            SortColumn::Name => natural_cmp(&a.name, &b.name),
             SortColumn::DateModified => a.modified.cmp(&b.modified),
             SortColumn::Type => natural_cmp(&a.file_type, &b.file_type),
             SortColumn::Size => a.size.cmp(&b.size),
+            SortColumn::Name => unreachable!(),
         };
-        let ordered = match order {
-            SortOrder::Ascending => primary,
-            SortOrder::Descending => primary.reverse(),
-        };
-        if column == SortColumn::Name {
-            ordered
-        } else {
-            ordered.then_with(|| natural_cmp(&a.name, &b.name))
-        }
+        let ordered = if desc { primary.reverse() } else { primary };
+        ordered.then_with(|| natural_cmp(&a.name, &b.name))
     });
 }
 
@@ -205,20 +211,41 @@ fn build_fixed_buckets<F: Fn(&FileEntry) -> usize>(
     labels: &[&str],
     rank_of: F,
 ) -> Vec<DisplayItem> {
-    let mut buckets: Vec<Vec<usize>> = (0..labels.len()).map(|_| Vec::new()).collect();
-    for (idx, entry) in entries.iter().enumerate() {
-        buckets[rank_of(entry)].push(idx);
+    // Counting sort: count ranks, compute disjoint bucket offsets in one index buffer, then
+    // fill in rank order without per-bucket Vec growth.
+    let bucket_count = labels.len();
+    let mut counts = vec![0usize; bucket_count];
+    for entry in entries {
+        counts[rank_of(entry)] += 1;
     }
-    let non_empty = buckets.iter().filter(|b| !b.is_empty()).count();
+    let non_empty = counts.iter().filter(|&&c| c > 0).count();
+    let mut offsets = vec![0usize; bucket_count];
+    let mut running = 0usize;
+    for (i, &c) in counts.iter().enumerate() {
+        offsets[i] = running;
+        running += c;
+    }
+    let mut order = vec![0usize; entries.len()];
+    let mut cursors = offsets.clone();
+    for (idx, entry) in entries.iter().enumerate() {
+        let rank = rank_of(entry);
+        order[cursors[rank]] = idx;
+        cursors[rank] += 1;
+    }
+    // Reuse `order` directly as the flat entry sequence in bucket order, and walk the
+    // buckets in rank order while inserting group headers.
     let mut out = Vec::with_capacity(entries.len() + non_empty);
-    for (bucket, label) in buckets.into_iter().zip(labels.iter()) {
-        if bucket.is_empty() {
+    let mut order_pos = 0usize;
+    for (i, &count) in counts.iter().enumerate() {
+        if count == 0 {
             continue;
         }
-        out.push(DisplayItem::GroupHeader { title: (*label).to_string(), count: bucket.len() });
-        for idx in bucket {
+        out.push(DisplayItem::GroupHeader { title: labels[i].to_string(), count });
+        let end = order_pos + count;
+        for &idx in &order[order_pos..end] {
             out.push(DisplayItem::Entry(idx));
         }
+        order_pos = end;
     }
     out
 }
