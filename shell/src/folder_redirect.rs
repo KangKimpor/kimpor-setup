@@ -10,6 +10,7 @@
 //! - Never active in `--preview` mode.
 
 use crate::util::{take_pwstr, window_class, window_title};
+use kimpor_common::is_supported_location;
 use std::collections::HashSet;
 use std::path::Path;
 use std::sync::Mutex;
@@ -32,34 +33,6 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 static HANDLED: Mutex<Option<HashSet<isize>>> = Mutex::new(None);
 
-/// Supported virtual namespace CLSIDs handled by Kimpor's Explorer.
-const SUPPORTED_CLSIDS: [&str; 3] = [
-    "::{20D04FE0-3AEA-1069-A2D8-08002B30309D}", // This PC
-    "::{645FF040-5081-101B-9F08-00AA002F954E}", // Recycle Bin
-    "::{F02C1A0D-BE21-4350-88B0-7367FC96EF3C}", // Network
-];
-
-/// Returns true ONLY if `location` is a filesystem path, drive, or supported Kimpor Explorer
-/// namespace. Control Panel, Printers, Administrative Tools, etc. return `false` and stay in
-/// Microsoft Explorer.
-pub fn is_supported_location(location: &str) -> bool {
-    let s = location.trim();
-    if s.is_empty() {
-        return false;
-    }
-    // Unsupported Control Panel / special CLSID namespaces begin with `::{` unless explicitly supported.
-    if s.starts_with("::{") {
-        let upper = s.to_uppercase();
-        return SUPPORTED_CLSIDS.iter().any(|c| upper == *c);
-    }
-    if s.to_lowercase().starts_with("shell:") {
-        let lower = s.to_lowercase();
-        return !lower.contains("controlpanel") && !lower.contains("printers");
-    }
-    // Real filesystem path (local drive, UNC, or verbatim path).
-    Path::new(s).is_absolute()
-}
-
 struct ExplorerLocation {
     folder: String,
     selected_file: Option<String>,
@@ -75,7 +48,7 @@ pub fn maybe_redirect_window(hwnd: HWND) {
     let Some(explorer_exe) = kimpor_common::sibling(kimpor_common::DOCK_EXE) else {
         return;
     };
-    if window_class(hwnd) != "CabinetWClass" {
+    if window_class(hwnd) != "CabinetWClass" || !kimpor_common::file_manager::is_on() {
         return;
     }
     let key = hwnd.0 as isize;

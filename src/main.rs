@@ -67,6 +67,15 @@ fn main() {
         let args = std::env::args().take(1).chain(std::env::args().skip(2)).collect();
         return kimpor_explorer::run(args);
     }
+    if arg == "--files" {
+        // The same switch as in the menu, for when the dock is not running.
+        let done = match std::env::args().nth(2).as_deref() {
+            Some("kimpor") => set_file_manager(true).is_ok(),
+            Some("windows") => set_file_manager(false).is_ok(),
+            _ => false,
+        };
+        std::process::exit(if done { 0 } else { 1 });
+    }
     if arg == "--restore" {
         // Escape hatch: brings the Windows taskbar back whatever state things are in.
         return taskbar::rescue(true);
@@ -96,6 +105,10 @@ fn main() {
         return;
     }
 
+    if let Some(program) = std::env::current_exe().ok().filter(|p| !cfg!(feature = "snapshot") && kimpor_common::is_explorer(&p.to_string_lossy())) {
+        kimpor_common::file_manager::repair(&program);
+    }
+
     let default_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         taskbar::rescue(false);
@@ -114,6 +127,15 @@ fn main() {
     // Everything is put away by now. Leaving the ordinary way runs the unload code of every DLL,
     // and Intel's shader compiler sometimes spins in there forever on a core of its own.
     let _ = unsafe { TerminateProcess(GetCurrentProcess(), 0) };
+}
+
+/// The switch between Kimpor's Explorer and Windows File Explorer.
+fn set_file_manager(kimpor: bool) -> std::io::Result<()> {
+    if kimpor {
+        kimpor_common::file_manager::switch_on(&std::env::current_exe()?)
+    } else {
+        kimpor_common::file_manager::switch_off()
+    }
 }
 
 /// Sleeps until the compositor starts its next frame.

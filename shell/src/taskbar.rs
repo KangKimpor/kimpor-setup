@@ -1053,6 +1053,8 @@ fn run_taskbar_menu_modal(snap: &TaskbarMenuSnapshot) -> usize {
                 MF_STRING
             };
             let _ = AppendMenuW(menu, sys_flags, 201, w!("Use Kimpor's Dock"));
+            let checked = if kimpor_common::file_manager::is_on() { MF_CHECKED } else { MF_UNCHECKED };
+            let _ = AppendMenuW(menu, sys_flags | checked, 205, w!("Use Kimpor Explorer"));
             let _ = AppendMenuW(menu, sys_flags, 202, w!("Task Manager"));
             let _ = AppendMenuW(menu, sys_flags, 203, w!("Taskbar settings"));
             if !snap.preview {
@@ -1119,6 +1121,14 @@ fn apply_taskbar_menu_result(state: &mut TaskbarWindow, snap: TaskbarMenuSnapsho
             );
         },
         202 if !snap.preview => launch_task_manager(),
+        205 if !snap.preview => {
+            // The menu reads the handlers again next time, so a failure shows as no change.
+            if kimpor_common::file_manager::is_on() {
+                let _ = kimpor_common::file_manager::switch_off();
+            } else if let Some(program) = kimpor_common::sibling(kimpor_common::DOCK_EXE) {
+                let _ = kimpor_common::file_manager::switch_on(&program);
+            }
+        }
         203 if !snap.preview => launch_async("ms-settings:taskbar".into(), None, None),
         204 if !snap.preview => unsafe {
             let _ = PostMessageW(

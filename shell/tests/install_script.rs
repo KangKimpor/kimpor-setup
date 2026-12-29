@@ -486,3 +486,70 @@ fn install_rollback_reverts_shortcuts_and_registry_and_pruning_preserves_custom_
     let _ = std::fs::remove_dir_all(&bad_cfg_parent);
     let _ = std::fs::remove_dir_all(&sm2);
 }
+
+/// The switch was on before `-ReplaceShell`: `-Restore` must still end on Windows File Explorer,
+/// with what the switch had replaced back in place, Win+E included.
+#[test]
+fn restore_after_replacing_with_the_file_manager_switch_on_returns_to_windows() {
+    let src = temp_dir("switch-src");
+    let dst = temp_dir("switch-dst");
+    let cfg = temp_dir("switch-cfg");
+    let sm = temp_dir("switch-sm");
+    let reg = ThrowawayRegGuard::new("switch");
+    write_real_exes(&src);
+
+    let key = |sub: &str| format!(r"HKCU\{}\{sub}", reg.root_subkey);
+    let dir_cmd = r"Software\Classes\Directory\shell\open\command";
+    let win_e = r"Software\Classes\CLSID\{52205fd8-5dfb-447d-801a-d0b52f2e83e1}\shell\opennewwindow\command";
+    let add = |sub: &str, name: &str, data: &str| {
+        let mut args = vec!["add".to_string(), key(sub)];
+        if name.is_empty() {
+            args.push("/ve".into());
+        } else {
+            args.extend(["/v".into(), name.into()]);
+        }
+        args.extend(["/t".into(), "REG_SZ".into(), "/d".into(), data.into(), "/f".into()]);
+        assert!(Command::new("reg").args(&args).output().unwrap().status.success(), "reg add {sub} {name}");
+    };
+    let query = |sub: &str| {
+        let out = Command::new("reg").args(["query", &key(sub), "/s"]).output().unwrap();
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+
+    // What the switch leaves: its handlers, and a backup of the one value that existed before.
+    let ours = r#""C:\Apps\kimpors-dock.exe" --explorer "%1""#;
+    add(dir_cmd, "", ours);
+    add(dir_cmd, "DelegateExecute", "");
+    add(win_e, "", r#""C:\Apps\kimpors-dock.exe" --explorer"#);
+    add(win_e, "DelegateExecute", "");
+    add(r"Software\KimporsDock\FileManagerBackup", &format!("{dir_cmd}|"), "before.exe %1");
+
+    for action in ["-ReplaceShell", "-Restore"] {
+        let out = run_ps(&[
+            "-File",
+            &install_script().to_string_lossy(),
+            action,
+            "-SourceDir",
+            &src.to_string_lossy(),
+            "-InstallDir",
+            &dst.to_string_lossy(),
+            "-ConfigDir",
+            &cfg.to_string_lossy(),
+            "-StartMenuDir",
+            &sm.to_string_lossy(),
+            "-RegistryRoot",
+            &reg.root_subkey,
+        ]);
+        assert!(out.status.success(), "{action}: {}", String::from_utf8_lossy(&out.stderr));
+    }
+
+    let after = query(dir_cmd);
+    assert!(after.contains("before.exe %1"), "{after}");
+    assert!(!after.contains("kimpors-dock.exe") && !after.contains("DelegateExecute"), "{after}");
+    let after = query(win_e);
+    assert!(!after.contains("kimpors-dock.exe") && !after.contains("DelegateExecute"), "{after}");
+
+    for dir in [&src, &dst, &cfg, &sm] {
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}

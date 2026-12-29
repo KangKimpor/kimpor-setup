@@ -68,6 +68,11 @@ $DirCmdSubKey = Join-RegSubKey 'Software\Classes\Directory\shell\open\command'
 $DriveShellSubKey = Join-RegSubKey 'Software\Classes\Drive\shell'
 $DriveCmdSubKey = Join-RegSubKey 'Software\Classes\Drive\shell\open\command'
 
+# Win+E. Written by the "Use Kimpor Explorer" switch, not by this script, but -Restore undoes it.
+$WinECmdSubKey = Join-RegSubKey 'Software\Classes\CLSID\{52205fd8-5dfb-447d-801a-d0b52f2e83e1}\shell\opennewwindow\command'
+# Where that switch keeps what it replaced, one value per replaced value, named `key|value`.
+$SwitchBackupSubKey = Join-RegSubKey 'Software\KimporsDock\FileManagerBackup'
+
 $StateFile = Join-Path $ConfigDir 'install-state.json'
 $RecoveryFile = Join-Path $InstallDir 'RECOVERY.txt'
 
@@ -365,6 +370,34 @@ function Restore-HkcuSnapshot {
     }
 }
 
+# What a handler value was before the file manager switch replaced it (absent if it did not exist).
+function Read-SwitchBackup {
+    param(
+        [string]$SubKey,
+        [string]$ValueName
+    )
+    $plain = if ($RegPrefix) { $SubKey.Substring($RegPrefix.Length + 1) } else { $SubKey }
+    $snap = Read-HkcuValueSnapshot -SubKey $SwitchBackupSubKey -ValueName "$plain|$ValueName"
+    $snap.SubKey = $SubKey
+    $snap.ValueName = $ValueName
+    return $snap
+}
+
+function Test-KimporCommand {
+    param([string]$SubKey)
+    $snap = Read-HkcuValueSnapshot -SubKey $SubKey -ValueName ''
+    return ($snap.Existed -and ($snap.Value -as [string]) -match 'kimpors-dock\.exe" --explorer')
+}
+
+# Gives Win+E back to Windows if the switch pointed it at Kimpor's Explorer.
+function Restore-WinE {
+    if (-not (Test-KimporCommand $WinECmdSubKey)) { return }
+    foreach ($name in '', 'DelegateExecute') {
+        Restore-HkcuSnapshot -Snapshot (Read-SwitchBackup -SubKey $WinECmdSubKey -ValueName $name)
+    }
+    Write-Host '  Gave Win+E back to Windows'
+}
+
 function New-ShortcutFile {
     param(
         [string]$ShortcutPath,
@@ -488,6 +521,9 @@ Kimpor Shell Emergency Recovery (works even without kimpor-guard.exe)
 
 3. To also restore folder handlers and remove Kimpor shortcuts from PowerShell:
         .\shell\install.ps1 -Restore
+
+4. Only the file manager (folders and Win+E) back to Windows File Explorer:
+        kimpors-dock.exe --files windows
 "@
     Set-Content -LiteralPath $RecoveryFile -Value $recoveryText -Encoding UTF8
     return $recoveryText
@@ -600,6 +636,8 @@ if ($Restore) {
             }
         }
     }
+
+    Restore-WinE
 
     Write-Host ''
     Write-Host 'Restore complete. Sign out and sign back in (or run explorer.exe) to return to Windows Explorer.'
@@ -736,12 +774,26 @@ $stateEntries = New-Object System.Collections.ArrayList
 $shortcutTx = $null
 $recoveryText = ''
 
+$switchedOn = @{}
+foreach ($pair in @(@($FolderCmdSubKey, $null), @($DirCmdSubKey, $DirShellSubKey), @($DriveCmdSubKey, $DriveShellSubKey))) {
+    if (Test-KimporCommand $pair[0]) {
+        $switchedOn[$pair[0]] = $true
+        if ($pair[1]) { $switchedOn[$pair[1]] = $true }
+    }
+}
+
 try {
     # 1. Registry transaction first (shortcuts are NOT touched if registry writes fail - S8).
     foreach ($w in $plannedWrites) {
         $preRunSnap = Read-HkcuValueSnapshot -SubKey $w.SubKey -ValueName $w.ValueName
         $k = "$($w.SubKey)|$($w.ValueName)"
-        $originalSnap = if ($priorOriginals.ContainsKey($k)) { $priorOriginals[$k] } else { $preRunSnap }
+        $originalSnap = if ($priorOriginals.ContainsKey($k)) {
+            $priorOriginals[$k]
+        } elseif ($switchedOn.ContainsKey($w.SubKey)) {
+            Read-SwitchBackup -SubKey $w.SubKey -ValueName $w.ValueName
+        } else {
+            $preRunSnap
+        }
 
         Write-HkcuValue -SubKey $w.SubKey -ValueName $w.ValueName -Value $w.Value -Kind $w.Kind
         [void]$rollbackList.Add($preRunSnap)

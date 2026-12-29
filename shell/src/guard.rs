@@ -604,25 +604,13 @@ impl GuardHost for Win32GuardHost {
             if !errors.is_empty() {
                 return Err(errors.join("; "));
             }
-            return Ok(());
         }
-        restore_kimpor_folder_handlers()
+        // Also covers what the switch in the dock or taskbar registered, Win+E included.
+        kimpor_common::file_manager::switch_off().map_err(|e| e.to_string())
     }
 
     fn folder_handlers_point_to_kimpor(&self) -> bool {
-        for cmd_key in [
-            r"Software\Classes\Folder\shell\open\command",
-            r"Software\Classes\Directory\shell\open\command",
-            r"Software\Classes\Drive\shell\open\command",
-        ] {
-            if read_hkcu_string(cmd_key, "")
-                .as_deref()
-                .is_some_and(|v| v.to_ascii_lowercase().contains("kimpors-dock.exe\" --explorer"))
-            {
-                return true;
-            }
-        }
-        false
+        kimpor_common::file_manager::any_owned()
     }
 
     fn acquire_restore_lock(&mut self) -> bool {
@@ -975,92 +963,6 @@ fn delete_hkcu_shell_value_if_kimpor() -> Result<bool, String> {
         } else {
             Err(format!("RegDeleteValueW failed: {}", del_err.0))
         }
-    }
-}
-
-/// Removes Kimpor-owned HKCU folder/directory/drive open command & DelegateExecute overrides
-/// during automatic fallback or `--restore`, touching ONLY keys currently pointing to
-/// Kimpor's Explorer.
-fn restore_kimpor_folder_handlers() -> Result<(), String> {
-    for (verb_key, cmd_key) in [
-        (None, r"Software\Classes\Folder\shell\open\command"),
-        (
-            Some(r"Software\Classes\Directory\shell"),
-            r"Software\Classes\Directory\shell\open\command",
-        ),
-        (
-            Some(r"Software\Classes\Drive\shell"),
-            r"Software\Classes\Drive\shell\open\command",
-        ),
-    ] {
-        let cmd_val = read_hkcu_string(cmd_key, "");
-        if cmd_val
-            .as_deref()
-            .is_some_and(|v| v.to_lowercase().contains("kimpors-dock.exe\" --explorer"))
-        {
-            delete_hkcu_value(cmd_key, "")?;
-            // Only remove DelegateExecute if it is the empty string override we wrote.
-            if read_hkcu_string(cmd_key, "DelegateExecute").as_deref() == Some("") {
-                delete_hkcu_value(cmd_key, "DelegateExecute")?;
-            }
-            if let Some(vk) = verb_key {
-                if read_hkcu_string(vk, "").as_deref() == Some("open") {
-                    delete_hkcu_value(vk, "")?;
-                }
-            }
-        }
-    }
-    Ok(())
-}
-
-fn read_hkcu_string(subkey: &str, value: &str) -> Option<String> {
-    unsafe {
-        let mut key = HKEY::default();
-        if RegOpenKeyExW(
-            HKEY_CURRENT_USER,
-            &HSTRING::from(subkey),
-            Some(0),
-            KEY_QUERY_VALUE,
-            &mut key,
-        ) != ERROR_SUCCESS
-        {
-            return None;
-        }
-        let val_h = HSTRING::from(value);
-        let val_ptr = if value.is_empty() {
-            PCWSTR::null()
-        } else {
-            PCWSTR(val_h.as_ptr())
-        };
-        let mut kind = REG_VALUE_TYPE::default();
-        let mut bytes = 0u32;
-        let ok = RegQueryValueExW(key, val_ptr, None, Some(&mut kind), None, Some(&mut bytes))
-            == ERROR_SUCCESS
-            && (kind == REG_SZ || kind == REG_EXPAND_SZ);
-        if !ok {
-            let _ = RegCloseKey(key);
-            return None;
-        }
-        if bytes < 2 {
-            let _ = RegCloseKey(key);
-            return Some(String::new());
-        }
-        let mut buf = vec![0u16; (bytes as usize + 1) / 2];
-        let mut size = (buf.len() * 2) as u32;
-        let res = RegQueryValueExW(
-            key,
-            val_ptr,
-            None,
-            None,
-            Some(buf.as_mut_ptr().cast()),
-            Some(&mut size),
-        );
-        let _ = RegCloseKey(key);
-        if res != ERROR_SUCCESS {
-            return None;
-        }
-        let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
-        Some(String::from_utf16_lossy(&buf[..len]))
     }
 }
 

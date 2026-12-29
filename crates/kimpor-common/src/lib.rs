@@ -1,6 +1,8 @@
 //! What the explorer, the shell, the guard and the dock agree on. Keep it small: a change here
 //! touches every program.
 
+pub mod file_manager;
+
 use std::path::{Path, PathBuf};
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{LPARAM, WPARAM};
@@ -81,6 +83,33 @@ pub fn is_explorer(path: &str) -> bool {
     Path::new(path).file_name().is_some_and(|n| n.eq_ignore_ascii_case(DOCK_EXE))
 }
 
+/// Returns true ONLY if `location` is a filesystem path, drive, or a virtual folder Kimpor's
+/// Explorer shows. Control Panel, Printers, devices and the like stay in Windows.
+pub fn is_supported_location(location: &str) -> bool {
+    const SUPPORTED: [&str; 3] = [
+        "::{20D04FE0-3AEA-1069-A2D8-08002B30309D}", // This PC
+        "::{645FF040-5081-101B-9F08-00AA002F954E}", // Recycle Bin
+        "::{F02C1A0D-BE21-4350-88B0-7367FC96EF3C}", // Network
+    ];
+    let s = location.trim();
+    if s.starts_with("::{") {
+        return SUPPORTED.iter().any(|c| s.eq_ignore_ascii_case(c));
+    }
+    let lower = s.to_ascii_lowercase();
+    if lower.starts_with("shell:") {
+        return !lower.contains("controlpanel") && !lower.contains("printers");
+    }
+    Path::new(s).is_absolute()
+}
+
+/// Whether the file manager should pass `target` on to Windows: a virtual folder it does not show.
+/// As the folder handler it is asked for those too.
+pub fn belongs_to_windows(target: &str) -> bool {
+    let s = target.trim().trim_matches('"');
+    let is_virtual = s.starts_with("::{") || s.get(..6).is_some_and(|p| p.eq_ignore_ascii_case("shell:"));
+    is_virtual && !is_supported_location(s)
+}
+
 /// Whether the Kimpor shell is running.
 pub fn shell_running() -> bool {
     unsafe { FindWindowW(SHELL_WINDOW_CLASS, PCWSTR::null()) }.is_ok()
@@ -119,6 +148,18 @@ mod tests {
         write_taskbar(&dir, Taskbar::Windows11).unwrap();
         assert_eq!(read_taskbar(&dir), Taskbar::Windows11);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn only_unsupported_virtual_folders_belong_to_windows() {
+        assert!(belongs_to_windows("::{26EE0668-A00A-44D7-9371-BEB064C98683}"));
+        assert!(belongs_to_windows(r"::{20D04FE0-3AEA-1069-A2D8-08002B30309D}\\?\usb#phone"));
+        assert!(belongs_to_windows("shell:ControlPanelFolder"));
+        assert!(!belongs_to_windows("::{20d04fe0-3aea-1069-a2d8-08002b30309d}"));
+        assert!(!belongs_to_windows("shell:Downloads"));
+        assert!(!belongs_to_windows(r"C:\Users"));
+        assert!(!belongs_to_windows("Downloads"));
+        assert!(!belongs_to_windows("C:\""));
     }
 
     #[test]

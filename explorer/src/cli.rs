@@ -166,6 +166,13 @@ mod tests {
     }
 
     #[test]
+    fn drive_root_from_the_folder_handler() {
+        // `"%1"` with `C:\` reaches the program as `C:"`, the backslash having escaped the quote.
+        let req = parse_args(["kimpors-dock.exe", "C:\""]);
+        assert_eq!(req.location, Location::Path(PathBuf::from(r"C:\")));
+    }
+
+    #[test]
     fn ipc_round_trip() {
         let orig = LaunchRequest {
             new_window: false,

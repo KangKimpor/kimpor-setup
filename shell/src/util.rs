@@ -61,7 +61,7 @@ pub fn open_folder(target: Option<&str>, new_window: bool) {
         .name("open-folder".into())
         .stack_size(128 << 10)
         .spawn(move || {
-            if let Some(exe) = kimpor_common::sibling(kimpor_common::DOCK_EXE) {
+            if let Some(exe) = kimpor_common::sibling(kimpor_common::DOCK_EXE).filter(|_| kimpor_common::file_manager::is_on()) {
                 let mut cmd = std::process::Command::new(&exe);
                 cmd.arg(kimpor_common::EXPLORER_ARG);
                 if new_window {

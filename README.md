@@ -24,7 +24,7 @@ When Explorer is the shell, Task View, notifications, projecting, casting and th
 still the Windows ones, opened from here. Explorer keeps running underneath, unseen, and quitting
 puts its taskbar back the way it was. When running under `kimpor-shell` with no `explorer.exe`, the
 dock hosts `Shell_TrayWnd` on its own, updates the monitor work area directly, hides controls that
-need Explorer, and opens folders in its own file manager (`kimpors-dock.exe --explorer`).
+need Explorer.
 
 ## Using it
 
@@ -39,7 +39,8 @@ Run `kimpors-dock.exe`. The first start copies the apps pinned to your taskbar.
 - **Hover** a running app for previews; scroll to move between them.
 - **Drag** to reorder, drag far off the dock to remove, drop a shortcut or `.exe` on it to add.
 - **Right-click** an app for its windows, or an empty part of the dock (or the top bar) for settings:
-  size, magnification, full screen apps, auto-hide, clear glass icons, open at login, quit. Under
+  size, magnification, full screen apps, auto-hide, clear glass icons, **Use Kimpor Explorer**, open
+  at login, quit. Under
   `kimpor-shell`, **Windows 11 Taskbar** switches `shell.ini` back to the shell's taskbar, notifies
   the shell and quits the dock.
 - **`Windows` key**: the launcher. Type to search, arrows and Enter to choose, Esc to leave. Initials
@@ -57,11 +58,25 @@ Run `kimpors-dock.exe`. The first start copies the apps pinned to your taskbar.
 | `kimpors-dock.exe --autostart` | Start at login (does nothing if already running; under `kimpor-shell`, writes nothing new at sign-in) |
 | `kimpors-dock.exe --quit` | Quit and restore the taskbar |
 | `kimpors-dock.exe --explorer [folder]` | Open the file manager (also `--new-window`, `--select <path>`) |
+| `kimpors-dock.exe --files kimpor` or `windows` | Choose the file manager, as *Use Kimpor Explorer* does |
 | `kimpors-dock.exe --restore` | Only restore the taskbar, for example after ending the process in Task Manager |
 | `kimpors-dock.exe --self-test` | Exit 0 at once without touching the desktop, registry or config (used by the installer) |
 
 Settings are in `%APPDATA%\KimporsDock\config.ini`. The shell taskbar choice (`taskbar=windows11|kimpor`)
 lives in `%APPDATA%\KimporsDock\shell.ini`.
+
+## Choosing the file manager
+
+**Use Kimpor Explorer** is in the dock's settings menu and, under `kimpor-shell`, in the Windows 11
+taskbar's menu. It starts off.
+
+- **On:** folders, drives, This PC, the Recycle Bin and `Win+E` open in Kimpor's Explorer, for your
+  account only. Control Panel, printers and devices still open in Windows.
+- **Off:** Windows File Explorer again, with whatever handled folders before put back.
+- *Show in folder* in browsers and other programs still opens File Explorer while Explorer is your
+  shell.
+- Switch it off before deleting the folder `kimpors-dock.exe` is in, or folders will have nothing to
+  open them. (If you only move it, starting the dock from its new place repairs the switch.)
 
 ## Good to know
 
@@ -89,9 +104,10 @@ programs work and are installed.
 
 From the Dock's side:
 
-- Folders opened from the dock (including the Recycle Bin) and the launcher open in the built-in
-  file manager, whether the shell is `kimpor-shell` or Explorer. Under `kimpor-shell`,
-  `Win+E/D/R/I` stay with the shell.
+- While *Use Kimpor Explorer* is on, folders opened from the dock (including the Recycle Bin) open
+  in the built-in file manager, whether the shell is `kimpor-shell` or Explorer. `install.ps1
+  -ReplaceShell` switches it on and `-Restore` switches it off. Under `kimpor-shell`, `Win+E/D/R/I`
+  stay with the shell.
 - Choosing **Windows 11 Taskbar** or **Quit** in the dock's settings menu under `kimpor-shell`
   writes `taskbar=windows11` to `shell.ini` and notifies `KimporShellHost` before quitting (staying
   running with an error if either fails). Starting `kimpors-dock.exe` by hand while the stored

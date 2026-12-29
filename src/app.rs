@@ -16,6 +16,7 @@ use crate::sys::{Cmd, Poster, Reply, Worker};
 use crate::text::Text;
 use crate::tip::Tip;
 use crate::wnd::{self, Event, HookKey, Id};
+use kimpor_common::file_manager;
 use crate::{bar, catalog, hooks, login, taskbar, tiles, tray};
 use std::sync::mpsc::{channel, Receiver};
 use std::time::{Duration, Instant};
@@ -1399,6 +1400,7 @@ impl App {
             Row::Check("Automatically Hide Dock".into(), c.autohide, Do::AutoHide),
             Row::Check("Clear Glass Icons".into(), c.clear_icons, Do::ClearIcons),
         ];
+        rows.push(Row::Check("Use Kimpor Explorer".into(), file_manager::is_on(), Do::KimporExplorer));
         if opts.replace_taskbar {
             rows.push(Row::Check("Replace Windows Taskbar".into(), c.replace, Do::Replace));
         }
@@ -1623,6 +1625,11 @@ impl App {
             }
             Do::SetOutput(id) => self.ctx.worker.send(Cmd::Output(id)),
             Do::Windows11Taskbar => self.handover_and_quit(),
+            Do::KimporExplorer => {
+                if let Err(e) = crate::set_file_manager(!file_manager::is_on()) {
+                    notify_error(format!("Could not switch the file manager.\n\n{e}"));
+                }
+            }
             Do::Quit => {
                 if menu_quit_hands_over(kimpor_common::shell_running()) {
                     self.handover_and_quit();

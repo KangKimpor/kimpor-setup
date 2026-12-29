@@ -310,7 +310,6 @@ pub fn explorer() -> String {
 
 /// First-run pins: File Explorer plus whatever is pinned to the Windows taskbar.
 pub fn default_pins() -> Vec<String> {
-    let opener = current_folder_opener();
     let mut out = vec![];
     if let Ok(appdata) = std::env::var("APPDATA") {
         let dir = Path::new(&appdata).join("Microsoft\\Internet Explorer\\Quick Launch\\User Pinned\\TaskBar");
@@ -318,11 +317,8 @@ pub fn default_pins() -> Vec<String> {
         files.sort_by_key(|p| !p.to_string_lossy().contains("Explorer"));
         out.extend(files.iter().map(|p| p.to_string_lossy().into_owned()));
     }
-    if matches!(opener, FolderOpener::KimporExplorer(_)) {
-        out.retain(|p| !p.contains("Explorer"));
-    }
     if !out.iter().any(|p| p.contains("Explorer")) {
-        out.insert(0, choose_default_explorer_pin(&opener, explorer()));
+        out.insert(0, explorer());
     }
     out.push("shell:AppsFolder\\windows.immersivecontrolpanel_cw5n1h2txyewy!microsoft.windows.immersivecontrolpanel".into());
     out
@@ -414,14 +410,13 @@ pub enum FolderOpener {
     Windows,
 }
 
-/// The dock opens folders in the file manager built into it, and leaves them to Windows only if
-/// it cannot tell where it is running from.
+/// The dock opens folders in the file manager built into it while that is switched on.
 pub fn folder_opener(program: Option<PathBuf>) -> FolderOpener {
     program.map_or(FolderOpener::Windows, FolderOpener::KimporExplorer)
 }
 
 pub fn current_folder_opener() -> FolderOpener {
-    folder_opener(std::env::current_exe().ok().filter(|p| kimpor_common::is_explorer(&p.to_string_lossy())))
+    folder_opener(std::env::current_exe().ok().filter(|p| kimpor_common::file_manager::is_on() && kimpor_common::is_explorer(&p.to_string_lossy())))
 }
 
 /// Whether `id` identifies Microsoft's File Explorer.
@@ -479,13 +474,6 @@ pub fn folder_command(opener: &FolderOpener, target: FolderTarget<'_>, new_windo
         FolderTarget::Location(loc) => args.push(loc.into()),
     }
     Some((exe.clone(), args))
-}
-
-pub fn choose_default_explorer_pin(opener: &FolderOpener, windows_explorer: String) -> String {
-    match opener {
-        FolderOpener::KimporExplorer(exe) => exe.to_string_lossy().into_owned(),
-        FolderOpener::Windows => windows_explorer,
-    }
 }
 
 /// Open a folder (`shell:` name, `::{CLSID}`, or path) in `kimpors-dock.exe` when active,
@@ -661,8 +649,6 @@ mod tests {
         assert!(is_windows_explorer_id(&id("Microsoft.Windows.Explorer", "")));
         assert!(is_windows_explorer_id(&id("", r"c:\windows\explorer.exe")));
         assert!(!is_windows_explorer_id(&id("", r"c:\bin\kimpors-dock.exe")));
-        assert_eq!(choose_default_explorer_pin(&kimpor, r"c:\windows\explorer.exe".into()), r"C:\Bin\kimpors-dock.exe");
-        assert_eq!(choose_default_explorer_pin(&FolderOpener::Windows, r"c:\windows\explorer.exe".into()), r"c:\windows\explorer.exe");
     }
 
     #[test]
