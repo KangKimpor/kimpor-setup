@@ -743,6 +743,7 @@ pub fn search_shell_location<F>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::windows::fs::MetadataExt;
     use std::sync::Arc;
     use std::time::Instant;
 
