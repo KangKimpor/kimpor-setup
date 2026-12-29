@@ -18,7 +18,10 @@ use rf_ui::scrollbar::{Scrollbar, ScrollbarMode};
 use rf_ui::{Icon, IconName as L, tokens::icon};
 use rf_ui::input::InputState;
 use gpui::*;
+use rf_core::col_filter::{ColFilterKind, ColumnFilters};
 use rf_core::entry::Filter;
+use rf_core::folder_template::{FolderTemplate, KnownDirsHint, TemplateView, detect_template};
+use rf_core::search_query::{SearchMatcher, SearchScope, StructuredSearch};
 use rf_core::{Entry, History, Location, SortDir, SortKey, SortSpec, SortThen, format};
 use rf_ui::size::{RenameSize, rename_frame, row_rename_frame};
 use rf_ui::tokens::input::RENAME_SLOT;
@@ -32,6 +35,10 @@ use crate::theme::{self, Palette};
 
 /// Details columns that are as wide as what they show.
 mod auto_cols;
+/// The column headers' filter menus and the strip of the filters in use.
+mod col_filter_ui;
+/// The Gallery: the pictures of the picture folders, under month headers.
+mod gallery;
 /// The text of the heatmap's age column.
 mod file_age;
 /// The folded groups of the folders left lately, for Back and Up.
@@ -1405,18 +1412,104 @@ struct View {
     rows: Vec<Row>,
     row_of_vi: Vec<usize>,
     /// What it was computed with (discarded if the user changed any of these meanwhile).
-    spec: (Filter, SortSpec, GroupBy, SortThen),
+    spec: (Narrow, SortSpec, GroupBy, SortThen),
     len: usize,
 }
 
-fn compute_view(entries: &[Entry], filter: &Filter, sort: SortSpec, then: SortThen, group: GroupBy, extra: Extra) -> View {
+/// What narrows a listing to what is shown: the hidden-file settings and the filter text, and the column headers' filters.
+#[derive(Clone, Default, PartialEq)]
+struct Narrow {
+    filter: Filter,
+    cols: ColumnFilters,
+}
+
+impl From<&Filter> for Narrow {
+    fn from(filter: &Filter) -> Self {
+        Narrow { filter: filter.clone(), cols: ColumnFilters::default() }
+    }
+}
+
+impl From<&Narrow> for Narrow {
+    fn from(narrow: &Narrow) -> Self {
+        narrow.clone()
+    }
+}
+
+impl Narrow {
+    /// The entries of `sorted` that are shown, in that order.
+    fn indices(&self, entries: &[Entry], sorted: &[u32]) -> Vec<u32> {
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        // (the filter keeps the text as typed, chips and all: it is taken apart here, where it is matched)
+        let (pattern, chips) = split_query(&self.filter.query);
+        let pattern = crate::search_kinds::expand(&pattern);
+        let mut shown = if pattern == self.filter.query {
+            self.filter.filter_indices(entries, sorted)
+        } else {
+            Filter { query: pattern, ..self.filter.clone() }.filter_indices(entries, sorted)
+        };
+        if let Some(chips) = chips {
+            let chips = chips.matcher(now_ms);
+            shown.retain(|&i| chips.accepts(&entries[i as usize]));
+        }
+        if !self.cols.is_empty() {
+            let cols = self.cols.matcher(now_ms);
+            shown.retain(|&i| cols.accepts(&entries[i as usize]));
+        }
+        shown
+    }
+}
+
+/// A search text as the name matchers read it, and the chips they do not know (`size:`, `modified:`, `kind:`), if it has any. A
+/// text without chips comes back as typed.
+fn split_query(query: &str) -> (String, Option<StructuredSearch>) {
+    let parsed = StructuredSearch::parse(query, SearchScope::CurrentFolder);
+    let chips = parsed.has_filters();
+    let name = if chips { parsed.name_query() } else { query.to_string() };
+    (name, chips.then_some(parsed))
+}
+
+/// The pattern rustyfiles' own searches (the name index, the disk walk, archives) are given: the name words with `kind:` as its
+/// extensions, and a kind chip's extensions so that they skip what `apply` would drop.
+fn own_pattern(name: &str, chips: Option<&StructuredSearch>) -> String {
+    let mut out = crate::search_kinds::expand(name);
+    let exts = chips.map_or(&[][..], |c| c.kind.extensions());
+    if !exts.is_empty() && !out.split_whitespace().any(|w| w.get(..4).is_some_and(|p| p.eq_ignore_ascii_case("ext:"))) {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str("ext:");
+        out.push_str(&exts.join(","));
+    }
+    out
+}
+
+/// `query` without its chips' words, the rest in the order it was typed (a `tag:` expression reads left to right).
+fn without_chips(query: &str) -> String {
+    let is_chip = |w: &str| StructuredSearch::parse(w, SearchScope::CurrentFolder).has_filters();
+    let mut words = query.split_whitespace().peekable();
+    let mut out: Vec<&str> = Vec::new();
+    while let Some(w) = words.next() {
+        if is_chip(w) {
+            continue;
+        }
+        // ("modified:this week" is one chip in two words)
+        if w.to_ascii_lowercase().ends_with(":this") && words.peek().is_some_and(|next| is_chip(&format!("{w} {next}"))) {
+            words.next();
+            continue;
+        }
+        out.push(w);
+    }
+    out.join(" ")
+}
+
+fn compute_view(entries: &[Entry], filter: impl Into<Narrow>, sort: SortSpec, then: SortThen, group: GroupBy, extra: Extra) -> View {
     compute_view_ranked(entries, filter, sort, then, group, extra, None)
 }
 
 /// [`compute_view`] for the sort keys that sort by a rank made beforehand (tag, path: see
 /// `sort_ext`). Without the ranks the view is sorted by name and says so in its `spec` (it is
 /// then not taken for the view of the wanted sort).
-fn compute_view_ranked(entries: &[Entry], filter: &Filter, sort: SortSpec, then: SortThen, group: GroupBy, extra: Extra, ranks: Option<&[u32]>) -> View {
+fn compute_view_ranked(entries: &[Entry], filter: impl Into<Narrow>, sort: SortSpec, then: SortThen, group: GroupBy, extra: Extra, ranks: Option<&[u32]>) -> View {
     let mut all: Vec<u32> = (0..entries.len() as u32).collect();
     let sort = if sort.key.needs_ranks() && ranks.is_none() { SortSpec { key: SortKey::Name, ..sort } } else { sort };
     match ranks {
@@ -1541,8 +1634,9 @@ type Extra<'a> = Option<&'a dyn Fn(u32) -> (u32, String)>;
 
 /// [`compute_view`] from entries already in sort order: filtering only (typing in the filter
 /// box of a 100,000-file folder costs a pass over the names, not a sort per keystroke).
-fn view_from_sorted(entries: &[Entry], sorted: Arc<Vec<u32>>, filter: &Filter, sort: SortSpec, then: SortThen, group: GroupBy, extra: Extra) -> View {
-    let mut v: Vec<u32> = filter.filter_indices(entries, &sorted);
+fn view_from_sorted(entries: &[Entry], sorted: Arc<Vec<u32>>, filter: impl Into<Narrow>, sort: SortSpec, then: SortThen, group: GroupBy, extra: Extra) -> View {
+    let narrow: Narrow = filter.into();
+    let mut v: Vec<u32> = narrow.indices(entries, &sorted);
     let mut rows = Vec::new();
     let mut row_of_vi = Vec::new();
     if group != GroupBy::None {
@@ -1619,7 +1713,7 @@ fn view_from_sorted(entries: &[Entry], sorted: Arc<Vec<u32>>, filter: &Filter, s
             rows.push(Row::Item(vi));
         }
     }
-    View { visible: v, sorted, rows, row_of_vi, spec: (filter.clone(), sort, group, then), len: entries.len() }
+    View { visible: v, sorted, rows, row_of_vi, spec: (narrow, sort, group, then), len: entries.len() }
 }
 
 enum Msg {
@@ -2407,6 +2501,14 @@ pub struct FolderView {
     selection_gen: u64,
     /// Cached `(count, total_size, has_dir)` for `selection_summary`, keyed by `(selection_gen, entries_gen)`.
     selection_summary_cache: SelectionSummaryCache,
+    /// The column headers' filters (Details view), for the place in `col_filters_at` only.
+    col_filters: ColumnFilters,
+    col_filters_at: Option<Location>,
+    /// The chips of the search that is running or shown (`size:`, `modified:`, `kind:`) and the most results it may keep: every
+    /// hit is checked against them as it arrives, whichever search found it.
+    search_chips: Option<(SearchMatcher, usize)>,
+    /// The layout this tab had before a folder's kind (or the Gallery) laid it out without saving that; put back on leaving.
+    layout_before_auto: Option<crate::layouts::FolderLayout>,
 }
 
 /// Cached selection aggregate `(count, total_size, has_dir)` keyed by `(selection_gen, entries_gen)`.
@@ -2880,6 +2982,10 @@ impl FolderView {
             nav_anim_serial: 0,
             selection_gen: 0,
             selection_summary_cache: SelectionSummaryCache::default(),
+            col_filters: ColumnFilters::default(),
+            col_filters_at: None,
+            search_chips: None,
+            layout_before_auto: None,
         };
         this.load(cx);
         this
@@ -2936,6 +3042,7 @@ impl FolderView {
             Location::Search { .. } => L::Search,
             Location::Tag(_) => L::Tag,
             Location::Library { .. } => L::Library,
+            Location::Gallery => L::Images,
             Location::Shell { parsing, .. } if parsing.eq_ignore_ascii_case(rf_win::shellfolder::THIS_PC) => L::Monitor,
             Location::Shell { .. } => L::Usb,
             Location::DiskUsage(_) => L::ChartPie,
@@ -4066,6 +4173,11 @@ impl FolderView {
         if matches!(self.location(), Location::Home) {
             self.places.update(cx, |p, cx| p.ensure_recent(cx));
         }
+        // (a refresh keeps the column filters; another place starts without them)
+        if self.col_filters_at.as_ref() != Some(self.location()) {
+            self.col_filters.clear();
+            self.col_filters_at = Some(self.location().clone());
+        }
         self.apply_folder_layout(cx);
         // Back or Up: the groups that were folded there are folded again, under the same grouping only (issue 4828); the rows
         // take them as they are built
@@ -4450,6 +4562,15 @@ impl FolderView {
             }));
         }
 
+        // (set for every listing: only a search with chips has its results checked)
+        self.search_chips = match self.location() {
+            Location::Search { query, .. } => split_query(query).1.map(|chips| {
+                let most = cx.global::<crate::settings::Settings>().search_max_results.max(1);
+                (chips.matcher(chrono::Utc::now().timestamp_millis()), most)
+            }),
+            _ => None,
+        };
+
         if let Location::Library { file, .. } = self.location().clone() {
             self.library_save = self
                 .places
@@ -4671,7 +4792,7 @@ impl FolderView {
             // a slow refresh must not open a rename box in the next folder.
             let rename = std::mem::take(&mut self.rename_after_load);
             let created = if rename { self.reselect.take() } else { None };
-            let spec = (self.filter.clone(), self.sort, self.group, self.sort_then);
+            let spec = (self.narrow(), self.sort, self.group, self.sort_then);
             self.loading = true;
             self.load_started = Instant::now();
             let generation = self.generation;
@@ -4712,6 +4833,10 @@ impl FolderView {
                 });
             }));
             cx.notify();
+            return;
+        }
+        if matches!(self.location(), Location::Gallery) {
+            self.load_gallery(cx);
             return;
         }
         // (a search with no folder, started on Home, has no path but is searched all the same: issue 377)
@@ -4781,9 +4906,14 @@ impl FolderView {
             let include_hidden = self.filter.show_hidden;
             let use_index = cx.global::<crate::settings::Settings>().search_index;
             let max_results = cx.global::<crate::settings::Settings>().search_max_results.max(1);
+            // The chips are not words of a name: the searches get the rest, and `apply` checks each hit against them. They may
+            // then look further than the results that are kept, or a narrow chip would find little.
+            let (name, chips) = split_query(&query);
+            let own = own_pattern(&name, chips.as_ref());
+            let max_results = if chips.is_some() { max_results.saturating_mul(10) } else { max_results };
             // "tag:Kırmızı" / "etiket:kırmızı": tagged items under this folder (Files' tag: query)
             let tag_paths: Option<Vec<PathBuf>> = {
-                let lower = rf_core::entry::fold_case(&query);
+                let lower = rf_core::entry::fold_case(&without_chips(&query));
                 lower.strip_prefix("tag:").or_else(|| lower.strip_prefix("etiket:")).map(|expr| {
                     // "tag:kırmızı AND iş", "tag:kırmızı OR mavi NOT bitti" (left to right)
                     let store = &cx.global::<crate::tags::Tags>().0;
@@ -4830,7 +4960,7 @@ impl FolderView {
                     // inside an archive there is nothing on the disk to search: its entries are (issue 2993)
                     if let Some((archive, inner)) = crate::archive_view::split(&root) {
                         let (archive, inner) = crate::archive_view::resolved(archive, inner);
-                        let matcher = rf_win::search::Matcher::new(&crate::search_kinds::expand(&query));
+                        let matcher = rf_win::search::Matcher::new(&own);
                         let r = crate::archive_view::search_inside(&archive, &inner, &root, &|n| matcher.is_match(n), max_results).map(|hits| {
                             let n = hits.len();
                             let (es, ps): (Vec<_>, Vec<Arc<std::path::Path>>) = hits.into_iter().map(|(e, p)| (e, p.into())).unzip();
@@ -4841,10 +4971,9 @@ impl FolderView {
                         return;
                     }
                     // 1. our name index (milliseconds) when it covers this folder
-                    let glob = query.contains(['*', '?']);
-                    // What our own two searches read: "kind:video" as the list of that kind's extensions, so a search by kind
-                    // works in every folder. Windows' search (step 2) gets the text as typed: it has its own "kind:".
-                    let own = crate::search_kinds::expand(&query);
+                    let glob = name.contains(['*', '?']);
+                    // (`own`, what our own two searches read, has "kind:video" as the list of that kind's extensions, so a search
+                    // by kind works in every folder. Windows' search (step 2) has its own "kind:".)
                     let mut seen: Option<std::collections::HashSet<String>> = None;
                     let mut found = 0usize;
                     let t_index = std::time::Instant::now();
@@ -4877,7 +5006,8 @@ impl FolderView {
                     //    our index, only what it adds (matches inside files)
                     // (both asked of Windows' search service, which can hang where it is broken or switched off: issue 67, "it just
                     // says loading": each answer is waited for only so long, then the disk is walked as where nothing is indexed)
-                    let indexed = use_index && !glob && {
+                    // (nothing but chips: Windows Search has no words to look for, so the disk is walked)
+                    let indexed = use_index && !glob && !name.is_empty() && {
                         let r = root.clone();
                         within(Duration::from_secs(3), move || rf_win::wsearch::is_indexed(&r)).unwrap_or_else(|| {
                             log::warn!("search: Windows Search did not say in 3 s whether {} is indexed; walking instead", root.display());
@@ -4888,7 +5018,7 @@ impl FolderView {
                         let _ = tx.unbounded_send(Msg::Stage(SearchStage::Windows));
                         let tx2 = tx.clone();
                         let seen2 = seen.clone();
-                        let (root2, query2, cancel2) = (root.clone(), query.clone(), cancel.clone());
+                        let (root2, query2, cancel2) = (root.clone(), name.clone(), cancel.clone());
                         // its own stop, so that a search that gives nothing for long can be left
                         let given_up = Arc::new(AtomicBool::new(false));
                         let given_up2 = given_up.clone();
@@ -4968,7 +5098,7 @@ impl FolderView {
                 })
                 .ok();
         } else {
-        let spec = (self.filter.clone(), self.sort, self.group, self.sort_then);
+        let spec = (self.narrow(), self.sort, self.group, self.sort_then);
         // a folder another launch handed over is being read already, since its line arrived (launch_prefetch)
         let ahead = if soft { None } else { crate::launch_prefetch::take(&path) };
         std::thread::Builder::new()
@@ -5082,11 +5212,20 @@ impl FolderView {
         for m in msgs {
             match m {
                 Msg::View(v) => view = Some(v),
-                Msg::Batch(b) => {
+                Msg::Batch(mut b) => {
+                    // (a cloud search hands its results over as a listing)
+                    if let Some((chips, most)) = &self.search_chips {
+                        b.retain(|e| chips.accepts(e));
+                        b.truncate(most.saturating_sub(self.entries.len()));
+                    }
                     Arc::make_mut(&mut self.entries).extend(b);
                     self.entries_gen += 1;
                 }
-                Msg::Hits(es, ps) => {
+                Msg::Hits(mut es, mut ps) => {
+                    if let Some((chips, most)) = &self.search_chips {
+                        let room = most.saturating_sub(self.entries.len());
+                        (es, ps) = es.into_iter().zip(ps).filter(|(e, _)| chips.accepts(e)).take(room).unzip();
+                    }
                     Arc::make_mut(&mut self.entries).extend(es);
                     self.entries_gen += 1;
                     self.parents.extend(ps);
@@ -5147,6 +5286,9 @@ impl FolderView {
                     self.measure_all_for_size_sort(cx);
                     self.search_stage = None;
                     self.apply_adaptive();
+                    if r.is_ok() {
+                        self.apply_folder_template(cx);
+                    }
                     self.load_ms = Some(self.load_started.elapsed().as_millis());
                     if trace_live() {
                         log::info!("live: listed {} entries in {} ms", self.entries.len(), self.load_started.elapsed().as_millis());
@@ -5530,13 +5672,13 @@ impl FolderView {
     /// of a frozen window. A result that comes after the user did anything that makes another view is dropped (`view_job`).
     fn rebuild_after_sort(&mut self, cx: &mut Context<Self>) {
         let cached = matches!(&self.sorted_cache, Some((sort, generation, s)) if *sort == self.sort && *generation == self.entries_gen && s.len() == self.entries.len());
-        if !sort_click_off_thread(self.loading, self.entries.len(), self.group, self.sort) || cached {
+        if self.gallery_months() || !sort_click_off_thread(self.loading, self.entries.len(), self.group, self.sort) || cached {
             self.rebuild_visible();
             return;
         }
         self.view_job += 1;
         let (job, entries_gen) = (self.view_job, self.entries_gen);
-        let (entries, filter, sort, then, group) = (self.entries.clone(), self.filter.clone(), self.sort, self.sort_then, self.group);
+        let (entries, filter, sort, then, group) = (self.entries.clone(), self.narrow(), self.sort, self.sort_then, self.group);
         self.view_task = Some(cx.spawn(async move |this, cx| {
             let view = cx.background_spawn(async move { compute_view(&entries, &filter, sort, then, group, None) }).await;
             let _ = this.update(cx, |v, cx| {
@@ -5576,15 +5718,17 @@ impl FolderView {
                 }
             };
             let extra: Extra = if group.needs_extra() { Some(&key) } else { None };
+            let narrow = self.narrow();
             match &self.sorted_cache {
+                _ if self.gallery_months() => gallery::view(&self.entries, narrow, self.sort, self.sort_then),
                 // the same entries in the same order: only the filter or grouping changed
                 Some((sort, generation, sorted)) if *sort == self.sort && *generation == self.entries_gen && sorted.len() == self.entries.len() => {
-                    view_from_sorted(&self.entries, sorted.clone(), &self.filter, self.sort, self.sort_then, self.group, extra)
+                    view_from_sorted(&self.entries, sorted.clone(), &narrow, self.sort, self.sort_then, self.group, extra)
                 }
                 _ => {
                     // (ranks for a sort by tag or path; None for every other key)
                     let ranks = self.sortx_ranks();
-                    compute_view_ranked(&self.entries, &self.filter, self.sort, self.sort_then, self.group, extra, ranks.as_deref().map(|r| r.as_slice()))
+                    compute_view_ranked(&self.entries, &narrow, self.sort, self.sort_then, self.group, extra, ranks.as_deref().map(|r| r.as_slice()))
                 }
             }
         };
@@ -5734,7 +5878,7 @@ impl FolderView {
     fn try_install_view(&mut self, view: Option<View>) -> bool {
         match view {
             // (a grouping that needs the tag store or the parents was not computed off this thread)
-            Some(v) if v.len == self.entries.len() && v.spec == (self.filter.clone(), self.sort, self.group, self.sort_then) && !self.group.needs_extra() => {
+            Some(v) if v.len == self.entries.len() && v.spec == (self.narrow(), self.sort, self.group, self.sort_then) && !self.group.needs_extra() && !self.gallery_months() => {
                 self.install_view(v);
                 true
             }
@@ -5939,6 +6083,12 @@ impl FolderView {
     fn remember_layout(&mut self, cx: &mut Context<Self>) {
         self.adaptive_pending = false;
         self.pending_layout_properties = None;
+        // the Gallery is the same every time it is opened
+        if matches!(self.location(), Location::Gallery) {
+            return;
+        }
+        // (the user's own choice now: it stays, over what the folder's kind gave)
+        self.layout_before_auto = None;
         // "the same layout in all folders": one layout, kept for every new tab and the next start (Threads report: the size went back
         // to the second step after a restart; nothing was saved at all)
         if cx.global::<crate::settings::Settings>().sync_layout {
@@ -5979,6 +6129,10 @@ impl FolderView {
     /// On entering a folder: its remembered layout, else the defaults from Settings (and the
     /// adaptive choice once the listing is in). With "sync layout" on the tab keeps its own.
     fn apply_folder_layout(&mut self, cx: &mut Context<Self>) {
+        // (a layout given by the folder's kind, or by the Gallery, does not follow the tab to the next place)
+        if let Some(l) = self.layout_before_auto.take() {
+            self.apply_layout_values(l, false, cx);
+        }
         let was_columns = self.view_mode == ViewMode::Columns;
         self.apply_folder_layout_inner(cx);
         // Columns is a way of walking the tree, not a look of one folder: it stays on from folder to folder (issue 51: going up to
@@ -5986,6 +6140,12 @@ impl FolderView {
         // Another layout chosen from the menu leaves it, and the remembered layouts are used again from there. Only while walking:
         // a jump elsewhere (another drive, a place in the sidebar) gets that folder's own layout, else a folder's chosen layout was
         // lost on the way back (issue 254).
+        if matches!(self.location(), Location::Gallery) {
+            let l = gallery::layout(self.layout_now());
+            self.apply_auto_layout(l, cx);
+            self.layout_dir = None;
+            return;
+        }
         let here = own_layout_key(self.location());
         let walking = columns_walk_continues(self.layout_dir.as_deref(), here.as_deref());
         self.layout_dir = here;
@@ -6082,6 +6242,35 @@ impl FolderView {
         self.adaptive_pending = adaptive;
     }
 
+    /// Lays this place out as `l` without saving it, keeping what the tab had for the next place.
+    fn apply_auto_layout(&mut self, l: crate::layouts::FolderLayout, cx: &mut Context<Self>) {
+        if self.layout_before_auto.is_none() {
+            self.layout_before_auto = Some(self.layout_now());
+        }
+        self.apply_layout_values(l, false, cx);
+    }
+
+    /// Settings › "folder templates": a folder that is mostly downloads, pictures, videos, music or documents, and has no layout of
+    /// its own, is laid out for that. Looked at once its listing is in.
+    fn apply_folder_template(&mut self, cx: &mut Context<Self>) {
+        let s = cx.global::<crate::settings::Settings>();
+        // (one layout for every folder, or walking the tree in columns: the folder's kind has no say)
+        if !s.folder_auto_templates || s.sync_layout || self.view_mode == ViewMode::Columns || self.layout_before_auto.is_some() {
+            return;
+        }
+        let Location::Path(dir) = self.location().clone() else { return };
+        if self.location().cloud_address().is_some() || crate::layouts::get(&dir, cx).is_some() {
+            return;
+        }
+        let template = detect_template(&dir, &self.entries, known_dirs());
+        if template == FolderTemplate::General {
+            return;
+        }
+        self.adaptive_pending = false;
+        let l = template_layout(self.layout_now(), template);
+        self.apply_auto_layout(l, cx);
+    }
+
     fn restore_layout_properties(&mut self, cx: &mut Context<Self>) {
         let Some((sort, group)) = self.pending_layout_properties.take() else { return };
         if let Some(name) = sort {
@@ -6153,6 +6342,41 @@ fn folder_layout_for(p: &Path, s: &crate::settings::Settings, cx: &mut App) -> (
                 s.default_view == crate::settings::DefaultView::Adaptive,
             ),
         }
+}
+
+/// The known folders a folder's kind is told by, asked of Windows once.
+fn known_dirs() -> &'static KnownDirsHint {
+    use rf_win::known::KnownFolder;
+    static DIRS: std::sync::OnceLock<KnownDirsHint> = std::sync::OnceLock::new();
+    DIRS.get_or_init(|| {
+        let of = |f: KnownFolder| f.path().into_iter().collect::<Vec<_>>();
+        KnownDirsHint {
+            downloads: of(KnownFolder::Downloads),
+            pictures: of(KnownFolder::Pictures),
+            videos: of(KnownFolder::Videos),
+            music: of(KnownFolder::Music),
+            documents: of(KnownFolder::Documents),
+        }
+    })
+}
+
+/// `now` as a folder of `template`'s kind is laid out.
+fn template_layout(now: crate::layouts::FolderLayout, template: FolderTemplate) -> crate::layouts::FolderLayout {
+    let t = template.layout();
+    crate::layouts::FolderLayout {
+        view: match t.view {
+            TemplateView::Details => 0,
+            TemplateView::Grid => 1,
+        },
+        sort: t.sort_key,
+        desc: t.sort_desc,
+        grid_size: t.grid_size,
+        group: if t.group_by == "modified" { GroupBy::Modified.index() } else { GroupBy::None.index() },
+        then: SortThen::NONE,
+        sort_property: None,
+        group_property: None,
+        ..now
+    }
 }
 
 fn known_kind(p: &std::path::Path) -> Option<KnownKind> {
@@ -6338,8 +6562,7 @@ impl FolderView {
 
     pub fn set_query(&mut self, q: String, cx: &mut Context<Self>) {
         self.query_by_filter = false;
-        // ("kind:video" is the list of that kind's extensions, here as in the search of the subfolders)
-        let q = crate::search_kinds::expand(&q);
+        // (kept as typed, so the search box can show it again: `Narrow` reads its `kind:`, `size:` and `modified:` words)
         if self.filter.query != q {
             self.filter.query = q;
             self.rebuild_visible();
@@ -9497,7 +9720,7 @@ impl FolderView {
 
     /// Results from many folders (search, tag): entries carry their own parent folder.
     pub fn is_search(&self) -> bool {
-        matches!(self.location(), Location::Search { .. } | Location::Tag(_) | Location::Library { .. })
+        matches!(self.location(), Location::Search { .. } | Location::Tag(_) | Location::Library { .. } | Location::Gallery)
     }
 
     /// Whether the listed items carry file-system paths (a folder, search hits, a tag's or library's page, or a shell namespace whose
@@ -10734,6 +10957,7 @@ impl FolderView {
         let drawn = self.drawn_widths(cx);
         let (w, cut) = (drawn.cols, drawn.cut);
         let search = self.is_search();
+        let filters = cx.global::<crate::settings::Settings>().column_header_filters;
         // The drag handle on a column's RIGHT edge sizes that column and moves the ones after it, as in Explorer (issue 135: "Dragging
         // will adjust the width of the left column, while moving the ones to the right together. Double-clicking will auto adjust the
         // left column width"). The Name column has one too (`NAME_COL`).
@@ -10860,6 +11084,7 @@ impl FolderView {
                     .when(self.name_fixed(cx).is_none(), |d| d.min_w(px(180.)))
                     .when(cx.global::<crate::settings::Settings>().windows_file_explorer_theme, |d| d.pl(px(38.)))
                     .relative()
+                    .when(filters, |d| d.child(self.column_filter_button(ColFilterKind::Name, p, cx)))
                     .child(handle(NAME_COL, cx))
                     // with the check boxes on, one in the header ticks or unticks everything, as Explorer's does
                     .when(cx.global::<crate::settings::Settings>().show_checkboxes, |d| {
@@ -10891,20 +11116,26 @@ impl FolderView {
                     cells.push((ColKey::ModifiedAge, col("h-age", t!("Dosya yaşı"), SortKey::Modified, Some(px(w[AGE_COL])), false, cx).justify_center().relative().child(handle(AGE_COL, cx))));
                 }
                 if vis.modified {
-                    cells.push((ColKey::Modified, col("h-mod", t!("Değiştirme tarihi"), SortKey::Modified, Some(px(w[0])), false, cx).relative().child(handle(0, cx))));
+                    let c = col("h-mod", t!("Değiştirme tarihi"), SortKey::Modified, Some(px(w[0])), false, cx)
+                        .when(filters, |d| d.child(self.column_filter_button(ColFilterKind::Date, p, cx)));
+                    cells.push((ColKey::Modified, c.relative().child(handle(0, cx))));
                 }
                 if vis.created {
                     cells.push((ColKey::Created, col("h-created", t!("Oluşturma tarihi"), SortKey::Created, Some(px(w[1])), false, cx).relative().child(handle(1, cx))));
                 }
                 if vis.kind {
                     // (in results from several folders this column is the folder, and it sorts by it)
-                    let c = col("h-type", if search { t!("Konum") } else { t!("Tür") }, if search { SortKey::Path } else { SortKey::Type }, Some(drawn.kind), false, cx).relative();
+                    let c = col("h-type", if search { t!("Konum") } else { t!("Tür") }, if search { SortKey::Path } else { SortKey::Type }, Some(drawn.kind), false, cx)
+                        .when(filters && !search, |d| d.child(self.column_filter_button(ColFilterKind::Type, p, cx)))
+                        .relative();
                     // (the Location column had no handle at all, so it alone could not be resized: issue 2417)
                     cells.push((ColKey::Kind, c.child(handle(if search { LOCATION_COL } else { 2 }, cx))));
                 }
                 if vis.size {
                     let right = !cx.global::<crate::settings::Settings>().windows_file_explorer_theme;
-                    cells.push((ColKey::Size, col("h-size", t!("Boyut"), SortKey::Size, Some(px(w[3])), right, cx).relative().child(handle(3, cx))));
+                    let c = col("h-size", t!("Boyut"), SortKey::Size, Some(px(w[3])), right, cx)
+                        .when(filters, |d| d.child(self.column_filter_button(ColFilterKind::Size, p, cx)));
+                    cells.push((ColKey::Size, c.relative().child(handle(3, cx))));
                 }
                 if vis.duration {
                     cells.push((ColKey::Duration, plain("h-duration", t!("Süre"), w[DURATION_COL]).child(handle(DURATION_COL, cx))));
@@ -11813,8 +12044,15 @@ impl FolderView {
             empty_state(p, L::LoaderCircle, text, "").into_any_element()
         } else if shown == 0 && !self.loading {
             // (a search that found nothing is no empty folder)
-            let msg = if self.filter.query.is_empty() && !matches!(self.location(), Location::Search { .. }) { t!("Bu klasör boş") } else { t!("Eşleşen öğe yok") };
-            empty_state(p, L::FolderOpen, msg.to_string(), "").into_any_element()
+            let narrowed = !self.filter.query.is_empty() || !self.col_filters.is_empty();
+            let (icon, msg) = if narrowed || matches!(self.location(), Location::Search { .. }) {
+                (L::FolderOpen, t!("Eşleşen öğe yok"))
+            } else if matches!(self.location(), Location::Gallery) {
+                (L::Images, t!("Fotoğraf bulunamadı"))
+            } else {
+                (L::FolderOpen, t!("Bu klasör boş"))
+            };
+            empty_state(p, icon, msg.to_string(), "").into_any_element()
         } else if self.view_mode == ViewMode::Columns {
             self.render_columns(p, cx)
         } else if self.column_list(cx) {
@@ -11921,10 +12159,13 @@ impl FolderView {
         let sideways = if details { self.sideways_bar(p, cx) } else { None };
         let header = (self.view_mode == ViewMode::Details).then(|| self.render_header(p, cx));
         let parent_row = self.render_parent_row(p, window, cx);
+        // (in every view: what the header's filters hide in Details stays hidden in the others)
+        let filter_bar = self.error.is_none().then(|| self.column_filter_bar(p, cx)).flatten();
         v_flex()
             .size_full()
             .relative()
             .child(width_probe)
+            .children(filter_bar)
             .children(header)
             .child(
                 div()
@@ -18223,6 +18464,59 @@ mod selection_summary_cache_tests {
         // Multi-item selection sums sizes and reports has_dir accurately.
         selected.insert(1);
         assert_eq!(cache.get_or_compute(3, 1, &selected, &entries), (2, 250, true));
+    }
+}
+
+#[cfg(test)]
+mod search_narrow_tests {
+    use super::{Narrow, own_pattern, split_query, without_chips};
+    use crate::icons::{Category, KNOWN_EXTS, category_for_ext};
+    use rf_core::col_filter::ColumnFilters;
+    use rf_core::entry::Filter;
+    use rf_core::search_query::SearchKind;
+    use rf_core::{Entry, EntryKind};
+
+    /// The kind chips list their extensions in `rf-core`, the icons and `kind:` in this crate: the two must say the same.
+    #[test]
+    fn the_kind_chips_and_the_icons_know_the_same_extensions() {
+        for kind in SearchKind::ALL {
+            let categories: &[Category] = match kind {
+                SearchKind::Any | SearchKind::Folder => continue,
+                SearchKind::Document => &[Category::Document, Category::Spreadsheet, Category::Pdf, Category::Text],
+                SearchKind::Picture => &[Category::Image],
+                SearchKind::Video => &[Category::Video],
+                SearchKind::Audio => &[Category::Audio],
+                SearchKind::Archive => &[Category::Archive],
+                SearchKind::Executable => &[Category::Executable],
+            };
+            for ext in kind.extensions() {
+                assert!(categories.contains(&category_for_ext(ext)), "{kind:?}: .{ext} has another icon");
+            }
+            for ext in KNOWN_EXTS.iter().filter(|e| categories.contains(&category_for_ext(e))) {
+                assert!(kind.extensions().contains(ext), "{kind:?}: .{ext} is missing from the chip");
+            }
+        }
+    }
+
+    #[test]
+    fn chips_are_not_words_of_a_name() {
+        let (name, chips) = split_query("tatil kind:video");
+        assert_eq!(name, "tatil");
+        assert!(own_pattern(&name, chips.as_ref()).starts_with("tatil ext:"));
+        assert_eq!(split_query("two  words").0, "two  words");
+        assert_eq!(without_chips("tag:a AND b size:large modified:this week"), "tag:a AND b");
+    }
+
+    #[test]
+    fn the_filter_text_and_the_column_filters_narrow_together() {
+        let file = |name: &str| Entry::new(name, EntryKind::File, 1, 0, 0, 0);
+        let entries = [file("a.jpg"), file("a.txt"), file("z.jpg"), file("b.jpg")];
+        let mut cols = ColumnFilters::default();
+        cols.toggle_type("jpg");
+        let narrow = Narrow { filter: Filter { query: "a".into(), ..Default::default() }, cols: cols.clone() };
+        assert_eq!(narrow.indices(&entries, &[3, 2, 1, 0]), [0]);
+        let narrow = Narrow { filter: Filter { query: "kind:picture".into(), ..Default::default() }, cols: ColumnFilters::default() };
+        assert_eq!(narrow.indices(&entries, &[3, 2, 1, 0]), [3, 2, 0]);
     }
 }
 
