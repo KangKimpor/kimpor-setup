@@ -226,11 +226,42 @@ pub struct Live {
     cb: ID3D11Buffer,
     small: ID3D11Buffer,
     vb: ID3D11Buffer,
+    /// Last values uploaded to `small`, to skip redundant Map/Unmap calls.
+    small_val: Cell<[f32; 4]>,
+    /// Cached cell list and glass constant buffer state, to skip redundant work when shapes stay put.
+    glass_cache: RefCell<GlassCache>,
+    /// Reusable staging texture for `Gpu::luma`, avoiding CreateTexture2D/drop churn.
+    luma_stage: RefCell<Option<(ID3D11Texture2D, u32, u32)>>,
     /// The icon array and how many slices it has.
     icons: RefCell<Option<(ID3D11Texture2D, ID3D11ShaderResourceView, usize)>>,
     /// Some icon still lacks its smaller versions.
     unshrunk: Cell<bool>,
     masks: RefCell<Option<ID3D11Texture2D>>,
+}
+
+struct GlassCache {
+    size: [u32; 2],
+    optics: [u32; 8],
+    luma_light: [u32; 2],
+    len: usize,
+    shapes: [[u32; 8]; MAX_SHAPES],
+    cells: [[u32; 4]; MAX_CELLS],
+    n_cells: usize,
+    valid: bool,
+}
+
+impl Default for GlassCache {
+    fn default() -> Self {
+        Self { size: [0; 2], optics: [0; 8], luma_light: [0; 2], len: 0, shapes: [[0; 8]; MAX_SHAPES], cells: [[0; 4]; MAX_CELLS], n_cells: 0, valid: false }
+    }
+}
+
+fn shape_bits(s: &Shape) -> [u32; 8] {
+    [s.cx.to_bits(), s.cy.to_bits(), s.hx.to_bits(), s.hy.to_bits(), s.radius.to_bits(), s.fill.to_bits(), s.lift.to_bits(), s.opacity.to_bits()]
+}
+
+fn optics_bits(o: &Optics) -> [u32; 8] {
+    [o.scale.to_bits(), o.goo.to_bits(), o.frost.to_bits(), o.refraction.to_bits(), o.bevel.to_bits(), o.tint.to_bits(), o.opacity.to_bits(), o.shadow.to_bits()]
 }
 
 /// Text and symbols are packed left to right in rows into one texture.
@@ -383,7 +414,7 @@ impl Gpu {
         let l = self.live()?;
         unsafe {
             let step = |ps, dst: &Target, src: &Target, dir: [f32; 2]| -> Result<()> {
-                l.upload(&l.small, &[1.0 / src.w as f32, 1.0 / src.h as f32, dir[0], dir[1]])?;
+                l.upload_small([1.0 / src.w as f32, 1.0 / src.h as f32, dir[0], dir[1]])?;
                 l.bind_target(&dst.rtv, dst.w, dst.h);
                 l.fullscreen(ps, &[Some(src.srv.clone())]);
                 Ok(())
@@ -407,26 +438,54 @@ impl Gpu {
             l.ctx.ClearRenderTargetView(rtv, &[0.0; 4]);
             if let (Some((b, p)), false) = (back.and_then(|b| Some((b, b.panes.as_ref()?))), shapes.is_empty()) {
                 let shapes = &shapes[..shapes.len().min(MAX_SHAPES)];
-                let mut cb = GlassCb {
-                    size: [w as f32, h as f32],
-                    scale: optics.scale,
-                    goo: optics.goo,
-                    frost: optics.frost,
-                    refraction: optics.refraction,
-                    bevel: optics.bevel.max(1.0),
-                    tint: optics.tint,
-                    opacity: optics.opacity,
-                    shadow: optics.shadow,
-                    luma: (b.luma.0 + b.luma.1) * 0.5,
-                    light: b.light() as u32 as f32,
-                    shapes: [Shape::default(); MAX_SHAPES],
-                    cells: [[0; 4]; MAX_CELLS],
+                let luma_v = (b.luma.0 + b.luma.1) * 0.5;
+                let light_v = b.light() as u32 as f32;
+                let obits = optics_bits(optics);
+                let lbits = [luma_v.to_bits(), light_v.to_bits()];
+                let mut cache = l.glass_cache.borrow_mut();
+                let same_geom = cache.valid
+                    && cache.size == [w, h]
+                    && cache.optics == obits
+                    && cache.len == shapes.len()
+                    && shapes.iter().enumerate().all(|(i, s)| cache.shapes[i] == shape_bits(s));
+                let n = if same_geom {
+                    cache.n_cells
+                } else {
+                    let n = cells(shapes, optics, w, h, &mut cache.cells);
+                    cache.size = [w, h];
+                    cache.optics = obits;
+                    cache.len = shapes.len();
+                    for (i, s) in shapes.iter().enumerate() {
+                        cache.shapes[i] = shape_bits(s);
+                    }
+                    cache.n_cells = n;
+                    n
                 };
-                cb.shapes[..shapes.len()].copy_from_slice(shapes);
-                let n = cells(shapes, optics, w, h, &mut cb.cells);
-                // Cells beyond the last one in use are never read.
-                let used = std::mem::offset_of!(GlassCb, cells) + n * 16;
-                l.upload(&l.cb, std::slice::from_raw_parts((&raw const cb).cast::<u8>(), used))?;
+                if !same_geom || cache.luma_light != lbits {
+                    cache.luma_light = lbits;
+                    cache.valid = true;
+                    let mut cb = GlassCb {
+                        size: [w as f32, h as f32],
+                        scale: optics.scale,
+                        goo: optics.goo,
+                        frost: optics.frost,
+                        refraction: optics.refraction,
+                        bevel: optics.bevel.max(1.0),
+                        tint: optics.tint,
+                        opacity: optics.opacity,
+                        shadow: optics.shadow,
+                        luma: luma_v,
+                        light: light_v,
+                        shapes: [Shape::default(); MAX_SHAPES],
+                        cells: [[0; 4]; MAX_CELLS],
+                    };
+                    cb.shapes[..shapes.len()].copy_from_slice(shapes);
+                    cb.cells[..n].copy_from_slice(&cache.cells[..n]);
+                    // Cells beyond the last one in use are never read.
+                    let used = std::mem::offset_of!(GlassCb, cells) + n * 16;
+                    l.upload(&l.cb, std::slice::from_raw_parts((&raw const cb).cast::<u8>(), used))?;
+                }
+                drop(cache);
                 l.ctx.IASetInputLayout(None);
                 l.ctx.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
                 l.ctx.VSSetShader(&l.vs_glass, None);
@@ -437,7 +496,7 @@ impl Gpu {
             let n = quads.inst.len().min(MAX_QUADS);
             if n > 0 {
                 l.upload(&l.vb, &quads.inst[..n])?;
-                l.upload(&l.small, &[w as f32, h as f32, 0.0, 0.0])?;
+                l.upload_small([w as f32, h as f32, 0.0, 0.0])?;
                 l.ctx.IASetInputLayout(&l.layout);
                 l.ctx.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
                 l.ctx.VSSetShader(&l.vs_quad, None);
@@ -450,16 +509,48 @@ impl Gpu {
 
     /// Mean luminance of the left and right halves of a small target. Stalls briefly; call rarely.
     pub fn luma(&self, t: &Target) -> Result<(f32, f32)> {
-        let (px, w, h) = self.read(t, 0)?;
-        let mut sum = [0f64; 2];
-        for y in 0..h {
-            for x in 0..w {
-                let p = &px[(y * w + x) * 4..];
-                sum[(x * 2 / w).min(1)] += p[2] as f64 * 0.2126 + p[1] as f64 * 0.7152 + p[0] as f64 * 0.0722;
+        let l = self.live()?;
+        unsafe {
+            let mut stage = l.luma_stage.borrow_mut();
+            let need_new = stage.as_ref().is_none_or(|(_, sw, sh)| *sw != t.w || *sh != t.h);
+            if need_new {
+                let mut desc = D3D11_TEXTURE2D_DESC::default();
+                t.tex.GetDesc(&mut desc);
+                desc.Usage = D3D11_USAGE_STAGING;
+                desc.BindFlags = 0;
+                desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
+                let mut s = None;
+                l.dev.CreateTexture2D(&desc, None, Some(&mut s))?;
+                *stage = Some((s.unwrap(), t.w, t.h));
             }
+            let s = &stage.as_ref().unwrap().0;
+            l.ctx.CopyResource(s, &t.tex);
+            let mut m = D3D11_MAPPED_SUBRESOURCE::default();
+            l.ctx.Map(s, 0, D3D11_MAP_READ, 0, Some(&mut m))?;
+            let (w, h) = (t.w as usize, t.h as usize);
+            let mid = w.div_ceil(2);
+            let mut sum = [0u64; 2];
+            let base = m.pData.cast::<u8>();
+            let pitch = m.RowPitch as usize;
+            // Fixed-point BT.709 weights scaled by 65536 (sum = 65536): avoids float conversions per pixel.
+            for y in 0..h {
+                let row = std::slice::from_raw_parts(base.add(y * pitch), w * 4);
+                let (left, right) = row.split_at(mid * 4);
+                let mut sl = 0u64;
+                for p in left.as_chunks::<4>().0 {
+                    sl += p[2] as u64 * 13933 + p[1] as u64 * 46871 + p[0] as u64 * 4732;
+                }
+                let mut sr = 0u64;
+                for p in right.as_chunks::<4>().0 {
+                    sr += p[2] as u64 * 13933 + p[1] as u64 * 46871 + p[0] as u64 * 4732;
+                }
+                sum[0] += sl;
+                sum[1] += sr;
+            }
+            l.ctx.Unmap(s, 0);
+            let n = (w * h) as f64 * 0.5 * 255.0 * 65536.0;
+            Ok(((sum[0] as f64 / n) as f32, (sum[1] as f64 / n) as f32))
         }
-        let n = (w * h) as f64 * 0.5 * 255.0;
-        Ok(((sum[0] / n) as f32, (sum[1] / n) as f32))
     }
 
     /// Reads a render target from row `top` down as tightly packed BGRA.
@@ -509,6 +600,19 @@ fn cells(shapes: &[Shape], o: &Optics, w: u32, h: u32, out: &mut [[u32; 4]; MAX_
     while ((r - l) / size).ceil() * ((b - t) / size).ceil() > MAX_CELLS as f32 {
         size = (size * 1.25).ceil();
     }
+    let mut active = [(0u32, 0.0f32, 0.0f32, 0.0f32, 0.0f32); MAX_SHAPES];
+    let mut n_active = 0usize;
+    for (i, s) in shapes.iter().enumerate() {
+        if s.opacity > 0.001 {
+            active[n_active] = (1u32 << i, s.cx - s.hx, s.cy - s.hy, s.cx + s.hx, s.cy + s.hy);
+            n_active += 1;
+        }
+    }
+    if n_active == 0 {
+        return 0;
+    }
+    let active = &active[..n_active];
+    let reach_sq = reach * reach;
     let mut n = 0;
     let mut y = t;
     while y < b {
@@ -517,12 +621,14 @@ fn cells(shapes: &[Shape], o: &Optics, w: u32, h: u32, out: &mut [[u32; 4]; MAX_
         let mut left: Option<usize> = None;
         while x < r {
             let x2 = (x + size).min(r).floor();
-            let near = shapes.iter().enumerate().filter(|(_, s)| {
-                let dx = (s.cx - s.hx - x2).max(x - s.cx - s.hx).max(0.0);
-                let dy = (s.cy - s.hy - y2).max(y - s.cy - s.hy).max(0.0);
-                s.opacity > 0.001 && dx * dx + dy * dy <= reach * reach
-            });
-            let mask = near.fold(0u32, |m, (i, _)| m | 1 << i);
+            let mut mask = 0u32;
+            for &(bit, sl, st, sr, sb) in active {
+                let dx = (sl - x2).max(x - sr).max(0.0);
+                let dy = (st - y2).max(y - sb).max(0.0);
+                if dx * dx + dy * dy <= reach_sq {
+                    mask |= bit;
+                }
+            }
             match left {
                 // Neighbours that need the same shapes become one.
                 Some(i) if out[i][3] == mask => out[i][2] = x2 as u32 | (y2 as u32) << 16,
@@ -643,6 +749,9 @@ impl Live {
                 cb,
                 small,
                 vb,
+                small_val: Cell::new([f32::NAN; 4]),
+                glass_cache: RefCell::default(),
+                luma_stage: RefCell::new(None),
                 icons: RefCell::new(None),
                 unshrunk: Cell::new(false),
                 masks: RefCell::new(None),
@@ -652,6 +761,14 @@ impl Live {
                 output,
             })
         }
+    }
+
+    fn upload_small(&self, val: [f32; 4]) -> Result<()> {
+        if self.small_val.get() != val {
+            self.upload(&self.small, &val)?;
+            self.small_val.set(val);
+        }
+        Ok(())
     }
 
     fn upload<T>(&self, buf: &ID3D11Buffer, data: &[T]) -> Result<()> {
@@ -863,17 +980,31 @@ impl Backdrop {
 /// Shrinks opaque BGRA to 3/8: full brightness, one colour for every 2x2 pixels.
 fn thin(px: &[u8], w: usize, h: usize) -> Vec<u8> {
     let (cw, ch) = (w.div_ceil(2), h.div_ceil(2));
-    let mut out = Vec::with_capacity(w * h + cw * ch * 2);
-    out.extend(px.as_chunks::<4>().0.iter().map(|p| ((p[2] as u32 * 77 + p[1] as u32 * 150 + p[0] as u32 * 29 + 128) >> 8) as u8));
+    let luma_len = w * h;
+    let mut out = vec![0u8; luma_len + cw * ch * 2];
+    let (luma_out, col_out) = out.split_at_mut(luma_len);
+    for (dst, p) in luma_out.iter_mut().zip(px.as_chunks::<4>().0) {
+        *dst = ((p[2] as u32 * 77 + p[1] as u32 * 150 + p[0] as u32 * 29 + 128) >> 8) as u8;
+    }
     for y in 0..ch {
+        let y0 = y * 2;
+        let y1 = (y0 + 1).min(h - 1);
+        let row0 = y0 * w;
+        let row1 = y1 * w;
+        let crow = &mut col_out[y * cw * 2..(y + 1) * cw * 2];
         for x in 0..cw {
-            let mut s = [0i32; 4];
-            for (i, j) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
-                let at = ((y * 2 + j).min(h - 1) * w + (x * 2 + i).min(w - 1)) * 4;
-                (0..3).for_each(|k| s[k] += px[at + k] as i32);
-            }
-            let luma = (s[2] * 77 + s[1] * 150 + s[0] * 29) >> 8;
-            out.extend([s[0], s[2]].map(|c| ((c - luma) / 8 + 128).clamp(0, 255) as u8));
+            let x0 = x * 2;
+            let x1 = (x0 + 1).min(w - 1);
+            let a = (row0 + x0) * 4;
+            let b = (row0 + x1) * 4;
+            let c = (row1 + x0) * 4;
+            let d = (row1 + x1) * 4;
+            let sb = px[a] as i32 + px[b] as i32 + px[c] as i32 + px[d] as i32;
+            let sg = px[a + 1] as i32 + px[b + 1] as i32 + px[c + 1] as i32 + px[d + 1] as i32;
+            let sr = px[a + 2] as i32 + px[b + 2] as i32 + px[c + 2] as i32 + px[d + 2] as i32;
+            let luma = (sr * 77 + sg * 150 + sb * 29) >> 8;
+            crow[x * 2] = ((sb - luma) / 8 + 128).clamp(0, 255) as u8;
+            crow[x * 2 + 1] = ((sr - luma) / 8 + 128).clamp(0, 255) as u8;
         }
     }
     out
@@ -882,13 +1013,22 @@ fn thin(px: &[u8], w: usize, h: usize) -> Vec<u8> {
 /// The way back from `thin`.
 fn thicken(v: &[u8], w: usize, h: usize) -> Vec<u8> {
     let (cw, (luma, colour)) = (w.div_ceil(2), v.split_at(w * h));
-    let mut out = Vec::with_capacity(w * h * 4);
+    let mut out = vec![0u8; w * h * 4];
     for y in 0..h {
+        let lrow = &luma[y * w..(y + 1) * w];
+        let crow = &colour[(y / 2 * cw) * 2..];
+        let drow = &mut out[y * w * 4..(y + 1) * w * 4];
         for x in 0..w {
-            let (l, c) = (luma[y * w + x] as i32, (y / 2 * cw + x / 2) * 2);
-            let (b, r) = ((colour[c] as i32 - 128) * 2, (colour[c + 1] as i32 - 128) * 2);
+            let l = lrow[x] as i32;
+            let c = (x / 2) * 2;
+            let b = (crow[c] as i32 - 128) * 2;
+            let r = (crow[c + 1] as i32 - 128) * 2;
             let g = -(r * 77 + b * 29) / 150;
-            out.extend([l + b, l + g, l + r, 255].map(|c| c.clamp(0, 255) as u8));
+            let d = &mut drow[x * 4..x * 4 + 4];
+            d[0] = (l + b).clamp(0, 255) as u8;
+            d[1] = (l + g).clamp(0, 255) as u8;
+            d[2] = (l + r).clamp(0, 255) as u8;
+            d[3] = 255;
         }
     }
     out
