@@ -283,6 +283,11 @@ fn bench(app: &mut App) {
         println!("{name:28} {:8.0} kcycles  {:7.3} ms each", (proc_cycles() - c) as f64 / n as f64 / 1e3, t.elapsed().as_secs_f64() * 1e3 / n as f64);
     };
     let wait = crate::next_refresh;
+    // Let the icons arrive and finish popping in, so that no measure starts in the middle of it.
+    for _ in 0..180 {
+        wait();
+        app.frame(1.0 / 165.0);
+    }
     run(app, "warm up", 60, &mut |a, _| { wait(); a.frame(1.0 / 165.0); });
     let (ws, priv_, peak) = memory_mb();
     println!("{:28} {:6.2} MB ws  {:6.2} MB priv  {:6.2} MB peak", "memory (after warm up)", ws, priv_, peak);
