@@ -2067,7 +2067,7 @@ mod tests {
                 {
                     "SubKey": "Software\\Classes\\Folder\\shell\\open\\command",
                     "ValueName": "",
-                    "Written": "\"C:\\Kimpor\\kimpor-explorer.exe\" \"%1\"",
+                    "Written": "\"C:\\Kimpor\\kimpors-dock.exe\" --explorer \"%1\"",
                     "Original": {
                         "SubKey": "Software\\Classes\\Folder\\shell\\open\\command",
                         "ValueName": "",
@@ -2144,7 +2144,7 @@ mod tests {
             ),
             (
                 RegValueKind::String,
-                RegValueData::String(r#""C:\Kimpor\kimpor-explorer.exe" "%1""#.into()),
+                RegValueData::String(r#""C:\Kimpor\kimpors-dock.exe" --explorer "%1""#.into()),
             ),
         );
         reg.map.insert(

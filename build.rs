@@ -55,6 +55,7 @@ fn main() {
 fn icon(out: &str) {
     println!("cargo:rerun-if-changed=assets/icon.ico");
     println!("cargo:rerun-if-changed=assets/app.manifest");
+    println!("cargo:rerun-if-changed=explorer/assets/icon.ico");
     if env::var("CARGO_CFG_TARGET_ENV").as_deref() != Ok("msvc") {
         return;
     }
@@ -67,19 +68,24 @@ fn icon(out: &str) {
         res.extend(data);
         res.resize(res.len().next_multiple_of(4), 0);
     }
-    let ico = fs::read("assets/icon.ico").unwrap();
     let mut res = vec![];
     entry(&mut res, 0, 0, &[]);
-    // A group resource is the .ico header with file offsets replaced by resource ids.
-    let mut group = ico[..6].to_vec();
-    for i in 0..u16::from_le_bytes([ico[4], ico[5]]) {
-        let e = &ico[6 + i as usize * 16..][..16];
-        let at = |o: usize| u32::from_le_bytes(e[o..o + 4].try_into().unwrap()) as usize;
-        entry(&mut res, 3, i + 1, &ico[at(12)..at(12) + at(8)]);
-        group.extend(&e[..12]);
-        group.extend((i + 1).to_le_bytes());
+    // Group 1 is the dock's icon (the program's own), group 2 the file manager's.
+    let mut image = 0u16;
+    for (group_id, path) in [(1u16, "assets/icon.ico"), (2, "explorer/assets/icon.ico")] {
+        let ico = fs::read(path).unwrap();
+        // A group resource is the .ico header with file offsets replaced by resource ids.
+        let mut group = ico[..6].to_vec();
+        for i in 0..u16::from_le_bytes([ico[4], ico[5]]) {
+            let e = &ico[6 + i as usize * 16..][..16];
+            let at = |o: usize| u32::from_le_bytes(e[o..o + 4].try_into().unwrap()) as usize;
+            image += 1;
+            entry(&mut res, 3, image, &ico[at(12)..at(12) + at(8)]);
+            group.extend(&e[..12]);
+            group.extend(image.to_le_bytes());
+        }
+        entry(&mut res, 14, group_id, &group);
     }
-    entry(&mut res, 14, 1, &group);
     // The manifest picks the segment heap, which keeps far less memory around for later.
     entry(&mut res, 24, 1, &fs::read("assets/app.manifest").unwrap());
     let file = Path::new(out).join("icon.res");

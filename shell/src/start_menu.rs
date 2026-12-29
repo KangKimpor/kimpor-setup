@@ -808,7 +808,7 @@ fn launch_start_target(hwnd: HWND, target: &str, preview: bool) {
     if preview {
         return;
     }
-    if target.to_lowercase().ends_with(kimpor_common::EXPLORER_EXE) {
+    if kimpor_common::is_explorer(target) {
         open_folder(None, false);
     } else {
         launch_async(target.to_string(), None, None);

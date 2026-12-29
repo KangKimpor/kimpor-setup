@@ -3,7 +3,7 @@
 A Liquid Glass dock, menu bar, launcher, app switcher and Control Center that take the place of the
 Windows 11 taskbar, Start menu, `Alt+Tab` and tray.
 The Dock runs as a small native Rust executable, either over Windows Explorer or as the taskbar of
-Kimpor's own shell (`kimpor-shell`, `kimpor-guard` and `kimpor-explorer` share this repository).
+Kimpor's own shell (`kimpor-shell`, `kimpor-guard` and the file manager share this repository).
 
 ![The dock with colour icons and with clear glass icons](docs/dock.png)
 
@@ -24,7 +24,7 @@ When Explorer is the shell, Task View, notifications, projecting, casting and th
 still the Windows ones, opened from here. Explorer keeps running underneath, unseen, and quitting
 puts its taskbar back the way it was. When running under `kimpor-shell` with no `explorer.exe`, the
 dock hosts `Shell_TrayWnd` on its own, updates the monitor work area directly, hides controls that
-need Explorer, and opens folders with `kimpor-explorer.exe` when it sits beside the dock.
+need Explorer, and opens folders in its own file manager (`kimpors-dock.exe --explorer`).
 
 ## Using it
 
@@ -56,6 +56,7 @@ Run `kimpors-dock.exe`. The first start copies the apps pinned to your taskbar.
 | `kimpors-dock.exe` | Start, or toggle Control Center if already running |
 | `kimpors-dock.exe --autostart` | Start at login (does nothing if already running; under `kimpor-shell`, writes nothing new at sign-in) |
 | `kimpors-dock.exe --quit` | Quit and restore the taskbar |
+| `kimpors-dock.exe --explorer [folder]` | Open the file manager (also `--new-window`, `--select <path>`) |
 | `kimpors-dock.exe --restore` | Only restore the taskbar, for example after ending the process in Task Manager |
 | `kimpors-dock.exe --self-test` | Exit 0 at once without touching the desktop, registry or config (used by the installer) |
 
@@ -81,17 +82,16 @@ lives in `%APPDATA%\KimporsDock\shell.ini`.
 
 ## Kimpor shell and Explorer
 
-This workspace also contains `kimpor-explorer`, `kimpor-shell`, `kimpor-guard` and the shared
-`crates/kimpor-common` contract; see [the implementation plan](docs/superpowers/plans/2026-12-29-kimpor-shell.md)
+This workspace also contains the file manager (`explorer/`, built into `kimpors-dock.exe`),
+`kimpor-shell`, `kimpor-guard` and the shared `crates/kimpor-common` contract; see [the implementation plan](docs/superpowers/plans/2026-12-29-kimpor-shell.md)
 and [the design spec](docs/superpowers/specs/2026-12-29-kimpor-shell-design.md) for how those
 programs work and are installed.
 
 From the Dock's side:
 
-- When `kimpor-shell` is running (`KimporShellHost`) and `kimpor-explorer.exe` sits next to
-  `kimpors-dock.exe`, folders opened from the dock (including the Recycle Bin) and the launcher
-  open in `kimpor-explorer.exe`; `Win+E/D/R/I` stay with `kimpor-shell`, and Windows handles folders
-  as before when Explorer is the shell.
+- Folders opened from the dock (including the Recycle Bin) and the launcher open in the built-in
+  file manager, whether the shell is `kimpor-shell` or Explorer. Under `kimpor-shell`,
+  `Win+E/D/R/I` stay with the shell.
 - Choosing **Windows 11 Taskbar** or **Quit** in the dock's settings menu under `kimpor-shell`
   writes `taskbar=windows11` to `shell.ini` and notifies `KimporShellHost` before quitting (staying
   running with an error if either fails). Starting `kimpors-dock.exe` by hand while the stored
@@ -127,8 +127,8 @@ Then run `install.ps1 -Restore` to also put folder opening back to Explorer.
 Needs [Rust](https://rustup.rs) and the *Desktop development with C++* workload of the Visual Studio
 Build Tools.
 
-Run `./build-bundle.ps1` from PowerShell to build `kimpors-dock`, `kimpor-explorer`, `kimpor-shell`
-and `kimpor-guard` into `dist\` along with `shell\install.ps1` (pass `-Target aarch64-pc-windows-msvc`
+Run `./build-bundle.ps1` from PowerShell to build `kimpors-dock`, `kimpor-shell` and `kimpor-guard`
+into `dist\` along with `shell\install.ps1` and a **Kimpor Explorer** shortcut (pass `-Target aarch64-pc-windows-msvc`
 for ARM64). For the Dock alone, run
 
 ```

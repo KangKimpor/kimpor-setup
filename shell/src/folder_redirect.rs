@@ -1,11 +1,11 @@
 //! Intercepts Microsoft File Explorer folder windows (`CabinetWClass`) in real shell mode and
-//! hands supported locations (plus selected item via `--select`) to sibling `kimpor-explorer.exe`.
+//! hands supported locations (plus selected item via `--select`) to sibling Kimpor's Explorer.
 //!
 //! Safety guarantees:
 //! - Leaves unsupported namespaces (Control Panel, Printers, Network Connections, etc.) alone in
 //!   Microsoft Explorer.
 //! - Preserves single-item selection (e.g. "Show in Folder" from browsers) via `--select`.
-//! - Confirms `kimpor-explorer.exe` actually opened/accepted the location BEFORE closing the
+//! - Confirms Kimpor's Explorer actually opened/accepted the location BEFORE closing the
 //!   `CabinetWClass` window.
 //! - Never active in `--preview` mode.
 
@@ -32,7 +32,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 static HANDLED: Mutex<Option<HashSet<isize>>> = Mutex::new(None);
 
-/// Supported virtual namespace CLSIDs handled by `kimpor-explorer.exe`.
+/// Supported virtual namespace CLSIDs handled by Kimpor's Explorer.
 const SUPPORTED_CLSIDS: [&str; 3] = [
     "::{20D04FE0-3AEA-1069-A2D8-08002B30309D}", // This PC
     "::{645FF040-5081-101B-9F08-00AA002F954E}", // Recycle Bin
@@ -66,13 +66,13 @@ struct ExplorerLocation {
 }
 
 /// Inspects a newly created/shown window; if it is Microsoft's `CabinetWClass` on a supported
-/// location and `kimpor-explorer.exe` is present, opens it in Kimpor Explorer and ONLY closes
+/// location and Kimpor's Explorer is present, opens it in Kimpor Explorer and ONLY closes
 /// the Explorer window once Kimpor Explorer confirms opening.
 pub fn maybe_redirect_window(hwnd: HWND) {
     if hwnd.is_invalid() {
         return;
     }
-    let Some(explorer_exe) = kimpor_common::sibling(kimpor_common::EXPLORER_EXE) else {
+    let Some(explorer_exe) = kimpor_common::sibling(kimpor_common::DOCK_EXE) else {
         return;
     };
     if window_class(hwnd) != "CabinetWClass" {
@@ -112,6 +112,7 @@ pub fn maybe_redirect_window(hwnd: HWND) {
             let before_windows = snapshot_kimpor_explorer_windows();
 
             let mut cmd = std::process::Command::new(&explorer_exe);
+            cmd.arg(kimpor_common::EXPLORER_ARG);
             if let Some(sel) = &loc.selected_file {
                 cmd.arg("--select").arg(sel);
             } else {
@@ -169,7 +170,7 @@ fn snapshot_kimpor_explorer_windows() -> Vec<KimporWindowInfo> {
     out
 }
 
-/// Computes the expected tab title prefix that `kimpor-explorer.exe` puts in its window title
+/// Computes the expected tab title prefix that Kimpor's Explorer puts in its window title
 /// (`"<tab title> - Kimpor's Explorer"`) for `target_folder`.
 pub fn expected_title_candidates(target_folder: &str) -> Vec<String> {
     let s = target_folder.trim();

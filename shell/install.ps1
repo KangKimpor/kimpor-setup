@@ -41,7 +41,6 @@ if ($ReplaceShell -and $Restore) {
 $RequiredBins = @(
     'kimpor-guard.exe',
     'kimpor-shell.exe',
-    'kimpor-explorer.exe',
     'kimpors-dock.exe'
 )
 
@@ -371,12 +370,14 @@ function New-ShortcutFile {
         [string]$ShortcutPath,
         [string]$TargetPath,
         [string]$Arguments = '',
-        [string]$Description = ''
+        [string]$Description = '',
+        [string]$Icon
     )
     $wsh = New-Object -ComObject WScript.Shell
     $lnk = $wsh.CreateShortcut($ShortcutPath)
     $lnk.TargetPath = $TargetPath
     if ($Arguments) { $lnk.Arguments = $Arguments }
+    if ($Icon) { $lnk.IconLocation = $Icon }
     if ($Description) { $lnk.Description = $Description }
     $lnk.WorkingDirectory = Split-Path -Parent $TargetPath
     $lnk.Save()
@@ -392,13 +393,14 @@ function Install-ShortcutsTransactional {
     $targets = @()
     $shellExe = Join-Path $BinDir 'kimpor-shell.exe'
     $guardExe = Join-Path $BinDir 'kimpor-guard.exe'
-    $explorerExe = Join-Path $BinDir 'kimpor-explorer.exe'
+    $explorerExe = Join-Path $BinDir 'kimpors-dock.exe'
 
     if (Test-Path -LiteralPath $explorerExe -PathType Leaf) {
         $targets += @{
             Path = (Join-Path $StartMenuDir 'Kimpor Explorer.lnk')
             Target = $explorerExe
-            Args = ''
+            Args = '--explorer'
+            Icon = "$explorerExe,1"
             Desc = 'Kimpor File Explorer'
         }
     }
@@ -429,7 +431,7 @@ function Install-ShortcutsTransactional {
             Existed = $existed
             Bytes = $origBytes
         }
-        New-ShortcutFile -ShortcutPath $t.Path -TargetPath $t.Target -Arguments $t.Args -Description $t.Desc
+        New-ShortcutFile -ShortcutPath $t.Path -TargetPath $t.Target -Arguments $t.Args -Description $t.Desc -Icon $t['Icon']
         $created += $t.Path
     }
 
@@ -582,7 +584,7 @@ if ($Restore) {
             $verbKey = $pair[0]
             $cmdKey = $pair[1]
             $cmdSnap = Read-HkcuValueSnapshot -SubKey $cmdKey -ValueName ''
-            if ($cmdSnap.Existed -and ($cmdSnap.Value -as [string]) -match 'kimpor-explorer\.exe') {
+            if ($cmdSnap.Existed -and ($cmdSnap.Value -as [string]) -match 'kimpors-dock\.exe" --explorer') {
                 Remove-HkcuValue -SubKey $cmdKey -ValueName ''
                 $delSnap = Read-HkcuValueSnapshot -SubKey $cmdKey -ValueName 'DelegateExecute'
                 if ($delSnap.Existed -and ($delSnap.Value -as [string]) -eq '') {
@@ -689,7 +691,7 @@ if (-not $ReplaceShell) {
 
 # Post-stage absolute path & self-test validation before touching any registry key or shortcut (S1, S8).
 $guardInstalled = [System.IO.Path]::GetFullPath((Join-Path $stageDir 'kimpor-guard.exe'))
-$explorerInstalled = [System.IO.Path]::GetFullPath((Join-Path $stageDir 'kimpor-explorer.exe'))
+$explorerInstalled = [System.IO.Path]::GetFullPath((Join-Path $stageDir 'kimpors-dock.exe'))
 foreach ($bin in $RequiredBins) {
     $dest = [System.IO.Path]::GetFullPath((Join-Path $stageDir $bin))
     if (-not (Test-ValidWindowsPeExe -Path $dest)) {
@@ -699,7 +701,7 @@ foreach ($bin in $RequiredBins) {
     }
 }
 
-$folderCmd = "`"$explorerInstalled`" `"%1`""
+$folderCmd = "`"$explorerInstalled`" --explorer `"%1`""
 $plannedWrites = @(
     @{ SubKey = $FolderCmdSubKey;  ValueName = '';                Value = $folderCmd;      Kind = 'String' },
     @{ SubKey = $FolderCmdSubKey;  ValueName = 'DelegateExecute'; Value = '';              Kind = 'String' },

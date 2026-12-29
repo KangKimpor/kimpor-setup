@@ -38,16 +38,15 @@ fn fake_512_byte_pe_bytes() -> Vec<u8> {
 
 /// Copies the real compiled `kimpor-guard.exe` and `kimpor-shell.exe` (which must pass both strict
 /// PE section/entry-point validation and `--self-test`), plus real built PE executables for
-/// `kimpor-explorer.exe` and `kimpors-dock.exe`, into `dir` (S1).
-fn write_four_real_exes(dir: &Path) {
+/// `kimpors-dock.exe`, into `dir` (S1).
+fn write_real_exes(dir: &Path) {
     let guard_bin = Path::new(env!("CARGO_BIN_EXE_kimpor-guard"));
     let shell_bin = Path::new(env!("CARGO_BIN_EXE_kimpor-shell"));
     assert!(guard_bin.is_file(), "built kimpor-guard.exe missing");
     assert!(shell_bin.is_file(), "built kimpor-shell.exe missing");
     std::fs::copy(guard_bin, dir.join("kimpor-guard.exe")).unwrap();
     std::fs::copy(shell_bin, dir.join("kimpor-shell.exe")).unwrap();
-    // Use real compiled PE binaries for explorer/dock fixtures when testing shell crate in isolation.
-    std::fs::copy(guard_bin, dir.join("kimpor-explorer.exe")).unwrap();
+    // A real compiled PE stands in for the dock when testing the shell crate in isolation.
     std::fs::copy(guard_bin, dir.join("kimpors-dock.exe")).unwrap();
 }
 
@@ -123,7 +122,6 @@ fn install_script_refuses_missing_and_empty_or_non_pe_binaries() {
     let shell_bin = Path::new(env!("CARGO_BIN_EXE_kimpor-shell"));
     std::fs::copy(guard_bin, src.join("kimpor-guard.exe")).unwrap();
     std::fs::copy(shell_bin, src.join("kimpor-shell.exe")).unwrap();
-    std::fs::copy(guard_bin, src.join("kimpors-dock.exe")).unwrap();
     let out = run_ps(&[
         "-File",
         &install_script().to_string_lossy(),
@@ -139,10 +137,10 @@ fn install_script_refuses_missing_and_empty_or_non_pe_binaries() {
         "-RegistryRoot",
         &reg.root_subkey,
     ]);
-    assert!(!out.status.success(), "must refuse missing kimpor-explorer.exe");
+    assert!(!out.status.success(), "must refuse missing kimpors-dock.exe");
 
     // 2. Empty / stub non-PE file -> ALSO refused!
-    std::fs::write(src.join("kimpor-explorer.exe"), b"").unwrap();
+    std::fs::write(src.join("kimpors-dock.exe"), b"").unwrap();
     let out2 = run_ps(&[
         "-File",
         &install_script().to_string_lossy(),
@@ -166,7 +164,7 @@ fn install_script_refuses_missing_and_empty_or_non_pe_binaries() {
     );
 
     // 3. 512-byte fake PE header with no real sections or entry point -> ALSO refused (S1)!
-    std::fs::write(src.join("kimpor-explorer.exe"), fake_512_byte_pe_bytes()).unwrap();
+    std::fs::write(src.join("kimpors-dock.exe"), fake_512_byte_pe_bytes()).unwrap();
     let out3 = run_ps(&[
         "-File",
         &install_script().to_string_lossy(),
@@ -205,7 +203,7 @@ fn install_preserves_existing_winlogon_values_versions_installs_and_restores_saf
     let cfg = temp_dir("roundtrip-cfg");
     let sm = temp_dir("roundtrip-sm");
     let reg = ThrowawayRegGuard::new("roundtrip");
-    write_four_real_exes(&src);
+    write_real_exes(&src);
 
     // Pre-populate sibling Winlogon value (ExcludeProfileDirs) AND an existing Folder DelegateExecute
     // AND a user shortcut inside StartMenuDir that must NOT be deleted on -Restore!
@@ -393,7 +391,7 @@ fn install_rollback_reverts_shortcuts_and_registry_and_pruning_preserves_custom_
     let cfg = temp_dir("s8-cfg");
     let sm = temp_dir("s8-sm");
     let reg = ThrowawayRegGuard::new("s8");
-    write_four_real_exes(&src);
+    write_real_exes(&src);
 
     // 1. Place an unrelated folder inside versions\; pruning across 3 installs must NEVER touch it (S8).
     let custom_dir = dst.join("versions").join("user-custom-backup");

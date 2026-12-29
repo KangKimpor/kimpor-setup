@@ -2062,7 +2062,7 @@ fn activate_or_toggle_group(windows: &[TrackedWindow]) {
 }
 
 fn launch_taskbar_target(target: &str, new_window: bool) {
-    if target.to_lowercase().ends_with(kimpor_common::EXPLORER_EXE) {
+    if kimpor_common::is_explorer(target) {
         open_folder(None, new_window);
     } else {
         launch_async(target.to_string(), None, None);
@@ -2105,7 +2105,7 @@ fn load_taskbar_pins(config_dir: &Path) -> Vec<PinnedTaskbarApp> {
 
 fn default_taskbar_pins() -> Vec<PinnedTaskbarApp> {
     let mut pins = Vec::new();
-    if let Some(exp) = kimpor_common::sibling(kimpor_common::EXPLORER_EXE) {
+    if let Some(exp) = kimpor_common::sibling(kimpor_common::DOCK_EXE) {
         let t = exp.to_string_lossy().into_owned();
         pins.push(PinnedTaskbarApp {
             name: "Kimpor Explorer".into(),

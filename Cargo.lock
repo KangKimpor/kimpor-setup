@@ -35,6 +35,7 @@ name = "kimpors-dock"
 version = "0.1.0"
 dependencies = [
  "kimpor-common",
+ "kimpor-explorer",
  "windows",
  "windows-core",
  "windows-numerics",

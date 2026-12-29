@@ -6,7 +6,8 @@ use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{LPARAM, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, RegisterWindowMessageW, SendMessageTimeoutW, SMTO_ABORTIFHUNG};
 
-pub const EXPLORER_EXE: &str = "kimpor-explorer.exe";
+/// The file manager lives inside the dock's program; this first argument selects it.
+pub const EXPLORER_ARG: &str = "--explorer";
 pub const SHELL_EXE: &str = "kimpor-shell.exe";
 pub const GUARD_EXE: &str = "kimpor-guard.exe";
 pub const DOCK_EXE: &str = "kimpors-dock.exe";
@@ -72,6 +73,12 @@ pub fn write_taskbar(dir: &Path, taskbar: Taskbar) -> std::io::Result<()> {
 /// The program of that name in the same folder as the running one, if it is there.
 pub fn sibling(exe: &str) -> Option<PathBuf> {
     Some(std::env::current_exe().ok()?.with_file_name(exe)).filter(|p| p.is_file())
+}
+
+/// Whether launching or pinning `path` means the file manager: the dock's own program. The dock
+/// never pins itself, so its path anywhere in a list of apps stands for Kimpor's Explorer.
+pub fn is_explorer(path: &str) -> bool {
+    Path::new(path).file_name().is_some_and(|n| n.eq_ignore_ascii_case(DOCK_EXE))
 }
 
 /// Whether the Kimpor shell is running.

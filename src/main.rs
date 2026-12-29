@@ -62,6 +62,11 @@ fn main() {
         // config, taskbar or single-instance work.
         return;
     }
+    if arg == kimpor_common::EXPLORER_ARG {
+        // The file manager is its own process of this program and shares nothing with the dock.
+        let args = std::env::args().take(1).chain(std::env::args().skip(2)).collect();
+        return kimpor_explorer::run(args);
+    }
     if arg == "--restore" {
         // Escape hatch: brings the Windows taskbar back whatever state things are in.
         return taskbar::rescue(true);

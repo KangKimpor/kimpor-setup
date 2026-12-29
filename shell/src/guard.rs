@@ -617,7 +617,7 @@ impl GuardHost for Win32GuardHost {
         ] {
             if read_hkcu_string(cmd_key, "")
                 .as_deref()
-                .is_some_and(|v| v.to_ascii_lowercase().contains("kimpor-explorer.exe"))
+                .is_some_and(|v| v.to_ascii_lowercase().contains("kimpors-dock.exe\" --explorer"))
             {
                 return true;
             }
@@ -980,7 +980,7 @@ fn delete_hkcu_shell_value_if_kimpor() -> Result<bool, String> {
 
 /// Removes Kimpor-owned HKCU folder/directory/drive open command & DelegateExecute overrides
 /// during automatic fallback or `--restore`, touching ONLY keys currently pointing to
-/// `kimpor-explorer.exe`.
+/// Kimpor's Explorer.
 fn restore_kimpor_folder_handlers() -> Result<(), String> {
     for (verb_key, cmd_key) in [
         (None, r"Software\Classes\Folder\shell\open\command"),
@@ -996,7 +996,7 @@ fn restore_kimpor_folder_handlers() -> Result<(), String> {
         let cmd_val = read_hkcu_string(cmd_key, "");
         if cmd_val
             .as_deref()
-            .is_some_and(|v| v.to_lowercase().contains("kimpor-explorer.exe"))
+            .is_some_and(|v| v.to_lowercase().contains("kimpors-dock.exe\" --explorer"))
         {
             delete_hkcu_value(cmd_key, "")?;
             // Only remove DelegateExecute if it is the empty string override we wrote.
@@ -1224,8 +1224,10 @@ fn is_restore_mutex_held() -> bool {
     }
 }
 
-/// Enumerates all windows owned by `kimpor-shell.exe` or `kimpors-dock.exe` (including hidden
+/// Enumerates all windows owned by `kimpor-shell.exe` or the dock (including hidden
 /// host/message windows) so `stop_shell_and_dock` can verify both actually exited (S7).
+/// The file manager runs from the dock's program too and must be left running: a restore must
+/// never cut off a copy or move that is in progress.
 fn find_shell_and_dock_windows() -> Vec<(HWND, u32)> {
     let mut found: Vec<(HWND, u32)> = Vec::new();
     unsafe {
@@ -1262,7 +1264,24 @@ fn find_shell_and_dock_windows() -> Vec<(HWND, u32)> {
         }
         let _ = EnumWindows(Some(enum_cb), LPARAM(&mut found as *mut _ as isize));
     }
+    let file_managers = file_manager_pids();
+    found.retain(|(_, pid)| !file_managers.contains(pid));
     found
+}
+
+/// Processes that own a Kimpor's Explorer window.
+fn file_manager_pids() -> Vec<u32> {
+    let mut pids = Vec::new();
+    let mut after = None;
+    unsafe {
+        while let Ok(h) = FindWindowExW(None, after, w!("KimporExplorerMainWindow"), PCWSTR::null()) {
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(h, Some(&mut pid));
+            pids.push(pid);
+            after = Some(h);
+        }
+    }
+    pids
 }
 
 fn load_install_state(config_dir: &Path) -> Option<guard_core::InstallStateRecord> {

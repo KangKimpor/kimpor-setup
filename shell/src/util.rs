@@ -54,15 +54,16 @@ pub fn system_exe(name: &str) -> PathBuf {
     PathBuf::from(dir).join(name)
 }
 
-/// Launches `kimpor-explorer.exe` with an optional target path/URI; falls back to `ShellExecuteExW`.
+/// Launches Kimpor's Explorer with an optional target path/URI; falls back to `ShellExecuteExW`.
 pub fn open_folder(target: Option<&str>, new_window: bool) {
     let target = target.map(|s| s.to_string());
     let _ = std::thread::Builder::new()
         .name("open-folder".into())
         .stack_size(128 << 10)
         .spawn(move || {
-            if let Some(exe) = kimpor_common::sibling(kimpor_common::EXPLORER_EXE) {
+            if let Some(exe) = kimpor_common::sibling(kimpor_common::DOCK_EXE) {
                 let mut cmd = std::process::Command::new(&exe);
+                cmd.arg(kimpor_common::EXPLORER_ARG);
                 if new_window {
                     cmd.arg("--new-window");
                 }
@@ -178,6 +179,16 @@ pub fn shell_execute_sync(file: &str, params: Option<&str>, verb: Option<&str>) 
 /// Extracts a square premultiplied BGRA icon from a file, folder, shortcut, or `shell:AppsFolder\...`.
 pub fn extract_shell_icon(path: &str, size: i32) -> Option<RgbaIcon> {
     unsafe {
+        // The dock's program stands for the file manager here, whose icon is the second one in it.
+        if kimpor_common::is_explorer(path) {
+            let mut icon = HICON::default();
+            windows::Win32::UI::Shell::SHDefExtractIconW(&HSTRING::from(path), 1, 0, Some(&mut icon), None, size as u32)
+                .ok()
+                .ok()?;
+            let out = hicon_to_bgra(icon, size);
+            let _ = windows::Win32::UI::WindowsAndMessaging::DestroyIcon(icon);
+            return out;
+        }
         let item: IShellItem =
             SHCreateItemFromParsingName(&HSTRING::from(path), None).ok()?;
         let factory: IShellItemImageFactory = item.cast().ok()?;
@@ -576,7 +587,7 @@ pub fn enumerate_installed_apps() -> Vec<AppEntry> {
             }
         }
         CoUninitialize();
-        if let Some(exp) = kimpor_common::sibling(kimpor_common::EXPLORER_EXE) {
+        if let Some(exp) = kimpor_common::sibling(kimpor_common::DOCK_EXE) {
             out.push(AppEntry {
                 name: "Kimpor Explorer".into(),
                 target: exp.to_string_lossy().into_owned(),

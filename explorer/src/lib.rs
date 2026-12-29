@@ -1,4 +1,4 @@
-#![windows_subsystem = "windows"]
+//! Kimpor's Explorer. It runs inside `kimpors-dock.exe --explorer`.
 
 mod address;
 mod cli;
@@ -24,10 +24,12 @@ mod window;
 use windows::Win32::System::Ole::{OleInitialize, OleUninitialize};
 use windows::Win32::UI::HiDpi::{SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2};
 
-fn main() {
-    // Installer staging check: exit 0 immediately before any DPI, OLE, config, registry,
+/// Runs the file manager until its window closes. `args` is a command line without
+/// `--explorer`: the program name first, then what to open.
+pub fn run(args: Vec<String>) {
+    // Installer staging check: return before any DPI, OLE, config, registry,
     // window creation, or single-instance IPC handoff.
-    if cli::is_self_test(std::env::args()) {
+    if cli::is_self_test(&args) {
         return;
     }
 
@@ -37,7 +39,7 @@ fn main() {
         let _ = OleInitialize(None);
     }
 
-    let req = cli::parse_args(std::env::args());
+    let req = cli::parse_args(&args);
 
     // Single-instance handoff: unless `--new-window` is specified, open in the existing window.
     if !window::try_hand_off_to_existing(&req) {

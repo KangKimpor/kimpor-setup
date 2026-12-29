@@ -51,6 +51,14 @@ pub fn from_window(hwnd: HWND, clear: bool) -> Option<Vec<u8>> {
 
 fn shell_image(path: &str) -> Result<Pixels> {
     unsafe {
+        // This program's own icon is the dock's. Where it stands for the file manager, use the second.
+        if kimpor_common::is_explorer(path) {
+            let mut icon = HICON::default();
+            SHDefExtractIconW(&HSTRING::from(path), 1, 0, Some(&mut icon), None, 256).ok()?;
+            let px = small(icon, 256);
+            let _ = DestroyIcon(icon);
+            return px.map(|px| Pixels { w: 256, h: 256, px }).ok_or_else(|| E_FAIL.into());
+        }
         let item: IShellItem = SHCreateItemFromParsingName(&HSTRING::from(path), None)?;
         let factory: IShellItemImageFactory = item.cast()?;
         let get = |n| {

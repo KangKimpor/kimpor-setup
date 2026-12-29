@@ -537,7 +537,7 @@ pub fn try_hand_off_to_existing(req: &LaunchRequest) -> bool {
 pub fn run_app(initial: LaunchRequest) {
     unsafe {
         let hinst = GetModuleHandleW(None).unwrap_or_default();
-        let hicon = LoadIconW(Some(hinst.into()), PCWSTR(1 as *const u16)).unwrap_or(HICON::default());
+        let hicon = LoadIconW(Some(hinst.into()), PCWSTR(2 as *const u16)).unwrap_or(HICON::default());
         let wc = WNDCLASSEXW {
             cbSize: size_of::<WNDCLASSEXW>() as u32,
             style: CS_HREDRAW | CS_VREDRAW | CS_DBLCLKS,
@@ -3352,6 +3352,7 @@ impl ExplorerWindow {
         if let Ok(exe) = std::env::current_exe() {
             let addr = self.tabs[self.active_tab].location.address_text();
             let _ = std::process::Command::new(exe)
+                .arg(kimpor_common::EXPLORER_ARG)
                 .arg("--new-window")
                 .arg(addr)
                 .spawn();
