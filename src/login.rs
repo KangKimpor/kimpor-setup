@@ -8,10 +8,47 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
 const RUN_KEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+const WINLOGON_KEY: &str = "Software\\Microsoft\\Windows NT\\CurrentVersion\\Winlogon";
 const NAME: &str = "KimporsDock";
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 static ENABLED: AtomicBool = AtomicBool::new(false);
+
+/// True when the HKCU Winlogon `Shell` string names `kimpor-guard.exe` (read-only check).
+pub fn winlogon_shell_names_guard(value: Option<&str>) -> bool {
+    let Some(s) = value.map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    let is_guard = |p: &str| {
+        Path::new(p)
+            .file_name()
+            .is_some_and(|n| n.eq_ignore_ascii_case(kimpor_common::GUARD_EXE))
+    };
+    if let Some(rest) = s.strip_prefix('"') {
+        return rest.split('"').next().is_some_and(is_guard);
+    }
+    is_guard(s) || s.split_whitespace().next().is_some_and(is_guard)
+}
+
+/// With `--autostart`, when Kimpor shell is the user's shell (running, or HKCU Winlogon `Shell`
+/// names `kimpor-guard.exe`) and the stored taskbar choice is not `Kimpor`, exit quietly so an
+/// old logon task or Run entry never starts the dock beside the Windows 11 taskbar.
+pub fn should_exit_on_autostart(
+    autostart: bool,
+    kimpor_shell_running: bool,
+    winlogon_shell: Option<&str>,
+    stored_taskbar: kimpor_common::Taskbar,
+) -> bool {
+    let kimpor_is_shell = kimpor_shell_running || winlogon_shell_names_guard(winlogon_shell);
+    autostart && kimpor_is_shell && stored_taskbar != kimpor_common::Taskbar::Kimpor
+}
+
+/// Read-only startup guard for `--autostart`: does not modify registry or login tasks.
+pub fn autostart_blocked_by_kimpor_shell() -> bool {
+    let winlogon = reg::string(WINLOGON_KEY, "Shell");
+    let stored = kimpor_common::read_taskbar(&kimpor_common::config_dir());
+    should_exit_on_autostart(true, kimpor_common::shell_running(), winlogon.as_deref(), stored)
+}
 
 /// Whether `init` should check HKCU Run and Task Scheduler at startup.
 /// Under Kimpor shell, the shell itself owns login startup based on `shell.ini`.
@@ -202,6 +239,35 @@ mod tests {
         assert!(!should_probe_at_start(true, false));
         assert!(!should_probe_at_start(false, true));
         assert!(!should_probe_at_start(true, true));
+    }
+
+    #[test]
+    fn autostart_exits_quietly_when_kimpor_shell_wants_windows11() {
+        use kimpor_common::Taskbar::*;
+        assert!(winlogon_shell_names_guard(Some(r"C:\Users\Por\AppData\Local\KimporsDock\bin\kimpor-guard.exe")));
+        assert!(winlogon_shell_names_guard(Some(r"C:\Users\Kim Por\bin\KIMPOR-GUARD.EXE")));
+        assert!(winlogon_shell_names_guard(Some(r#""C:\Users\Kim Por\bin\kimpor-guard.exe" --flag"#)));
+        assert!(winlogon_shell_names_guard(Some(r"C:\Users\ក\kimpor-guard.exe")));
+        assert!(winlogon_shell_names_guard(Some("kimpor-guard.exe")));
+        assert!(!winlogon_shell_names_guard(Some("explorer.exe")));
+        assert!(!winlogon_shell_names_guard(Some(r"C:\kimpor-guard.exe\other.exe")));
+        assert!(!winlogon_shell_names_guard(Some("")));
+        assert!(!winlogon_shell_names_guard(None));
+
+        let guard = Some(r"C:\Bin\kimpor-guard.exe");
+        // Running Kimpor shell or Winlogon naming kimpor-guard.exe with non-Kimpor choice -> exit.
+        assert!(should_exit_on_autostart(true, true, None, Windows11));
+        assert!(should_exit_on_autostart(true, false, guard, Windows11));
+        assert!(should_exit_on_autostart(true, true, guard, Windows11));
+        // Stored choice is Kimpor -> allow autostart.
+        assert!(!should_exit_on_autostart(true, true, guard, Kimpor));
+        assert!(!should_exit_on_autostart(true, false, guard, Kimpor));
+        // Explorer is the user's shell -> allow autostart.
+        assert!(!should_exit_on_autostart(true, false, None, Windows11));
+        assert!(!should_exit_on_autostart(true, false, Some("explorer.exe"), Windows11));
+        // Manual launch (not --autostart) -> never blocked (used to switch dock ON).
+        assert!(!should_exit_on_autostart(false, true, guard, Windows11));
+        assert!(!should_exit_on_autostart(false, false, guard, Windows11));
     }
 
     #[test]

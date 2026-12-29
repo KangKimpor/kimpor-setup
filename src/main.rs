@@ -77,6 +77,10 @@ fn main() {
     if arg == "--quit" {
         return;
     }
+    let autostart = arg == "--autostart";
+    if !cfg!(feature = "snapshot") && autostart && login::autostart_blocked_by_kimpor_shell() {
+        return;
+    }
 
     let default_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
@@ -88,7 +92,6 @@ fn main() {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
     }
-    let autostart = arg == "--autostart";
     if let Err(e) = run(autostart) {
         taskbar::rescue(false);
         let text = windows::core::HSTRING::from(format!("Kimpor's Dock could not start.\n\n{e}"));
