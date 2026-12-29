@@ -607,6 +607,38 @@ unsafe extern "system" fn main_wnd_proc(
         let raw = Rc::into_raw(rc.clone());
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, raw as isize);
         rc.borrow_mut().after_create(rc.clone());
+        // Trigger WM_NCCALCSIZE strictly AFTER dropping RefMut so our custom borderless frame applies!
+        let _ = SetWindowPos(
+            hwnd,
+            None,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED | SWP_NOACTIVATE,
+        );
+        return LRESULT(0);
+    }
+
+    // Handle WM_NCCALCSIZE directly without requiring RefMut so re-entrant SetWindowPos never
+    // falls back to DefWindowProcW and restores the default Win32 caption bar.
+    if msg == WM_NCCALCSIZE {
+        if wparam.0 != 0 {
+            let params = &mut *(lparam.0 as *mut NCCALCSIZE_PARAMS);
+            if IsZoomed(hwnd).as_bool() {
+                let mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+                let mut mi = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+                if GetMonitorInfoW(mon, &mut mi).as_bool() {
+                    params.rgrc[0] = mi.rcWork;
+                }
+            } else {
+                let dpi = GetDpiForWindow(hwnd).max(96) as f32;
+                let border = (dpi / 96.0 * 6.0).round() as i32;
+                params.rgrc[0].left += border;
+                params.rgrc[0].right -= border;
+                params.rgrc[0].bottom -= border;
+            }
+        }
         return LRESULT(0);
     }
 
@@ -1111,18 +1143,6 @@ impl ExplorerWindow {
         self.recompute_layout();
         self.refresh_drives_async();
         self.reload_tab(0, false);
-
-        unsafe {
-            let _ = SetWindowPos(
-                self.hwnd,
-                None,
-                0,
-                0,
-                0,
-                0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED | SWP_NOACTIVATE,
-            );
-        }
     }
 
     /// Registers `SHChangeNotifyRegister` on the shell namespace root so virtual folders
@@ -1580,6 +1600,7 @@ impl ExplorerWindow {
             if was_searching {
                 self.reload_tab(tab_idx, false);
             }
+            self.update_window_title();
             self.recompute_layout();
             self.invalidate();
             return;
@@ -1617,6 +1638,7 @@ impl ExplorerWindow {
                     .collect();
                 tab.loading = false;
                 tab.apply_loaded_entries(matches);
+                self.update_window_title();
                 self.recompute_layout();
                 self.invalidate();
                 return;
@@ -1650,6 +1672,7 @@ impl ExplorerWindow {
                     .collect();
                 tab.loading = false;
                 tab.apply_loaded_entries(matches);
+                self.update_window_title();
                 self.recompute_layout();
                 self.invalidate();
                 return;
@@ -1696,6 +1719,7 @@ impl ExplorerWindow {
             }
         }
 
+        self.update_window_title();
         self.recompute_layout();
         self.invalidate();
     }
@@ -3845,9 +3869,11 @@ impl ExplorerWindow {
         let _ = thread::Builder::new().name("explorer-paste".into()).spawn(move || {
             unsafe {
                 let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-                let stream = IStream::from_raw(stream_ptr as *mut _);
+                // CoGetInterfaceAndReleaseStream ALWAYS releases the stream itself;
+                // wrap in ManuallyDrop so Rust never double-releases the COM IStream!
+                let stream = std::mem::ManuallyDrop::new(IStream::from_raw(stream_ptr as *mut _));
                 let opts = OpOptions { hwnd: Some(HWND(hwnd_raw as *mut _)), silent: false };
-                let ev = match CoGetInterfaceAndReleaseStream::<_, IShellItemArray>(&stream) {
+                let ev = match CoGetInterfaceAndReleaseStream::<_, IShellItemArray>(&*stream) {
                     Ok(arr) => match paste_shell_array(&arr, &dest_dir, is_move, opts) {
                         Ok(outcome) => BgEvent::OpDone {
                             tab_id,
