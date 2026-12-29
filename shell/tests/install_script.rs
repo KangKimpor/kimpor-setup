@@ -63,6 +63,11 @@ impl ThrowawayRegGuard {
         let _ = Command::new("reg")
             .args(["delete", &format!(r"HKCU\{}", self.root_subkey), "/f"])
             .output();
+        // Also remove the parent HKCU\Software\KimporTest if it is now completely empty.
+        let ps = r"$k = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Software\KimporTest', $false); if ($null -ne $k) { $empty = ($k.SubKeyCount -eq 0 -and $k.ValueCount -eq 0); $k.Dispose(); if ($empty) { [Microsoft.Win32.Registry]::CurrentUser.DeleteSubKey('Software\KimporTest', $false) } }";
+        let _ = Command::new("powershell")
+            .args(["-NoProfile", "-NonInteractive", "-Command", ps])
+            .output();
     }
 }
 
