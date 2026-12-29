@@ -386,6 +386,7 @@ pub fn compute_work_area_from_base(
     }
 }
 
+#[cfg(test)]
 pub fn compute_work_area(monitor: RECT, taskbar_height_px: i32) -> RECT {
     compute_work_area_from_base(monitor, monitor, taskbar_height_px)
 }
