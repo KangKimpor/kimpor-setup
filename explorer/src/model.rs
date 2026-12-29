@@ -1,6 +1,7 @@
 //! Core pure data types shared across Kimpor's Explorer.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 /// Where a tab is currently navigated.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -159,8 +160,11 @@ pub struct FileEntry {
     /// Windows FILETIME (100-ns intervals since 1601-01-01 UTC).
     pub modified: u64,
     pub created: u64,
-    pub file_type: String,
-    pub extension: String,
+    /// Shared display type label (e.g. "Text Document"); cache-friendly Arc since most entries
+    /// in a folder share a handful of distinct types.
+    pub file_type: Arc<str>,
+    /// Shared lowercase-or-original extension string; Arc avoids per-entry string allocation.
+    pub extension: Arc<str>,
     /// Relative folder hint (used in Search results & Recycle Bin original location).
     pub original_location: String,
     /// Deletion timestamp (Recycle Bin).

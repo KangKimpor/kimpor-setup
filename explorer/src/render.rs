@@ -4,7 +4,9 @@
 //! with automatic fallback to `ID2D1HwndRenderTarget`.
 
 use crate::icons::IconKey;
+use std::cell::RefCell;
 use std::collections::HashMap;
+use std::sync::Arc;
 use windows::core::{w, Interface, Result, HSTRING};
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Direct2D::Common::{
@@ -30,7 +32,8 @@ use windows::Win32::Graphics::DirectComposition::{
     DCompositionCreateDevice, IDCompositionDevice, IDCompositionTarget, IDCompositionVisual,
 };
 use windows::Win32::Graphics::DirectWrite::{
-    DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat, DWRITE_FACTORY_TYPE_SHARED,
+    DWriteCreateFactory, IDWriteFactory, IDWriteInlineObject, IDWriteTextFormat, IDWriteTextLayout,
+    DWRITE_FACTORY_TYPE_SHARED,
     DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT,
     DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
     DWRITE_PARAGRAPH_ALIGNMENT_NEAR, DWRITE_TEXT_ALIGNMENT, DWRITE_TEXT_ALIGNMENT_CENTER,
@@ -75,6 +78,15 @@ enum Backend {
     },
 }
 
+impl Backend {
+    fn render_target(&self) -> Result<ID2D1RenderTarget> {
+        match self {
+            Backend::DComp { dc, .. } => dc.cast(),
+            Backend::Hwnd { rt } => rt.cast(),
+        }
+    }
+}
+
 struct CachedBitmap {
     bmp: ID2D1Bitmap,
     width: u32,
@@ -82,63 +94,65 @@ struct CachedBitmap {
     last_used: u64,
 }
 
-pub struct Renderer {
-    hwnd: HWND,
-    factory: ID2D1Factory1,
-    dwrite: IDWriteFactory,
-    backend: Backend,
-    brush: Option<ID2D1SolidColorBrush>,
-    bitmaps: HashMap<IconKey, CachedBitmap>,
-    preview_bmp: Option<(ID2D1Bitmap, u32, u32)>,
-    frame_tick: u64,
-    /// Incremented whenever bitmaps are evicted or cleared so callers reload visible icons (fixes #25).
-    pub eviction_epoch: u64,
-    pub dpi: f32,
-    pub width_px: u32,
-    pub height_px: u32,
-    pub transparent_backdrop: bool,
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct FormatKey {
+    icons: bool,
+    size_bits: u32,
+    weight: u8,
+    align: u8,
+    vcenter: bool,
+    wrap: bool,
 }
 
-impl Renderer {
-    pub fn new(hwnd: HWND, width_px: u32, height_px: u32, dpi: f32, mica_ok: bool) -> Result<Self> {
-        let w = width_px.max(1);
-        let h = height_px.max(1);
-        unsafe {
-            let factory: ID2D1Factory1 = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
-            let dwrite: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
-
-            let (backend, transparent_backdrop) = match Self::create_dcomp(&factory, hwnd, w, h, dpi) {
-                Ok(b) => (b, mica_ok),
-                Err(_) => (Self::create_hwnd_rt(&factory, hwnd, w, h, dpi)?, false),
-            };
-
-            let mut r = Self {
-                hwnd,
-                factory,
-                dwrite,
-                backend,
-                brush: None,
-                bitmaps: HashMap::new(),
-                preview_bmp: None,
-                frame_tick: 0,
-                eviction_epoch: 0,
-                dpi,
-                width_px: w,
-                height_px: h,
-                transparent_backdrop,
-            };
-            r.ensure_brush();
-            Ok(r)
+impl FormatKey {
+    fn new(icons: bool, size: f32, weight: TextWeight, align: TextAlign, vcenter: bool, wrap: bool) -> Self {
+        Self {
+            icons,
+            size_bits: size.to_bits(),
+            weight: match weight {
+                TextWeight::Normal => 0,
+                TextWeight::SemiBold => 1,
+            },
+            align: match align {
+                TextAlign::Left => 0,
+                TextAlign::Center => 1,
+                TextAlign::Right => 2,
+            },
+            vcenter,
+            wrap,
         }
     }
+}
 
-    unsafe fn create_dcomp(
-        factory: &ID2D1Factory1,
-        hwnd: HWND,
-        w: u32,
-        h: u32,
-        dpi: f32,
-    ) -> Result<Backend> {
+struct CachedFormat {
+    fmt: IDWriteTextFormat,
+    ellipsis: Option<IDWriteInlineObject>,
+}
+
+/// Process-wide (per UI thread) GPU resources. Creating a hardware D3D11 device costs
+/// 100+ ms, so every window shares one device, DXGI factory, D2D device, and D2D factory.
+#[derive(Clone)]
+struct GpuParts {
+    factory: ID2D1Factory1,
+    d3d: ID3D11Device,
+    dxgi_dev: IDXGIDevice,
+    dxgi_factory: IDXGIFactory2,
+    d2d_device: ID2D1Device,
+}
+
+enum SharedGpu {
+    Uninit,
+    Failed,
+    Ready(GpuParts),
+}
+
+thread_local! {
+    static SHARED_GPU: RefCell<SharedGpu> = const { RefCell::new(SharedGpu::Uninit) };
+}
+
+impl GpuParts {
+    unsafe fn create() -> Result<Self> {
+        let factory: ID2D1Factory1 = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
         let flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT;
         let mut d3d = None;
         let hr = D3D11CreateDevice(
@@ -169,7 +183,136 @@ impl Renderer {
         let dxgi_dev: IDXGIDevice = d3d.cast()?;
         let adapter = dxgi_dev.GetAdapter()?;
         let dxgi_factory: IDXGIFactory2 = adapter.GetParent()?;
+        let d2d_device = factory.CreateDevice(&dxgi_dev)?;
+        Ok(Self {
+            factory,
+            d3d,
+            dxgi_dev,
+            dxgi_factory,
+            d2d_device,
+        })
+    }
+}
 
+fn shared_gpu() -> Option<GpuParts> {
+    SHARED_GPU.with(|cell| {
+        let mut state = cell.borrow_mut();
+        match &*state {
+            SharedGpu::Ready(gpu) => Some(gpu.clone()),
+            SharedGpu::Failed => None,
+            SharedGpu::Uninit => {
+                let created = unsafe { GpuParts::create() };
+                match created {
+                    Ok(gpu) => {
+                        let parts = gpu.clone();
+                        *state = SharedGpu::Ready(gpu);
+                        Some(parts)
+                    }
+                    Err(_) => {
+                        *state = SharedGpu::Failed;
+                        None
+                    }
+                }
+            }
+        }
+    })
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct LayoutShape {
+    fmt: FormatKey,
+    max_w_bits: u32,
+    max_h_bits: u32,
+}
+
+#[derive(Default)]
+struct LayoutCache {
+    by_shape: HashMap<LayoutShape, HashMap<String, IDWriteTextLayout>>,
+    entries: usize,
+}
+
+pub struct Renderer {
+    hwnd: HWND,
+    factory: ID2D1Factory1,
+    dwrite: IDWriteFactory,
+    backend: Backend,
+    rt_cache: ID2D1RenderTarget,
+    brush: Option<ID2D1SolidColorBrush>,
+    formats: RefCell<HashMap<FormatKey, CachedFormat>>,
+    layouts: RefCell<LayoutCache>,
+    measures: RefCell<HashMap<(u32, u8), HashMap<String, f32>>>,
+    measure_entries: std::cell::Cell<usize>,
+    utf16_scratch: RefCell<Vec<u16>>,
+    /// Bitmaps keyed by (icon size, thumbnail flag) then item id, so drawing can look up an
+    /// icon by borrowed `&str` without allocating an owned `IconKey` each frame.
+    bitmaps: HashMap<(u32, bool), HashMap<Arc<str>, CachedBitmap>>,
+    preview_bmp: Option<(ID2D1Bitmap, u32, u32)>,
+    frame_tick: u64,
+    /// Incremented whenever bitmaps are evicted or cleared so callers reload visible icons (fixes #25).
+    pub eviction_epoch: u64,
+    pub dpi: f32,
+    pub width_px: u32,
+    pub height_px: u32,
+    pub transparent_backdrop: bool,
+    /// Benchmark-only hook: present with zero vsync interval to time CPU frame work.
+    pub skip_present_sync: bool,
+}
+
+impl Renderer {
+    pub fn new(hwnd: HWND, width_px: u32, height_px: u32, dpi: f32, mica_ok: bool) -> Result<Self> {
+        let w = width_px.max(1);
+        let h = height_px.max(1);
+        unsafe {
+            let dwrite: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
+            let gpu = shared_gpu();
+            let factory: ID2D1Factory1 = match &gpu {
+                Some(g) => g.factory.clone(),
+                None => D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?,
+            };
+
+            let (backend, transparent_backdrop) = match &gpu {
+                Some(g) => match Self::create_dcomp(g, hwnd, w, h, dpi) {
+                    Ok(b) => (b, mica_ok),
+                    Err(_) => (Self::create_hwnd_rt(&factory, hwnd, w, h, dpi)?, false),
+                },
+                None => (Self::create_hwnd_rt(&factory, hwnd, w, h, dpi)?, false),
+            };
+            let rt_cache = backend.render_target()?;
+
+            let mut r = Self {
+                hwnd,
+                factory,
+                dwrite,
+                backend,
+                rt_cache,
+                brush: None,
+                formats: RefCell::new(HashMap::new()),
+                layouts: RefCell::new(LayoutCache::default()),
+                measures: RefCell::new(HashMap::new()),
+                measure_entries: std::cell::Cell::new(0),
+                utf16_scratch: RefCell::new(Vec::with_capacity(64)),
+                bitmaps: HashMap::new(),
+                preview_bmp: None,
+                frame_tick: 0,
+                eviction_epoch: 0,
+                dpi,
+                width_px: w,
+                height_px: h,
+                transparent_backdrop,
+                skip_present_sync: false,
+            };
+            r.ensure_brush();
+            Ok(r)
+        }
+    }
+
+    unsafe fn create_dcomp(
+        gpu: &GpuParts,
+        hwnd: HWND,
+        w: u32,
+        h: u32,
+        dpi: f32,
+    ) -> Result<Backend> {
         let desc = DXGI_SWAP_CHAIN_DESC1 {
             Width: w,
             Height: h,
@@ -183,14 +326,15 @@ impl Renderer {
             AlphaMode: DXGI_ALPHA_MODE_PREMULTIPLIED,
             Flags: 0,
         };
-        let swap_chain = dxgi_factory.CreateSwapChainForComposition(&dxgi_dev, &desc, None)?;
+        let swap_chain =
+            gpu.dxgi_factory
+                .CreateSwapChainForComposition(&gpu.dxgi_dev, &desc, None)?;
 
-        let d2d_device = factory.CreateDevice(&dxgi_dev)?;
-        let dc = d2d_device.CreateDeviceContext(Default::default())?;
+        let dc = gpu.d2d_device.CreateDeviceContext(Default::default())?;
         dc.SetDpi(dpi, dpi);
         dc.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
 
-        let dcomp: IDCompositionDevice = DCompositionCreateDevice(&dxgi_dev)?;
+        let dcomp: IDCompositionDevice = DCompositionCreateDevice(&gpu.dxgi_dev)?;
         // `topmost = false` keeps our Direct2D surface BEHIND native WS_CHILD EDIT windows!
         let target = dcomp.CreateTargetForHwnd(hwnd, false)?;
         let visual = dcomp.CreateVisual()?;
@@ -200,8 +344,8 @@ impl Renderer {
 
         let back_bmp = Self::bind_back_buffer(&dc, &swap_chain, dpi)?;
         Ok(Backend::DComp {
-            _d3d: d3d,
-            _d2d_device: d2d_device,
+            _d3d: gpu.d3d.clone(),
+            _d2d_device: gpu.d2d_device.clone(),
             dc,
             swap_chain,
             dcomp,
@@ -258,11 +402,8 @@ impl Renderer {
         Ok(Backend::Hwnd { rt })
     }
 
-    fn rt(&self) -> ID2D1RenderTarget {
-        match &self.backend {
-            Backend::DComp { dc, .. } => dc.cast().unwrap(),
-            Backend::Hwnd { rt } => rt.cast().unwrap(),
-        }
+    fn rt(&self) -> &ID2D1RenderTarget {
+        &self.rt_cache
     }
 
     fn ensure_brush(&mut self) {
@@ -319,13 +460,22 @@ impl Renderer {
         let w = self.width_px.max(1);
         let h = self.height_px.max(1);
         unsafe {
-            if let Ok(b) = Self::create_dcomp(&self.factory, self.hwnd, w, h, self.dpi) {
-                self.backend = b;
+            let dcomp = shared_gpu().and_then(|g| Self::create_dcomp(&g, self.hwnd, w, h, self.dpi).ok());
+            if let Some(b) = dcomp {
+                if let Ok(rt) = b.render_target() {
+                    self.backend = b;
+                    self.rt_cache = rt;
+                }
             } else if let Ok(b) = Self::create_hwnd_rt(&self.factory, self.hwnd, w, h, self.dpi) {
-                self.backend = b;
-                self.transparent_backdrop = false;
+                if let Ok(rt) = b.render_target() {
+                    self.backend = b;
+                    self.rt_cache = rt;
+                    self.transparent_backdrop = false;
+                }
             }
         }
+        self.layouts.borrow_mut().by_shape.clear();
+        self.layouts.borrow_mut().entries = 0;
         self.ensure_brush();
     }
 
@@ -345,7 +495,8 @@ impl Renderer {
         }
         if let Backend::DComp { swap_chain, dcomp, .. } = &self.backend {
             unsafe {
-                let res = swap_chain.Present(1, Default::default());
+                let interval = if self.skip_present_sync { 0 } else { 1 };
+                let res = swap_chain.Present(interval, Default::default());
                 if res.is_err() {
                     self.recreate();
                 } else {
@@ -488,8 +639,102 @@ impl Renderer {
         }
     }
 
+    /// Returns a cached DirectWrite text format (and ellipsis sign for UI text).
+    fn ensure_format(
+        &self,
+        key: FormatKey,
+        size: f32,
+        weight: TextWeight,
+        align: TextAlign,
+        vcenter: bool,
+        wrap: bool,
+    ) -> Option<(IDWriteTextFormat, Option<IDWriteInlineObject>)> {
+        if let Some(c) = self.formats.borrow().get(&key) {
+            return Some((c.fmt.clone(), c.ellipsis.clone()));
+        }
+        let w_enum = match weight {
+            TextWeight::Normal => DWRITE_FONT_WEIGHT_NORMAL,
+            TextWeight::SemiBold => DWRITE_FONT_WEIGHT_SEMI_BOLD,
+        };
+        let a_enum = match align {
+            TextAlign::Left => DWRITE_TEXT_ALIGNMENT_LEADING,
+            TextAlign::Center => DWRITE_TEXT_ALIGNMENT_CENTER,
+            TextAlign::Right => DWRITE_TEXT_ALIGNMENT_TRAILING,
+        };
+        let family = HSTRING::from(if key.icons {
+            "Segoe Fluent Icons"
+        } else {
+            "Segoe UI Variable Text"
+        });
+        let fmt = self.make_text_format(&family, size, w_enum, a_enum, vcenter, wrap)?;
+        let ellipsis = if key.icons {
+            None
+        } else {
+            unsafe { self.dwrite.CreateEllipsisTrimmingSign(&fmt).ok() }
+        };
+        let cached = CachedFormat { fmt, ellipsis };
+        let out = (cached.fmt.clone(), cached.ellipsis.clone());
+        self.formats.borrow_mut().insert(key, cached);
+        Some(out)
+    }
+
+    fn encode_utf16_into(&self, text: &str, out: &mut Vec<u16>) {
+        out.clear();
+        out.extend(text.encode_utf16());
+    }
+
+    /// Returns a cached DirectWrite layout for `text` in the given box, creating and shaping it
+    /// on first use. `sign` enables character ellipsis trimming when present.
+    fn layout_for(
+        &self,
+        text: &str,
+        shape: LayoutShape,
+        fmt: &IDWriteTextFormat,
+        sign: Option<&IDWriteInlineObject>,
+        max_w: f32,
+        max_h: f32,
+    ) -> Option<IDWriteTextLayout> {
+        if let Some(l) = self
+            .layouts
+            .borrow()
+            .by_shape
+            .get(&shape)
+            .and_then(|m| m.get(text))
+        {
+            return Some(l.clone());
+        }
+        let created = unsafe {
+            let mut scratch = self.utf16_scratch.borrow_mut();
+            self.encode_utf16_into(text, &mut scratch);
+            let layout = self
+                .dwrite
+                .CreateTextLayout(&scratch, fmt, max_w, max_h)
+                .ok()?;
+            if let Some(sign) = sign {
+                let trim = DWRITE_TRIMMING {
+                    granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER,
+                    delimiter: 0,
+                    delimiterCount: 0,
+                };
+                let _ = layout.SetTrimming(&trim, sign);
+            }
+            layout
+        };
+        let mut caches = self.layouts.borrow_mut();
+        if caches.entries >= 2048 {
+            caches.by_shape.clear();
+            caches.entries = 0;
+        }
+        let map = caches.by_shape.entry(shape).or_default();
+        let inserted = map.insert(text.to_string(), created.clone());
+        if inserted.is_none() {
+            caches.entries += 1;
+        }
+        Some(created)
+    }
+
     /// Draws Unicode text with full DirectWrite complex script shaping (Khmer, Chinese, emoji)
-    /// and automatic character-ellipsis trimming.
+    /// and automatic character-ellipsis trimming. Caches formats, layouts, and trimming signs.
     pub fn draw_text(
         &self,
         text: &str,
@@ -505,34 +750,21 @@ impl Renderer {
             return;
         }
         let Some(b) = self.brush_with(color) else { return };
-        let w_enum = match weight {
-            TextWeight::Normal => DWRITE_FONT_WEIGHT_NORMAL,
-            TextWeight::SemiBold => DWRITE_FONT_WEIGHT_SEMI_BOLD,
-        };
-        let a_enum = match align {
-            TextAlign::Left => DWRITE_TEXT_ALIGNMENT_LEADING,
-            TextAlign::Center => DWRITE_TEXT_ALIGNMENT_CENTER,
-            TextAlign::Right => DWRITE_TEXT_ALIGNMENT_TRAILING,
-        };
-        let family = HSTRING::from("Segoe UI Variable Text");
-        let Some(fmt) = self.make_text_format(&family, size, w_enum, a_enum, vcenter, wrap) else {
+        let key = FormatKey::new(false, size, weight, align, vcenter, wrap);
+        let Some((fmt, sign)) = self.ensure_format(key, size, weight, align, vcenter, wrap) else {
             return;
         };
-        let utf16: Vec<u16> = text.encode_utf16().collect();
+        let max_w = (r.right - r.left).max(1.0);
+        let max_h = (r.bottom - r.top).max(1.0);
+        let shape = LayoutShape {
+            fmt: key,
+            max_w_bits: max_w.to_bits(),
+            max_h_bits: max_h.to_bits(),
+        };
+        let Some(layout) = self.layout_for(text, shape, &fmt, sign.as_ref(), max_w, max_h) else {
+            return;
+        };
         unsafe {
-            let max_w = (r.right - r.left).max(1.0);
-            let max_h = (r.bottom - r.top).max(1.0);
-            let Ok(layout) = self.dwrite.CreateTextLayout(&utf16, &fmt, max_w, max_h) else {
-                return;
-            };
-            if let Ok(sign) = self.dwrite.CreateEllipsisTrimmingSign(&fmt) {
-                let trim = DWRITE_TRIMMING {
-                    granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER,
-                    delimiter: 0,
-                    delimiterCount: 0,
-                };
-                let _ = layout.SetTrimming(&trim, &sign);
-            }
             self.rt().DrawTextLayout(
                 Vector2 { X: r.left, Y: r.top },
                 &layout,
@@ -544,23 +776,35 @@ impl Renderer {
 
     /// Draws a single Segoe Fluent Icons glyph centered inside `r`.
     pub fn draw_glyph(&self, glyph: char, r: D2D_RECT_F, size: f32, color: D2D1_COLOR_F) {
+        if r.right <= r.left || r.bottom <= r.top {
+            return;
+        }
         let Some(b) = self.brush_with(color) else { return };
-        let family = HSTRING::from("Segoe Fluent Icons");
-        let Some(fmt) = self.make_text_format(
-            &family,
-            size,
-            DWRITE_FONT_WEIGHT_NORMAL,
-            DWRITE_TEXT_ALIGNMENT_CENTER,
-            true,
-            false,
-        ) else {
+        let key = FormatKey::new(true, size, TextWeight::Normal, TextAlign::Center, true, false);
+        let Some((fmt, _)) =
+            self.ensure_format(key, size, TextWeight::Normal, TextAlign::Center, true, false)
+        else {
             return;
         };
-        let mut buf = [0u16; 2];
-        let slice = glyph.encode_utf16(&mut buf);
+        let max_w = r.right - r.left;
+        let max_h = r.bottom - r.top;
+        let shape = LayoutShape {
+            fmt: key,
+            max_w_bits: max_w.to_bits(),
+            max_h_bits: max_h.to_bits(),
+        };
+        let mut buf = [0u8; 4];
+        let text: &str = glyph.encode_utf8(&mut buf);
+        let Some(layout) = self.layout_for(text, shape, &fmt, None, max_w, max_h) else {
+            return;
+        };
         unsafe {
-            self.rt()
-                .DrawText(slice, &fmt, &r, b, D2D1_DRAW_TEXT_OPTIONS_CLIP, Default::default());
+            self.rt().DrawTextLayout(
+                Vector2 { X: r.left, Y: r.top },
+                &layout,
+                b,
+                D2D1_DRAW_TEXT_OPTIONS_CLIP,
+            );
         }
     }
 
@@ -568,24 +812,28 @@ impl Renderer {
         if text.is_empty() {
             return 0.0;
         }
-        let w_enum = match weight {
-            TextWeight::Normal => DWRITE_FONT_WEIGHT_NORMAL,
-            TextWeight::SemiBold => DWRITE_FONT_WEIGHT_SEMI_BOLD,
-        };
-        let family = HSTRING::from("Segoe UI Variable Text");
-        let Some(fmt) = self.make_text_format(
-            &family,
-            size,
-            w_enum,
-            DWRITE_TEXT_ALIGNMENT_LEADING,
-            false,
-            false,
-        ) else {
+        let cache_key = (size.to_bits(), match weight {
+            TextWeight::Normal => 0u8,
+            TextWeight::SemiBold => 1u8,
+        });
+        if let Some(w) = self
+            .measures
+            .borrow()
+            .get(&cache_key)
+            .and_then(|m| m.get(text))
+        {
+            return *w;
+        }
+        let fmt_key = FormatKey::new(false, size, weight, TextAlign::Left, false, false);
+        let Some((fmt, _)) =
+            self.ensure_format(fmt_key, size, weight, TextAlign::Left, false, false)
+        else {
             return text.len() as f32 * size * 0.55;
         };
-        let utf16: Vec<u16> = text.encode_utf16().collect();
-        unsafe {
-            let Ok(layout) = self.dwrite.CreateTextLayout(&utf16, &fmt, 4096.0, 256.0) else {
+        let w = unsafe {
+            let mut scratch = self.utf16_scratch.borrow_mut();
+            self.encode_utf16_into(text, &mut scratch);
+            let Ok(layout) = self.dwrite.CreateTextLayout(&scratch, &fmt, 4096.0, 256.0) else {
                 return text.len() as f32 * size * 0.55;
             };
             let mut m = DWRITE_TEXT_METRICS::default();
@@ -594,21 +842,33 @@ impl Renderer {
             } else {
                 text.len() as f32 * size * 0.55
             }
+        };
+        if self.measure_entries.get() >= 1024 {
+            self.measures.borrow_mut().clear();
+            self.measure_entries.set(0);
         }
-    }
-
-    pub fn has_bitmap(&self, key: &IconKey) -> bool {
-        self.bitmaps.contains_key(key)
+        self.measures
+            .borrow_mut()
+            .entry(cache_key)
+            .or_default()
+            .insert(text.to_string(), w);
+        self.measure_entries.set(self.measure_entries.get() + 1);
+        w
     }
 
     pub fn upload_bitmap(&mut self, key: IconKey, width: u32, height: u32, pbgra: &[u8]) {
         if width == 0 || height == 0 || pbgra.len() < (width * height * 4) as usize {
             return;
         }
-        if self.bitmaps.len() >= 600 {
+        let total: usize = self.bitmaps.values().map(|m| m.len()).sum();
+        if total >= 600 {
             let cutoff = self.frame_tick.saturating_sub(8);
-            self.bitmaps.retain(|_, v| v.last_used >= cutoff);
-            if self.bitmaps.len() >= 550 {
+            for m in self.bitmaps.values_mut() {
+                m.retain(|_, v| v.last_used >= cutoff);
+            }
+            self.bitmaps.retain(|_, m| !m.is_empty());
+            let remaining: usize = self.bitmaps.values().map(|m| m.len()).sum();
+            if remaining >= 550 {
                 self.bitmaps.clear();
             }
             self.eviction_epoch = self.eviction_epoch.wrapping_add(1);
@@ -628,24 +888,43 @@ impl Renderer {
                 width * 4,
                 &props,
             ) {
-                self.bitmaps.insert(
-                    key,
-                    CachedBitmap {
-                        bmp,
-                        width,
-                        height,
-                        last_used: self.frame_tick,
-                    },
-                );
+                self.bitmaps
+                    .entry((key.size, key.thumbnail))
+                    .or_default()
+                    .insert(
+                        Arc::from(key.id),
+                        CachedBitmap {
+                            bmp,
+                            width,
+                            height,
+                            last_used: self.frame_tick,
+                        },
+                    );
             }
         }
     }
 
     /// Draws an icon/thumbnail aspect-fitted inside `box_rect`. Returns `true` if drawn.
     pub fn draw_bitmap(&mut self, key: &IconKey, box_rect: D2D_RECT_F, opacity: f32) -> bool {
+        self.draw_bitmap_id(&key.id, key.size, key.thumbnail, box_rect, opacity)
+    }
+
+    /// Draws an icon/thumbnail by borrowed item id without allocating an `IconKey`.
+    pub fn draw_bitmap_id(
+        &mut self,
+        id: &str,
+        size: u32,
+        thumbnail: bool,
+        box_rect: D2D_RECT_F,
+        opacity: f32,
+    ) -> bool {
         let tick = self.frame_tick;
-        let rt = self.rt();
-        let Some(entry) = self.bitmaps.get_mut(key) else {
+        let rt = &self.rt_cache;
+        let Some(entry) = self
+            .bitmaps
+            .get_mut(&(size, thumbnail))
+            .and_then(|m| m.get_mut(id))
+        else {
             return false;
         };
         entry.last_used = tick;

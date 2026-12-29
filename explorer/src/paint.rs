@@ -661,7 +661,12 @@ fn paint_home_view(r: &mut Renderer, ctx: &mut PaintContext<'_>) -> f32 {
         let icon_box = rect(rr.left + 8.0, rr.top + 6.0, 18.0, 18.0);
         let ik = IconKey { id: item.key.clone(), size: 16, thumbnail: false };
         if !r.draw_bitmap(&ik, icon_box, 1.0) {
-            ctx.icon_requests.push((ik, item.parsing_name.clone(), item.is_dir));
+            let shell_name = if item.parsing_name.is_empty() {
+                item.key.clone()
+            } else {
+                item.parsing_name.clone()
+            };
+            ctx.icon_requests.push((ik, shell_name, item.is_dir));
             r.draw_glyph(if item.is_dir { '\u{E8B7}' } else { '\u{E8A5}' }, icon_box, 14.0, t.text_secondary);
         }
 
@@ -914,7 +919,9 @@ fn paint_file_list(r: &mut Renderer, ctx: &mut PaintContext<'_>) -> f32 {
                     r.stroke_rounded_rect(er, t.row_radius(), t.border, 1.0);
                 }
 
-                let is_cut = ctx.cut_paths.contains(&entry.key.to_ascii_lowercase());
+                let is_cut = !ctx.cut_paths.is_empty()
+                    && (ctx.cut_paths.contains(entry.key.as_str())
+                        || ctx.cut_paths.contains(&entry.key.to_ascii_lowercase()));
                 let opacity = if is_cut || entry.is_hidden { 0.52 } else { 1.0 };
                 let hiding_name = ctx.renaming_key == Some(entry.key.as_str());
 
@@ -969,14 +976,23 @@ fn paint_entry_cell(
 
     let display_name = entry.display_name(show_extensions);
     let mut draw_icon = |r: &mut Renderer, box_r: D2D_RECT_F| {
-        let ik = IconKey {
-            id: entry.key.clone(),
-            size: icon_size,
-            thumbnail: use_thumbnail && !entry.is_dir,
-        };
-        if !r.draw_bitmap(&ik, box_r, opacity) {
+        let thumbnail = use_thumbnail && !entry.is_dir;
+        if !r.draw_bitmap_id(&entry.key, icon_size, thumbnail, box_r, opacity) {
             if icon_requests.len() < 48 {
-                icon_requests.push((ik, entry.parsing_name.clone(), entry.is_dir));
+                let shell_name = if entry.parsing_name.is_empty() {
+                    entry.key.clone()
+                } else {
+                    entry.parsing_name.clone()
+                };
+                icon_requests.push((
+                    IconKey {
+                        id: entry.key.clone(),
+                        size: icon_size,
+                        thumbnail,
+                    },
+                    shell_name,
+                    entry.is_dir,
+                ));
             }
             let fallback = if entry.is_dir {
                 '\u{E8B7}'
@@ -1032,7 +1048,7 @@ fn paint_entry_cell(
             }
             // Type (or Original location in Recycle Bin)
             if let Some(c2) = columns.get(2) {
-                let txt = if is_recycle && !entry.original_location.is_empty() {
+                let txt: &str = if is_recycle && !entry.original_location.is_empty() {
                     &entry.original_location
                 } else {
                     &entry.file_type
@@ -1268,7 +1284,12 @@ fn paint_right_pane(r: &mut Renderer, ctx: &mut PaintContext<'_>) {
                 thumbnail: !entry.is_dir,
             };
             if !r.draw_bitmap(&ik, thumb_box, 1.0) {
-                ctx.icon_requests.push((ik, entry.parsing_name.clone(), entry.is_dir));
+                let shell_name = if entry.parsing_name.is_empty() {
+                    entry.key.clone()
+                } else {
+                    entry.parsing_name.clone()
+                };
+                ctx.icon_requests.push((ik, shell_name, entry.is_dir));
                 r.draw_glyph(if entry.is_dir { '\u{E8B7}' } else { '\u{E8A5}' }, thumb_box, 52.0, t.accent);
             }
 
