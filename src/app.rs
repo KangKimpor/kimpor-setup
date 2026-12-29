@@ -226,7 +226,7 @@ impl App {
             ending_session: false,
             switched_taskbar: false,
             running: true,
-            ctx: Ctx { text: Text::new(), g, cfg, worker: Worker::new(out.clone()), scale, monitor, dark, accent: crate::sys::theme::accent(dark), quads: Quads::default(), shapes: vec![] },
+            ctx: Ctx { text: Text::new(), g, cfg, worker: Worker::new(out.clone()), scale, monitor, lift: 0, dark, accent: crate::sys::theme::accent(dark), quads: Quads::default(), shapes: vec![] },
             out,
         };
         app.start(autostart)?;
@@ -248,7 +248,7 @@ impl App {
         self.update_theme(self.ctx.dark);
         // Prepare GPU-backed surfaces before creating KimporsDockMain so Kimpor Shell never
         // drops its Windows 11 taskbar unless we can genuinely serve as the taskbar.
-        self.ctx.measure_monitor();
+        self.measure();
         self.dock.resize(&mut self.ctx)?;
         self.bar.resize(self.dock.plate());
 
@@ -308,12 +308,17 @@ impl App {
 
     /// (Re)builds everything that depends on the monitor.
     fn layout(&mut self) -> Result<()> {
-        self.ctx.measure_monitor();
+        self.measure();
         self.dock.resize(&mut self.ctx)?;
         self.bar.resize(self.dock.plate());
         tray::resize(bar::tray_icon(self.ctx.scale) as u32);
         self.reserve();
         Ok(())
+    }
+
+    fn measure(&mut self) {
+        self.ctx.measure_monitor();
+        self.ctx.lift = taskbar::lift(self.ctx.monitor, self.replace_active());
     }
 
     fn reserve(&mut self) {
@@ -725,7 +730,7 @@ impl App {
     fn at_edge(&self) -> bool {
         let ((x, y), m) = (cursor(), self.ctx.monitor);
         let (x, y) = (x as i32, y as i32);
-        x >= m.left && x < m.right && (m.bottom - 2..m.bottom).contains(&y)
+        x >= m.left && x < m.right && (self.ctx.floor() - 2..self.ctx.floor()).contains(&y)
     }
 
     fn touch(&mut self) {
@@ -2166,6 +2171,10 @@ impl App {
                 self.arm(Timer::Rebuild, 300);
             }
             Event::WorkAreaChanged => {
+                // The Windows taskbar came, went or changed size under us.
+                if taskbar::lift(self.ctx.monitor, self.replace_active()) != self.ctx.lift {
+                    self.arm(Timer::Rebuild, 200);
+                }
                 if !taskbar::has_explorer() && !self.switched_taskbar {
                     self.reserve();
                 }

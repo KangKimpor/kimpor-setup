@@ -18,11 +18,18 @@ pub struct Ctx {
     pub dark: bool,
     pub accent: Color,
     pub monitor: RECT,
+    /// Height of a Windows taskbar showing under our bar.
+    pub lift: i32,
     pub quads: Quads,
     pub shapes: Vec<Shape>,
 }
 
 impl Ctx {
+    /// The bottom edge the bar and everything above it stand on.
+    pub fn floor(&self) -> i32 {
+        self.monitor.bottom - self.lift
+    }
+
     pub fn px(&self, dips: f32) -> f32 {
         dips * self.scale
     }

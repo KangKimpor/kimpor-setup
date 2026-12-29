@@ -228,7 +228,7 @@ impl Dock {
             self.surface = None;
             self.surface = Some(Surface::new(&ctx.g, self.hwnd, width, h, ctx.cfg.glass())?);
         }
-        self.win = RECT { top: mon.bottom - h as i32, ..mon };
+        self.win = RECT { top: ctx.floor() - h as i32, bottom: ctx.floor(), ..mon };
         wnd::reshape(self.hwnd, self.win);
         self.layout = self.compute(ctx);
         if self.hover.is_some_and(|i| self.layout.cells.get(i).is_none_or(|c| c.width <= 0.0)) {
@@ -326,14 +326,14 @@ impl Dock {
         let mon = ctx.monitor;
         let r = if self.hide.to > 0.5 {
             // Hidden: only a hair at the screen edge listens.
-            RECT { top: mon.bottom - 2, ..mon }
+            RECT { top: ctx.floor() - 2, bottom: ctx.floor(), ..mon }
         } else {
             // Down to the very edge, so flinging the cursor to the bottom still lands.
             RECT {
                 left: self.win.left + x0.ceil() as i32,
                 right: self.win.left + x1.floor() as i32,
                 top: (self.win.bottom as f32 - self.height - grow) as i32,
-                bottom: mon.bottom,
+                bottom: ctx.floor(),
             }
         };
         let moved = |a: i32, b: i32| (a - b).abs() > 1;

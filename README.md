@@ -33,6 +33,7 @@ Run `kimpors-dock.exe`. The first start copies the apps pinned to your taskbar.
   when a window covers its space and returns on the empty desktop.
 - **Push the pointer against the bottom edge** to reveal the whole strip. With *Full Screen Apps*
   and *Automatically Hide Dock* both off, maximised windows reserve space for the strip.
+- **Keeping the Windows taskbar** (*Replace Windows Taskbar* off) puts the strip on top of it.
 - **Click** an app to open it, bring it forward, cycle its windows or minimise it.
 - **Hover** a running app for previews; scroll to move between them.
 - **Drag** to reorder, drag far off the dock to remove, drop a shortcut or `.exe` on it to add.

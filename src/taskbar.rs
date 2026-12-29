@@ -84,6 +84,31 @@ pub fn work_area_mode(kimpor_shell: bool, has_explorer_taskbar: bool) -> WorkAre
     }
 }
 
+/// How far up the bottom of `monitor` a taskbar at `bar` reaches.
+fn lift_for(monitor: RECT, bar: Option<RECT>) -> i32 {
+    let along_bottom = |r: &RECT| {
+        r.right - r.left > r.bottom - r.top
+            && r.left < monitor.right
+            && r.right > monitor.left
+            && r.bottom >= monitor.bottom - 2
+            && r.top < monitor.bottom - 2 // an auto-hidden one leaves only a hair showing
+    };
+    bar.filter(along_bottom).map_or(0, |r| (monitor.bottom - r.top).min((monitor.bottom - monitor.top) / 4))
+}
+
+/// The room a Windows taskbar we are leaving in place takes at the bottom of `monitor`.
+/// Ours has to stand on top of it, or it would be drawn underneath.
+pub fn lift(monitor: RECT, replaced: bool) -> i32 {
+    // The test bench draws on a picture, whatever this computer's taskbar is doing.
+    if replaced || cfg!(feature = "snapshot") {
+        return 0;
+    }
+    let tray = tray();
+    let mut rect = RECT::default();
+    let showing = !tray.is_invalid() && unsafe { IsWindowVisible(tray).as_bool() && GetWindowRect(tray, &mut rect).is_ok() };
+    lift_for(monitor, showing.then_some(rect))
+}
+
 /// Adjusts the monitor's live work area (`current_work`) from our previous reservation
 /// (`prev_top`, `prev_bottom`) to (`new_top`, `new_bottom`), preserving left/right edges and any
 /// other reservations along top/bottom, and recovering cleanly if a shell restart reset
@@ -556,6 +581,19 @@ pub fn class(hwnd: HWND) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_bar_stands_on_a_windows_taskbar_that_is_showing() {
+        let screen = RECT { left: 0, top: 0, right: 1920, bottom: 1200 };
+        let bar = |left, top, right, bottom| Some(RECT { left, top, right, bottom });
+        assert_eq!(lift_for(screen, bar(0, 1152, 1920, 1200)), 48);
+        // Auto-hidden: a hair of it is left on screen.
+        assert_eq!(lift_for(screen, bar(0, 1198, 1920, 1246)), 0);
+        // Down the side, on another screen, or not there at all.
+        assert_eq!(lift_for(screen, bar(0, 0, 48, 1200)), 0);
+        assert_eq!(lift_for(screen, bar(1920, 1152, 3840, 1200)), 0);
+        assert_eq!(lift_for(screen, None), 0);
+    }
 
     #[test]
     fn shell_and_work_area_modes() {
