@@ -7,7 +7,7 @@ use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use windows::core::{Interface, HSTRING, PCWSTR};
 use windows::Win32::Foundation::{
     CloseHandle, ERROR_FILE_NOT_FOUND, ERROR_NO_MORE_FILES, FILETIME, HANDLE, MAX_PATH,
@@ -153,19 +153,71 @@ impl Drop for OwnedDirHandle {
     }
 }
 
-#[derive(Clone, Copy)]
-struct RawDirEntry {
-    buf: u32,
-    off: u32,
-}
-
 fn utf16_name_to_string(units: &[u16]) -> String {
     if units.iter().all(|&u| u < 0x80) {
-        let bytes: Vec<u8> = units.iter().map(|&u| u as u8).collect();
-        // SAFETY: every unit was verified to be ASCII.
-        return unsafe { String::from_utf8_unchecked(bytes) };
+        let mut s = String::with_capacity(units.len());
+        // SAFETY: every unit was verified to be ASCII, which is valid UTF-8.
+        unsafe {
+            s.as_mut_vec().extend(units.iter().map(|&u| u as u8));
+        }
+        return s;
     }
     String::from_utf16_lossy(units)
+}
+
+fn build_entries_from_buffer(
+    buf: &[u64],
+    offsets: &[u32],
+    display_dir: &str,
+    dir_has_sep: bool,
+    show_hidden: bool,
+    cancel: &AtomicBool,
+) -> Vec<FileEntry> {
+    let base = buf.as_ptr().cast::<u8>();
+    let mut type_cache: HashMap<String, (Arc<str>, Arc<str>)> = HashMap::new();
+    let mut out = Vec::with_capacity(offsets.len());
+    for &off in offsets {
+        if cancel.load(Ordering::Relaxed) {
+            break;
+        }
+        let off = off as usize;
+        unsafe {
+            let info_ptr = base.add(off).cast::<FILE_FULL_DIR_INFORMATION>();
+            let attrs = std::ptr::read_unaligned(std::ptr::addr_of!((*info_ptr).FileAttributes));
+            let is_hidden = (attrs & FILE_ATTRIBUTE_HIDDEN.0) != 0;
+            let is_system = (attrs & FILE_ATTRIBUTE_SYSTEM.0) != 0;
+            if !show_hidden && (is_hidden || is_system) {
+                continue;
+            }
+            let units_ptr = base
+                .add(off + std::mem::offset_of!(FILE_FULL_DIR_INFORMATION, FileName))
+                .cast::<u16>();
+            let units_len =
+                std::ptr::read_unaligned(std::ptr::addr_of!((*info_ptr).FileNameLength)) as usize
+                    / 2;
+            let units = std::slice::from_raw_parts(units_ptr, units_len);
+            if is_dot_entry(units) {
+                continue;
+            }
+            let end_of_file =
+                std::ptr::read_unaligned(std::ptr::addr_of!((*info_ptr).EndOfFile));
+            let last_write_time =
+                std::ptr::read_unaligned(std::ptr::addr_of!((*info_ptr).LastWriteTime));
+            let creation_time =
+                std::ptr::read_unaligned(std::ptr::addr_of!((*info_ptr).CreationTime));
+            out.push(build_raw_disk_entry(
+                attrs,
+                end_of_file,
+                last_write_time,
+                creation_time,
+                units,
+                display_dir,
+                dir_has_sep,
+                &mut type_cache,
+            ));
+        }
+    }
+    out
 }
 
 fn is_dot_entry(units: &[u16]) -> bool {
@@ -282,32 +334,62 @@ pub fn enumerate_directory(
 
     // The kernel returns at most ~64 KB of directory entries per call.
     const BUF_BYTES: usize = 64 * 1024;
-    let mut buffers: Vec<Vec<u64>> = Vec::new();
-    let mut raw_entries: Vec<RawDirEntry> = Vec::with_capacity(1024);
-    let mut first = true;
-    unsafe {
+    let display_dir = strip_verbatim_prefix(dir);
+    let dir_has_sep = display_dir.ends_with('\\') || display_dir.ends_with('/');
+    let display_dir = display_dir.as_str();
+
+    struct Batch {
+        index: usize,
+        buf: Vec<u64>,
+        offsets: Vec<u32>,
+    }
+
+    struct BatchJob {
+        index: usize,
+        sub: usize,
+        buf: Arc<Vec<u64>>,
+        offsets: Arc<Vec<u32>>,
+        start: usize,
+        end: usize,
+    }
+
+    // Query the directory and build entries concurrently: each additional buffer is handed to
+    // worker threads while the next kernel query runs. Results are assembled in enumeration order.
+    std::thread::scope(|scope| -> std::io::Result<Vec<FileEntry>> {
+        // Jobs are split into small chunks so the final buffer's build work is also parallel and
+        // no single worker has a long tail at the end of a large directory.
+        const JOB_ENTRIES: usize = 128;
+        let (tx, rx) = mpsc::channel::<BatchJob>();
+        let rx = Arc::new(Mutex::new(rx));
+        let (result_tx, result_rx) = mpsc::channel::<(usize, usize, Vec<FileEntry>)>();
+        let mut handles = Vec::new();
+        let mut pending_first: Option<Batch> = None;
+        let mut next_index = 0usize;
+        let mut first = true;
         loop {
             if cancel.load(Ordering::Relaxed) {
                 break;
             }
             let mut buf: Vec<u64> = vec![0u64; BUF_BYTES / 8];
             let mut iosb = IO_STATUS_BLOCK::default();
-            let status = NtQueryDirectoryFile(
-                handle.0,
-                None,
-                None,
-                None,
-                &mut iosb,
-                buf.as_mut_ptr().cast(),
-                BUF_BYTES as u32,
-                FileFullDirectoryInformation,
-                false,
-                None,
-                first,
-            );
+            let status = unsafe {
+                NtQueryDirectoryFile(
+                    handle.0,
+                    None,
+                    None,
+                    None,
+                    &mut iosb,
+                    buf.as_mut_ptr().cast(),
+                    BUF_BYTES as u32,
+                    FileFullDirectoryInformation,
+                    false,
+                    None,
+                    first,
+                )
+            };
             if status.0 < 0 {
                 if first {
-                    let code = RtlNtStatusToDosError(status);
+                    let code = unsafe { RtlNtStatusToDosError(status) };
                     if code == ERROR_NO_MORE_FILES.0 || code == ERROR_FILE_NOT_FOUND.0 {
                         return Ok(Vec::new());
                     }
@@ -320,126 +402,130 @@ pub fn enumerate_directory(
             if used == 0 {
                 break;
             }
-            let base = buf.as_ptr().cast::<u8>();
-            let mut off = 0usize;
-            let mut any = false;
-            loop {
-                let header_end = off + std::mem::offset_of!(FILE_FULL_DIR_INFORMATION, FileName);
-                if header_end > used {
-                    break;
-                }
-                let info_ptr = base.add(off).cast::<FILE_FULL_DIR_INFORMATION>();
-                let name_bytes =
-                    std::ptr::read_unaligned(std::ptr::addr_of!((*info_ptr).FileNameLength)) as usize;
-                if header_end + name_bytes > used {
-                    break;
-                }
-                raw_entries.push(RawDirEntry {
-                    buf: buffers.len() as u32,
-                    off: off as u32,
-                });
-                any = true;
-                let next =
-                    std::ptr::read_unaligned(std::ptr::addr_of!((*info_ptr).NextEntryOffset)) as usize;
-                if next == 0 {
-                    break;
-                }
-                off += next;
-                if off >= used {
-                    break;
+            let mut offsets: Vec<u32> = Vec::with_capacity(used / 128 + 1);
+            unsafe {
+                let base = buf.as_ptr().cast::<u8>();
+                let mut off = 0usize;
+                loop {
+                    let header_end =
+                        off + std::mem::offset_of!(FILE_FULL_DIR_INFORMATION, FileName);
+                    if header_end > used {
+                        break;
+                    }
+                    let info_ptr = base.add(off).cast::<FILE_FULL_DIR_INFORMATION>();
+                    let name_bytes = std::ptr::read_unaligned(std::ptr::addr_of!(
+                        (*info_ptr).FileNameLength
+                    )) as usize;
+                    if header_end + name_bytes > used {
+                        break;
+                    }
+                    offsets.push(off as u32);
+                    let next = std::ptr::read_unaligned(std::ptr::addr_of!(
+                        (*info_ptr).NextEntryOffset
+                    )) as usize;
+                    if next == 0 {
+                        break;
+                    }
+                    off += next;
+                    if off >= used {
+                        break;
+                    }
                 }
             }
-            buffers.push(buf);
-            if !any {
+            if offsets.is_empty() {
                 break;
+            }
+            let index = next_index;
+            next_index += 1;
+            let batch = Batch { index, buf, offsets };
+            if handles.is_empty() && pending_first.is_none() {
+                // Hold the first buffer: if it is the only one (a small directory) build it
+                // inline without spawning threads; otherwise queue it alongside the next buffer.
+                pending_first = Some(batch);
+            } else {
+                if handles.is_empty() {
+                    let workers = std::thread::available_parallelism()
+                        .map(|p| p.get())
+                        .unwrap_or(1)
+                        .min(4);
+                    for _ in 0..workers {
+                        let rx = Arc::clone(&rx);
+                        let result_tx = result_tx.clone();
+                        handles.push(scope.spawn(move || loop {
+                            let job = {
+                                let guard = rx.lock().unwrap_or_else(|e| e.into_inner());
+                                guard.recv()
+                            };
+                            let Ok(job) = job else { break };
+                            let entries = build_entries_from_buffer(
+                                &job.buf,
+                                &job.offsets[job.start..job.end],
+                                display_dir,
+                                dir_has_sep,
+                                show_hidden,
+                                cancel,
+                            );
+                            if result_tx.send((job.index, job.sub, entries)).is_err() {
+                                break;
+                            }
+                        }));
+                    }
+                }
+                let tx_ref = &tx;
+                let send_batch = |batch: Batch| {
+                    let buf = Arc::new(batch.buf);
+                    let offsets = Arc::new(batch.offsets);
+                    let total = offsets.len();
+                    let mut start = 0usize;
+                    let mut sub = 0usize;
+                    while start < total {
+                        let end = (start + JOB_ENTRIES).min(total);
+                        let _ = tx_ref.send(BatchJob {
+                            index: batch.index,
+                            sub,
+                            buf: Arc::clone(&buf),
+                            offsets: Arc::clone(&offsets),
+                            start,
+                            end,
+                        });
+                        start = end;
+                        sub += 1;
+                    }
+                };
+                if let Some(first_batch) = pending_first.take() {
+                    send_batch(first_batch);
+                }
+                send_batch(batch);
             }
         }
-    }
-
-    let display_dir = strip_verbatim_prefix(dir);
-    let dir_has_sep = display_dir.ends_with('\\') || display_dir.ends_with('/');
-    let display_dir = display_dir.as_str();
-    if raw_entries.is_empty() {
-        return Ok(Vec::new());
-    }
-
-    let build_slice = |slice: &[RawDirEntry]| -> Vec<FileEntry> {
-        let mut out = Vec::with_capacity(slice.len());
-        let mut type_cache: HashMap<String, (Arc<str>, Arc<str>)> = HashMap::new();
-        for raw in slice {
-            if cancel.load(Ordering::Relaxed) {
-                break;
-            }
-            let base = buffers[raw.buf as usize].as_ptr().cast::<u8>();
-            let off = raw.off as usize;
-            unsafe {
-                let info_ptr = base.add(off).cast::<FILE_FULL_DIR_INFORMATION>();
-                let attrs = std::ptr::read_unaligned(std::ptr::addr_of!((*info_ptr).FileAttributes));
-                let is_hidden = (attrs & FILE_ATTRIBUTE_HIDDEN.0) != 0;
-                let is_system = (attrs & FILE_ATTRIBUTE_SYSTEM.0) != 0;
-                if !show_hidden && (is_hidden || is_system) {
-                    continue;
-                }
-                let units_ptr = base
-                    .add(off + std::mem::offset_of!(FILE_FULL_DIR_INFORMATION, FileName))
-                    .cast::<u16>();
-                let units_len =
-                    std::ptr::read_unaligned(std::ptr::addr_of!((*info_ptr).FileNameLength)) as usize
-                        / 2;
-                let units = std::slice::from_raw_parts(units_ptr, units_len);
-                if is_dot_entry(units) {
-                    continue;
-                }
-                let end_of_file =
-                    std::ptr::read_unaligned(std::ptr::addr_of!((*info_ptr).EndOfFile));
-                let last_write_time =
-                    std::ptr::read_unaligned(std::ptr::addr_of!((*info_ptr).LastWriteTime));
-                let creation_time =
-                    std::ptr::read_unaligned(std::ptr::addr_of!((*info_ptr).CreationTime));
-                out.push(build_raw_disk_entry(
-                    attrs,
-                    end_of_file,
-                    last_write_time,
-                    creation_time,
-                    units,
+        drop(tx);
+        drop(rx);
+        if handles.is_empty() {
+            return Ok(match pending_first {
+                Some(batch) => build_entries_from_buffer(
+                    &batch.buf,
+                    &batch.offsets,
                     display_dir,
                     dir_has_sep,
-                    &mut type_cache,
-                ));
-            }
+                    show_hidden,
+                    cancel,
+                ),
+                None => Vec::new(),
+            });
         }
-        out
-    };
-
-    let workers = if raw_entries.len() >= 1024 {
-        std::thread::available_parallelism()
-            .map(|p| p.get())
-            .unwrap_or(1)
-            .min(4)
-            .min(raw_entries.len())
-    } else {
-        1
-    };
-    if workers <= 1 {
-        return Ok(build_slice(&raw_entries));
-    }
-    let chunk_size = raw_entries.len().div_ceil(workers);
-    let parts: Vec<Vec<FileEntry>> = std::thread::scope(|scope| {
-        let mut handles = Vec::new();
-        for chunk in raw_entries.chunks(chunk_size) {
-            let build_slice = &build_slice;
-            handles.push(scope.spawn(move || build_slice(chunk)));
+        for h in handles {
+            let _ = h.join();
         }
-        handles
-            .into_iter()
-            .map(|h| h.join().unwrap_or_default())
-            .collect()
-    });
-    let mut out = Vec::with_capacity(raw_entries.len());
-    for part in parts {
-        out.extend(part);
-    }
-    Ok(out)
+        drop(result_tx);
+        let mut parts: Vec<(usize, usize, Vec<FileEntry>)> = result_rx.iter().collect();
+        parts.sort_unstable_by_key(|(index, sub, _)| (*index, *sub));
+        let total: usize = parts.iter().map(|(_, _, v)| v.len()).sum();
+        let mut out = Vec::with_capacity(total);
+        for (_, _, mut part) in parts {
+            out.append(&mut part);
+        }
+        Ok(out)
+    })
 }
 
 /// Enumerates drives for This PC and the navigation pane. Runs off the UI thread.
