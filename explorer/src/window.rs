@@ -3628,16 +3628,17 @@ impl ExplorerWindow {
         }
         match btn.id {
             CmdId::New => {
-                let spec = PopupMenuSpec {
-                    top_icons: vec![],
-                    entries: vec![
-                        MenuEntry::Item { id: ACT_NEW_FOLDER, glyph: Some('\u{E8F4}'), label: "Folder".into(), shortcut: "Ctrl+Shift+N", checked: false, enabled: true },
-                        MenuEntry::Separator,
-                        MenuEntry::Item { id: ACT_NEW_TEXT, glyph: Some('\u{E8A5}'), label: "Text Document (.txt)".into(), shortcut: "", checked: false, enabled: true },
-                        MenuEntry::Item { id: ACT_NEW_MD, glyph: Some('\u{E70B}'), label: "Markdown File (.md)".into(), shortcut: "", checked: false, enabled: true },
-                    ],
+                let spec = self.build_new_menu_spec();
+                let snap = BgMenuSnapshot {
+                    tab_id: self.tabs[self.active_tab].id,
+                    location: self.tabs[self.active_tab].location.clone(),
                 };
-                self.pending_modal = Some(PendingModal::Win11Menu { spec, sx: spt.x, sy: spt.y, kind: MenuKind::Standard });
+                self.pending_modal = Some(PendingModal::Win11Menu {
+                    spec,
+                    sx: spt.x,
+                    sy: spt.y,
+                    kind: MenuKind::BackgroundContext(snap),
+                });
             }
             CmdId::Cut => self.action_cut(),
             CmdId::Copy => self.action_copy(),
@@ -3654,60 +3655,16 @@ impl ExplorerWindow {
             CmdId::Restore => self.action_restore_bin(),
             CmdId::EmptyBin => self.action_empty_bin(),
             CmdId::Sort => {
-                let tab = &self.tabs[self.active_tab];
-                let cols = [SortColumn::Name, SortColumn::DateModified, SortColumn::Type, SortColumn::Size];
-                let groups = [GroupBy::None, GroupBy::Name, GroupBy::DateModified, GroupBy::Type, GroupBy::Size];
-                let mut entries = Vec::new();
-                for (i, c) in cols.iter().enumerate() {
-                    entries.push(MenuEntry::Item {
-                        id: ACT_SORT_BASE + i as u32,
-                        glyph: None,
-                        label: c.label().into(),
-                        shortcut: "",
-                        checked: tab.sort_col == *c,
-                        enabled: true,
-                    });
-                }
-                entries.push(MenuEntry::Separator);
-                entries.push(MenuEntry::Item { id: ACT_SORT_ASC, glyph: None, label: "Ascending".into(), shortcut: "", checked: tab.sort_order == SortOrder::Ascending, enabled: true });
-                entries.push(MenuEntry::Item { id: ACT_SORT_DESC, glyph: None, label: "Descending".into(), shortcut: "", checked: tab.sort_order == SortOrder::Descending, enabled: true });
-                entries.push(MenuEntry::Separator);
-                for (i, g) in groups.iter().enumerate() {
-                    entries.push(MenuEntry::Item {
-                        id: ACT_GROUP_BASE + i as u32,
-                        glyph: None,
-                        label: format!("Group by: {}", g.label()),
-                        shortcut: "",
-                        checked: tab.group_by == *g,
-                        enabled: true,
-                    });
-                }
                 self.pending_modal = Some(PendingModal::Win11Menu {
-                    spec: PopupMenuSpec { top_icons: vec![], entries },
+                    spec: self.build_sort_menu_spec(),
                     sx: spt.x,
                     sy: spt.y,
                     kind: MenuKind::Standard,
                 });
             }
             CmdId::View => {
-                let cur = self.tabs[self.active_tab].view_mode;
-                let mut entries: Vec<MenuEntry> = ViewMode::ALL
-                    .iter()
-                    .enumerate()
-                    .map(|(i, &v)| MenuEntry::Item {
-                        id: ACT_VIEW_BASE + i as u32,
-                        glyph: None,
-                        label: v.label().into(),
-                        shortcut: "",
-                        checked: cur == v,
-                        enabled: true,
-                    })
-                    .collect();
-                entries.push(MenuEntry::Separator);
-                entries.push(MenuEntry::Item { id: ACT_TOGGLE_EXT, glyph: None, label: "File name extensions".into(), shortcut: "", checked: self.config.show_extensions, enabled: true });
-                entries.push(MenuEntry::Item { id: ACT_TOGGLE_HIDDEN, glyph: None, label: "Hidden items".into(), shortcut: "", checked: self.config.show_hidden, enabled: true });
                 self.pending_modal = Some(PendingModal::Win11Menu {
-                    spec: PopupMenuSpec { top_icons: vec![], entries },
+                    spec: self.build_view_menu_spec(),
                     sx: spt.x,
                     sy: spt.y,
                     kind: MenuKind::Standard,
@@ -3772,6 +3729,70 @@ impl ExplorerWindow {
             CmdId::PreviewPane => self.toggle_right_pane(RightPane::Preview),
             CmdId::DetailsPane => self.toggle_right_pane(RightPane::Details),
         }
+    }
+
+    fn build_new_menu_spec(&self) -> PopupMenuSpec {
+        PopupMenuSpec {
+            top_icons: vec![],
+            entries: vec![
+                MenuEntry::Item { id: ACT_NEW_FOLDER, glyph: Some('\u{E8F4}'), label: "Folder".into(), shortcut: "Ctrl+Shift+N", checked: false, enabled: true },
+                MenuEntry::Separator,
+                MenuEntry::Item { id: ACT_NEW_TEXT, glyph: Some('\u{E8A5}'), label: "Text Document (.txt)".into(), shortcut: "", checked: false, enabled: true },
+                MenuEntry::Item { id: ACT_NEW_MD, glyph: Some('\u{E70B}'), label: "Markdown File (.md)".into(), shortcut: "", checked: false, enabled: true },
+            ],
+        }
+    }
+
+    fn build_sort_menu_spec(&self) -> PopupMenuSpec {
+        let tab = &self.tabs[self.active_tab];
+        let cols = [SortColumn::Name, SortColumn::DateModified, SortColumn::Type, SortColumn::Size];
+        let groups = [GroupBy::None, GroupBy::Name, GroupBy::DateModified, GroupBy::Type, GroupBy::Size];
+        let mut entries = Vec::new();
+        for (i, c) in cols.iter().enumerate() {
+            entries.push(MenuEntry::Item {
+                id: ACT_SORT_BASE + i as u32,
+                glyph: None,
+                label: c.label().into(),
+                shortcut: "",
+                checked: tab.sort_col == *c,
+                enabled: true,
+            });
+        }
+        entries.push(MenuEntry::Separator);
+        entries.push(MenuEntry::Item { id: ACT_SORT_ASC, glyph: None, label: "Ascending".into(), shortcut: "", checked: tab.sort_order == SortOrder::Ascending, enabled: true });
+        entries.push(MenuEntry::Item { id: ACT_SORT_DESC, glyph: None, label: "Descending".into(), shortcut: "", checked: tab.sort_order == SortOrder::Descending, enabled: true });
+        entries.push(MenuEntry::Separator);
+        for (i, g) in groups.iter().enumerate() {
+            entries.push(MenuEntry::Item {
+                id: ACT_GROUP_BASE + i as u32,
+                glyph: None,
+                label: format!("Group by: {}", g.label()),
+                shortcut: "",
+                checked: tab.group_by == *g,
+                enabled: true,
+            });
+        }
+        PopupMenuSpec { top_icons: vec![], entries }
+    }
+
+    fn build_view_menu_spec(&self) -> PopupMenuSpec {
+        let cur = self.tabs[self.active_tab].view_mode;
+        let mut entries: Vec<MenuEntry> = ViewMode::ALL
+            .iter()
+            .enumerate()
+            .map(|(i, &v)| MenuEntry::Item {
+                id: ACT_VIEW_BASE + i as u32,
+                glyph: None,
+                label: v.label().into(),
+                shortcut: "",
+                checked: cur == v,
+                enabled: true,
+            })
+            .collect();
+        entries.push(MenuEntry::Separator);
+        entries.push(MenuEntry::Item { id: ACT_TOGGLE_EXT, glyph: None, label: "File name extensions".into(), shortcut: "", checked: self.config.show_extensions, enabled: true });
+        entries.push(MenuEntry::Item { id: ACT_TOGGLE_HIDDEN, glyph: None, label: "Hidden items".into(), shortcut: "", checked: self.config.show_hidden, enabled: true });
+        PopupMenuSpec { top_icons: vec![], entries }
     }
 
     fn queue_item_context_menu(&mut self, sx: i32, sy: i32) {
@@ -4177,6 +4198,11 @@ impl ExplorerWindow {
                     self.pending_modal = Some(PendingModal::SystemItemMenu { targets, sx, sy });
                 }
             }
+            ACT_PASTE => {
+                if let Location::Path(dest_dir) = snap.location {
+                    self.action_paste_into(dest_dir);
+                }
+            }
             ACT_RESTORE_BIN => {
                 let names = targets_of(&snap.entries);
                 if !names.is_empty() {
@@ -4184,42 +4210,42 @@ impl ExplorerWindow {
                 }
             }
             ACT_OVERFLOW_NEW => {
-                let spec = PopupMenuSpec {
-                    top_icons: vec![],
-                    entries: vec![
-                        MenuEntry::Item { id: ACT_NEW_FOLDER, glyph: Some('\u{E8F4}'), label: "Folder".into(), shortcut: "Ctrl+Shift+N", checked: false, enabled: true },
-                        MenuEntry::Separator,
-                        MenuEntry::Item { id: ACT_NEW_TEXT, glyph: Some('\u{E8A5}'), label: "Text Document (.txt)".into(), shortcut: "", checked: false, enabled: true },
-                        MenuEntry::Item { id: ACT_NEW_MD, glyph: Some('\u{E70B}'), label: "Markdown File (.md)".into(), shortcut: "", checked: false, enabled: true },
-                    ],
+                let bg_snap = BgMenuSnapshot {
+                    tab_id: snap.tab_id,
+                    location: snap.location,
                 };
-                self.pending_modal = Some(PendingModal::Win11Menu { spec, sx, sy, kind: MenuKind::Standard });
+                self.pending_modal = Some(PendingModal::Win11Menu {
+                    spec: self.build_new_menu_spec(),
+                    sx,
+                    sy,
+                    kind: MenuKind::BackgroundContext(bg_snap),
+                });
             }
             ACT_OVERFLOW_SORT => {
-                let btn = crate::layout::CmdButton {
-                    id: CmdId::Sort,
-                    rect: rect(0.0, 0.0, 0.0, 0.0),
-                    glyph: '\u{E8CB}',
-                    label: "Sort",
-                    has_chevron: true,
-                    enabled: true,
-                    active: false,
-                    primary: false,
-                };
-                self.handle_command_button(&btn);
+                self.pending_modal = Some(PendingModal::Win11Menu {
+                    spec: self.build_sort_menu_spec(),
+                    sx,
+                    sy,
+                    kind: MenuKind::Standard,
+                });
             }
             ACT_OVERFLOW_VIEW => {
-                let btn = crate::layout::CmdButton {
-                    id: CmdId::View,
-                    rect: rect(0.0, 0.0, 0.0, 0.0),
-                    glyph: '\u{E80A}',
-                    label: "View",
-                    has_chevron: true,
-                    enabled: true,
-                    active: false,
-                    primary: false,
-                };
-                self.handle_command_button(&btn);
+                self.pending_modal = Some(PendingModal::Win11Menu {
+                    spec: self.build_view_menu_spec(),
+                    sx,
+                    sy,
+                    kind: MenuKind::Standard,
+                });
+            }
+            ACT_SELECT_ALL | ACT_SELECT_NONE | ACT_INVERT_SEL | ACT_EMPTY_BIN => {
+                if self
+                    .tabs
+                    .get(self.active_tab)
+                    .map(|t| t.id == snap.tab_id && t.location == snap.location)
+                    .unwrap_or(false)
+                {
+                    self.dispatch_menu_action(id, sx, sy);
+                }
             }
             _ => self.dispatch_menu_action(id, sx, sy),
         }
@@ -4392,10 +4418,16 @@ impl ExplorerWindow {
         }
     }
 
+    fn save_config(&self) {
+        if self.persist_config {
+            self.config.save();
+        }
+    }
+
     fn set_view_mode(&mut self, mode: ViewMode) {
         self.tabs[self.active_tab].view_mode = mode;
         self.config.default_view = mode;
-        self.config.save();
+        self.save_config();
         self.requested_icons.clear();
         self.recompute_layout();
         self.invalidate();
@@ -4407,7 +4439,7 @@ impl ExplorerWindow {
         } else {
             target
         };
-        self.config.save();
+        self.save_config();
         self.recompute_layout();
         self.request_preview_for_selection();
         self.invalidate();
@@ -4465,6 +4497,10 @@ impl ExplorerWindow {
         let Some(dest_dir) = self.tabs[self.active_tab].location.as_path().map(PathBuf::from) else {
             return;
         };
+        self.action_paste_into(dest_dir);
+    }
+
+    fn action_paste_into(&mut self, dest_dir: PathBuf) {
         let Some(payload) = get_clipboard_payload(self.hwnd) else { return };
         // Do NOT clear `self.cut_paths` here — only clear after the move succeeds in BgEvent::OpDone (fixes #23)!
         match payload {
@@ -5329,6 +5365,228 @@ mod tests {
                     "icon worker generation must sync with search load_gen so search icons are not dropped"
                 );
                 assert!(win.requested_icons.is_empty(), "requested_icons must reset on search");
+            }
+
+            SendMessageW(hwnd, WM_CLOSE, Some(WPARAM(0)), Some(LPARAM(0)));
+            let mut msg = MSG::default();
+            while PeekMessageW(&mut msg, None, WM_QUIT, WM_QUIT, PM_REMOVE).as_bool() {}
+            windows::Win32::System::Ole::OleUninitialize();
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Regression test for MEDIUM: narrow-window command bar moves hidden buttons into the More (...)
+    /// overflow menu AND clicking overflow items opens working submenus / executes real commands.
+    #[test]
+    fn regression_medium_command_bar_overflow_menu_opens_and_dispatches() {
+        let dir = std::env::temp_dir().join(format!("kimpor-reg-med-overflow-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        unsafe {
+            let _ = windows::Win32::System::Ole::OleInitialize(None);
+            let hinst = GetModuleHandleW(None).unwrap_or_default();
+            let test_class = w!("KimporExplorerHiddenTestWindow");
+            let wc = WNDCLASSEXW {
+                cbSize: size_of::<WNDCLASSEXW>() as u32,
+                style: CS_HREDRAW | CS_VREDRAW | CS_DBLCLKS,
+                lpfnWndProc: Some(main_wnd_proc),
+                hInstance: hinst.into(),
+                hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
+                hbrBackground: HBRUSH(GetStockObject(BLACK_BRUSH).0),
+                lpszClassName: test_class,
+                ..Default::default()
+            };
+            let _ = RegisterClassExW(&wc);
+
+            let init_ptr = Box::into_raw(Box::new(LaunchRequest {
+                new_window: true,
+                location: Location::Path(dir.clone()),
+                select_item: None,
+            }));
+
+            let hwnd = CreateWindowExW(
+                WS_EX_APPWINDOW,
+                test_class,
+                w!("Kimpor Overflow Menu Test"),
+                WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
+                -32000,
+                -32000,
+                640,
+                500,
+                None,
+                None,
+                Some(hinst.into()),
+                Some(init_ptr.cast()),
+            )
+            .expect("create narrow hidden test window");
+
+            let rc = borrow_window_rc(hwnd).expect("window state");
+            {
+                let mut win = rc.borrow_mut();
+                win.persist_config = false;
+                // Compute a narrow layout (560px) where Sort and View overflow into More (...)
+                let st = CmdState {
+                    can_write: true,
+                    has_selection: false,
+                    single_selection: false,
+                    has_clipboard: false,
+                    is_recycle_bin: false,
+                    has_items: true,
+                    right_pane: RightPane::None,
+                };
+                win.layout = WindowLayout::compute(560.0, 500.0, 1, 180.0, RightPane::None, 240.0, true, st);
+                assert!(
+                    win.layout.overflow_buttons.iter().any(|b| b.id == CmdId::Sort)
+                        && win.layout.overflow_buttons.iter().any(|b| b.id == CmdId::View),
+                    "Sort and View must be in overflow_buttons on narrow width"
+                );
+                let more_btn = win
+                    .layout
+                    .cmd_buttons
+                    .iter()
+                    .find(|b| b.id == CmdId::More)
+                    .cloned()
+                    .expect("More (...) button must exist");
+                win.handle_command_button(&more_btn);
+
+                // Verify More (...) queued a Win11Menu containing ACT_OVERFLOW_SORT & ACT_OVERFLOW_VIEW
+                let modal = win.pending_modal.take().expect("More menu queued");
+                let snap = match modal {
+                    PendingModal::Win11Menu { spec, kind: MenuKind::ItemContext(snap), .. } => {
+                        let ids: Vec<u32> = spec
+                            .entries
+                            .iter()
+                            .filter_map(|e| match e {
+                                MenuEntry::Item { id, .. } => Some(*id),
+                                _ => None,
+                            })
+                            .collect();
+                        assert!(ids.contains(&ACT_OVERFLOW_SORT), "More menu must contain Sort...");
+                        assert!(ids.contains(&ACT_OVERFLOW_VIEW), "More menu must contain View...");
+                        snap
+                    }
+                    _ => panic!("expected Win11Menu with ItemContext from More button"),
+                };
+
+                // Clicking Sort... in overflow must queue the Sort submenu at (410, 190)!
+                win.dispatch_item_menu_action(snap.clone(), ACT_OVERFLOW_SORT, 410, 190);
+                match win.pending_modal.take().expect("Sort submenu queued") {
+                    PendingModal::Win11Menu { spec, sx, sy, .. } => {
+                        assert_eq!((sx, sy), (410, 190));
+                        assert!(spec.entries.iter().any(|e| matches!(e, MenuEntry::Item { id, .. } if *id == ACT_SORT_BASE)));
+                    }
+                    _ => panic!("expected Sort Win11Menu"),
+                }
+
+                // Clicking View... in overflow must queue the View submenu at (410, 190),
+                // and selecting a view mode must actually update the active tab!
+                win.dispatch_item_menu_action(snap, ACT_OVERFLOW_VIEW, 410, 190);
+                match win.pending_modal.take().expect("View submenu queued") {
+                    PendingModal::Win11Menu { spec, sx, sy, .. } => {
+                        assert_eq!((sx, sy), (410, 190));
+                        assert!(spec.entries.iter().any(|e| matches!(e, MenuEntry::Item { id, .. } if *id == ACT_VIEW_BASE + 1)));
+                    }
+                    _ => panic!("expected View Win11Menu"),
+                }
+                let target_mode = ViewMode::ALL[1];
+                win.dispatch_menu_action(ACT_VIEW_BASE + 1, 410, 190);
+                assert_eq!(win.tabs[win.active_tab].view_mode, target_mode);
+            }
+
+            SendMessageW(hwnd, WM_CLOSE, Some(WPARAM(0)), Some(LPARAM(0)));
+            let mut msg = MSG::default();
+            while PeekMessageW(&mut msg, None, WM_QUIT, WM_QUIT, PM_REMOVE).as_bool() {}
+            windows::Win32::System::Ole::OleUninitialize();
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Regression test for MEDIUM: context menu actions execute on the entries snapshotted
+    /// BEFORE the modal menu opened, even if selection changes while the menu is open.
+    #[test]
+    fn regression_medium_menu_action_uses_pre_modal_snapshot_after_selection_changes() {
+        let dir = std::env::temp_dir().join(format!("kimpor-reg-med-menusnap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let a_path = dir.join("a.txt");
+        let b_path = dir.join("b.txt");
+        std::fs::write(&a_path, "a").unwrap();
+        std::fs::write(&b_path, "b").unwrap();
+
+        unsafe {
+            let _ = windows::Win32::System::Ole::OleInitialize(None);
+            let hinst = GetModuleHandleW(None).unwrap_or_default();
+            let test_class = w!("KimporExplorerHiddenTestWindow");
+            let wc = WNDCLASSEXW {
+                cbSize: size_of::<WNDCLASSEXW>() as u32,
+                style: CS_HREDRAW | CS_VREDRAW | CS_DBLCLKS,
+                lpfnWndProc: Some(main_wnd_proc),
+                hInstance: hinst.into(),
+                hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
+                hbrBackground: HBRUSH(GetStockObject(BLACK_BRUSH).0),
+                lpszClassName: test_class,
+                ..Default::default()
+            };
+            let _ = RegisterClassExW(&wc);
+
+            let init_ptr = Box::into_raw(Box::new(LaunchRequest {
+                new_window: true,
+                location: Location::Path(dir.clone()),
+                select_item: None,
+            }));
+
+            let hwnd = CreateWindowExW(
+                WS_EX_APPWINDOW,
+                test_class,
+                w!("Kimpor Menu Snapshot Test"),
+                WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
+                -32000,
+                -32000,
+                900,
+                600,
+                None,
+                None,
+                Some(hinst.into()),
+                Some(init_ptr.cast()),
+            )
+            .expect("create hidden test window");
+
+            let rc = borrow_window_rc(hwnd).expect("window state");
+            {
+                let mut win = rc.borrow_mut();
+                win.persist_config = false;
+                let a = mk(&a_path.to_string_lossy(), "a.txt");
+                let b = mk(&b_path.to_string_lossy(), "b.txt");
+                let active = win.active_tab;
+                win.tabs[active].apply_loaded_entries(vec![a, b]);
+                // Select a.txt (index 0) and open item context menu
+                win.tabs[active].selection.click(0, false, false, 2);
+                win.queue_item_context_menu(120, 120);
+
+                // Mutate selection to b.txt (index 1) while the modal menu is open!
+                win.tabs[active].selection.click(1, false, false, 2);
+
+                let snap = match win.pending_modal.take().expect("item menu queued") {
+                    PendingModal::Win11Menu { kind: MenuKind::ItemContext(snap), .. } => snap,
+                    _ => panic!("expected ItemContext Win11Menu"),
+                };
+                // Choose Properties -> must target a.txt (pre-modal snapshot), NOT b.txt!
+                win.dispatch_item_menu_action(snap.clone(), ACT_PROPERTIES, 120, 120);
+                match win.pending_modal.take().expect("Properties queued") {
+                    PendingModal::Properties { target } => {
+                        assert_eq!(target, a_path.to_string_lossy());
+                    }
+                    _ => panic!("expected Properties modal"),
+                }
+                // Choose Show more options -> must target a.txt, NOT b.txt!
+                win.dispatch_item_menu_action(snap, ACT_SHOW_MORE, 120, 120);
+                match win.pending_modal.take().expect("SystemItemMenu queued") {
+                    PendingModal::SystemItemMenu { targets, .. } => {
+                        assert_eq!(targets, vec![a_path.to_string_lossy().into_owned()]);
+                    }
+                    _ => panic!("expected SystemItemMenu modal"),
+                }
             }
 
             SendMessageW(hwnd, WM_CLOSE, Some(WPARAM(0)), Some(LPARAM(0)));
