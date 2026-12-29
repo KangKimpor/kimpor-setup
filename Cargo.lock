@@ -3,6 +3,31 @@
 version = 4
 
 [[package]]
+name = "kimpor-common"
+version = "0.1.0"
+dependencies = [
+ "windows",
+]
+
+[[package]]
+name = "kimpor-explorer"
+version = "0.1.0"
+dependencies = [
+ "kimpor-common",
+ "windows",
+ "windows-core",
+]
+
+[[package]]
+name = "kimpor-shell"
+version = "0.1.0"
+dependencies = [
+ "kimpor-common",
+ "windows",
+ "windows-core",
+]
+
+[[package]]
 name = "kimpors-dock"
 version = "0.1.0"
 dependencies = [

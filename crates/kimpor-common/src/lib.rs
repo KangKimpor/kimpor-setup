@@ -1,0 +1,121 @@
+//! What the explorer, the shell, the guard and the dock agree on. Keep it small: a change here
+//! touches every program.
+
+use std::path::{Path, PathBuf};
+use windows::core::{w, PCWSTR};
+use windows::Win32::Foundation::{LPARAM, WPARAM};
+use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, PostMessageW, RegisterWindowMessageW};
+
+pub const EXPLORER_EXE: &str = "kimpor-explorer.exe";
+pub const SHELL_EXE: &str = "kimpor-shell.exe";
+pub const GUARD_EXE: &str = "kimpor-guard.exe";
+pub const DOCK_EXE: &str = "kimpors-dock.exe";
+
+/// Window class of the running shell's message window.
+pub const SHELL_WINDOW_CLASS: PCWSTR = w!("KimporShellHost");
+/// Registered window message: `shell.ini` changed, read it again.
+pub const SETTINGS_CHANGED: PCWSTR = w!("KimporShellSettingsChanged");
+
+/// Which taskbar the Kimpor shell shows.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Taskbar {
+    /// The shell's own Windows 11 style taskbar.
+    #[default]
+    Windows11,
+    /// Kimpor's Dock.
+    Kimpor,
+}
+
+impl Taskbar {
+    fn name(self) -> &'static str {
+        match self {
+            Taskbar::Windows11 => "windows11",
+            Taskbar::Kimpor => "kimpor",
+        }
+    }
+}
+
+/// `%APPDATA%\KimporsDock`, or `KIMPOR_CONFIG_DIR` (tests and previews).
+pub fn config_dir() -> PathBuf {
+    if let Some(dir) = std::env::var_os("KIMPOR_CONFIG_DIR").filter(|v| !v.is_empty()) {
+        return dir.into();
+    }
+    PathBuf::from(std::env::var_os("APPDATA").unwrap_or_default()).join("KimporsDock")
+}
+
+fn shell_ini(dir: &Path) -> PathBuf {
+    dir.join("shell.ini")
+}
+
+/// The chosen taskbar. Missing or unreadable means Windows 11.
+pub fn read_taskbar(dir: &Path) -> Taskbar {
+    let text = std::fs::read_to_string(shell_ini(dir)).unwrap_or_default();
+    match text.lines().find_map(|l| l.trim().strip_prefix("taskbar=")) {
+        Some("kimpor") => Taskbar::Kimpor,
+        _ => Taskbar::Windows11,
+    }
+}
+
+/// Stores the choice and keeps every other line of `shell.ini`.
+pub fn write_taskbar(dir: &Path, taskbar: Taskbar) -> std::io::Result<()> {
+    std::fs::create_dir_all(dir)?;
+    let old = std::fs::read_to_string(shell_ini(dir)).unwrap_or_default();
+    let mut text: String = old
+        .lines()
+        .filter(|l| !l.trim().starts_with("taskbar="))
+        .map(|l| format!("{l}\n"))
+        .collect();
+    text.push_str(&format!("taskbar={}\n", taskbar.name()));
+    std::fs::write(shell_ini(dir), text)
+}
+
+/// The program of that name in the same folder as the running one, if it is there.
+pub fn sibling(exe: &str) -> Option<PathBuf> {
+    Some(std::env::current_exe().ok()?.with_file_name(exe)).filter(|p| p.is_file())
+}
+
+/// Whether the Kimpor shell is running.
+pub fn shell_running() -> bool {
+    unsafe { FindWindowW(SHELL_WINDOW_CLASS, PCWSTR::null()) }.is_ok()
+}
+
+/// Tells a running shell that the settings changed. False when no shell is running.
+pub fn notify_shell() -> bool {
+    unsafe {
+        let Ok(window) = FindWindowW(SHELL_WINDOW_CLASS, PCWSTR::null()) else { return false };
+        let message = RegisterWindowMessageW(SETTINGS_CHANGED);
+        PostMessageW(Some(window), message, WPARAM(0), LPARAM(0)).is_ok()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("kimpor-common-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        dir
+    }
+
+    #[test]
+    fn taskbar_defaults_to_windows11_and_round_trips() {
+        let dir = temp("round");
+        assert_eq!(read_taskbar(&dir), Taskbar::Windows11);
+        write_taskbar(&dir, Taskbar::Kimpor).unwrap();
+        assert_eq!(read_taskbar(&dir), Taskbar::Kimpor);
+        write_taskbar(&dir, Taskbar::Windows11).unwrap();
+        assert_eq!(read_taskbar(&dir), Taskbar::Windows11);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn writing_the_taskbar_keeps_other_lines() {
+        let dir = temp("keep");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("shell.ini"), "other=1\ntaskbar=windows11\n").unwrap();
+        write_taskbar(&dir, Taskbar::Kimpor).unwrap();
+        assert_eq!(std::fs::read_to_string(dir.join("shell.ini")).unwrap(), "other=1\ntaskbar=kimpor\n");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}

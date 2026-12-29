@@ -1,0 +1,22 @@
+[package]
+name = "kimpor-shell"
+version = "0.1.0"
+edition = "2021"
+description = "Kimpor's shell: desktop and taskbar in place of explorer.exe, and the guard that brings Explorer back"
+publish = false
+
+[[bin]]
+name = "kimpor-shell"
+path = "src/main.rs"
+
+[[bin]]
+name = "kimpor-guard"
+path = "src/guard.rs"
+
+[dependencies]
+kimpor-common = { path = "../crates/kimpor-common" }
+windows-core = "0.62"
+
+[dependencies.windows]
+version = "0.62"
+features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging"]
