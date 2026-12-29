@@ -108,8 +108,49 @@ pub fn query_file_identity(path: &Path) -> Option<FileIdentity> {
     query_file_fingerprint(path).map(|f| f.identity)
 }
 
+/// Queries the resolved OS file identity by FOLLOWING reparse points (junctions/symlinks),
+/// used to detect when a destination path aliases or descends into a source directory (fixes E8).
+pub fn query_resolved_file_identity(path: &Path) -> Option<FileIdentity> {
+    let long = to_long_path(path);
+    let wide: Vec<u16> = OsStr::new(&long).encode_wide().chain([0]).collect();
+    unsafe {
+        let h = CreateFileW(
+            PCWSTR(wide.as_ptr()),
+            0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            None,
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS,
+            None,
+        )
+        .ok()?;
+        let mut info = BY_HANDLE_FILE_INFORMATION::default();
+        let ok = GetFileInformationByHandle(h, &mut info).is_ok();
+        let _ = CloseHandle(h);
+        if !ok {
+            return None;
+        }
+        Some(FileIdentity {
+            volume_serial: info.dwVolumeSerialNumber,
+            index_high: info.nFileIndexHigh,
+            index_low: info.nFileIndexLow,
+        })
+    }
+}
+
 /// Returns true if `dst_dir` is the same folder as `src` or a descendant of `src`.
+/// Compares by resolved OS `FileIdentity` across every ancestor (catching junctions, symlinks,
+/// subst drives, and 8.3 short names) and falls back to normalized paths when not on disk (fixes E8).
 pub fn is_same_or_descendant(src: &Path, dst_dir: &Path) -> bool {
+    if let Some(src_id) = query_resolved_file_identity(src) {
+        let mut cur = Some(dst_dir);
+        while let Some(anc) = cur {
+            if query_resolved_file_identity(anc) == Some(src_id) {
+                return true;
+            }
+            cur = anc.parent();
+        }
+    }
     let s = normalize_cmp_path(src);
     let d = normalize_cmp_path(dst_dir);
     if s.is_empty() || d.is_empty() {
@@ -1218,7 +1259,11 @@ fn copy_long_path_safe(src: &Path, dest_dir: &Path, rename_on_collision: bool) -
             let entry = entry.map_err(|e| format!("Read dir entry failed: {e}"))?;
             let child = entry.path();
             if is_reparse_point(&child) {
-                continue; // Never traverse symlinks/junctions
+                // Report skipped reparse-point child as an explicit failure instead of silently omitting it (fixes E8).
+                return Err(format!(
+                    "Long-path copy refused: skipped symbolic link or junction \"{}\".",
+                    child.display()
+                ));
             }
             copy_long_path_safe(&child, &dst, false)?;
         }
@@ -1749,5 +1794,89 @@ mod tests {
         assert!(copied_dir.join("added.txt").is_file());
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Regression test for E8: ancestry check compares real OS FileIdentity (catching junctions),
+    /// and long-path copy reports skipped reparse-point children as failure instead of silently omitting them.
+    #[test]
+    fn regression_e8_ancestry_checks_file_identity_and_long_copy_reports_reparse_failure() {
+        let root = std::env::temp_dir().join(format!("kimpor-reg-e8-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        // 1. Ancestry check must detect a junction aliasing `src` and its descendants!
+        let src = root.join("real_src");
+        let sub = src.join("nested");
+        let junc = root.join("alias_junction");
+        std::fs::create_dir_all(&sub).unwrap();
+        let mk = std::process::Command::new("cmd")
+            .args([
+                "/C",
+                "mklink",
+                "/J",
+                &junc.to_string_lossy(),
+                &src.to_string_lossy(),
+            ])
+            .output()
+            .expect("invoke mklink");
+        assert!(
+            mk.status.success(),
+            "mklink /J must succeed: {}",
+            String::from_utf8_lossy(&mk.stderr)
+        );
+        assert!(is_same_or_descendant(&src, &junc), "junction pointing to src must be rejected");
+        assert!(
+            is_same_or_descendant(&src, &junc.join("nested")),
+            "descendant through junction must be rejected"
+        );
+        let opts = OpOptions { hwnd: None, silent: true };
+        assert!(
+            copy_items(&[src.to_string_lossy().into_owned()], &junc.join("nested"), opts).is_err(),
+            "copying into a junction descendant must fail"
+        );
+        let _ = std::fs::remove_dir(&junc);
+
+        // 2. Long-path copy must report reparse-point child omission as an explicit failure.
+        let deep_src = root
+            .join("a".repeat(80))
+            .join("b".repeat(80))
+            .join("c".repeat(80))
+            .join("tree_with_junc");
+        let deep_dst = root
+            .join("d".repeat(80))
+            .join("e".repeat(80))
+            .join("f".repeat(80))
+            .join("out_dest");
+        let target_outside = root.join("outside_target");
+        std::fs::create_dir_all(to_long_path(&deep_src)).unwrap();
+        std::fs::create_dir_all(to_long_path(&deep_dst)).unwrap();
+        std::fs::create_dir_all(&target_outside).unwrap();
+        std::fs::write(to_long_path(&deep_src.join("normal.txt")), "ok").unwrap();
+        let child_junc = deep_src.join("child_link");
+        let child_junc_long = to_long_path(&child_junc);
+        let mk2 = std::process::Command::new("cmd")
+            .args([
+                "/C",
+                "mklink",
+                "/J",
+                &child_junc_long.to_string_lossy(),
+                &target_outside.to_string_lossy(),
+            ])
+            .output()
+            .expect("invoke mklink for long-path child");
+        assert!(
+            mk2.status.success(),
+            "mklink /J for long-path child must succeed: {}",
+            String::from_utf8_lossy(&mk2.stderr)
+        );
+
+        let res = copy_items(&[deep_src.to_string_lossy().into_owned()], &deep_dst, opts);
+        assert!(
+            res.is_err(),
+            "long-path copy encountering a reparse-point child must report failure, not silently skip it"
+        );
+
+        let _ = std::fs::remove_dir(&child_junc_long);
+        let _ = remove_dir_no_follow(&to_long_path(&root));
     }
 }
