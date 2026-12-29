@@ -18,6 +18,8 @@ pub struct Capture {
     /// Nothing seen yet since the start.
     fresh: bool,
     scratch: Vec<RECT>,
+    moves: Vec<DXGI_OUTDUPL_MOVE_RECT>,
+    rects: Vec<RECT>,
     #[cfg(feature = "snapshot")]
     pub fake: crate::snapshot::Desktop,
 }
@@ -118,13 +120,14 @@ impl Capture {
                 let frame: ID3D11Texture2D = res.unwrap().cast()?;
                 let mut fd = D3D11_TEXTURE2D_DESC::default();
                 frame.GetDesc(&mut fd);
-                let rects = if all { None } else { self.dirty(&dup, &info)? };
+                let has_rects = if all { false } else { self.dirty(&dup, &info)? };
                 for (job, hit) in jobs.iter_mut().zip(changed.iter_mut()) {
                     let (x, y) = (job.at.left - self.origin.x, job.at.top - self.origin.y);
                     let (w, h) = (job.into.w as i32, job.into.h as i32);
-                    let touched = match &rects {
-                        None => true,
-                        Some(rs) => rs.iter().any(|r| r.left < x + w && r.right > x && r.top < y + h && r.bottom > y),
+                    let touched = if has_rects {
+                        self.rects.iter().any(|r| r.left < x + w && r.right > x && r.top < y + h && r.bottom > y)
+                    } else {
+                        true
                     };
                     if !touched {
                         continue;
@@ -152,22 +155,28 @@ impl Capture {
         Ok(changed)
     }
 
-    /// `Some(rects)` that changed since the last frame; pointer-only updates give an empty list.
-    unsafe fn dirty(&mut self, dup: &IDXGIOutputDuplication, info: &DXGI_OUTDUPL_FRAME_INFO) -> Result<Option<Vec<RECT>>> {
+    /// Fills `self.rects` with areas changed since the last frame and returns `true` when filtered.
+    /// Pointer-only updates return `true` with an empty `self.rects`.
+    unsafe fn dirty(&mut self, dup: &IDXGIOutputDuplication, info: &DXGI_OUTDUPL_FRAME_INFO) -> Result<bool> {
+        self.rects.clear();
         if info.LastPresentTime == 0 || info.TotalMetadataBufferSize == 0 {
-            return Ok(Some(vec![]));
+            return Ok(true);
         }
         let n = info.TotalMetadataBufferSize as usize / size_of::<RECT>() + 1;
-        self.scratch.resize(n, RECT::default());
-        let mut out = vec![];
+        if self.scratch.len() < n {
+            self.scratch.resize(n, RECT::default());
+        }
         let mut used = 0;
         let bytes = (n * size_of::<RECT>()) as u32;
         dup.GetFrameDirtyRects(bytes, self.scratch.as_mut_ptr(), &mut used)?;
-        out.extend_from_slice(&self.scratch[..used as usize / size_of::<RECT>()]);
-        let mut moves = vec![DXGI_OUTDUPL_MOVE_RECT::default(); info.TotalMetadataBufferSize as usize / size_of::<DXGI_OUTDUPL_MOVE_RECT>() + 1];
-        let bytes = (moves.len() * size_of::<DXGI_OUTDUPL_MOVE_RECT>()) as u32;
-        dup.GetFrameMoveRects(bytes, moves.as_mut_ptr(), &mut used)?;
-        out.extend(moves[..used as usize / size_of::<DXGI_OUTDUPL_MOVE_RECT>()].iter().map(|m| m.DestinationRect));
-        Ok(Some(out))
+        self.rects.extend_from_slice(&self.scratch[..used as usize / size_of::<RECT>()]);
+        let mn = info.TotalMetadataBufferSize as usize / size_of::<DXGI_OUTDUPL_MOVE_RECT>() + 1;
+        if self.moves.len() < mn {
+            self.moves.resize(mn, DXGI_OUTDUPL_MOVE_RECT::default());
+        }
+        let bytes = (mn * size_of::<DXGI_OUTDUPL_MOVE_RECT>()) as u32;
+        dup.GetFrameMoveRects(bytes, self.moves.as_mut_ptr(), &mut used)?;
+        self.rects.extend(self.moves[..used as usize / size_of::<DXGI_OUTDUPL_MOVE_RECT>()].iter().map(|m| m.DestinationRect));
+        Ok(true)
     }
 }
