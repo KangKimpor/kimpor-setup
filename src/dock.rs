@@ -368,7 +368,9 @@ impl Dock {
             return (false, None);
         }
         let i = l.cells.iter().position(|c| c.contains(x));
-        let tall = i.map_or(0.0, |i| l.cells[i].size - self.icon);
+        // Magnified cells stand above the strip; squeezed ones must not shrink what can be clicked.
+        let cell = i.map(|i| l.cells[i]).or(l.overflow.filter(|c| c.contains(x)));
+        let tall = cell.map_or(0.0, |c| (c.size - self.icon).max(0.0));
         if y < base - self.height - tall {
             return (false, None);
         }

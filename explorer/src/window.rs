@@ -915,6 +915,11 @@ unsafe extern "system" fn main_wnd_proc(
                     win.shell_notify_id = 0;
                 }
                 win.cleanup_gdi();
+                // Something may still hold the window: stop its listings and let go of its folders.
+                for tab in &mut win.tabs {
+                    tab.cancel_current_load();
+                    tab.watcher = None;
+                }
                 win.renderer = None;
                 win.media = None;
             }
@@ -1672,7 +1677,7 @@ impl ExplorerWindow {
         self.nav_scroll *= self.theme.nav_row_height() / old_height;
         let mica = apply_window_backdrop(self.hwnd, self.theme);
         if let Some(r) = self.renderer.as_mut() {
-            r.transparent_backdrop = mica;
+            r.set_backdrop(mica);
         }
         unsafe {
             if !self.edit_bg_brush.0.is_null() {

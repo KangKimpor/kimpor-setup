@@ -229,7 +229,8 @@ pub struct Renderer {
     hwnd: HWND,
     factory: ID2D1Factory1,
     dwrite: IDWriteFactory,
-    backend: Backend,
+    /// Empty only while it is being replaced, or when that failed.
+    backend: Option<Backend>,
     rt_cache: ID2D1RenderTarget,
     brush: Option<ID2D1SolidColorBrush>,
     formats: RefCell<HashMap<FormatKey, CachedFormat>>,
@@ -277,7 +278,7 @@ impl Renderer {
                 hwnd,
                 factory,
                 dwrite,
-                backend,
+                backend: Some(backend),
                 rt_cache,
                 brush: None,
                 formats: RefCell::new(HashMap::new()),
@@ -418,13 +419,14 @@ impl Renderer {
         self.dpi = dpi;
         unsafe {
             match &mut self.backend {
-                Backend::DComp {
+                None => {}
+                Some(Backend::DComp {
                     dc,
                     swap_chain,
                     dcomp,
                     _back_bmp,
                     ..
-                } => {
+                }) => {
                     dc.SetTarget(None);
                     *_back_bmp = None;
                     if swap_chain
@@ -438,12 +440,17 @@ impl Renderer {
                         }
                     }
                 }
-                Backend::Hwnd { rt } => {
+                Some(Backend::Hwnd { rt }) => {
                     rt.SetDpi(dpi, dpi);
                     let _ = rt.Resize(&D2D_SIZE_U { width: w, height: h });
                 }
             }
         }
+    }
+
+    /// Asks for Mica behind the window; only a composed surface can show it.
+    pub fn set_backdrop(&mut self, mica: bool) {
+        self.transparent_backdrop = mica && matches!(self.backend, Some(Backend::DComp { .. }));
     }
 
     pub fn recreate(&mut self) {
@@ -453,16 +460,18 @@ impl Renderer {
         self.preview_bmp = None;
         let w = self.width_px.max(1);
         let h = self.height_px.max(1);
+        // A window can only have one composition target: the old one has to go first.
+        self.backend = None;
         unsafe {
             let dcomp = shared_gpu().and_then(|g| Self::create_dcomp(&g, self.hwnd, w, h, self.dpi).ok());
             if let Some(b) = dcomp {
                 if let Ok(rt) = b.render_target() {
-                    self.backend = b;
+                    self.backend = Some(b);
                     self.rt_cache = rt;
                 }
             } else if let Ok(b) = Self::create_hwnd_rt(&self.factory, self.hwnd, w, h, self.dpi) {
                 if let Ok(rt) = b.render_target() {
-                    self.backend = b;
+                    self.backend = Some(b);
                     self.rt_cache = rt;
                     self.transparent_backdrop = false;
                 }
@@ -487,7 +496,7 @@ impl Renderer {
             self.recreate();
             return;
         }
-        if let Backend::DComp { swap_chain, dcomp, .. } = &self.backend {
+        if let Some(Backend::DComp { swap_chain, dcomp, .. }) = &self.backend {
             unsafe {
                 let interval = if self.skip_present_sync { 0 } else { 1 };
                 let res = swap_chain.Present(interval, Default::default());
@@ -1037,5 +1046,26 @@ mod device_tests {
         assert_eq!(kept(&mut slot, |_| true, |_| unreachable!()), Some(1));
         // A dead one is replaced, and what outlives it can be carried over.
         assert_eq!(kept(&mut slot, |_| false, |old| old.map(|n| n + 1)), Some(2));
+    }
+}
+
+#[cfg(test)]
+mod recovery_tests {
+    use super::*;
+    use windows::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, WINDOW_EX_STYLE, WS_POPUP};
+
+    #[test]
+    fn recreating_keeps_the_composed_backdrop() {
+        // Never shown: only its handle is needed.
+        let hwnd = unsafe { CreateWindowExW(WINDOW_EX_STYLE(0), w!("STATIC"), w!(""), WS_POPUP, 0, 0, 200, 100, None, None, None, None) }.unwrap();
+        let mut r = Renderer::new(hwnd, 200, 100, 96.0, true).unwrap();
+        let composed = |r: &Renderer| matches!(r.backend.as_ref(), Some(Backend::DComp { .. })) && r.transparent_backdrop;
+        // Without composition (no graphics device) there is nothing to keep.
+        if composed(&r) {
+            r.recreate();
+            assert!(composed(&r));
+        }
+        drop(r);
+        let _ = unsafe { DestroyWindow(hwnd) };
     }
 }

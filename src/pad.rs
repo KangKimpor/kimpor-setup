@@ -440,7 +440,7 @@ impl Pad {
 
     /// Finds pictures for what is in view. Returns the paths of those that have to be made first.
     pub fn load(&mut self, ctx: &Ctx) -> Vec<(String, Option<isize>)> {
-        let clear = ctx.cfg.clear_icons;
+        let clear = ctx.cfg.glass_icons();
         self.near_buf.clear();
         let (a, b) = (self.scroll.x.min(self.scroll.to), self.scroll.x.max(self.scroll.to) + self.view());
         let (r0, r1) = self.near_ranges();

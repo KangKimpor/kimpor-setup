@@ -223,7 +223,7 @@ fn paint_nav_bar(r: &mut Renderer, ctx: &PaintContext<'_>) {
     r.fill_rounded_rect(l.address_bar, t.input_radius(), t.input_bg);
     r.stroke_rounded_rect(
         l.address_bar,
-        6.0,
+        t.input_radius(),
         if ctx.address_editing { t.accent } else { t.input_border },
         if ctx.address_editing { 1.5 } else { 1.0 },
     );
@@ -270,7 +270,7 @@ fn paint_nav_bar(r: &mut Renderer, ctx: &PaintContext<'_>) {
     r.fill_rounded_rect(l.search_bar, t.input_radius(), t.input_bg);
     r.stroke_rounded_rect(
         l.search_bar,
-        6.0,
+        t.input_radius(),
         if ctx.search_editing { t.accent } else { t.input_border },
         if ctx.search_editing { 1.5 } else { 1.0 },
     );

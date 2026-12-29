@@ -385,6 +385,13 @@ pub fn current_filetime() -> u64 {
     }
 }
 
+/// Whatever a tab was still listing or searching is of no use once it has gone.
+impl Drop for Tab {
+    fn drop(&mut self) {
+        self.cancel_token.store(true, Ordering::Release);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -570,5 +577,18 @@ mod tests {
         tab.resort_and_regroup();
         let sorted: Vec<&str> = tab.entries.iter().map(|e| e.name.as_str()).collect();
         assert_eq!(sorted, vec!["a.txt", "m.txt", "z.txt"]);
+    }
+}
+
+#[cfg(test)]
+mod close_tests {
+    use super::*;
+
+    #[test]
+    fn a_closed_tab_stops_its_listing_or_search() {
+        let tab = Tab::new(1, Location::Home, ViewMode::Details);
+        let cancel = tab.cancel_token.clone();
+        drop(tab);
+        assert!(cancel.load(Ordering::Acquire));
     }
 }

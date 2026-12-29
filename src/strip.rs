@@ -14,6 +14,16 @@ pub fn lanes(width: f32, scale: f32) -> Strip {
     }
 }
 
+/// Icons per page and the number of pages, for `icons` tray icons and `room` slots.
+pub fn tray_paging(icons: usize, room: usize) -> (usize, usize) {
+    if room == 0 {
+        return (1, 1); // nothing is drawn, so the tray button keeps its usual job
+    }
+    // With a single slot the existing tray button advances through the icons.
+    let per_page = if icons > room { room.saturating_sub(1).max(1) } else { room.max(1) };
+    (per_page, icons.div_ceil(per_page).max(1))
+}
+
 pub fn height(icon: f32, scale: f32, glass: bool) -> f32 {
     let dips = if glass { icon + 16.0 } else { icon * 0.75 + 12.0 };
     (dips.max(42.0) * scale).round()
@@ -47,6 +57,17 @@ impl Strip {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_tray_with_no_room_has_nothing_to_page_through() {
+        assert_eq!(tray_paging(5, 0), (1, 1));
+        assert_eq!(tray_paging(0, 0), (1, 1));
+        // One slot: the tray button walks through the icons.
+        assert_eq!(tray_paging(5, 1), (1, 5));
+        // Overflow gives one slot to the "more" button.
+        assert_eq!(tray_paging(5, 3), (2, 3));
+        assert_eq!(tray_paging(3, 3), (3, 1));
+    }
 
     #[test]
     fn centre_is_centred_when_possible_and_stays_between_the_wings() {

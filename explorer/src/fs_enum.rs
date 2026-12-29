@@ -416,7 +416,8 @@ pub fn enumerate_directory(
                     let name_bytes = std::ptr::read_unaligned(std::ptr::addr_of!(
                         (*info_ptr).FileNameLength
                     )) as usize;
-                    if header_end + name_bytes > used {
+                    // Names are read as UTF-16, so an entry has to start on an even address.
+                    if header_end + name_bytes > used || off % 2 != 0 {
                         break;
                     }
                     offsets.push(off as u32);
@@ -875,7 +876,7 @@ pub fn enumerate_recent(limit: usize, cancel: &AtomicBool) -> Vec<FileEntry> {
                         let persist = link.as_ref().and_then(|l| l.cast::<IPersistFile>().ok());
                         if let (Some(link), Some(persist)) = (&link, &persist) {
                             let mut buf = [0u16; MAX_PATH as usize * 2];
-                            while !enough.load(Ordering::Relaxed) {
+                            while !enough.load(Ordering::Relaxed) && !cancel.load(Ordering::Relaxed) {
                                 let i = next.fetch_add(1, Ordering::Relaxed);
                                 if i >= links.len() {
                                     break;

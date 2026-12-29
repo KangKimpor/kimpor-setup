@@ -243,9 +243,8 @@ impl Bar {
             tray::with(|all| {
                 let icons: Vec<_> = all.iter().filter(|i| i.seen() && i.px.len() == n * n * 4).collect();
                 let overflow = icons.len() > count;
-                // With a single slot the existing tray button advances through the icons.
-                let per_page = if overflow { count.saturating_sub(1).max(1) } else { count.max(1) };
-                self.tray_pages = icons.len().div_ceil(per_page).max(1);
+                let (per_page, pages) = crate::strip::tray_paging(icons.len(), count);
+                self.tray_pages = pages;
                 self.tray_page = self.tray_page.min(self.tray_pages - 1);
                 if overflow && count > 1 {
                     let x0 = x - wide;

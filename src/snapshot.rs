@@ -195,8 +195,8 @@ fn aside(app: &mut App) {
     pass(app, 700);
     assert_eq!(app.in_view(), (false, false), "in the way of an app");
 
+    // Gone before any frame: waking the graphics device for one can outlast the dwell.
     app.handle(Event::Move(Id::DockInput, w * 0.5, h - 1.0));
-    app.frame(DT);
     app.handle(Event::Leave(Id::DockInput));
     away(app);
     pass(app, 200);

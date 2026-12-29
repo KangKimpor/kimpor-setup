@@ -315,6 +315,13 @@ impl App {
         Ok(())
     }
 
+    /// Rebuilds when the Windows taskbar came, went or changed size under us.
+    fn follow_taskbar(&mut self) {
+        if taskbar::lift(self.ctx.monitor, self.replace_active()) != self.ctx.lift {
+            self.arm(Timer::Rebuild, 200);
+        }
+    }
+
     fn measure(&mut self) {
         self.ctx.measure_monitor();
         self.ctx.lift = taskbar::lift(self.ctx.monitor, self.replace_active());
@@ -498,7 +505,10 @@ impl App {
                     }
                 }
                 Timer::Retry => {} // waking up for it is enough
-                Timer::Save => self.ctx.cfg.save(),
+                Timer::Save => {
+                    self.ctx.cfg.save();
+                    self.reserve(); // a new size changes what maximised windows may use
+                }
                 Timer::Shortcut => hooks::tap(&std::mem::take(&mut self.shortcut)),
                 Timer::Rebuild => {
                     let _ = self.layout();
@@ -514,6 +524,8 @@ impl App {
 
     fn housekeeping(&mut self) {
         self.arm(Timer::House, 2000);
+        // It slides for a while after saying it moved, so look again.
+        self.follow_taskbar();
         self.bar.update();
         // Whatever kept them up may be over.
         if self.dock_tucks() && self.dock.hide.to < 0.5 && self.dock.hover.is_none() {
@@ -2119,6 +2131,7 @@ impl App {
                 }
             }
             Event::AppBar(_, code, _) => {
+                self.follow_taskbar();
                 if code == ABN_FULLSCREENAPP || code == ABN_POSCHANGED {
                     self.arm_once(Timer::Sync, 60);
                 }
@@ -2170,10 +2183,7 @@ impl App {
                 self.arm(Timer::Rebuild, 300);
             }
             Event::WorkAreaChanged => {
-                // The Windows taskbar came, went or changed size under us.
-                if taskbar::lift(self.ctx.monitor, self.replace_active()) != self.ctx.lift {
-                    self.arm(Timer::Rebuild, 200);
-                }
+                self.follow_taskbar();
                 if !taskbar::has_explorer() && !self.switched_taskbar {
                     self.reserve();
                 }
