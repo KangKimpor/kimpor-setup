@@ -5640,4 +5640,245 @@ mod tests {
         assert_eq!(resolve_shortcut(b'D' as u16, false, false, true), Some(Shortcut::FocusAddress));
         assert_eq!(resolve_shortcut(b'L' as u16, true, false, false), Some(Shortcut::FocusAddress));
     }
+
+    fn perf_median(mut v: Vec<f64>) -> f64 {
+        v.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        v[v.len() / 2]
+    }
+
+    unsafe fn perf_pump() {
+        let mut msg = MSG::default();
+        while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+            if msg.message == WM_QUIT {
+                continue;
+            }
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+
+    unsafe fn perf_close(hwnd: HWND) {
+        let _ = SendMessageW(hwnd, WM_CLOSE, Some(WPARAM(0)), Some(LPARAM(0)));
+        let mut msg = MSG::default();
+        while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {}
+    }
+
+    unsafe fn perf_create_hidden_window(
+        class: PCWSTR,
+        hinst: windows::Win32::Foundation::HMODULE,
+        title: PCWSTR,
+        location: Location,
+    ) -> HWND {
+        let init_ptr = Box::into_raw(Box::new(LaunchRequest {
+            new_window: true,
+            location,
+            select_item: None,
+        }));
+        CreateWindowExW(
+            WS_EX_APPWINDOW,
+            class,
+            title,
+            WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
+            -32000,
+            -32000,
+            1100,
+            720,
+            None,
+            None,
+            Some(hinst.into()),
+            Some(init_ptr.cast()),
+        )
+        .expect("create hidden perf window")
+    }
+
+    #[test]
+    #[ignore = "performance benchmark; run explicitly with --ignored --nocapture"]
+    fn perf_bench() {
+        const FIXTURE_FILES: u32 = 10_000;
+        const FIXTURE_DIRS: u32 = 500;
+        let dir = std::env::temp_dir().join(format!("kimpor-perf-bench-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for i in 0..FIXTURE_DIRS {
+            std::fs::create_dir_all(dir.join(format!("folder_{i:03}"))).unwrap();
+        }
+        for i in 0..FIXTURE_FILES {
+            let letter = (b'a' + (i % 26) as u8) as char;
+            std::fs::File::create(dir.join(format!("{letter}_{i:05}.txt"))).unwrap();
+        }
+
+        // (a) Enumerate + sort + group the 10k-file / 500-folder folder until ready to paint.
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let mut a_times = Vec::new();
+        let mut grouped_tab = Tab::new(1, Location::Path(dir.clone()), ViewMode::Details);
+        grouped_tab.group_by = GroupBy::Name;
+        for _ in 0..3 {
+            let t0 = Instant::now();
+            let entries = enumerate_directory(&dir, false, &cancel).unwrap();
+            grouped_tab.apply_loaded_entries(entries);
+            a_times.push(t0.elapsed().as_secs_f64() * 1000.0);
+        }
+        assert_eq!(grouped_tab.entries.len() as u32, FIXTURE_FILES + FIXTURE_DIRS);
+        let a_ms = perf_median(a_times);
+        println!("perf_bench a_enumerate_sort_group: {a_ms:.3} ms (median of 3, 10500 items, GroupBy::Name)");
+
+        unsafe {
+            let _ = windows::Win32::System::Ole::OleInitialize(None);
+            let hinst = GetModuleHandleW(None).unwrap_or_default();
+            let bench_class = w!("KimporExplorerPerfBenchWindow");
+            let wc = WNDCLASSEXW {
+                cbSize: size_of::<WNDCLASSEXW>() as u32,
+                style: CS_HREDRAW | CS_VREDRAW | CS_DBLCLKS,
+                lpfnWndProc: Some(main_wnd_proc),
+                hInstance: hinst.into(),
+                hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
+                hbrBackground: HBRUSH(GetStockObject(BLACK_BRUSH).0),
+                lpszClassName: bench_class,
+                ..Default::default()
+            };
+            let _ = RegisterClassExW(&wc);
+
+            // Window loaded with the benchmark folder for (b) and (c).
+            let hwnd = perf_create_hidden_window(
+                bench_class,
+                hinst,
+                w!("Kimpor Perf Bench"),
+                Location::Path(dir.clone()),
+            );
+            let rc = borrow_window_rc(hwnd).expect("window state");
+            {
+                let mut win = rc.borrow_mut();
+                win.persist_config = false;
+                let active = win.active_tab;
+                let tab = &mut win.tabs[active];
+                tab.group_by = GroupBy::Name;
+                tab.view_mode = ViewMode::Details;
+            }
+            let wait_start = Instant::now();
+            loop {
+                perf_pump();
+                let loaded = {
+                    let win = rc.borrow();
+                    let tab = &win.tabs[win.active_tab];
+                    !tab.loading && tab.entries.len() as u32 == FIXTURE_FILES + FIXTURE_DIRS
+                };
+                if loaded {
+                    break;
+                }
+                assert!(wait_start.elapsed().as_secs() < 60, "background folder load timed out");
+                thread::sleep(std::time::Duration::from_millis(5));
+            }
+
+            // (b) Type-ahead scan + re-sort/regroup + filter scan on the loaded listing.
+            let b_iters = 20u32;
+            let t0 = Instant::now();
+            for i in 0..b_iters {
+                {
+                    let win = &mut *rc.borrow_mut();
+                    let tab = &mut win.tabs[win.active_tab];
+                    tab.sort_order = if i % 2 == 0 { SortOrder::Descending } else { SortOrder::Ascending };
+                    tab.resort_and_regroup();
+                    win.type_ahead.clear();
+                    win.type_ahead.push_str("zzz");
+                    win.type_ahead_at = Instant::now();
+                    win.on_char('q'); // no match: scans the whole listing
+                }
+                let needle = "item_9";
+                let hits = rc
+                    .borrow()
+                    .tabs[0]
+                    .entries
+                    .iter()
+                    .filter(|e| e.name.to_lowercase().contains(needle))
+                    .count();
+                std::hint::black_box(hits);
+            }
+            let b_ms = t0.elapsed().as_secs_f64() * 1000.0 / b_iters as f64;
+            println!(
+                "perf_bench b_typeahead_resort_filter: {b_ms:.3} ms per interaction (avg of {b_iters}: toggle re-sort/regroup + type-ahead scan + filter scan)"
+            );
+
+            // (c) Layout + paint CPU per frame while scrolling the hidden window (no vsync wait).
+            {
+                let mut win = rc.borrow_mut();
+                if let Some(r) = win.renderer.as_mut() {
+                    r.skip_present_sync = true;
+                }
+                for _ in 0..3 {
+                    win.paint();
+                }
+            }
+            let viewport_h = rc.borrow().layout.content_viewport.bottom - rc.borrow().layout.content_viewport.top;
+            let content_h = rc.borrow().current_content_height();
+            let max_scroll = (content_h - viewport_h).max(1.0);
+            let frames = 30u32;
+            let t0 = Instant::now();
+            for f in 0..frames {
+                let y = (f as f32 * 240.0) % max_scroll;
+                let mut win = rc.borrow_mut();
+                let active = win.active_tab;
+                win.tabs[active].scroll_y = y;
+                win.paint();
+            }
+            let c_ms = t0.elapsed().as_secs_f64() * 1000.0 / frames as f64;
+            println!(
+                "perf_bench c_scroll_layout_paint_cpu: {c_ms:.3} ms per frame (avg of {frames}, 1100x720 hidden window, 10500 items grouped)"
+            );
+
+            perf_close(hwnd);
+
+            // (d) Window creation to first frame (hidden, real Present timing, Home location).
+            let mut d_times = Vec::new();
+            for pass in 0..4 {
+                let t0 = Instant::now();
+                let h = perf_create_hidden_window(
+                    bench_class,
+                    hinst,
+                    w!("Kimpor Perf Bench D"),
+                    Location::Home,
+                );
+                let wrc = borrow_window_rc(h).expect("window state");
+                {
+                    let mut win = wrc.borrow_mut();
+                    win.persist_config = false;
+                    win.paint();
+                }
+                let dt = t0.elapsed().as_secs_f64() * 1000.0;
+                perf_close(h);
+                if pass > 0 {
+                    d_times.push(dt);
+                }
+            }
+            let d_ms = perf_median(d_times);
+            println!("perf_bench d_window_create_to_first_frame: {d_ms:.3} ms (median of 3 after 1 warm-up, 1100x720 hidden Home window)");
+
+            windows::Win32::System::Ole::OleUninitialize();
+        }
+
+        // (e) Sidebar build + startup folder data (KnownFolders, stand-in pins, drives, nav items, recent).
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        }
+        let e_iters = 5u32;
+        let t0 = Instant::now();
+        for _ in 0..e_iters {
+            let known = KnownFolders::resolve();
+            let pins = pins::stand_in(&known);
+            let drives = enumerate_drives();
+            let drive_tuples: Vec<(String, PathBuf, char)> = drives
+                .iter()
+                .map(|d| (d.display_name.clone(), d.root.clone(), 'd'))
+                .collect();
+            let nav = pins::nav_items(&pins, false, &drive_tuples, true);
+            let recent = enumerate_recent(30, &cancel);
+            std::hint::black_box((&nav, &recent));
+        }
+        let e_ms = t0.elapsed().as_secs_f64() * 1000.0 / e_iters as f64;
+        println!("perf_bench e_sidebar_startup_data: {e_ms:.3} ms (avg of {e_iters}: KnownFolders::resolve + stand_in pins + enumerate_drives + nav_items + enumerate_recent(30))");
+        unsafe {
+            CoUninitialize();
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

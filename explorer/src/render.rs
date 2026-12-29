@@ -97,6 +97,8 @@ pub struct Renderer {
     pub width_px: u32,
     pub height_px: u32,
     pub transparent_backdrop: bool,
+    /// Benchmark-only hook: present with zero vsync interval to time CPU frame work.
+    pub skip_present_sync: bool,
 }
 
 impl Renderer {
@@ -126,6 +128,7 @@ impl Renderer {
                 width_px: w,
                 height_px: h,
                 transparent_backdrop,
+                skip_present_sync: false,
             };
             r.ensure_brush();
             Ok(r)
@@ -345,7 +348,8 @@ impl Renderer {
         }
         if let Backend::DComp { swap_chain, dcomp, .. } = &self.backend {
             unsafe {
-                let res = swap_chain.Present(1, Default::default());
+                let interval = if self.skip_present_sync { 0 } else { 1 };
+                let res = swap_chain.Present(interval, Default::default());
                 if res.is_err() {
                     self.recreate();
                 } else {
