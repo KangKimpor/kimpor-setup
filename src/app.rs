@@ -287,7 +287,7 @@ impl App {
         if self.replace_active() {
             self.take_over();
         }
-        self.sync_windows();
+        let list = self.sync_windows();
         self.load_icons(false);
         self.check_trash();
         if self.ctx.cfg.first_run {
@@ -299,7 +299,6 @@ impl App {
         self.ctx.worker.send(Cmd::Glance);
         tray::resize(bar::tray_icon(self.ctx.scale) as u32);
         self.reserve();
-        let list = self.tracker.windows();
         let over = self.overlaps(&list);
         self.over_is(over);
         if self.dock_tucks() {
@@ -448,7 +447,7 @@ impl App {
         while let Some(i) = self.timers.iter().position(|x| x.1 <= now) {
             let (t, _) = self.timers.swap_remove(i);
             match t {
-                Timer::Sync => self.sync_windows(),
+                Timer::Sync => _ = self.sync_windows(),
                 Timer::House => self.housekeeping(),
                 Timer::OpenPreview => self.open_preview(),
                 Timer::ClosePreview => {
@@ -1005,7 +1004,7 @@ impl App {
         }
     }
 
-    fn sync_windows(&mut self) {
+    fn sync_windows(&mut self) -> Vec<apps::AppWindow> {
         let list = self.tracker.windows();
         let fg = unsafe { GetForegroundWindow() };
         if !fg.is_invalid() && !self.is_ours(fg) {
@@ -1074,6 +1073,7 @@ impl App {
         if self.dock.surface.is_some() {
             self.check_over(&list);
         }
+        list
     }
 
     fn active_item(&self) -> Option<usize> {
@@ -1257,8 +1257,7 @@ impl App {
         self.menu.close();
         self.preview.close();
         self.pad.close();
-        self.sync_windows();
-        let all = self.tracker.windows();
+        let all = self.sync_windows();
         let mut list: Vec<HWND> = all.iter().map(|w| w.hwnd).collect();
         // Windows that nobody has been to since we started keep the order they lie in.
         list.sort_by_key(|h| self.recent.iter().position(|r| r == h).unwrap_or(usize::MAX));
