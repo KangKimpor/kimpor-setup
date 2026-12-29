@@ -1678,17 +1678,16 @@ impl App {
             Action::Volume(v) => {
                 (self.st.volume, self.st.muted) = (v, false);
                 self.bar.dirty = true;
-                if !cfg!(feature = "snapshot") { self.ctx.worker.send(Cmd::Volume(v)); }
+                self.ctx.worker.send(Cmd::Volume(v));
                 self.panel.sync(&self.st);
             }
             Action::Brightness(v) => {
                 self.st.brightness = Some(v);
-                if !cfg!(feature = "snapshot") { self.ctx.worker.send(Cmd::Brightness(v)); }
+                self.ctx.worker.send(Cmd::Brightness(v));
                 self.panel.sync(&self.st);
             }
-            Action::Mute if !cfg!(feature = "snapshot") => self.ctx.worker.send(Cmd::ToggleMute),
-            Action::Media(k) if !cfg!(feature = "snapshot") => self.ctx.worker.send(Cmd::Media(k)),
-            Action::Mute | Action::Media(_) => {}
+            Action::Mute => self.ctx.worker.send(Cmd::ToggleMute),
+            Action::Media(k) => self.ctx.worker.send(Cmd::Media(k)),
             Action::LayoutChanged => self.ctx.cfg.save(),
             Action::Close => self.close_panel(),
             Action::Outputs(x, y) => {

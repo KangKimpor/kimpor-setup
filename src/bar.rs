@@ -175,14 +175,22 @@ impl Bar {
         // Right to left: clock, Control Center, battery, Wi-Fi, volume, tray.
         let mut x = w - 8.0 * s;
         let clock_width = ((w - lane.right) / s - 172.0).clamp(42.0, 98.0);
-        let fits = ctx.text_mask(&self.clock, Face::Regular, 13.0, 0.0).w as f32 <= clock_width * s;
-        let time = self.clock.rsplit_once("  ").map_or(self.clock.as_str(), |(_, time)| time);
-        let t = ctx.text_mask(if fits { &self.clock } else { time }, Face::Regular, 13.0, clock_width);
-        let x0 = x - t.w as f32 - 18.0 * s;
+        let (date, time) = self.clock.rsplit_once("  ").unwrap_or(("", self.clock.as_str()));
+        let split = !date.is_empty()
+            && ctx.text_mask(&self.clock, Face::Regular, 13.0, 0.0).w as f32 > clock_width * s;
+        let time_text = if split { time } else { &self.clock };
+        let date_width = if split { ctx.text_mask(date, Face::Regular, 10.5, clock_width).w } else { 0 };
+        let t = ctx.text_mask(time_text, Face::Regular, 13.0, clock_width);
+        let x0 = x - t.w.max(date_width) as f32 - 18.0 * s;
+        let mx = (x0 + x) * 0.5;
         if has_explorer {
             glow(q, Spot::Clock, x0, x, right);
         }
-        q.mask(&t, x0 + 9.0 * s, cy - t.h as f32 * 0.5 - 0.5 * s, right);
+        q.mask_centered(&t, mx, cy - if split { 6.0 * s } else { 0.5 * s }, right);
+        if split {
+            let d = ctx.text_mask(date, Face::Regular, 10.5, clock_width);
+            q.mask_centered(&d, mx, cy + 8.0 * s, alpha(right, 0.78));
+        }
         self.spots.push((Spot::Clock, x0, x));
         x = x0 - 2.0 * s;
 

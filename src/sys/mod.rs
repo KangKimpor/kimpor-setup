@@ -98,6 +98,9 @@ impl Worker {
     }
 
     pub fn send(&mut self, cmd: Cmd) {
+        if cfg!(feature = "snapshot") && !matches!(cmd, Cmd::Refresh | Cmd::Glance | Cmd::Poll) {
+            return;
+        }
         let mut g = self.inbox.todo.lock().unwrap();
         g.0.push_back(cmd);
         if g.1 {
