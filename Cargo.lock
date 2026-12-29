@@ -25,6 +25,7 @@ dependencies = [
  "kimpor-common",
  "windows",
  "windows-core",
+ "windows-numerics",
 ]
 
 [[package]]
