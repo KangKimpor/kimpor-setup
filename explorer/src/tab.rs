@@ -1,19 +1,46 @@
 //! Per-tab state (location, history, entries, drives, selection, sort/group/view, search, watcher).
 //! Fixes #16 (identity-only selection preservation across refreshes), #17 (clears stale folder
 //! items on navigation and separates visible lists), #24 (visual order for grouped navigation),
-//! and #25 (O(batch) search batch append without per-batch full re-sort).
+//! #25 (O(batch) search batch append), E2 (reconciles refreshes against latest selection instead
+//! of rolling back user selection changes), and E3 (directory + identity scoped `PendingSelect`,
+//! cleared on navigation).
 
 use crate::address::{build_breadcrumbs, Breadcrumb};
+use crate::file_ops::{query_file_identity, FileIdentity};
 use crate::history::History;
 use crate::model::{
-    ColumnDef, DriveInfo, FileEntry, GroupBy, Location, SortColumn, SortOrder, ViewMode,
+    strip_verbatim_prefix, ColumnDef, DriveInfo, FileEntry, GroupBy, Location, SortColumn,
+    SortOrder, ViewMode,
 };
 use crate::selection::Selection;
 use crate::sort::{build_display_items, sort_entries, DisplayItem};
 use crate::watcher::DirWatcher;
 use std::collections::{BTreeSet, HashSet};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+
+/// Scoped post-load selection / inline-rename request (fixes E3).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PendingSelect {
+    pub name: String,
+    /// When `Some`, only applies if the tab is still viewing this exact folder.
+    pub expected_dir: Option<PathBuf>,
+    /// When `Some`, only selects/renames if the matched entry's on-disk `FileIdentity` matches.
+    pub expected_identity: Option<FileIdentity>,
+    pub start_rename: bool,
+}
+
+impl PendingSelect {
+    pub fn by_name(name: String) -> Self {
+        Self {
+            name,
+            expected_dir: None,
+            expected_identity: None,
+            start_rename: false,
+        }
+    }
+}
 
 pub struct Tab {
     pub id: u64,
@@ -33,10 +60,11 @@ pub struct Tab {
     pub recent_items: Vec<FileEntry>,
 
     pub selection: Selection,
-    /// Item identity keys snapshotted before a live refresh so deleted/renamed items never
-    /// transfer selection to an unrelated file at the old index (fixes #16).
-    preserved_selection_keys: HashSet<String>,
-    preserved_focus_key: Option<String>,
+    /// When true, the next `apply_loaded_entries` reconciles against the LATEST selection
+    /// at apply time by item identity key (fixes #16 AND E2).
+    keep_selection_on_load: bool,
+    /// Set when a directory change notification arrives while an inline rename is active (fixes E1).
+    pub deferred_refresh: bool,
 
     pub scroll_y: f32,
     pub loading: bool,
@@ -45,8 +73,7 @@ pub struct Tab {
 
     pub search_query: String,
     pub searching: bool,
-    pub pending_select: Option<String>,
-    pub pending_rename: bool,
+    pub pending_select: Option<PendingSelect>,
 
     pub load_gen: u64,
     pub cancel_token: Arc<AtomicBool>,
@@ -72,8 +99,8 @@ impl Tab {
             portable_devices: Vec::new(),
             recent_items: Vec::new(),
             selection: Selection::default(),
-            preserved_selection_keys: HashSet::new(),
-            preserved_focus_key: None,
+            keep_selection_on_load: false,
+            deferred_refresh: false,
             scroll_y: 0.0,
             loading: false,
             error_message: None,
@@ -81,7 +108,6 @@ impl Tab {
             search_query: String::new(),
             searching: false,
             pending_select: None,
-            pending_rename: false,
             load_gen: 0,
             cancel_token: Arc::new(AtomicBool::new(false)),
             watcher: None,
@@ -102,7 +128,7 @@ impl Tab {
         self.load_gen = self.load_gen.wrapping_add(1);
     }
 
-    /// Navigates to `loc`, clearing ALL stale content from the previous location (fixes #17).
+    /// Navigates to `loc`, clearing ALL stale content and any pending selection/rename (fixes #17, E3).
     pub fn set_location(&mut self, loc: Location, push_history: bool) {
         self.cancel_current_load();
         self.watcher = None;
@@ -115,9 +141,9 @@ impl Tab {
         self.drives.clear();
         self.portable_devices.clear();
         self.recent_items.clear();
-        self.preserved_selection_keys.clear();
-        self.preserved_focus_key = None;
-        self.pending_rename = false;
+        self.keep_selection_on_load = false;
+        self.deferred_refresh = false;
+        self.pending_select = None;
         self.location = loc.clone();
         self.breadcrumbs = build_breadcrumbs(&loc);
         if push_history {
@@ -127,40 +153,45 @@ impl Tab {
         self.selection.clear();
     }
 
-    /// Snapshots currently selected item identities before an async refresh (fixes #16).
+    /// Marks the upcoming async refresh to reconcile against the LATEST selection by item identity
+    /// when `apply_loaded_entries` finishes (fixes #16 and E2).
     pub fn snapshot_selection_keys(&mut self) {
-        let (keys, focus_key) = {
-            let list = self.visible_entries();
-            let keys: HashSet<String> = self
-                .selection
-                .indices()
-                .filter_map(|i| list.get(i).map(|e| e.key.to_ascii_lowercase()))
-                .collect();
-            let focus_key = self
-                .selection
-                .focus
-                .and_then(|i| list.get(i).map(|e| e.key.to_ascii_lowercase()));
-            (keys, focus_key)
-        };
-        self.preserved_selection_keys = keys;
-        self.preserved_focus_key = focus_key;
+        self.keep_selection_on_load = true;
     }
 
     pub fn clear_preserved_selection(&mut self) {
-        self.preserved_selection_keys.clear();
-        self.preserved_focus_key = None;
+        self.keep_selection_on_load = false;
     }
 
     /// Replaces `entries` from a background load, sorts/groups them, and restores selection
-    /// strictly by item identity key (fixes #16).
+    /// strictly by item identity key using the LATEST selection state (never rolling back
+    /// user selection changes made while the refresh was in flight — fixes #16 & E2).
     pub fn apply_loaded_entries(&mut self, mut list: Vec<FileEntry>) {
+        let keep = self.keep_selection_on_load;
+        self.keep_selection_on_load = false;
+
+        // Read the LATEST selected keys right now (not a stale snapshot from refresh start!).
+        let (keys, focus_key) = if keep {
+            let cur_list = self.visible_entries();
+            let keys: HashSet<String> = self
+                .selection
+                .indices()
+                .filter_map(|i| cur_list.get(i).map(|e| e.key.to_ascii_lowercase()))
+                .collect();
+            let focus = self
+                .selection
+                .focus
+                .and_then(|i| cur_list.get(i).map(|e| e.key.to_ascii_lowercase()));
+            (keys, focus)
+        } else {
+            (HashSet::new(), None)
+        };
+
         sort_entries(&mut list, self.sort_col, self.sort_order);
         let now_ft = current_filetime();
         self.display = build_display_items(&list, self.group_by, now_ft);
         self.entries = list;
 
-        let keys = std::mem::take(&mut self.preserved_selection_keys);
-        let focus_key = self.preserved_focus_key.take();
         if keys.is_empty() && focus_key.is_none() {
             self.selection.clear();
             return;
@@ -218,14 +249,39 @@ impl Tab {
         self.selection.restore_exact(restored, restored_focus);
     }
 
-    pub fn apply_pending_selection(&mut self) -> Option<usize> {
-        let target = self.pending_select.take()?;
+    /// Checks whether this tab is currently showing `dir` (case-insensitive normalized path match).
+    pub fn is_at_dir(&self, dir: &Path) -> bool {
+        if self.searching {
+            return false;
+        }
+        let Some(cur) = self.location.as_path() else {
+            return false;
+        };
+        norm_dir_key(cur) == norm_dir_key(dir)
+    }
+
+    /// Applies `pending_select` ONLY if `expected_dir` (if set) matches current location and
+    /// `expected_identity` (if set) matches the matched entry's on-disk `FileIdentity` (fixes E3).
+    /// Returns `(selected_index, should_start_rename)`.
+    pub fn apply_pending_selection(&mut self) -> Option<(usize, bool)> {
+        let req = self.pending_select.take()?;
+        if let Some(ref want_dir) = req.expected_dir {
+            if !self.is_at_dir(want_dir) {
+                return None;
+            }
+        }
         let pos = self
             .entries
             .iter()
-            .position(|e| e.name.eq_ignore_ascii_case(&target))?;
+            .position(|e| e.name.eq_ignore_ascii_case(&req.name))?;
+        if let Some(want_id) = req.expected_identity {
+            let entry = &self.entries[pos];
+            if query_file_identity(&entry.path) != Some(want_id) {
+                return None;
+            }
+        }
         self.selection.click(pos, false, false, self.entries.len());
-        Some(pos)
+        Some((pos, req.start_rename))
     }
 
     /// Returns the entry slice actually visible in the current view mode/location (fixes #17).
@@ -278,6 +334,16 @@ impl Tab {
     }
 }
 
+fn norm_dir_key(p: &Path) -> String {
+    let s = strip_verbatim_prefix(p).replace('/', "\\");
+    let t = s.trim_end_matches('\\');
+    if t.len() == 2 && t.ends_with(':') {
+        format!("{}\\", t.to_ascii_lowercase())
+    } else {
+        t.to_ascii_lowercase()
+    }
+}
+
 pub fn current_filetime() -> u64 {
     #[cfg(windows)]
     unsafe {
@@ -298,11 +364,17 @@ mod tests {
     use std::path::PathBuf;
 
     fn entry(name: &str) -> FileEntry {
+        entry_in(r"C:\Temp", name)
+    }
+
+    fn entry_in(dir: &str, name: &str) -> FileEntry {
+        let full = PathBuf::from(dir).join(name);
+        let full_s = full.to_string_lossy().into_owned();
         FileEntry {
             name: name.to_string(),
-            path: PathBuf::from(format!(r"C:\Temp\{name}")),
-            parsing_name: format!(r"C:\Temp\{name}"),
-            key: format!(r"C:\Temp\{name}"),
+            path: full,
+            parsing_name: full_s.clone(),
+            key: full_s,
             is_dir: false,
             is_container: false,
             is_hidden: false,
@@ -341,6 +413,74 @@ mod tests {
         assert_eq!(tab.selected_entries()[0].name, "c.txt");
     }
 
+    /// Regression test for E2: selecting b.txt while a refresh is in flight MUST NOT roll back to a.txt.
+    #[test]
+    fn regression_e2_selection_change_during_refresh_is_not_rolled_back() {
+        let mut tab = Tab::new(1, Location::Path(PathBuf::from(r"C:\Temp")), ViewMode::Details);
+        tab.apply_loaded_entries(vec![entry("a.txt"), entry("b.txt"), entry("c.txt")]);
+        // User has a.txt selected when refresh starts
+        tab.selection.click(0, false, false, 3);
+        tab.snapshot_selection_keys();
+
+        // While refresh is running in the background, user selects b.txt!
+        tab.selection.click(1, false, false, 3);
+        assert_eq!(tab.selected_entries()[0].name, "b.txt");
+
+        // Refresh completes with a new entry added (d.txt) -> b.txt MUST stay selected, NOT rolled back to a.txt!
+        tab.apply_loaded_entries(vec![entry("a.txt"), entry("b.txt"), entry("c.txt"), entry("d.txt")]);
+        assert_eq!(tab.selected_entries().len(), 1);
+        assert_eq!(tab.selected_entries()[0].name, "b.txt");
+    }
+
+    /// Regression test for E3: pending New Folder selection/rename is cleared on navigation and
+    /// rejected if directory or FileIdentity does not match.
+    #[test]
+    fn regression_e3_pending_select_scoped_to_directory_and_identity() {
+        let root = std::env::temp_dir().join(format!("kimpor-reg-e3-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let dir1 = root.join("dir1");
+        let dir2 = root.join("dir2");
+        let nf1 = dir1.join("New folder");
+        let nf2 = dir2.join("New folder");
+        std::fs::create_dir_all(&nf1).unwrap();
+        std::fs::create_dir_all(&nf2).unwrap();
+        let id1 = query_file_identity(&nf1).unwrap();
+
+        let mut tab = Tab::new(1, Location::Path(dir1.clone()), ViewMode::Details);
+        tab.pending_select = Some(PendingSelect {
+            name: "New folder".into(),
+            expected_dir: Some(dir1.clone()),
+            expected_identity: Some(id1),
+            start_rename: true,
+        });
+
+        // 1. Navigating to dir2 MUST clear pending_select immediately!
+        tab.set_location(Location::Path(dir2.clone()), true);
+        assert!(tab.pending_select.is_none());
+
+        // 2. Even if a delayed OpDone tries to apply dir1's PendingSelect while tab is in dir2, it is rejected!
+        tab.entries = vec![entry_in(&dir2.to_string_lossy(), "New folder")];
+        tab.pending_select = Some(PendingSelect {
+            name: "New folder".into(),
+            expected_dir: Some(dir1.clone()),
+            expected_identity: Some(id1),
+            start_rename: true,
+        });
+        assert_eq!(tab.apply_pending_selection(), None);
+        assert!(tab.selection.is_empty());
+
+        // 3. Even if expected_dir wasn't checked, mismatched FileIdentity still rejects!
+        tab.pending_select = Some(PendingSelect {
+            name: "New folder".into(),
+            expected_dir: Some(dir2.clone()),
+            expected_identity: Some(id1), // id1 belongs to dir1\New folder, NOT dir2\New folder
+            start_rename: true,
+        });
+        assert_eq!(tab.apply_pending_selection(), None);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     /// Regression test for #17: navigating to Home or This PC clears previous folder entries.
     #[test]
     fn regression_17_home_and_this_pc_clear_previous_folder_entries() {
@@ -353,7 +493,6 @@ mod tests {
         assert!(tab.display.is_empty());
         assert!(tab.selected_entries().is_empty());
 
-        // Recent items on Home are indexed cleanly through visible_entries/selected_entries
         tab.recent_items = vec![entry("recent_doc.txt")];
         tab.selection.click(0, false, false, tab.recent_items.len());
         assert_eq!(tab.selected_entries().len(), 1);
@@ -377,7 +516,6 @@ mod tests {
         let streamed: Vec<&str> = tab.entries.iter().map(|e| e.name.as_str()).collect();
         assert_eq!(streamed, vec!["z.txt", "m.txt", "a.txt"]);
         assert_eq!(tab.display.len(), 3);
-        // Final sort runs once on SearchDone
         tab.resort_and_regroup();
         let sorted: Vec<&str> = tab.entries.iter().map(|e| e.name.as_str()).collect();
         assert_eq!(sorted, vec!["a.txt", "m.txt", "z.txt"]);

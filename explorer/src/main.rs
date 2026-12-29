@@ -25,6 +25,12 @@ use windows::Win32::System::Ole::{OleInitialize, OleUninitialize};
 use windows::Win32::UI::HiDpi::{SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2};
 
 fn main() {
+    // Installer staging check: exit 0 immediately before any DPI, OLE, config, registry,
+    // window creation, or single-instance IPC handoff.
+    if cli::is_self_test(std::env::args()) {
+        return;
+    }
+
     // Manifest already sets PerMonitorV2, and we reinforce it here for dev/test invocations.
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);

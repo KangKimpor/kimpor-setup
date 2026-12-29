@@ -637,7 +637,7 @@ $stageDir = Join-Path $versionsRoot $versionId
 New-Item -ItemType Directory -Path $stageDir -Force | Out-Null
 
 # Programs that implement side-effect-free `--self-test` (S1).
-$SelfTestBins = @('kimpor-guard.exe', 'kimpor-shell.exe')
+$SelfTestBins = $RequiredBins
 
 $stagedCount = 0
 try {

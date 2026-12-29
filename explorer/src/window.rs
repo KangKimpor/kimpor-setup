@@ -23,8 +23,8 @@ use crate::dnd::{register_drop_target, revoke_drop_target, start_drag, DropHost}
 use crate::file_ops::{
     confirm_permanent_delete, copy_items, create_file, create_folder, delete_items,
     empty_recycle_bin, execute_undo, launch_item, move_items, open_properties, open_with,
-    paste_shell_array, rename_item, restore_from_recycle_bin, share_items, OpOptions, UndoAction,
-    UndoStack,
+    paste_shell_array, query_file_identity, rename_item_verified, restore_from_recycle_bin,
+    share_items, FileIdentity, OpOptions, UndoAction, UndoStack,
 };
 use crate::fs_enum::{
     enumerate_directory, enumerate_drives, enumerate_portable_devices, enumerate_recent,
@@ -43,19 +43,21 @@ use crate::model::{
 use crate::paint::{paint_window, HoverTarget, PaintContext};
 use crate::render::{pt_in_rect, rect, rects_intersect, Renderer, TextWeight};
 use crate::sort::DisplayItem;
-use crate::tab::Tab;
+use crate::tab::{PendingSelect, Tab};
 use crate::theme::{apply_window_backdrop, Theme};
 use crate::watcher::DirWatcher;
 use std::cell::RefCell;
 use std::collections::{HashSet, VecDeque};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Instant;
 use windows::core::{w, Interface, HSTRING, PCWSTR};
-use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Foundation::{
+    CloseHandle, COLORREF, HANDLE, HWND, LPARAM, LRESULT, POINT, RECT, WAIT_OBJECT_0, WPARAM,
+};
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, ClientToScreen, CreateFontW, CreateSolidBrush, DeleteObject, EndPaint, FillRect,
@@ -70,6 +72,7 @@ use windows::Win32::System::Com::{
 };
 use windows::Win32::System::DataExchange::COPYDATASTRUCT;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Threading::{CreateEventW, SetEvent, INFINITE};
 use windows::Win32::UI::Controls::{EM_SETSEL, WM_MOUSELEAVE};
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -86,18 +89,19 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, FindWindowW, GetClientRect,
     GetMessageW, GetSystemMetrics, GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW,
-    GetWindowTextW, IsZoomed, LoadCursorW, LoadIconW, MoveWindow, PostMessageW, PostQuitMessage,
-    RegisterClassExW, SendMessageW, SetCursor, SetForegroundWindow, SetWindowLongPtrW,
-    SetWindowPos, SetWindowTextW, ShowWindow, TranslateMessage, CREATESTRUCTW, CS_DBLCLKS,
-    CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, HICON, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION,
-    HTCLIENT, HTLEFT, HTMAXBUTTON, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, IDC_ARROW, IDC_SIZEWE,
-    MSG, NCCALCSIZE_PARAMS, SC_MAXIMIZE, SC_MINIMIZE, SC_RESTORE, SM_CXDRAG, SM_CYDRAG,
-    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_RESTORE,
-    SW_SHOW, SW_SHOWNORMAL, WHEEL_DELTA, WM_APP, WM_CHAR, WM_CLOSE, WM_COPYDATA, WM_CREATE,
+    GetWindowTextW, IsZoomed, LoadCursorW, LoadIconW, MoveWindow, MsgWaitForMultipleObjects,
+    PeekMessageW, PostMessageW, PostQuitMessage, RegisterClassExW, SendMessageW, SetCursor,
+    SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow,
+    TranslateMessage, CREATESTRUCTW, CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, HICON,
+    HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT, HTMAXBUTTON, HTRIGHT,
+    HTTOP, HTTOPLEFT, HTTOPRIGHT, IDC_ARROW, IDC_SIZEWE, MSG, NCCALCSIZE_PARAMS, PM_REMOVE,
+    QS_ALLINPUT, SC_MAXIMIZE, SC_MINIMIZE, SC_RESTORE, SM_CXDRAG, SM_CYDRAG, SWP_FRAMECHANGED,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_RESTORE, SW_SHOW,
+    SW_SHOWNORMAL, WHEEL_DELTA, WM_APP, WM_CHAR, WM_CLOSE, WM_COPYDATA, WM_CREATE,
     WM_CTLCOLOREDIT, WM_DESTROY, WM_DEVICECHANGE, WM_DPICHANGED, WM_ERASEBKGND, WM_GETMINMAXINFO,
     WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONUP,
     WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_NCHITTEST, WM_NCLBUTTONDOWN, WM_NCLBUTTONUP,
-    WM_NCMOUSELEAVE, WM_NCMOUSEMOVE, WM_PAINT, WM_RBUTTONUP, WM_SETFONT, WM_SETTINGCHANGE,
+    WM_NCMOUSELEAVE, WM_NCMOUSEMOVE, WM_PAINT, WM_QUIT, WM_RBUTTONUP, WM_SETFONT, WM_SETTINGCHANGE,
     WM_SIZE, WM_SYSCOMMAND, WM_SYSKEYDOWN, WM_XBUTTONUP, WNDCLASSEXW, WS_CHILD, WS_CLIPCHILDREN,
     WS_EX_APPWINDOW, WS_OVERLAPPEDWINDOW,
 };
@@ -158,7 +162,8 @@ enum EditRole {
     Rename = 3,
 }
 
-/// Strictly binds an active inline rename to a specific tab, load generation, and file identity (fixes #15).
+/// Strictly binds an active inline rename to a specific tab, load generation, entry key, and
+/// real OS `FileIdentity` (fixes #15 and E1).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RenameSession {
     pub tab_id: u64,
@@ -166,9 +171,10 @@ pub struct RenameSession {
     pub entry_key: String,
     pub source_path: PathBuf,
     pub original_name: String,
+    pub file_identity: Option<FileIdentity>,
 }
 
-/// Validates that a queued rename commit still targets the exact same tab, folder load, and file (fixes #15).
+/// Validates that a queued rename commit still targets the exact same tab, folder load, and entry (fixes #15).
 pub fn validate_rename_commit(
     session: &RenameSession,
     active_tab_id: u64,
@@ -183,6 +189,14 @@ pub fn validate_rename_commit(
             && e.path == session.source_path
             && e.name == session.original_name
     })
+}
+
+/// Verifies on-disk `FileIdentity` matches what was captured when rename began (fixes E1).
+pub fn verify_rename_identity(session: &RenameSession) -> bool {
+    let Some(expected) = session.file_identity else {
+        return false;
+    };
+    query_file_identity(&session.source_path) == Some(expected)
 }
 
 /// Pure keyboard shortcut resolver so `Alt+F4` ALWAYS passes through to DefWindowProcW (fixes #26).
@@ -368,8 +382,9 @@ enum BgEvent {
     },
     OpDone {
         tab_id: u64,
-        select_name: Option<String>,
-        start_rename: bool,
+        op_dir: Option<PathBuf>,
+        op_load_gen: Option<u64>,
+        pending: Option<PendingSelect>,
         undo: Option<UndoAction>,
         error: Option<String>,
         refresh_all_bins: bool,
@@ -394,6 +409,7 @@ type SharedWindow = Rc<RefCell<ExplorerWindow>>;
 struct ExplorerWindow {
     hwnd: HWND,
     destroyed: bool,
+    persist_config: bool,
     theme: Theme,
     config: ExplorerConfig,
     known_folders: KnownFolders,
@@ -554,26 +570,222 @@ impl DropHost for WindowDropHost {
     }
 
     fn handle_drop_paths(&mut self, paths: Vec<PathBuf>, dest_dir: PathBuf, is_move: bool) -> bool {
-        let Ok(mut win) = self.state.try_borrow_mut() else {
+        let (hwnd_raw, tab_id, op_load_gen, q) = {
+            let Ok(win) = self.state.try_borrow() else {
+                return false;
+            };
+            if win.destroyed {
+                return false;
+            }
+            (
+                win.hwnd.0 as usize,
+                win.tabs[win.active_tab].id,
+                Some(win.tabs[win.active_tab].load_gen),
+                win.bg_queue.clone(),
+            )
+        };
+        // RefMut is NOT held while running/awaiting the drop operation (fixes E5/E7 & #21)!
+        let Ok(done_event) = (unsafe { CreateEventW(None, true, false, None) }) else {
             return false;
         };
-        if win.destroyed {
+        let ev_raw = done_event.0 as usize;
+        let completed = Arc::new(Mutex::new(false));
+        let completed_bg = completed.clone();
+        let sources: Vec<String> = paths.iter().map(|p| p.to_string_lossy().into_owned()).collect();
+        let op_dir = Some(dest_dir.clone());
+
+        let spawned = thread::Builder::new().name("explorer-drop-op".into()).spawn(move || {
+            let opts = OpOptions { hwnd: Some(HWND(hwnd_raw as *mut _)), silent: false };
+            let res = if is_move {
+                move_items(&sources, &dest_dir, opts)
+            } else {
+                copy_items(&sources, &dest_dir, opts)
+            };
+            let (ok_done, ev) = match res {
+                Ok(outcome) => (
+                    !outcome.aborted,
+                    BgEvent::OpDone {
+                        tab_id,
+                        op_dir,
+                        op_load_gen,
+                        pending: None,
+                        undo: outcome.undo,
+                        error: None,
+                        refresh_all_bins: false,
+                        clear_cut: false,
+                        aborted: outcome.aborted,
+                    },
+                ),
+                Err(e) => (
+                    false,
+                    BgEvent::OpDone {
+                        tab_id,
+                        op_dir,
+                        op_load_gen,
+                        pending: None,
+                        undo: None,
+                        error: Some(e),
+                        refresh_all_bins: false,
+                        clear_cut: false,
+                        aborted: true,
+                    },
+                ),
+            };
+            if let Ok(mut c) = completed_bg.lock() {
+                *c = ok_done;
+            }
+            if let Ok(mut lock) = q.lock() {
+                lock.push_back(ev);
+            }
+            unsafe {
+                let _ = PostMessageW(Some(HWND(hwnd_raw as *mut _)), WM_APP_BG_EVENT, WPARAM(0), LPARAM(0));
+                let _ = SetEvent(HANDLE(ev_raw as *mut _));
+            }
+        });
+
+        if spawned.is_err() {
+            unsafe { let _ = CloseHandle(done_event); }
             return false;
         }
-        let sources: Vec<String> = paths.iter().map(|p| p.to_string_lossy().into_owned()).collect();
-        win.spawn_copy_or_move(sources, dest_dir, is_move, false);
-        true
+        wait_event_pumping_messages(done_event);
+        unsafe { let _ = CloseHandle(done_event); }
+        completed.lock().map(|c| *c).unwrap_or(false)
     }
 
     fn handle_drop_shell(&mut self, array: IShellItemArray, dest_dir: PathBuf, is_move: bool) -> bool {
-        let Ok(mut win) = self.state.try_borrow_mut() else {
+        let (hwnd_raw, tab_id, op_load_gen, q) = {
+            let Ok(win) = self.state.try_borrow() else {
+                return false;
+            };
+            if win.destroyed {
+                return false;
+            }
+            (
+                win.hwnd.0 as usize,
+                win.tabs[win.active_tab].id,
+                Some(win.tabs[win.active_tab].load_gen),
+                win.bg_queue.clone(),
+            )
+        };
+        let stream_ptr: usize = unsafe {
+            let Ok(stream) = CoMarshalInterThreadInterfaceInStream(&IShellItemArray::IID, &array) else {
+                return false;
+            };
+            stream.into_raw() as usize
+        };
+        let Ok(done_event) = (unsafe { CreateEventW(None, true, false, None) }) else {
+            unsafe {
+                let s = IStream::from_raw(stream_ptr as *mut _);
+                drop(s);
+            }
             return false;
         };
-        if win.destroyed {
+        let ev_raw = done_event.0 as usize;
+        let completed = Arc::new(Mutex::new(false));
+        let completed_bg = completed.clone();
+        let op_dir = Some(dest_dir.clone());
+
+        let spawned = thread::Builder::new().name("explorer-drop-shell".into()).spawn(move || {
+            unsafe {
+                let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+                let stream = std::mem::ManuallyDrop::new(IStream::from_raw(stream_ptr as *mut _));
+                let opts = OpOptions { hwnd: Some(HWND(hwnd_raw as *mut _)), silent: false };
+                let (ok_done, ev) = match CoGetInterfaceAndReleaseStream::<_, IShellItemArray>(&*stream) {
+                    Ok(arr) => match paste_shell_array(&arr, &dest_dir, is_move, opts) {
+                        Ok(outcome) => (
+                            !outcome.aborted,
+                            BgEvent::OpDone {
+                                tab_id,
+                                op_dir,
+                                op_load_gen,
+                                pending: None,
+                                undo: outcome.undo,
+                                error: None,
+                                refresh_all_bins: false,
+                                clear_cut: false,
+                                aborted: outcome.aborted,
+                            },
+                        ),
+                        Err(e) => (
+                            false,
+                            BgEvent::OpDone {
+                                tab_id,
+                                op_dir,
+                                op_load_gen,
+                                pending: None,
+                                undo: None,
+                                error: Some(e),
+                                refresh_all_bins: false,
+                                clear_cut: false,
+                                aborted: true,
+                            },
+                        ),
+                    },
+                    Err(e) => (
+                        false,
+                        BgEvent::OpDone {
+                            tab_id,
+                            op_dir,
+                            op_load_gen,
+                            pending: None,
+                            undo: None,
+                            error: Some(format!("Drop marshal error: {e}")),
+                            refresh_all_bins: false,
+                            clear_cut: false,
+                            aborted: true,
+                        },
+                    ),
+                };
+                CoUninitialize();
+                if let Ok(mut c) = completed_bg.lock() {
+                    *c = ok_done;
+                }
+                if let Ok(mut lock) = q.lock() {
+                    lock.push_back(ev);
+                }
+                let _ = PostMessageW(Some(HWND(hwnd_raw as *mut _)), WM_APP_BG_EVENT, WPARAM(0), LPARAM(0));
+                let _ = SetEvent(HANDLE(ev_raw as *mut _));
+            }
+        });
+
+        if spawned.is_err() {
+            unsafe { let _ = CloseHandle(done_event); }
             return false;
         }
-        win.spawn_paste_shell_array(array, dest_dir, is_move, false)
+        wait_event_pumping_messages(done_event);
+        unsafe { let _ = CloseHandle(done_event); }
+        completed.lock().map(|c| *c).unwrap_or(false)
     }
+}
+
+/// Waits for `event` to be signaled while pumping Win32 messages safely (no RefMut held),
+/// preserving any `WM_QUIT` message for the outer loop.
+fn wait_event_pumping_messages(event: HANDLE) {
+    unsafe {
+        let handles = [event];
+        loop {
+            let wait = MsgWaitForMultipleObjects(Some(&handles), false, INFINITE, QS_ALLINPUT);
+            if wait == WAIT_OBJECT_0 {
+                break;
+            }
+            let mut msg = MSG::default();
+            while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                if msg.message == WM_QUIT {
+                    PostQuitMessage(msg.wParam.0 as i32);
+                    return;
+                }
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        }
+    }
+}
+
+enum MsgOutcome {
+    Handled(LRESULT),
+    PassToDef,
+    CloseAndDestroy,
+    ApplyDpiRect(RECT),
 }
 
 unsafe fn borrow_window_rc(hwnd: HWND) -> Option<SharedWindow> {
@@ -668,7 +880,7 @@ unsafe extern "system" fn main_wnd_proc(
         return LRESULT(0);
     }
 
-    let result = {
+    let outcome = {
         let Ok(mut win) = rc.try_borrow_mut() else {
             return DefWindowProcW(hwnd, msg, wparam, lparam);
         };
@@ -678,8 +890,34 @@ unsafe extern "system" fn main_wnd_proc(
         dispatch_window_msg(&mut win, hwnd, msg, wparam, lparam)
     };
 
-    // Execute any modal loop (context menu, IContextMenu, DoDragDrop, confirmation dialog)
-    // strictly OUTSIDE RefMut borrow so re-entrant Win32 messages are 100% safe (fixes #20)!
+    // Execute DefWindowProcW, DestroyWindow, SetWindowPos, and modal loops strictly OUTSIDE
+    // RefMut borrow so re-entrant WM_SIZE / WM_DESTROY / WM_PAINT NEVER get dropped (fixes E5 & #20)!
+    let result = match outcome {
+        MsgOutcome::Handled(res) => res,
+        MsgOutcome::PassToDef => DefWindowProcW(hwnd, msg, wparam, lparam),
+        MsgOutcome::CloseAndDestroy => {
+            let _ = DestroyWindow(hwnd);
+            LRESULT(0)
+        }
+        MsgOutcome::ApplyDpiRect(suggested) => {
+            let _ = SetWindowPos(
+                hwnd,
+                None,
+                suggested.left,
+                suggested.top,
+                suggested.right - suggested.left,
+                suggested.bottom - suggested.top,
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+            if let Ok(mut win) = rc.try_borrow_mut() {
+                if !win.destroyed {
+                    win.on_resize();
+                }
+            }
+            LRESULT(0)
+        }
+    };
+
     run_pending_modals(&rc, hwnd);
 
     result
@@ -768,7 +1006,7 @@ unsafe fn dispatch_window_msg(
     msg: u32,
     wparam: WPARAM,
     lparam: LPARAM,
-) -> LRESULT {
+) -> MsgOutcome {
     match msg {
         WM_NCCALCSIZE => {
             if wparam.0 != 0 {
@@ -786,82 +1024,82 @@ unsafe fn dispatch_window_msg(
                     params.rgrc[0].bottom -= border;
                 }
             }
-            LRESULT(0)
+            MsgOutcome::Handled(LRESULT(0))
         }
-        WM_NCHITTEST => win.on_nchittest(lparam),
+        WM_NCHITTEST => MsgOutcome::Handled(win.on_nchittest(lparam)),
         WM_GETMINMAXINFO => {
             let mmi = &mut *(lparam.0 as *mut windows::Win32::UI::WindowsAndMessaging::MINMAXINFO);
             let s = win.dpi / 96.0;
             mmi.ptMinTrackSize.x = (640.0 * s) as i32;
             mmi.ptMinTrackSize.y = (420.0 * s) as i32;
-            LRESULT(0)
+            MsgOutcome::Handled(LRESULT(0))
         }
         WM_ERASEBKGND => {
             let hdc = HDC(wparam.0 as *mut _);
             let mut rc = RECT::default();
             let _ = GetClientRect(hwnd, &mut rc);
             let _ = FillRect(hdc, &rc, HBRUSH(GetStockObject(BLACK_BRUSH).0));
-            LRESULT(1)
+            MsgOutcome::Handled(LRESULT(1))
         }
         WM_SIZE => {
             win.on_resize();
-            LRESULT(0)
+            MsgOutcome::Handled(LRESULT(0))
         }
         WM_DPICHANGED => {
             let new_dpi = (wparam.0 & 0xFFFF) as f32;
             let suggested = &*(lparam.0 as *const RECT);
-            win.on_dpi_changed(new_dpi, *suggested);
-            LRESULT(0)
+            win.on_dpi_changed_state(new_dpi);
+            MsgOutcome::ApplyDpiRect(*suggested)
         }
         WM_SETTINGCHANGE => {
             win.refresh_theme();
-            LRESULT(0)
+            MsgOutcome::Handled(LRESULT(0))
         }
         WM_DEVICECHANGE => {
             win.refresh_drives_async();
-            LRESULT(0)
+            MsgOutcome::Handled(LRESULT(0))
         }
         WM_APP_SHELL_NOTIFY => {
             win.on_shell_notify();
-            LRESULT(0)
+            MsgOutcome::Handled(LRESULT(0))
         }
         WM_PAINT => {
             let mut ps = PAINTSTRUCT::default();
             let _ = BeginPaint(hwnd, &mut ps);
             win.paint();
             let _ = EndPaint(hwnd, &ps);
-            LRESULT(0)
+            MsgOutcome::Handled(LRESULT(0))
         }
         WM_CTLCOLOREDIT => {
             let hdc = HDC(wparam.0 as *mut _);
             SetTextColor(hdc, COLORREF(win.theme.edit_fg_colorref()));
             SetBkColor(hdc, COLORREF(win.theme.edit_bg_colorref()));
-            LRESULT(win.edit_bg_brush.0 as isize)
+            MsgOutcome::Handled(LRESULT(win.edit_bg_brush.0 as isize))
         }
         WM_NCMOUSEMOVE => {
             if wparam.0 as u32 == HTMAXBUTTON {
                 win.set_hover(HoverTarget::BtnMax);
             }
-            DefWindowProcW(hwnd, msg, wparam, lparam)
+            MsgOutcome::PassToDef
         }
         WM_NCMOUSELEAVE => {
             if win.hover == HoverTarget::BtnMax {
                 win.set_hover(HoverTarget::None);
             }
-            LRESULT(0)
+            MsgOutcome::Handled(LRESULT(0))
         }
         WM_NCLBUTTONDOWN => {
             if wparam.0 as u32 == HTMAXBUTTON {
-                return LRESULT(0);
+                return MsgOutcome::Handled(LRESULT(0));
             }
-            DefWindowProcW(hwnd, msg, wparam, lparam)
+            MsgOutcome::PassToDef
         }
         WM_NCLBUTTONUP => {
             if wparam.0 as u32 == HTMAXBUTTON {
                 win.toggle_maximize();
-                return LRESULT(0);
+                return MsgOutcome::Handled(LRESULT(0));
             }
-            DefWindowProcW(hwnd, msg, wparam, lparam)
+            MsgOutcome::PassToDef
         }
         WM_MOUSEMOVE => {
             let mut tme = TRACKMOUSEEVENT {
@@ -874,41 +1112,41 @@ unsafe fn dispatch_window_msg(
             let px = (lparam.0 & 0xFFFF) as i16 as i32;
             let py = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
             win.on_mouse_move(px, py);
-            LRESULT(0)
+            MsgOutcome::Handled(LRESULT(0))
         }
         WM_MOUSELEAVE => {
             win.set_hover(HoverTarget::None);
-            LRESULT(0)
+            MsgOutcome::Handled(LRESULT(0))
         }
         WM_LBUTTONDOWN => {
             let px = (lparam.0 & 0xFFFF) as i16 as i32;
             let py = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
             win.on_lbutton_down(px, py);
-            LRESULT(0)
+            MsgOutcome::Handled(LRESULT(0))
         }
         WM_LBUTTONUP => {
             let px = (lparam.0 & 0xFFFF) as i16 as i32;
             let py = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
             win.on_lbutton_up(px, py);
-            LRESULT(0)
+            MsgOutcome::Handled(LRESULT(0))
         }
         WM_LBUTTONDBLCLK => {
             let px = (lparam.0 & 0xFFFF) as i16 as i32;
             let py = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
             win.on_lbutton_dblclk(px, py);
-            LRESULT(0)
+            MsgOutcome::Handled(LRESULT(0))
         }
         WM_MBUTTONUP => {
             let px = (lparam.0 & 0xFFFF) as i16 as i32;
             let py = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
             win.on_mbutton_up(px, py);
-            LRESULT(0)
+            MsgOutcome::Handled(LRESULT(0))
         }
         WM_RBUTTONUP => {
             let px = (lparam.0 & 0xFFFF) as i16 as i32;
             let py = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
             win.on_rbutton_up(px, py);
-            LRESULT(0)
+            MsgOutcome::Handled(LRESULT(0))
         }
         WM_XBUTTONUP => {
             let xbtn = ((wparam.0 >> 16) & 0xFFFF) as u16;
@@ -917,7 +1155,7 @@ unsafe fn dispatch_window_msg(
             } else if xbtn == 2 {
                 win.go_forward();
             }
-            LRESULT(1)
+            MsgOutcome::Handled(LRESULT(1))
         }
         WM_MOUSEWHEEL => {
             let delta = ((wparam.0 >> 16) as i16) as i32;
@@ -927,21 +1165,21 @@ unsafe fn dispatch_window_msg(
             };
             let _ = ScreenToClient(hwnd, &mut pt);
             win.on_mouse_wheel(pt.x, pt.y, delta);
-            LRESULT(0)
+            MsgOutcome::Handled(LRESULT(0))
         }
         WM_KEYDOWN | WM_SYSKEYDOWN => {
             let vk = wparam.0 as u16;
             if win.on_key_down(vk) {
-                LRESULT(0)
+                MsgOutcome::Handled(LRESULT(0))
             } else {
-                DefWindowProcW(hwnd, msg, wparam, lparam)
+                MsgOutcome::PassToDef
             }
         }
         WM_CHAR => {
             if let Some(ch) = char::from_u32(wparam.0 as u32) {
                 win.on_char(ch);
             }
-            LRESULT(0)
+            MsgOutcome::Handled(LRESULT(0))
         }
         WM_COPYDATA => {
             let cds = &*(lparam.0 as *const COPYDATASTRUCT);
@@ -950,51 +1188,57 @@ unsafe fn dispatch_window_msg(
                 if let Ok(s) = std::str::from_utf8(slice) {
                     if let Some(req) = decode_ipc(s) {
                         win.open_launch_request(req);
-                        return LRESULT(1);
+                        return MsgOutcome::Handled(LRESULT(1));
                     }
                 }
             }
-            LRESULT(0)
+            MsgOutcome::Handled(LRESULT(0))
         }
         WM_APP_BG_EVENT => {
             win.drain_bg_events();
-            LRESULT(0)
+            MsgOutcome::Handled(LRESULT(0))
         }
         WM_APP_ICON_READY => {
             win.drain_icons();
-            LRESULT(0)
+            MsgOutcome::Handled(LRESULT(0))
         }
         WM_APP_PREVIEW_READY => {
             win.drain_preview();
-            LRESULT(0)
+            MsgOutcome::Handled(LRESULT(0))
         }
         WM_APP_DIR_CHANGED => {
             let tab_id = wparam.0 as u64;
             if let Some(idx) = win.tabs.iter().position(|t| t.id == tab_id) {
-                if !win.tabs[idx].searching && win.rename_session.is_none() {
-                    win.reload_tab(idx, true);
+                if !win.tabs[idx].searching {
+                    if win.rename_session.as_ref().map(|s| s.tab_id) == Some(tab_id) {
+                        // Defer refresh until inline rename finishes so we never miss external changes (fixes E1).
+                        win.tabs[idx].deferred_refresh = true;
+                    } else {
+                        win.reload_tab(idx, true);
+                    }
                 }
             }
-            LRESULT(0)
+            MsgOutcome::Handled(LRESULT(0))
         }
         WM_APP_EDIT_COMMIT => {
             win.commit_edit(wparam.0);
-            LRESULT(0)
+            MsgOutcome::Handled(LRESULT(0))
         }
         WM_APP_EDIT_CANCEL => {
             win.cancel_edit(wparam.0);
-            LRESULT(0)
+            MsgOutcome::Handled(LRESULT(0))
         }
         WM_APP_SEARCH_CHANGED => {
             win.on_search_text_live();
-            LRESULT(0)
+            MsgOutcome::Handled(LRESULT(0))
         }
         WM_CLOSE => {
-            win.config.save();
-            let _ = DestroyWindow(hwnd);
-            LRESULT(0)
+            if win.persist_config {
+                win.config.save();
+            }
+            MsgOutcome::CloseAndDestroy
         }
-        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+        _ => MsgOutcome::PassToDef,
     }
 }
 
@@ -1046,7 +1290,7 @@ impl ExplorerWindow {
         let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96) as f32;
 
         let mut tab = Tab::new(1, initial.location, config.default_view);
-        tab.pending_select = initial.select_item;
+        tab.pending_select = initial.select_item.map(PendingSelect::by_name);
 
         let dummy_cmd = CmdState {
             can_write: false,
@@ -1074,6 +1318,7 @@ impl ExplorerWindow {
         Self {
             hwnd,
             destroyed: false,
+            persist_config: true,
             theme,
             config,
             known_folders,
@@ -1173,10 +1418,11 @@ impl ExplorerWindow {
             return;
         }
         self.last_shell_notify = Instant::now();
+        let idx = self.active_tab;
         if self.rename_session.is_some() {
+            self.tabs[idx].deferred_refresh = true;
             return;
         }
-        let idx = self.active_tab;
         let is_virtual = !self.tabs[idx].searching
             && matches!(
                 self.tabs[idx].location,
@@ -1341,7 +1587,7 @@ impl ExplorerWindow {
         self.invalidate();
     }
 
-    fn on_dpi_changed(&mut self, new_dpi: f32, suggested: RECT) {
+    fn on_dpi_changed_state(&mut self, new_dpi: f32) {
         self.dpi = new_dpi.max(96.0);
         unsafe {
             let old = self.edit_font;
@@ -1354,17 +1600,7 @@ impl ExplorerWindow {
             if !old.0.is_null() {
                 let _ = DeleteObject(old.into());
             }
-            let _ = SetWindowPos(
-                self.hwnd,
-                None,
-                suggested.left,
-                suggested.top,
-                suggested.right - suggested.left,
-                suggested.bottom - suggested.top,
-                SWP_NOZORDER | SWP_NOACTIVATE,
-            );
         }
-        self.on_resize();
     }
 
     fn refresh_theme(&mut self) {
@@ -1744,19 +1980,15 @@ impl ExplorerWindow {
                         match entries {
                             Ok(list) => {
                                 tab.error_message = None;
-                                // Restores selection strictly by item identity key (fixes #16)!
+                                // Restores selection strictly by item identity key against LATEST selection (fixes #16 & E2)!
                                 tab.apply_loaded_entries(list);
-                                if let Some(sel_idx) = tab.apply_pending_selection() {
-                                    let want_rename = tab.pending_rename;
-                                    tab.pending_rename = false;
+                                if let Some((sel_idx, want_rename)) = tab.apply_pending_selection() {
                                     if idx == self.active_tab {
                                         self.scroll_entry_into_view(sel_idx);
                                         if want_rename {
                                             rename_target = Some(sel_idx);
                                         }
                                     }
-                                } else {
-                                    tab.pending_rename = false;
                                 }
                             }
                             Err(msg) => {
@@ -1764,7 +1996,7 @@ impl ExplorerWindow {
                                 tab.display.clear();
                                 tab.selection.clear();
                                 tab.error_message = Some(msg);
-                                tab.pending_rename = false;
+                                tab.pending_select = None;
                             }
                         }
                         if idx == self.active_tab {
@@ -1818,8 +2050,9 @@ impl ExplorerWindow {
                 }
                 BgEvent::OpDone {
                     tab_id,
-                    select_name,
-                    start_rename,
+                    op_dir,
+                    op_load_gen,
+                    pending,
                     undo,
                     error,
                     refresh_all_bins,
@@ -1833,13 +2066,24 @@ impl ExplorerWindow {
                         self.undo.push(u);
                     }
                     if let Some(idx) = self.tabs.iter().position(|t| t.id == tab_id) {
-                        self.tabs[idx].status_hint = error;
-                        let keep_sel = select_name.is_none();
-                        if select_name.is_some() {
-                            self.tabs[idx].pending_select = select_name;
-                            self.tabs[idx].pending_rename = start_rename;
+                        let same_dir = op_dir
+                            .as_ref()
+                            .map(|d| self.tabs[idx].is_at_dir(d))
+                            .unwrap_or(true);
+                        let same_gen = op_load_gen
+                            .map(|g| self.tabs[idx].load_gen == g)
+                            .unwrap_or(true);
+                        if same_dir {
+                            self.tabs[idx].status_hint = error;
+                            let mut keep_sel = true;
+                            if let Some(p) = pending {
+                                if same_gen {
+                                    self.tabs[idx].pending_select = Some(p);
+                                    keep_sel = false;
+                                }
+                            }
+                            self.reload_tab(idx, keep_sel);
                         }
-                        self.reload_tab(idx, keep_sel);
                     }
                     if refresh_all_bins {
                         for i in 0..self.tabs.len() {
@@ -3011,7 +3255,7 @@ impl ExplorerWindow {
         let id = self.next_tab_id;
         self.next_tab_id += 1;
         let mut tab = Tab::new(id, req.location, self.config.default_view);
-        tab.pending_select = req.select_item;
+        tab.pending_select = req.select_item.map(PendingSelect::by_name);
         self.tabs.push(tab);
         self.active_tab = self.tabs.len() - 1;
         self.requested_icons.clear();
@@ -3140,6 +3384,13 @@ impl ExplorerWindow {
             }
         };
 
+        let file_identity = query_file_identity(&entry.path);
+        if file_identity.is_none() {
+            self.tabs[self.active_tab].status_hint = Some("Cannot rename: file identity unavailable.".into());
+            self.invalidate();
+            return;
+        }
+
         let tab = &self.tabs[self.active_tab];
         self.rename_session = Some(RenameSession {
             tab_id: tab.id,
@@ -3147,6 +3398,7 @@ impl ExplorerWindow {
             entry_key: entry.key.clone(),
             source_path: entry.path.clone(),
             original_name: entry.name.clone(),
+            file_identity,
         });
 
         let stem_len = if !entry.is_dir {
@@ -3206,33 +3458,63 @@ impl ExplorerWindow {
                 let _ = ShowWindow(self.rename_edit, SW_HIDE);
                 let _ = SetFocus(Some(self.hwnd));
             }
-            // Strictly verify tab_id, load_gen, and entry identity before renaming (fixes #15)!
-            if !validate_rename_commit(&session, active.id, active.load_gen, &active.entries) {
+            let session_tab_idx = self.tabs.iter().position(|t| t.id == session.tab_id);
+            let flush_deferred = |win: &mut ExplorerWindow| {
+                if let Some(i) = session_tab_idx {
+                    if win.tabs.get(i).map(|t| t.deferred_refresh).unwrap_or(false) {
+                        win.tabs[i].deferred_refresh = false;
+                        win.reload_tab(i, true);
+                    }
+                }
+            };
+            // Strictly verify tab_id, load_gen, entry identity, AND live on-disk FileIdentity (fixes #15 & E1)!
+            if !validate_rename_commit(&session, active.id, active.load_gen, &active.entries)
+                || !verify_rename_identity(&session)
+            {
+                if let Some(i) = session_tab_idx {
+                    self.tabs[i].status_hint = Some("Rename cancelled: file changed externally.".into());
+                    self.tabs[i].deferred_refresh = false;
+                    self.reload_tab(i, true);
+                }
                 self.invalidate();
                 return;
             }
             if !new_name.trim().is_empty() && new_name.trim() != session.original_name {
                 let src = session.source_path;
+                let expected_id = session.file_identity;
                 let tab_id = session.tab_id;
+                let op_dir = src.parent().map(Path::to_path_buf);
+                let op_load_gen = Some(session.load_gen);
                 let hwnd_raw = self.hwnd.0 as usize;
                 let q = self.bg_queue.clone();
                 let _ = thread::Builder::new().name("explorer-rename".into()).spawn(move || {
                     let opts = OpOptions { hwnd: Some(HWND(hwnd_raw as *mut _)), silent: false };
-                    let ev = match rename_item(&src, &new_name, opts) {
-                        Ok((new_path, undo)) => BgEvent::OpDone {
-                            tab_id,
-                            select_name: new_path.file_name().map(|n| n.to_string_lossy().into_owned()),
-                            start_rename: false,
-                            undo,
-                            error: None,
-                            refresh_all_bins: false,
-                            clear_cut: false,
-                            aborted: false,
-                        },
+                    let ev = match rename_item_verified(&src, expected_id, &new_name, opts) {
+                        Ok((new_path, undo)) => {
+                            let new_id = query_file_identity(&new_path);
+                            let pending = new_path.file_name().map(|n| PendingSelect {
+                                name: n.to_string_lossy().into_owned(),
+                                expected_dir: op_dir.clone(),
+                                expected_identity: new_id,
+                                start_rename: false,
+                            });
+                            BgEvent::OpDone {
+                                tab_id,
+                                op_dir,
+                                op_load_gen,
+                                pending,
+                                undo,
+                                error: None,
+                                refresh_all_bins: false,
+                                clear_cut: false,
+                                aborted: false,
+                            }
+                        }
                         Err(err) => BgEvent::OpDone {
                             tab_id,
-                            select_name: None,
-                            start_rename: false,
+                            op_dir,
+                            op_load_gen,
+                            pending: None,
                             undo: None,
                             error: Some(err),
                             refresh_all_bins: false,
@@ -3247,6 +3529,8 @@ impl ExplorerWindow {
                         let _ = PostMessageW(Some(HWND(hwnd_raw as *mut _)), WM_APP_BG_EVENT, WPARAM(0), LPARAM(0));
                     }
                 });
+            } else {
+                flush_deferred(self);
             }
             self.invalidate();
         }
@@ -3259,9 +3543,17 @@ impl ExplorerWindow {
         } else if role == EditRole::Search as usize && self.search_edit_tab.take().is_some() {
             unsafe { let _ = ShowWindow(self.search_edit, SW_HIDE); }
             self.invalidate();
-        } else if role == EditRole::Rename as usize && self.rename_session.take().is_some() {
-            unsafe { let _ = ShowWindow(self.rename_edit, SW_HIDE); }
-            self.invalidate();
+        } else if role == EditRole::Rename as usize {
+            if let Some(session) = self.rename_session.take() {
+                unsafe { let _ = ShowWindow(self.rename_edit, SW_HIDE); }
+                if let Some(idx) = self.tabs.iter().position(|t| t.id == session.tab_id) {
+                    if self.tabs[idx].deferred_refresh {
+                        self.tabs[idx].deferred_refresh = false;
+                        self.reload_tab(idx, true);
+                    }
+                }
+                self.invalidate();
+            }
         }
     }
 
@@ -3580,10 +3872,10 @@ impl ExplorerWindow {
                 }
             }
             ACT_OPEN_FILE_LOCATION => {
-                if let Some(parent) = entry.path.parent() {
+                if let Some(parent) = entry.path.parent().map(std::path::Path::to_path_buf) {
                     let name = entry.path.file_name().map(|n| n.to_string_lossy().into_owned());
-                    self.tabs[self.active_tab].pending_select = name;
-                    self.navigate_active(Location::Path(parent.to_path_buf()), true);
+                    self.navigate_active(Location::Path(parent), true);
+                    self.tabs[self.active_tab].pending_select = name.map(PendingSelect::by_name);
                 }
             }
             ACT_OPEN_WITH => {
@@ -3863,6 +4155,8 @@ impl ExplorerWindow {
         };
 
         let tab_id = self.tabs[self.active_tab].id;
+        let op_load_gen = Some(self.tabs[self.active_tab].load_gen);
+        let op_dir = Some(dest_dir.clone());
         let hwnd_raw = self.hwnd.0 as usize;
         let q = self.bg_queue.clone();
 
@@ -3877,8 +4171,9 @@ impl ExplorerWindow {
                     Ok(arr) => match paste_shell_array(&arr, &dest_dir, is_move, opts) {
                         Ok(outcome) => BgEvent::OpDone {
                             tab_id,
-                            select_name: None,
-                            start_rename: false,
+                            op_dir,
+                            op_load_gen,
+                            pending: None,
                             undo: outcome.undo,
                             error: None,
                             refresh_all_bins: false,
@@ -3887,8 +4182,9 @@ impl ExplorerWindow {
                         },
                         Err(e) => BgEvent::OpDone {
                             tab_id,
-                            select_name: None,
-                            start_rename: false,
+                            op_dir,
+                            op_load_gen,
+                            pending: None,
                             undo: None,
                             error: Some(e),
                             refresh_all_bins: false,
@@ -3898,8 +4194,9 @@ impl ExplorerWindow {
                     },
                     Err(e) => BgEvent::OpDone {
                         tab_id,
-                        select_name: None,
-                        start_rename: false,
+                        op_dir,
+                        op_load_gen,
+                        pending: None,
                         undo: None,
                         error: Some(format!("Paste marshal error: {e}")),
                         refresh_all_bins: false,
@@ -3925,6 +4222,8 @@ impl ExplorerWindow {
         clear_cut_on_ok: bool,
     ) {
         let tab_id = self.tabs[self.active_tab].id;
+        let op_load_gen = Some(self.tabs[self.active_tab].load_gen);
+        let op_dir = Some(dest_dir.clone());
         let hwnd_raw = self.hwnd.0 as usize;
         let q = self.bg_queue.clone();
         let _ = thread::Builder::new().name("explorer-op".into()).spawn(move || {
@@ -3937,8 +4236,9 @@ impl ExplorerWindow {
             let ev = match res {
                 Ok(outcome) => BgEvent::OpDone {
                     tab_id,
-                    select_name: None,
-                    start_rename: false,
+                    op_dir,
+                    op_load_gen,
+                    pending: None,
                     undo: outcome.undo,
                     error: None,
                     refresh_all_bins: false,
@@ -3947,8 +4247,9 @@ impl ExplorerWindow {
                 },
                 Err(e) => BgEvent::OpDone {
                     tab_id,
-                    select_name: None,
-                    start_rename: false,
+                    op_dir,
+                    op_load_gen,
+                    pending: None,
                     undo: None,
                     error: Some(e),
                     refresh_all_bins: false,
@@ -3990,6 +4291,8 @@ impl ExplorerWindow {
 
     fn spawn_delete(&mut self, sources: Vec<String>, permanent: bool) {
         let tab_id = self.tabs[self.active_tab].id;
+        let op_dir = self.tabs[self.active_tab].location.as_path().map(PathBuf::from);
+        let op_load_gen = Some(self.tabs[self.active_tab].load_gen);
         let hwnd_raw = self.hwnd.0 as usize;
         let q = self.bg_queue.clone();
         let _ = thread::Builder::new().name("explorer-del".into()).spawn(move || {
@@ -3997,8 +4300,9 @@ impl ExplorerWindow {
             let ev = match delete_items(&sources, permanent, opts) {
                 Ok(outcome) => BgEvent::OpDone {
                     tab_id,
-                    select_name: None,
-                    start_rename: false,
+                    op_dir,
+                    op_load_gen,
+                    pending: None,
                     undo: outcome.undo,
                     error: None,
                     refresh_all_bins: true,
@@ -4007,8 +4311,9 @@ impl ExplorerWindow {
                 },
                 Err(e) => BgEvent::OpDone {
                     tab_id,
-                    select_name: None,
-                    start_rename: false,
+                    op_dir,
+                    op_load_gen,
+                    pending: None,
                     undo: None,
                     error: Some(e),
                     refresh_all_bins: true,
@@ -4030,25 +4335,36 @@ impl ExplorerWindow {
             return;
         };
         let tab_id = self.tabs[self.active_tab].id;
+        let op_load_gen = Some(self.tabs[self.active_tab].load_gen);
         let hwnd_raw = self.hwnd.0 as usize;
         let q = self.bg_queue.clone();
         let _ = thread::Builder::new().name("explorer-mkdir".into()).spawn(move || {
             let opts = OpOptions { hwnd: Some(HWND(hwnd_raw as *mut _)), silent: false };
             let ev = match create_folder(&parent, "New folder", opts) {
-                Ok((created, undo)) => BgEvent::OpDone {
-                    tab_id,
-                    select_name: created.file_name().map(|n| n.to_string_lossy().into_owned()),
-                    start_rename: true,
-                    undo,
-                    error: None,
-                    refresh_all_bins: false,
-                    clear_cut: false,
-                    aborted: false,
-                },
+                Ok((created, undo)) => {
+                    let pending = created.file_name().map(|n| PendingSelect {
+                        name: n.to_string_lossy().into_owned(),
+                        expected_dir: Some(parent.clone()),
+                        expected_identity: query_file_identity(&created),
+                        start_rename: true,
+                    });
+                    BgEvent::OpDone {
+                        tab_id,
+                        op_dir: Some(parent),
+                        op_load_gen,
+                        pending,
+                        undo,
+                        error: None,
+                        refresh_all_bins: false,
+                        clear_cut: false,
+                        aborted: false,
+                    }
+                }
                 Err(e) => BgEvent::OpDone {
                     tab_id,
-                    select_name: None,
-                    start_rename: false,
+                    op_dir: Some(parent),
+                    op_load_gen,
+                    pending: None,
                     undo: None,
                     error: Some(e),
                     refresh_all_bins: false,
@@ -4070,25 +4386,36 @@ impl ExplorerWindow {
             return;
         };
         let tab_id = self.tabs[self.active_tab].id;
+        let op_load_gen = Some(self.tabs[self.active_tab].load_gen);
         let hwnd_raw = self.hwnd.0 as usize;
         let q = self.bg_queue.clone();
         let _ = thread::Builder::new().name("explorer-mkfile".into()).spawn(move || {
             let opts = OpOptions { hwnd: Some(HWND(hwnd_raw as *mut _)), silent: false };
             let ev = match create_file(&parent, base, ext, opts) {
-                Ok((created, undo)) => BgEvent::OpDone {
-                    tab_id,
-                    select_name: created.file_name().map(|n| n.to_string_lossy().into_owned()),
-                    start_rename: true,
-                    undo,
-                    error: None,
-                    refresh_all_bins: false,
-                    clear_cut: false,
-                    aborted: false,
-                },
+                Ok((created, undo)) => {
+                    let pending = created.file_name().map(|n| PendingSelect {
+                        name: n.to_string_lossy().into_owned(),
+                        expected_dir: Some(parent.clone()),
+                        expected_identity: query_file_identity(&created),
+                        start_rename: true,
+                    });
+                    BgEvent::OpDone {
+                        tab_id,
+                        op_dir: Some(parent),
+                        op_load_gen,
+                        pending,
+                        undo,
+                        error: None,
+                        refresh_all_bins: false,
+                        clear_cut: false,
+                        aborted: false,
+                    }
+                }
                 Err(e) => BgEvent::OpDone {
                     tab_id,
-                    select_name: None,
-                    start_rename: false,
+                    op_dir: Some(parent),
+                    op_load_gen,
+                    pending: None,
                     undo: None,
                     error: Some(e),
                     refresh_all_bins: false,
@@ -4112,16 +4439,42 @@ impl ExplorerWindow {
         let q = self.bg_queue.clone();
         let _ = thread::Builder::new().name("explorer-undo".into()).spawn(move || {
             let opts = OpOptions { hwnd: Some(HWND(hwnd_raw as *mut _)), silent: false };
-            let res = execute_undo(action, opts);
-            let ev = BgEvent::OpDone {
-                tab_id,
-                select_name: None,
-                start_rename: false,
-                undo: None,
-                error: res.err(),
-                refresh_all_bins: true,
-                clear_cut: false,
-                aborted: false,
+            let backup = action.clone();
+            let ev = match execute_undo(action, opts) {
+                Ok(true) => BgEvent::OpDone {
+                    tab_id,
+                    op_dir: None,
+                    op_load_gen: None,
+                    pending: None,
+                    undo: None,
+                    error: None,
+                    refresh_all_bins: true,
+                    clear_cut: false,
+                    aborted: false,
+                },
+                // Preserve the undo record if the user cancelled/aborted the undo operation!
+                Ok(false) => BgEvent::OpDone {
+                    tab_id,
+                    op_dir: None,
+                    op_load_gen: None,
+                    pending: None,
+                    undo: Some(backup),
+                    error: None,
+                    refresh_all_bins: true,
+                    clear_cut: false,
+                    aborted: false,
+                },
+                Err(e) => BgEvent::OpDone {
+                    tab_id,
+                    op_dir: None,
+                    op_load_gen: None,
+                    pending: None,
+                    undo: None,
+                    error: Some(e),
+                    refresh_all_bins: true,
+                    clear_cut: false,
+                    aborted: false,
+                },
             };
             if let Ok(mut lock) = q.lock() {
                 lock.push_back(ev);
@@ -4148,8 +4501,9 @@ impl ExplorerWindow {
             let res = restore_from_recycle_bin(HWND(hwnd_raw as *mut _), &names);
             let ev = BgEvent::OpDone {
                 tab_id,
-                select_name: None,
-                start_rename: false,
+                op_dir: None,
+                op_load_gen: None,
+                pending: None,
                 undo: None,
                 error: res.err(),
                 refresh_all_bins: true,
@@ -4173,8 +4527,9 @@ impl ExplorerWindow {
             let res = empty_recycle_bin(HWND(hwnd_raw as *mut _));
             let ev = BgEvent::OpDone {
                 tab_id,
-                select_name: None,
-                start_rename: false,
+                op_dir: None,
+                op_load_gen: None,
+                pending: None,
                 undo: None,
                 error: res.err(),
                 refresh_all_bins: true,
@@ -4413,6 +4768,7 @@ mod tests {
             entry_key: r"C:\FolderA\b.txt".into(),
             source_path: PathBuf::from(r"C:\FolderA\b.txt"),
             original_name: "b.txt".into(),
+            file_identity: None,
         };
         let folder_a = vec![mk(r"C:\FolderA\a.txt", "a.txt"), mk(r"C:\FolderA\b.txt", "b.txt")];
         let folder_b = vec![mk(r"C:\FolderB\other.txt", "other.txt"), mk(r"C:\FolderB\b.txt", "b.txt")];
@@ -4425,6 +4781,142 @@ mod tests {
         assert!(!validate_rename_commit(&session, 1, 8, &folder_a));
         // Rejected if entry identity is no longer present in the list
         assert!(!validate_rename_commit(&session, 1, 7, &folder_b));
+    }
+
+    /// Regression test for E1: verify_rename_identity rejects commit if the file on disk
+    /// was replaced with a different file (different OS file identity) or if identity is unknown.
+    #[test]
+    fn regression_e1_verify_rename_identity_rejects_replacement_and_unknown() {
+        let dir = std::env::temp_dir().join(format!("kimpor_e1_win_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let a = dir.join("a.txt");
+        let b = dir.join("b.txt");
+        std::fs::write(&a, b"original").unwrap();
+        std::fs::write(&b, b"replacement").unwrap();
+
+        let id_a = query_file_identity(&a).expect("query a");
+        let session = RenameSession {
+            tab_id: 1,
+            load_gen: 1,
+            entry_key: a.to_string_lossy().into_owned(),
+            source_path: a.clone(),
+            original_name: "a.txt".into(),
+            file_identity: Some(id_a),
+        };
+        assert!(verify_rename_identity(&session));
+
+        // Replace a.txt with b.txt (different file identity)
+        std::fs::remove_file(&a).unwrap();
+        std::fs::rename(&b, &a).unwrap();
+        assert!(!verify_rename_identity(&session), "must reject when file was replaced");
+
+        // Unknown identity at session start must also be refused
+        let unknown = RenameSession {
+            file_identity: None,
+            ..session
+        };
+        assert!(!verify_rename_identity(&unknown), "must refuse when identity is unknown");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Regression test for E5: real hidden Win32 window verifies that resizing via SetWindowPos
+    /// (which dispatches WM_WINDOWPOSCHANGED -> DefWindowProcW -> synchronous WM_SIZE) updates
+    /// layout without dropping WM_SIZE, and WM_CLOSE -> DestroyWindow -> synchronous WM_DESTROY
+    /// runs cleanup and clears GWLP_USERDATA.
+    #[test]
+    fn regression_e5_hidden_window_resize_and_destroy_without_reentrancy_drop() {
+        let dir = std::env::temp_dir().join(format!("kimpor-reg-e5-win-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        unsafe {
+            let _ = windows::Win32::System::Ole::OleInitialize(None);
+            let hinst = GetModuleHandleW(None).unwrap_or_default();
+            let test_class = w!("KimporExplorerHiddenTestWindow");
+            let wc = WNDCLASSEXW {
+                cbSize: size_of::<WNDCLASSEXW>() as u32,
+                style: CS_HREDRAW | CS_VREDRAW | CS_DBLCLKS,
+                lpfnWndProc: Some(main_wnd_proc),
+                hInstance: hinst.into(),
+                hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
+                hbrBackground: HBRUSH(GetStockObject(BLACK_BRUSH).0),
+                lpszClassName: test_class,
+                ..Default::default()
+            };
+            let _ = RegisterClassExW(&wc);
+
+            let init_ptr = Box::into_raw(Box::new(LaunchRequest {
+                new_window: true,
+                location: Location::Path(dir.clone()),
+                select_item: None,
+            }));
+
+            let hwnd = CreateWindowExW(
+                WS_EX_APPWINDOW,
+                test_class,
+                w!("Kimpor Hidden E5 Test"),
+                WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
+                -32000,
+                -32000,
+                1100,
+                720,
+                None,
+                None,
+                Some(hinst.into()),
+                Some(init_ptr.cast()),
+            )
+            .expect("create hidden test window");
+
+            let rc = borrow_window_rc(hwnd).expect("window state stored in GWLP_USERDATA");
+            rc.borrow_mut().persist_config = false;
+
+            let initial_w = rc.borrow().layout.width;
+            let initial_h = rc.borrow().layout.status_bar.bottom;
+            assert!(initial_w > 500.0 && initial_h > 300.0);
+
+            // Resize via SetWindowPos -> sends WM_WINDOWPOSCHANGED -> PassToDef -> DefWindowProcW -> WM_SIZE!
+            SetWindowPos(
+                hwnd,
+                None,
+                0,
+                0,
+                840,
+                560,
+                SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+            )
+            .expect("SetWindowPos resize");
+
+            let resized_w = rc.borrow().layout.width;
+            let resized_h = rc.borrow().layout.status_bar.bottom;
+            assert!(
+                (resized_w - initial_w).abs() > 100.0 && (resized_h - initial_h).abs() > 80.0,
+                "WM_SIZE must NOT be dropped during DefWindowProcW(WM_WINDOWPOSCHANGED): initial=({initial_w},{initial_h}) resized=({resized_w},{resized_h})"
+            );
+
+            // Close via WM_CLOSE -> CloseAndDestroy -> releases RefMut -> DestroyWindow -> WM_DESTROY!
+            SendMessageW(hwnd, WM_CLOSE, Some(WPARAM(0)), Some(LPARAM(0)));
+
+            assert!(
+                rc.borrow().destroyed,
+                "WM_DESTROY must run cleanup instead of failing try_borrow_mut()"
+            );
+            assert!(rc.borrow().renderer.is_none());
+            assert!(rc.borrow().media.is_none());
+            assert_eq!(GetWindowLongPtrW(hwnd, GWLP_USERDATA), 0);
+            assert!(
+                !windows::Win32::UI::WindowsAndMessaging::IsWindow(Some(hwnd)).as_bool(),
+                "window must be destroyed"
+            );
+
+            // Drain WM_QUIT posted by WM_DESTROY so the test thread queue stays clean.
+            let mut msg = MSG::default();
+            while PeekMessageW(&mut msg, None, WM_QUIT, WM_QUIT, PM_REMOVE).as_bool() {}
+
+            windows::Win32::System::Ole::OleUninitialize();
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Regression test for #26: Alt+F4 must NOT open address editor; must pass through to close window.
