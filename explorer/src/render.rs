@@ -4,6 +4,7 @@
 //! with automatic fallback to `ID2D1HwndRenderTarget`.
 
 use crate::icons::IconKey;
+use std::cell::RefCell;
 use std::collections::HashMap;
 use windows::core::{w, Interface, Result, HSTRING};
 use windows::Win32::Foundation::HWND;
@@ -30,7 +31,8 @@ use windows::Win32::Graphics::DirectComposition::{
     DCompositionCreateDevice, IDCompositionDevice, IDCompositionTarget, IDCompositionVisual,
 };
 use windows::Win32::Graphics::DirectWrite::{
-    DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat, DWRITE_FACTORY_TYPE_SHARED,
+    DWriteCreateFactory, IDWriteFactory, IDWriteInlineObject, IDWriteTextFormat, IDWriteTextLayout,
+    DWRITE_FACTORY_TYPE_SHARED,
     DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT,
     DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
     DWRITE_PARAGRAPH_ALIGNMENT_NEAR, DWRITE_TEXT_ALIGNMENT, DWRITE_TEXT_ALIGNMENT_CENTER,
@@ -75,6 +77,15 @@ enum Backend {
     },
 }
 
+impl Backend {
+    fn render_target(&self) -> Result<ID2D1RenderTarget> {
+        match self {
+            Backend::DComp { dc, .. } => dc.cast(),
+            Backend::Hwnd { rt } => rt.cast(),
+        }
+    }
+}
+
 struct CachedBitmap {
     bmp: ID2D1Bitmap,
     width: u32,
@@ -82,12 +93,66 @@ struct CachedBitmap {
     last_used: u64,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct FormatKey {
+    icons: bool,
+    size_bits: u32,
+    weight: u8,
+    align: u8,
+    vcenter: bool,
+    wrap: bool,
+}
+
+impl FormatKey {
+    fn new(icons: bool, size: f32, weight: TextWeight, align: TextAlign, vcenter: bool, wrap: bool) -> Self {
+        Self {
+            icons,
+            size_bits: size.to_bits(),
+            weight: match weight {
+                TextWeight::Normal => 0,
+                TextWeight::SemiBold => 1,
+            },
+            align: match align {
+                TextAlign::Left => 0,
+                TextAlign::Center => 1,
+                TextAlign::Right => 2,
+            },
+            vcenter,
+            wrap,
+        }
+    }
+}
+
+struct CachedFormat {
+    fmt: IDWriteTextFormat,
+    ellipsis: Option<IDWriteInlineObject>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct LayoutShape {
+    fmt: FormatKey,
+    max_w_bits: u32,
+    max_h_bits: u32,
+}
+
+#[derive(Default)]
+struct LayoutCache {
+    by_shape: HashMap<LayoutShape, HashMap<String, IDWriteTextLayout>>,
+    entries: usize,
+}
+
 pub struct Renderer {
     hwnd: HWND,
     factory: ID2D1Factory1,
     dwrite: IDWriteFactory,
     backend: Backend,
+    rt_cache: ID2D1RenderTarget,
     brush: Option<ID2D1SolidColorBrush>,
+    formats: RefCell<HashMap<FormatKey, CachedFormat>>,
+    layouts: RefCell<LayoutCache>,
+    measures: RefCell<HashMap<(u32, u8), HashMap<String, f32>>>,
+    measure_entries: std::cell::Cell<usize>,
+    utf16_scratch: RefCell<Vec<u16>>,
     bitmaps: HashMap<IconKey, CachedBitmap>,
     preview_bmp: Option<(ID2D1Bitmap, u32, u32)>,
     frame_tick: u64,
@@ -113,13 +178,20 @@ impl Renderer {
                 Ok(b) => (b, mica_ok),
                 Err(_) => (Self::create_hwnd_rt(&factory, hwnd, w, h, dpi)?, false),
             };
+            let rt_cache = backend.render_target()?;
 
             let mut r = Self {
                 hwnd,
                 factory,
                 dwrite,
                 backend,
+                rt_cache,
                 brush: None,
+                formats: RefCell::new(HashMap::new()),
+                layouts: RefCell::new(LayoutCache::default()),
+                measures: RefCell::new(HashMap::new()),
+                measure_entries: std::cell::Cell::new(0),
+                utf16_scratch: RefCell::new(Vec::with_capacity(64)),
                 bitmaps: HashMap::new(),
                 preview_bmp: None,
                 frame_tick: 0,
@@ -261,11 +333,8 @@ impl Renderer {
         Ok(Backend::Hwnd { rt })
     }
 
-    fn rt(&self) -> ID2D1RenderTarget {
-        match &self.backend {
-            Backend::DComp { dc, .. } => dc.cast().unwrap(),
-            Backend::Hwnd { rt } => rt.cast().unwrap(),
-        }
+    fn rt(&self) -> &ID2D1RenderTarget {
+        &self.rt_cache
     }
 
     fn ensure_brush(&mut self) {
@@ -323,12 +392,20 @@ impl Renderer {
         let h = self.height_px.max(1);
         unsafe {
             if let Ok(b) = Self::create_dcomp(&self.factory, self.hwnd, w, h, self.dpi) {
-                self.backend = b;
+                if let Ok(rt) = b.render_target() {
+                    self.backend = b;
+                    self.rt_cache = rt;
+                }
             } else if let Ok(b) = Self::create_hwnd_rt(&self.factory, self.hwnd, w, h, self.dpi) {
-                self.backend = b;
-                self.transparent_backdrop = false;
+                if let Ok(rt) = b.render_target() {
+                    self.backend = b;
+                    self.rt_cache = rt;
+                    self.transparent_backdrop = false;
+                }
             }
         }
+        self.layouts.borrow_mut().by_shape.clear();
+        self.layouts.borrow_mut().entries = 0;
         self.ensure_brush();
     }
 
@@ -492,8 +569,52 @@ impl Renderer {
         }
     }
 
+    /// Returns a cached DirectWrite text format (and ellipsis sign for UI text).
+    fn ensure_format(
+        &self,
+        key: FormatKey,
+        size: f32,
+        weight: TextWeight,
+        align: TextAlign,
+        vcenter: bool,
+        wrap: bool,
+    ) -> Option<(IDWriteTextFormat, Option<IDWriteInlineObject>)> {
+        if let Some(c) = self.formats.borrow().get(&key) {
+            return Some((c.fmt.clone(), c.ellipsis.clone()));
+        }
+        let w_enum = match weight {
+            TextWeight::Normal => DWRITE_FONT_WEIGHT_NORMAL,
+            TextWeight::SemiBold => DWRITE_FONT_WEIGHT_SEMI_BOLD,
+        };
+        let a_enum = match align {
+            TextAlign::Left => DWRITE_TEXT_ALIGNMENT_LEADING,
+            TextAlign::Center => DWRITE_TEXT_ALIGNMENT_CENTER,
+            TextAlign::Right => DWRITE_TEXT_ALIGNMENT_TRAILING,
+        };
+        let family = HSTRING::from(if key.icons {
+            "Segoe Fluent Icons"
+        } else {
+            "Segoe UI Variable Text"
+        });
+        let fmt = self.make_text_format(&family, size, w_enum, a_enum, vcenter, wrap)?;
+        let ellipsis = if key.icons {
+            None
+        } else {
+            unsafe { self.dwrite.CreateEllipsisTrimmingSign(&fmt).ok() }
+        };
+        let cached = CachedFormat { fmt, ellipsis };
+        let out = (cached.fmt.clone(), cached.ellipsis.clone());
+        self.formats.borrow_mut().insert(key, cached);
+        Some(out)
+    }
+
+    fn encode_utf16_into(&self, text: &str, out: &mut Vec<u16>) {
+        out.clear();
+        out.extend(text.encode_utf16());
+    }
+
     /// Draws Unicode text with full DirectWrite complex script shaping (Khmer, Chinese, emoji)
-    /// and automatic character-ellipsis trimming.
+    /// and automatic character-ellipsis trimming. Caches formats, layouts, and trimming signs.
     pub fn draw_text(
         &self,
         text: &str,
@@ -509,34 +630,56 @@ impl Renderer {
             return;
         }
         let Some(b) = self.brush_with(color) else { return };
-        let w_enum = match weight {
-            TextWeight::Normal => DWRITE_FONT_WEIGHT_NORMAL,
-            TextWeight::SemiBold => DWRITE_FONT_WEIGHT_SEMI_BOLD,
-        };
-        let a_enum = match align {
-            TextAlign::Left => DWRITE_TEXT_ALIGNMENT_LEADING,
-            TextAlign::Center => DWRITE_TEXT_ALIGNMENT_CENTER,
-            TextAlign::Right => DWRITE_TEXT_ALIGNMENT_TRAILING,
-        };
-        let family = HSTRING::from("Segoe UI Variable Text");
-        let Some(fmt) = self.make_text_format(&family, size, w_enum, a_enum, vcenter, wrap) else {
+        let key = FormatKey::new(false, size, weight, align, vcenter, wrap);
+        let Some((fmt, sign)) = self.ensure_format(key, size, weight, align, vcenter, wrap) else {
             return;
         };
-        let utf16: Vec<u16> = text.encode_utf16().collect();
-        unsafe {
-            let max_w = (r.right - r.left).max(1.0);
-            let max_h = (r.bottom - r.top).max(1.0);
-            let Ok(layout) = self.dwrite.CreateTextLayout(&utf16, &fmt, max_w, max_h) else {
-                return;
-            };
-            if let Ok(sign) = self.dwrite.CreateEllipsisTrimmingSign(&fmt) {
-                let trim = DWRITE_TRIMMING {
-                    granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER,
-                    delimiter: 0,
-                    delimiterCount: 0,
+        let max_w = (r.right - r.left).max(1.0);
+        let max_h = (r.bottom - r.top).max(1.0);
+        let shape = LayoutShape {
+            fmt: key,
+            max_w_bits: max_w.to_bits(),
+            max_h_bits: max_h.to_bits(),
+        };
+        let cached = self
+            .layouts
+            .borrow()
+            .by_shape
+            .get(&shape)
+            .and_then(|m| m.get(text))
+            .cloned();
+        let layout = if let Some(l) = cached {
+            l
+        } else {
+            let created = unsafe {
+                let mut scratch = self.utf16_scratch.borrow_mut();
+                self.encode_utf16_into(text, &mut scratch);
+                let Ok(layout) = self.dwrite.CreateTextLayout(&scratch, &fmt, max_w, max_h) else {
+                    return;
                 };
-                let _ = layout.SetTrimming(&trim, &sign);
+                if let Some(sign) = &sign {
+                    let trim = DWRITE_TRIMMING {
+                        granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER,
+                        delimiter: 0,
+                        delimiterCount: 0,
+                    };
+                    let _ = layout.SetTrimming(&trim, sign);
+                }
+                layout
+            };
+            let mut caches = self.layouts.borrow_mut();
+            if caches.entries >= 2048 {
+                caches.by_shape.clear();
+                caches.entries = 0;
             }
+            let map = caches.by_shape.entry(shape).or_default();
+            let inserted = map.insert(text.to_string(), created.clone());
+            if inserted.is_none() {
+                caches.entries += 1;
+            }
+            created
+        };
+        unsafe {
             self.rt().DrawTextLayout(
                 Vector2 { X: r.left, Y: r.top },
                 &layout,
@@ -549,15 +692,10 @@ impl Renderer {
     /// Draws a single Segoe Fluent Icons glyph centered inside `r`.
     pub fn draw_glyph(&self, glyph: char, r: D2D_RECT_F, size: f32, color: D2D1_COLOR_F) {
         let Some(b) = self.brush_with(color) else { return };
-        let family = HSTRING::from("Segoe Fluent Icons");
-        let Some(fmt) = self.make_text_format(
-            &family,
-            size,
-            DWRITE_FONT_WEIGHT_NORMAL,
-            DWRITE_TEXT_ALIGNMENT_CENTER,
-            true,
-            false,
-        ) else {
+        let key = FormatKey::new(true, size, TextWeight::Normal, TextAlign::Center, true, false);
+        let Some((fmt, _)) =
+            self.ensure_format(key, size, TextWeight::Normal, TextAlign::Center, true, false)
+        else {
             return;
         };
         let mut buf = [0u16; 2];
@@ -572,24 +710,28 @@ impl Renderer {
         if text.is_empty() {
             return 0.0;
         }
-        let w_enum = match weight {
-            TextWeight::Normal => DWRITE_FONT_WEIGHT_NORMAL,
-            TextWeight::SemiBold => DWRITE_FONT_WEIGHT_SEMI_BOLD,
-        };
-        let family = HSTRING::from("Segoe UI Variable Text");
-        let Some(fmt) = self.make_text_format(
-            &family,
-            size,
-            w_enum,
-            DWRITE_TEXT_ALIGNMENT_LEADING,
-            false,
-            false,
-        ) else {
+        let cache_key = (size.to_bits(), match weight {
+            TextWeight::Normal => 0u8,
+            TextWeight::SemiBold => 1u8,
+        });
+        if let Some(w) = self
+            .measures
+            .borrow()
+            .get(&cache_key)
+            .and_then(|m| m.get(text))
+        {
+            return *w;
+        }
+        let fmt_key = FormatKey::new(false, size, weight, TextAlign::Left, false, false);
+        let Some((fmt, _)) =
+            self.ensure_format(fmt_key, size, weight, TextAlign::Left, false, false)
+        else {
             return text.len() as f32 * size * 0.55;
         };
-        let utf16: Vec<u16> = text.encode_utf16().collect();
-        unsafe {
-            let Ok(layout) = self.dwrite.CreateTextLayout(&utf16, &fmt, 4096.0, 256.0) else {
+        let w = unsafe {
+            let mut scratch = self.utf16_scratch.borrow_mut();
+            self.encode_utf16_into(text, &mut scratch);
+            let Ok(layout) = self.dwrite.CreateTextLayout(&scratch, &fmt, 4096.0, 256.0) else {
                 return text.len() as f32 * size * 0.55;
             };
             let mut m = DWRITE_TEXT_METRICS::default();
@@ -598,7 +740,18 @@ impl Renderer {
             } else {
                 text.len() as f32 * size * 0.55
             }
+        };
+        if self.measure_entries.get() >= 1024 {
+            self.measures.borrow_mut().clear();
+            self.measure_entries.set(0);
         }
+        self.measures
+            .borrow_mut()
+            .entry(cache_key)
+            .or_default()
+            .insert(text.to_string(), w);
+        self.measure_entries.set(self.measure_entries.get() + 1);
+        w
     }
 
     pub fn has_bitmap(&self, key: &IconKey) -> bool {
@@ -648,7 +801,7 @@ impl Renderer {
     /// Draws an icon/thumbnail aspect-fitted inside `box_rect`. Returns `true` if drawn.
     pub fn draw_bitmap(&mut self, key: &IconKey, box_rect: D2D_RECT_F, opacity: f32) -> bool {
         let tick = self.frame_tick;
-        let rt = self.rt();
+        let rt = &self.rt_cache;
         let Some(entry) = self.bitmaps.get_mut(key) else {
             return false;
         };
