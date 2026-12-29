@@ -58,25 +58,42 @@ static ICON_SIZE: AtomicU32 = AtomicU32::new(16);
 static WORKER: Mutex<Option<(JoinHandle<()>, u32)>> = Mutex::new(None);
 static LAST_CLICK: Mutex<(u32, u32)> = Mutex::new((0, 0));
 
-/// Starts the `Shell_TrayWnd` host thread. Must NEVER be called in `--preview` mode.
-pub fn start(notify_hwnd: HWND, icon_px: u32) {
+/// Starts the `Shell_TrayWnd` host thread and waits briefly for window creation to succeed.
+/// Returns `true` ONLY when `Shell_TrayWnd` is genuinely created and running.
+/// Must NEVER be called in `--preview` mode.
+pub fn start(notify_hwnd: HWND, icon_px: u32) -> bool {
     NOTIFY_TARGET.store(notify_hwnd.0 as isize, Relaxed);
     ICON_SIZE.store(icon_px.clamp(16, 48), Relaxed);
     let mut guard = WORKER.lock().unwrap_or_else(|e| e.into_inner());
     if guard.as_ref().is_some_and(|(h, _)| !h.is_finished()) {
-        return;
+        return TRAY_HWND.load(Relaxed) != 0;
     }
-    let (tx, rx) = mpsc::channel();
+    let (tx, rx) = mpsc::channel::<Result<u32, ()>>();
     let spawned = std::thread::Builder::new()
         .name("tray-host".into())
         .stack_size(256 << 10)
         .spawn(move || unsafe {
             let mut m = MSG::default();
             let _ = PeekMessageW(&mut m, None, WM_USER, WM_USER, PM_NOREMOVE);
-            let _ = tx.send(GetCurrentThreadId());
-            run_tray_thread();
+            run_tray_thread(tx);
         });
-    *guard = spawned.ok().and_then(|h| Some((h, rx.recv().ok()?)));
+    let Ok(handle) = spawned else {
+        return false;
+    };
+    match rx.recv_timeout(Duration::from_millis(2_000)) {
+        Ok(Ok(tid)) => {
+            *guard = Some((handle, tid));
+            true
+        }
+        _ => {
+            let _ = handle.join();
+            false
+        }
+    }
+}
+
+pub fn is_running() -> bool {
+    TRAY_HWND.load(Relaxed) != 0
 }
 
 /// Tears down `Shell_TrayWnd` cleanly so Kimpor's Dock or Explorer can take ownership.
@@ -184,8 +201,9 @@ pub fn click_icon(key: u32, right: bool, x: i32, y: i32) {
     }
 }
 
-unsafe fn run_tray_thread() {
+unsafe fn run_tray_thread(ready_tx: mpsc::Sender<Result<u32, ()>>) {
     let Ok(hinst) = GetModuleHandleW(None) else {
+        let _ = ready_tx.send(Err(()));
         return;
     };
     let tray_cls = WNDCLASSW {
@@ -217,6 +235,7 @@ unsafe fn run_tray_thread() {
         Some(hinst.into()),
         None,
     ) else {
+        let _ = ready_tx.send(Err(()));
         return;
     };
     TRAY_HWND.store(hwnd.0 as isize, Relaxed);
@@ -235,6 +254,7 @@ unsafe fn run_tray_thread() {
         None,
     );
     let _ = ChangeWindowMessageFilterEx(hwnd, WM_COPYDATA, MSGFLT_ALLOW, None);
+    let _ = ready_tx.send(Ok(GetCurrentThreadId()));
     broadcast_taskbar_created();
 
     let mut msg = MSG::default();

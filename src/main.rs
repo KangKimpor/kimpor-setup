@@ -51,8 +51,17 @@ unsafe extern "system" fn on_crash(_: *const EXCEPTION_POINTERS) -> i32 {
 
 const EXCEPTION_CONTINUE_SEARCH: i32 = 0;
 
+fn is_self_test(arg: &str) -> bool {
+    arg == "--self-test"
+}
+
 fn main() {
     let arg = std::env::args().nth(1).unwrap_or_default();
+    if is_self_test(&arg) {
+        // Staged-binary health check for the installer: exit 0 before any window, registry,
+        // config, taskbar or single-instance work.
+        return;
+    }
     if arg == "--restore" {
         // Escape hatch: brings the Windows taskbar back whatever state things are in.
         return taskbar::rescue(true);
@@ -146,6 +155,12 @@ fn main_loop(autostart: bool) -> windows::core::Result<()> {
         }
         while let Some(e) = wnd::pop() {
             app.handle(e);
+            if !app.running {
+                break;
+            }
+        }
+        if !app.running {
+            break;
         }
         let now = Instant::now();
         // After a pause, start with one nominal frame rather than a leap.
@@ -155,4 +170,18 @@ fn main_loop(autostart: bool) -> windows::core::Result<()> {
     }
     app.shutdown();
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn self_test_flag_matches_exactly() {
+        assert!(is_self_test("--self-test"));
+        assert!(!is_self_test(""));
+        assert!(!is_self_test("--autostart"));
+        assert!(!is_self_test("--quit"));
+        assert!(!is_self_test("--restore"));
+    }
 }

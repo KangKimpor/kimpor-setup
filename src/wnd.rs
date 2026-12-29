@@ -138,6 +138,21 @@ pub fn pop() -> Option<Event> {
     QUEUE.with_borrow_mut(|q| q.pop_front())
 }
 
+/// Drops any `Event::Quit` queued re-entrantly during a failed taskbar handover so the dock stays up.
+pub fn drop_queued_quit() {
+    QUEUE.with_borrow_mut(|q| q.retain(|e| !matches!(e, Event::Quit)));
+}
+
+/// Destroys `KimporsDockMain` early (e.g. if manual start failed to claim the shell taskbar).
+pub fn destroy_main() {
+    let h = MAIN.swap(0, Relaxed);
+    if h != 0 {
+        unsafe {
+            let _ = DestroyWindow(HWND(h as *mut _));
+        }
+    }
+}
+
 /// Wakes the main loop from any thread.
 pub fn wake() {
     post(WM_WAKE, 0);

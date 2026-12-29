@@ -63,12 +63,36 @@ static HAS_HOST: AtomicBool = AtomicBool::new(false);
 /// The icon whose name is on screen, which has to follow what the app says.
 pub static NAMED: AtomicU32 = AtomicU32::new(0);
 
+const STANDALONE_WAIT_ATTEMPTS: u32 = 120;
+const STANDALONE_WAIT_MS: u32 = 25;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
     /// Wait for Explorer's `Shell_TrayWnd`, sit above it, and forward messages to it.
     Forward,
     /// Own `Shell_TrayWnd` directly with no host to forward to (under Kimpor shell).
     Standalone,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StandaloneAction {
+    /// Kimpor shell's tray host is gone: safe to create our standalone `Shell_TrayWnd`.
+    CreateHost,
+    /// Kimpor shell's tray host is still tearing down and wait budget remains.
+    Wait,
+    /// Kimpor shell's tray host stayed active past the wait budget: never create a second host;
+    /// exit quietly instead.
+    ExitQuietly,
+}
+
+pub fn standalone_tray_action(shell_tray_present: bool, attempts: u32, max_attempts: u32) -> StandaloneAction {
+    if !shell_tray_present {
+        StandaloneAction::CreateHost
+    } else if attempts < max_attempts {
+        StandaloneAction::Wait
+    } else {
+        StandaloneAction::ExitQuietly
+    }
 }
 
 pub fn tray_mode(kimpor_shell: bool, has_explorer_host: bool) -> Mode {
@@ -210,18 +234,31 @@ unsafe fn run() {
     let Ok(module) = GetModuleHandleW(None) else { return };
     let class = WNDCLASSW { lpfnWndProc: Some(proc), hInstance: module.into(), lpszClassName: w!("Shell_TrayWnd"), ..Default::default() };
     RegisterClassW(&class);
-    loop {
+    'outer: loop {
         let real = taskbar::tray();
         let ex = WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE;
         match tray_mode(kimpor_common::shell_running(), !real.is_invalid()) {
             Mode::Standalone => {
-                // Wait briefly if Kimpor shell is still tearing down its own Shell_TrayWnd.
-                for _ in 0..120 {
-                    if !taskbar::kimpor_shell_tray_present() {
-                        break;
+                // Only create our own Shell_TrayWnd once Kimpor shell's tray host is gone.
+                // If the shell keeps its tray host (e.g. dock started independently while
+                // Windows 11 taskbar is active), exit quietly instead of creating two hosts.
+                let mut attempts = 0u32;
+                loop {
+                    if tray_mode(kimpor_common::shell_running(), !taskbar::tray().is_invalid()) != Mode::Standalone {
+                        continue 'outer;
                     }
-                    if !pump(None, 25) {
-                        return;
+                    match standalone_tray_action(taskbar::kimpor_shell_tray_present(), attempts, STANDALONE_WAIT_ATTEMPTS) {
+                        StandaloneAction::CreateHost => break,
+                        StandaloneAction::Wait => {
+                            attempts += 1;
+                            if !pump(None, STANDALONE_WAIT_MS) {
+                                return;
+                            }
+                        }
+                        StandaloneAction::ExitQuietly => {
+                            wnd::post(WM_CLOSE, 0);
+                            return;
+                        }
                     }
                 }
                 HAS_HOST.store(false, Relaxed);
@@ -516,6 +553,24 @@ mod tests {
             v[at..at + 4].copy_from_slice(&x.to_le_bytes());
         }
         v
+    }
+
+    #[test]
+    fn standalone_tray_waits_for_shell_host_and_exits_quietly_if_it_stays() {
+        // Shell tray gone immediately -> create host.
+        assert_eq!(standalone_tray_action(false, 0, STANDALONE_WAIT_ATTEMPTS), StandaloneAction::CreateHost);
+        // Shell tray disappears partway through wait -> create host.
+        assert_eq!(standalone_tray_action(false, 10, STANDALONE_WAIT_ATTEMPTS), StandaloneAction::CreateHost);
+        // Shell tray disappears right at the deadline -> create host.
+        assert_eq!(standalone_tray_action(false, STANDALONE_WAIT_ATTEMPTS, STANDALONE_WAIT_ATTEMPTS), StandaloneAction::CreateHost);
+        // Shell tray still present before budget expires -> keep waiting.
+        assert_eq!(standalone_tray_action(true, 0, STANDALONE_WAIT_ATTEMPTS), StandaloneAction::Wait);
+        assert_eq!(standalone_tray_action(true, STANDALONE_WAIT_ATTEMPTS - 1, STANDALONE_WAIT_ATTEMPTS), StandaloneAction::Wait);
+        // Shell tray still present at/past budget -> exit quietly, never create a duplicate host.
+        assert_eq!(standalone_tray_action(true, STANDALONE_WAIT_ATTEMPTS, STANDALONE_WAIT_ATTEMPTS), StandaloneAction::ExitQuietly);
+        assert_eq!(standalone_tray_action(true, STANDALONE_WAIT_ATTEMPTS + 1, STANDALONE_WAIT_ATTEMPTS), StandaloneAction::ExitQuietly);
+        // Zero wait budget with host present -> exit quietly at once.
+        assert_eq!(standalone_tray_action(true, 0, 0), StandaloneAction::ExitQuietly);
     }
 
     #[test]
