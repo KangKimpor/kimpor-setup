@@ -11,6 +11,15 @@ pub struct LaunchRequest {
     pub select_item: Option<String>,
 }
 
+/// Returns true if `--self-test` was passed on the command line.
+pub fn is_self_test<I, S>(args: I) -> bool
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    args.into_iter().skip(1).any(|a| a.as_ref() == "--self-test")
+}
+
 /// Parses `kimpor-explorer.exe [--new-window] [--select <path>] [<folder path | shell: name | ::{CLSID}>]`.
 pub fn parse_args<I, S>(args: I) -> LaunchRequest
 where
@@ -125,6 +134,14 @@ pub fn decode_ipc(payload: &str) -> Option<LaunchRequest> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn self_test_flag_detected() {
+        assert!(is_self_test(["kimpor-explorer.exe", "--self-test"]));
+        assert!(is_self_test(["kimpor-explorer.exe", "--new-window", "--self-test"]));
+        assert!(!is_self_test(["kimpor-explorer.exe"]));
+        assert!(!is_self_test(["kimpor-explorer.exe", r"C:\Temp"]));
+    }
 
     #[test]
     fn no_args_opens_home() {

@@ -12,13 +12,15 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use windows::core::{implement, Ref, Result, HSTRING};
 use windows::Win32::Foundation::{
-    DRAGDROP_S_CANCEL, DRAGDROP_S_DROP, DRAGDROP_S_USEDEFAULTCURSORS, E_FAIL, HWND, POINT,
-    POINTL, S_OK,
+    GlobalFree, DRAGDROP_S_CANCEL, DRAGDROP_S_DROP, DRAGDROP_S_USEDEFAULTCURSORS, E_FAIL, HGLOBAL,
+    HWND, POINT, POINTL, S_OK,
 };
 use windows::Win32::Graphics::Gdi::ScreenToClient;
 use windows::Win32::System::Com::{
-    CoTaskMemFree, IDataObject, DVASPECT_CONTENT, FORMATETC, TYMED_HGLOBAL,
+    CoTaskMemFree, IDataObject, DVASPECT_CONTENT, FORMATETC, STGMEDIUM, STGMEDIUM_0, TYMED_HGLOBAL,
 };
+use windows::Win32::System::DataExchange::RegisterClipboardFormatW;
+use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GHND};
 use windows::Win32::System::Ole::{
     DoDragDrop, IDropSource, IDropSource_Impl, IDropTarget, IDropTarget_Impl, RegisterDragDrop,
     ReleaseStgMedium, RevokeDragDrop, CF_HDROP, DROPEFFECT, DROPEFFECT_COPY, DROPEFFECT_LINK,
@@ -29,9 +31,10 @@ use windows::Win32::System::SystemServices::{
 };
 use windows::Win32::UI::Shell::Common::ITEMIDLIST;
 use windows::Win32::UI::Shell::{
-    DragQueryFileW, IShellFolder, IShellItemArray, SHBindToParent, SHCreateDataObject,
-    SHCreateShellItemArrayFromDataObject, SHCreateShellItemArrayFromIDLists, SHParseDisplayName,
-    BHID_DataObject, HDROP, SIGDN_FILESYSPATH,
+    DragQueryFileW, ILClone, ILIsEqual, ILRemoveLastID, IShellFolder, IShellItemArray,
+    SHBindToParent, SHCreateDataObject, SHCreateShellItemArrayFromDataObject,
+    SHCreateShellItemArrayFromIDLists, SHParseDisplayName, BHID_DataObject,
+    CFSTR_LOGICALPERFORMEDDROPEFFECT, CFSTR_PERFORMEDDROPEFFECT, HDROP, SIGDN_FILESYSPATH,
 };
 
 /// Callback bridge between the COM `IDropTarget` and our window state.
@@ -227,18 +230,23 @@ impl IDropTarget_Impl for ExplorerDropTarget_Impl {
             let eff = self.effect_for(&paths, has_shell, grf_key_state, allowed, &dest);
             if eff != DROPEFFECT_NONE {
                 let is_move = (eff.0 & DROPEFFECT_MOVE.0) != 0;
-                let started = if !paths.is_empty() {
+                // Wait for the operation to actually complete (pumping messages safely off RefMut)
+                // so we neither report success early (#21) nor falsely report DROPEFFECT_NONE (fixes E7)!
+                let completed = if !paths.is_empty() {
                     host.handle_drop_paths(paths, dest, is_move)
                 } else if let Some(arr) = shell_arr {
                     host.handle_drop_shell(arr, dest, is_move)
                 } else {
                     false
                 };
-                // Because file ops run asynchronously off the UI thread (and IFileOperation::MoveItem
-                // performs an optimized move itself), return DROPEFFECT_NONE so the drag source NEVER
-                // prematurely deletes files before our async operation succeeds (fixes #21).
-                let _ = started;
-                DROPEFFECT_NONE
+                if completed {
+                    if let Some(obj) = data_obj.as_ref() {
+                        set_performed_drop_effect(obj, eff, is_move);
+                    }
+                    eff
+                } else {
+                    DROPEFFECT_NONE
+                }
             } else {
                 DROPEFFECT_NONE
             }
@@ -258,30 +266,92 @@ impl IDropTarget_Impl for ExplorerDropTarget_Impl {
     }
 }
 
+fn set_performed_drop_effect(data_obj: &IDataObject, eff: DROPEFFECT, is_move: bool) {
+    // Official Shell protocol: for an optimized move (IFileOperation already moved the files),
+    // advertise CFSTR_PERFORMEDDROPEFFECT = DROPEFFECT_NONE and CFSTR_LOGICALPERFORMEDDROPEFFECT = DROPEFFECT_MOVE.
+    let performed = if is_move { DROPEFFECT_NONE.0 } else { eff.0 };
+    let logical = eff.0;
+    unsafe {
+        let cf_perf = RegisterClipboardFormatW(CFSTR_PERFORMEDDROPEFFECT);
+        if cf_perf != 0 {
+            set_dword_on_data_object(data_obj, cf_perf as u16, performed);
+        }
+        let cf_log = RegisterClipboardFormatW(CFSTR_LOGICALPERFORMEDDROPEFFECT);
+        if cf_log != 0 {
+            set_dword_on_data_object(data_obj, cf_log as u16, logical);
+        }
+    }
+}
+
+unsafe fn set_dword_on_data_object(data_obj: &IDataObject, cf: u16, value: u32) {
+    let Ok(hmem) = GlobalAlloc(GHND, std::mem::size_of::<u32>()) else {
+        return;
+    };
+    let ptr = GlobalLock(hmem) as *mut u32;
+    if ptr.is_null() {
+        let _ = GlobalFree(Some(hmem));
+        return;
+    }
+    *ptr = value;
+    let _ = GlobalUnlock(hmem);
+
+    let fmt = FORMATETC {
+        cfFormat: cf,
+        ptd: std::ptr::null_mut(),
+        dwAspect: DVASPECT_CONTENT.0,
+        lindex: -1,
+        tymed: TYMED_HGLOBAL.0 as u32,
+    };
+    let stg = STGMEDIUM {
+        tymed: TYMED_HGLOBAL.0 as u32,
+        u: STGMEDIUM_0 { hGlobal: HGLOBAL(hmem.0) },
+        pUnkForRelease: std::mem::ManuallyDrop::new(None),
+    };
+    if data_obj.SetData(&fmt, &stg, true).is_err() {
+        let _ = GlobalFree(Some(hmem));
+    }
+}
+
 fn inspect_data_object(data_obj: &IDataObject) -> (Vec<PathBuf>, bool) {
-    let mut paths = extract_hdrop(data_obj);
-    let mut has_shell = false;
+    let hdrop = extract_hdrop(data_obj);
     unsafe {
         if let Ok(arr) = SHCreateShellItemArrayFromDataObject::<_, IShellItemArray>(data_obj) {
             let count = arr.GetCount().unwrap_or(0);
             if count > 0 {
-                has_shell = true;
-                if paths.is_empty() {
-                    for i in 0..count {
-                        if let Ok(item) = arr.GetItemAt(i) {
-                            if let Ok(pw) = item.GetDisplayName(SIGDN_FILESYSPATH) {
-                                if let Ok(s) = pw.to_string() {
-                                    paths.push(PathBuf::from(s));
-                                }
-                                CoTaskMemFree(Some(pw.0.cast()));
-                            }
-                        }
+                // Only use CF_HDROP when it represents ALL items in the shell array (fixes E6).
+                if !hdrop.is_empty() && hdrop.len() == count as usize {
+                    return (hdrop, true);
+                }
+                // Extract filesystem paths ONLY if EVERY item resolves to a real filesystem path;
+                // otherwise return empty paths so Drop uses `IShellItemArray` without dropping virtual items!
+                let mut fs_paths = Vec::with_capacity(count as usize);
+                let mut all_fs = true;
+                for i in 0..count {
+                    let Ok(item) = arr.GetItemAt(i) else {
+                        all_fs = false;
+                        break;
+                    };
+                    let Ok(pw) = item.GetDisplayName(SIGDN_FILESYSPATH) else {
+                        all_fs = false;
+                        break;
+                    };
+                    let s = pw.to_string().ok();
+                    CoTaskMemFree(Some(pw.0.cast()));
+                    if let Some(s) = s {
+                        fs_paths.push(PathBuf::from(s));
+                    } else {
+                        all_fs = false;
+                        break;
                     }
                 }
+                if all_fs && fs_paths.len() == count as usize {
+                    return (fs_paths, true);
+                }
+                return (Vec::new(), true);
             }
         }
     }
-    (paths, has_shell)
+    (hdrop, false)
 }
 
 fn extract_hdrop(data_obj: &IDataObject) -> Vec<PathBuf> {
@@ -299,19 +369,24 @@ fn extract_hdrop(data_obj: &IDataObject) -> Vec<PathBuf> {
         let hdrop = HDROP(stg.u.hGlobal.0);
         let count = DragQueryFileW(hdrop, 0xFFFF_FFFF, None);
         let mut paths = Vec::with_capacity(count as usize);
+        let mut ok = true;
         for i in 0..count {
             let len = DragQueryFileW(hdrop, i, None);
             if len == 0 {
-                continue;
+                ok = false;
+                break;
             }
             let mut buf = vec![0u16; (len + 1) as usize];
             let got = DragQueryFileW(hdrop, i, Some(&mut buf));
             if got > 0 {
                 paths.push(PathBuf::from(String::from_utf16_lossy(&buf[..got as usize])));
+            } else {
+                ok = false;
+                break;
             }
         }
         ReleaseStgMedium(&mut stg);
-        paths
+        if ok { paths } else { Vec::new() }
     }
 }
 
@@ -378,53 +453,101 @@ pub fn start_drag(parsing_names: &[String]) -> DROPEFFECT {
     }
 }
 
-/// Builds a multi-item Windows Shell `IDataObject` from filesystem paths or shell parsing names
-/// (works for `.zip` contents, MTP devices, and multiple items from the same or different folders!).
+/// Builds a multi-item Windows Shell `IDataObject` from filesystem paths or shell parsing names.
+/// Strictly refuses partial conversion: if ANY item fails to resolve, or if parents mismatch on
+/// the sibling fallback, or if the resulting `IDataObject` contains fewer items than requested,
+/// returns `Err` instead of silently dropping entries (fixes #23 & E6).
 pub unsafe fn create_shell_data_object(parsing_names: &[String]) -> Result<IDataObject> {
-    let mut pidls: Vec<*mut ITEMIDLIST> = Vec::with_capacity(parsing_names.len());
+    if parsing_names.is_empty() {
+        return Err(E_FAIL.into());
+    }
+    let expected = parsing_names.len();
+    let mut pidls: Vec<*mut ITEMIDLIST> = Vec::with_capacity(expected);
     for p in parsing_names {
         let mut pidl = std::ptr::null_mut();
-        if SHParseDisplayName(&HSTRING::from(p.as_str()), None, &mut pidl, 0, None).is_ok()
-            && !pidl.is_null()
-        {
-            pidls.push(pidl);
+        let ok = SHParseDisplayName(&HSTRING::from(p.as_str()), None, &mut pidl, 0, None).is_ok()
+            && !pidl.is_null();
+        if !ok {
+            for prev in pidls {
+                CoTaskMemFree(Some(prev.cast()));
+            }
+            return Err(E_FAIL.into());
         }
-    }
-    if pidls.is_empty() {
-        return Err(E_FAIL.into());
+        pidls.push(pidl);
     }
 
     let const_pidls: Vec<*const ITEMIDLIST> = pidls.iter().map(|&p| p as *const ITEMIDLIST).collect();
 
-    // Primary: IShellItemArray -> BHID_DataObject (handles arbitrary multi-item & cross-folder sets).
-    let mut res = SHCreateShellItemArrayFromIDLists(&const_pidls)
-        .and_then(|arr| arr.BindToHandler::<_, IDataObject>(None, &BHID_DataObject));
-
-    // Fallback: SHBindToParent + GetUIObjectOf for ALL sibling child PIDLs (never truncates to 1!).
-    if res.is_err() {
-        let mut parent_folder: Option<IShellFolder> = None;
-        let mut child_pidls: Vec<*const ITEMIDLIST> = Vec::with_capacity(pidls.len());
-        for &pidl in &const_pidls {
-            let mut child: *mut ITEMIDLIST = std::ptr::null_mut();
-            if let Ok(pf) = SHBindToParent::<IShellFolder>(pidl, Some(&mut child)) {
-                if !child.is_null() {
-                    if parent_folder.is_none() {
-                        parent_folder = Some(pf);
-                    }
-                    child_pidls.push(child as *const ITEMIDLIST);
-                }
+    let verify_count = |obj: &IDataObject| -> bool {
+        if let Ok(arr) = SHCreateShellItemArrayFromDataObject::<_, IShellItemArray>(obj) {
+            if let Ok(cnt) = arr.GetCount() {
+                return cnt as usize == expected;
             }
         }
-        if let Some(pf) = parent_folder {
-            if !child_pidls.is_empty() {
-                res = pf.GetUIObjectOf::<IDataObject>(HWND::default(), &child_pidls, None);
+        let hdrop = extract_hdrop(obj);
+        !hdrop.is_empty() && hdrop.len() == expected
+    };
+
+    // Primary: IShellItemArray -> BHID_DataObject (supports arbitrary multi-item & cross-folder sets).
+    let mut res = SHCreateShellItemArrayFromIDLists(&const_pidls)
+        .and_then(|arr| arr.BindToHandler::<_, IDataObject>(None, &BHID_DataObject))
+        .and_then(|obj| if verify_count(&obj) { Ok(obj) } else { Err(E_FAIL.into()) });
+
+    // Fallback: SHBindToParent + GetUIObjectOf ONLY when ALL items exist and share the EXACT same parent!
+    if res.is_err() {
+        let mut first_parent_pidl: *mut ITEMIDLIST = std::ptr::null_mut();
+        let mut parent_folder: Option<IShellFolder> = None;
+        let mut child_pidls: Vec<*const ITEMIDLIST> = Vec::with_capacity(expected);
+        let mut all_same_parent = true;
+
+        for &pidl in &const_pidls {
+            let mut child: *mut ITEMIDLIST = std::ptr::null_mut();
+            let Ok(pf) = SHBindToParent::<IShellFolder>(pidl, Some(&mut child)) else {
+                all_same_parent = false;
+                break;
+            };
+            if child.is_null() {
+                all_same_parent = false;
+                break;
             }
+            let parent_clone = ILClone(pidl);
+            if parent_clone.is_null() || !ILRemoveLastID(Some(parent_clone)).as_bool() {
+                if !parent_clone.is_null() {
+                    CoTaskMemFree(Some(parent_clone.cast()));
+                }
+                all_same_parent = false;
+                break;
+            }
+            if first_parent_pidl.is_null() {
+                first_parent_pidl = parent_clone;
+                parent_folder = Some(pf);
+            } else {
+                let eq = ILIsEqual(first_parent_pidl, parent_clone).as_bool();
+                CoTaskMemFree(Some(parent_clone.cast()));
+                if !eq {
+                    all_same_parent = false;
+                    break;
+                }
+            }
+            child_pidls.push(child as *const ITEMIDLIST);
+        }
+
+        if all_same_parent && child_pidls.len() == expected {
+            if let Some(pf) = parent_folder {
+                res = pf
+                    .GetUIObjectOf::<IDataObject>(HWND::default(), &child_pidls, None)
+                    .and_then(|obj| if verify_count(&obj) { Ok(obj) } else { Err(E_FAIL.into()) });
+            }
+        }
+        if !first_parent_pidl.is_null() {
+            CoTaskMemFree(Some(first_parent_pidl.cast()));
         }
     }
 
     // Final single-item fallback ONLY when caller passed a single item.
-    if res.is_err() && const_pidls.len() == 1 {
-        res = SHCreateDataObject(None, Some(&const_pidls), None);
+    if res.is_err() && expected == 1 {
+        res = SHCreateDataObject(None, Some(&const_pidls), None)
+            .and_then(|obj| if verify_count(&obj) { Ok(obj) } else { Err(E_FAIL.into()) });
     }
 
     for p in pidls {
@@ -500,6 +623,158 @@ mod tests {
             let arr: IShellItemArray = SHCreateShellItemArrayFromDataObject(&obj)
                 .expect("IShellItemArray from IDataObject");
             assert_eq!(arr.GetCount().unwrap(), 3, "all 3 items must survive IDataObject round-trip");
+            windows::Win32::System::Com::CoUninitialize();
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Regression test for E6: multi-item create_shell_data_object refuses partial conversions
+    /// (missing entry or dropped mixed-parent item).
+    #[test]
+    fn regression_e6_multi_item_data_object_refuses_missing_or_partial() {
+        let root = std::env::temp_dir().join(format!("kimpor-reg-e6-dnd-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let dir_a = root.join("dir_a");
+        let dir_b = root.join("dir_b");
+        std::fs::create_dir_all(&dir_a).unwrap();
+        std::fs::create_dir_all(&dir_b).unwrap();
+        let f_a = dir_a.join("a.txt");
+        let f_b = dir_b.join("b.txt");
+        let missing = dir_a.join("does_not_exist.txt");
+        std::fs::write(&f_a, "a").unwrap();
+        std::fs::write(&f_b, "b").unwrap();
+
+        unsafe {
+            let _ = windows::Win32::System::Com::CoInitializeEx(
+                None,
+                windows::Win32::System::Com::COINIT_APARTMENTTHREADED,
+            );
+            // 1. Missing entry MUST fail instead of silently producing a 1-item IDataObject.
+            let with_missing = vec![
+                f_a.to_string_lossy().into_owned(),
+                missing.to_string_lossy().into_owned(),
+            ];
+            assert!(
+                create_shell_data_object(&with_missing).is_err(),
+                "must refuse partial conversion when one entry is missing"
+            );
+
+            // 2. Mixed parents: either preserves ALL 2 items OR refuses with Err — NEVER drops to 1!
+            let mixed = vec![
+                f_a.to_string_lossy().into_owned(),
+                f_b.to_string_lossy().into_owned(),
+            ];
+            match create_shell_data_object(&mixed) {
+                Ok(obj) => {
+                    let arr: IShellItemArray = SHCreateShellItemArrayFromDataObject(&obj)
+                        .expect("IShellItemArray from mixed-parent IDataObject");
+                    assert_eq!(arr.GetCount().unwrap(), 2, "must not silently drop an item");
+                }
+                Err(_) => {
+                    // Refusing mixed-parent conversion cleanly is also compliant with E6.
+                }
+            }
+            windows::Win32::System::Com::CoUninitialize();
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Regression test for E7: IDropTarget::Drop reports the REAL performed DROPEFFECT
+    /// (DROPEFFECT_COPY / DROPEFFECT_MOVE on success, DROPEFFECT_NONE on failure/cancel).
+    #[test]
+    fn regression_e7_drop_reports_real_performed_effect() {
+        struct RealDropHost {
+            dest: PathBuf,
+            force_fail: bool,
+        }
+        impl DropHost for RealDropHost {
+            fn target_dir_at(&mut self, _x: i32, _y: i32) -> Option<PathBuf> {
+                Some(self.dest.clone())
+            }
+            fn set_drop_hover(&mut self, _pos: Option<(i32, i32)>) {}
+            fn handle_drop_paths(&mut self, paths: Vec<PathBuf>, dest_dir: PathBuf, is_move: bool) -> bool {
+                if self.force_fail {
+                    return false;
+                }
+                let opts = crate::file_ops::OpOptions { hwnd: None, silent: true };
+                let sources: Vec<String> = paths.iter().map(|p| p.to_string_lossy().into_owned()).collect();
+                let res = if is_move {
+                    crate::file_ops::move_items(&sources, &dest_dir, opts)
+                } else {
+                    crate::file_ops::copy_items(&sources, &dest_dir, opts)
+                };
+                matches!(res, Ok(out) if !out.aborted)
+            }
+            fn handle_drop_shell(&mut self, _arr: IShellItemArray, _dest: PathBuf, _is_move: bool) -> bool {
+                false
+            }
+        }
+
+        let root = std::env::temp_dir().join(format!("kimpor-reg-e7-dnd-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let src_dir = root.join("src");
+        let dst_dir = root.join("dst");
+        std::fs::create_dir_all(&src_dir).unwrap();
+        std::fs::create_dir_all(&dst_dir).unwrap();
+        let f1 = src_dir.join("copy_me.txt");
+        let f2 = src_dir.join("move_me.txt");
+        std::fs::write(&f1, "copy").unwrap();
+        std::fs::write(&f2, "move").unwrap();
+
+        unsafe {
+            let _ = windows::Win32::System::Com::CoInitializeEx(
+                None,
+                windows::Win32::System::Com::COINIT_APARTMENTTHREADED,
+            );
+            let pt = POINTL { x: 10, y: 10 };
+
+            // 1. Copy drop (Ctrl held) -> must report DROPEFFECT_COPY
+            let target_ok: IDropTarget = ExplorerDropTarget {
+                hwnd: HWND::default(),
+                host: Rc::new(RefCell::new(Box::new(RealDropHost {
+                    dest: dst_dir.clone(),
+                    force_fail: false,
+                }))),
+                cached_paths: RefCell::new(Vec::new()),
+                has_shell_items: RefCell::new(false),
+            }
+            .into();
+            let obj1 = create_shell_data_object(&[f1.to_string_lossy().into_owned()]).unwrap();
+            let mut eff = DROPEFFECT_COPY | DROPEFFECT_MOVE;
+            target_ok.DragEnter(&obj1, MK_CONTROL, pt, &mut eff).unwrap();
+            assert_eq!(eff, DROPEFFECT_COPY);
+            eff = DROPEFFECT_COPY | DROPEFFECT_MOVE;
+            target_ok.Drop(&obj1, MK_CONTROL, pt, &mut eff).unwrap();
+            assert_eq!(eff, DROPEFFECT_COPY, "completed copy drop must report DROPEFFECT_COPY");
+            assert!(f1.is_file() && dst_dir.join("copy_me.txt").is_file());
+
+            // 2. Move drop (same drive, no Ctrl) -> must report DROPEFFECT_MOVE
+            let obj2 = create_shell_data_object(&[f2.to_string_lossy().into_owned()]).unwrap();
+            eff = DROPEFFECT_COPY | DROPEFFECT_MOVE;
+            target_ok.DragEnter(&obj2, MODIFIERKEYS_FLAGS(0), pt, &mut eff).unwrap();
+            assert_eq!(eff, DROPEFFECT_MOVE);
+            eff = DROPEFFECT_COPY | DROPEFFECT_MOVE;
+            target_ok.Drop(&obj2, MODIFIERKEYS_FLAGS(0), pt, &mut eff).unwrap();
+            assert_eq!(eff, DROPEFFECT_MOVE, "completed move drop must report DROPEFFECT_MOVE");
+            assert!(!f2.exists() && dst_dir.join("move_me.txt").is_file());
+
+            // 3. Failed/aborted drop -> must report DROPEFFECT_NONE
+            let target_fail: IDropTarget = ExplorerDropTarget {
+                hwnd: HWND::default(),
+                host: Rc::new(RefCell::new(Box::new(RealDropHost {
+                    dest: dst_dir.clone(),
+                    force_fail: true,
+                }))),
+                cached_paths: RefCell::new(Vec::new()),
+                has_shell_items: RefCell::new(false),
+            }
+            .into();
+            eff = DROPEFFECT_COPY | DROPEFFECT_MOVE;
+            target_fail.DragEnter(&obj1, MK_CONTROL, pt, &mut eff).unwrap();
+            eff = DROPEFFECT_COPY | DROPEFFECT_MOVE;
+            target_fail.Drop(&obj1, MK_CONTROL, pt, &mut eff).unwrap();
+            assert_eq!(eff, DROPEFFECT_NONE, "failed/aborted drop must report DROPEFFECT_NONE");
+
             windows::Win32::System::Com::CoUninitialize();
         }
         let _ = std::fs::remove_dir_all(&root);
