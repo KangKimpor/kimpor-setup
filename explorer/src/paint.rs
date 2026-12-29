@@ -651,7 +651,12 @@ fn paint_home_view(r: &mut Renderer, ctx: &mut PaintContext<'_>) -> f32 {
         let icon_box = rect(rr.left + 8.0, rr.top + 6.0, 18.0, 18.0);
         let ik = IconKey { id: item.key.clone(), size: 16, thumbnail: false };
         if !r.draw_bitmap(&ik, icon_box, 1.0) {
-            ctx.icon_requests.push((ik, item.parsing_name.clone(), item.is_dir));
+            let shell_name = if item.parsing_name.is_empty() {
+                item.key.clone()
+            } else {
+                item.parsing_name.clone()
+            };
+            ctx.icon_requests.push((ik, shell_name, item.is_dir));
             r.draw_glyph(if item.is_dir { '\u{E8B7}' } else { '\u{E8A5}' }, icon_box, 14.0, t.text_secondary);
         }
 
@@ -964,13 +969,18 @@ fn paint_entry_cell(
         let thumbnail = use_thumbnail && !entry.is_dir;
         if !r.draw_bitmap_id(&entry.key, icon_size, thumbnail, box_r, opacity) {
             if icon_requests.len() < 48 {
+                let shell_name = if entry.parsing_name.is_empty() {
+                    entry.key.clone()
+                } else {
+                    entry.parsing_name.clone()
+                };
                 icon_requests.push((
                     IconKey {
                         id: entry.key.clone(),
                         size: icon_size,
                         thumbnail,
                     },
-                    entry.parsing_name.clone(),
+                    shell_name,
                     entry.is_dir,
                 ));
             }
@@ -1264,7 +1274,12 @@ fn paint_right_pane(r: &mut Renderer, ctx: &mut PaintContext<'_>) {
                 thumbnail: !entry.is_dir,
             };
             if !r.draw_bitmap(&ik, thumb_box, 1.0) {
-                ctx.icon_requests.push((ik, entry.parsing_name.clone(), entry.is_dir));
+                let shell_name = if entry.parsing_name.is_empty() {
+                    entry.key.clone()
+                } else {
+                    entry.parsing_name.clone()
+                };
+                ctx.icon_requests.push((ik, shell_name, entry.is_dir));
                 r.draw_glyph(if entry.is_dir { '\u{E8B7}' } else { '\u{E8A5}' }, thumb_box, 52.0, t.accent);
             }
 

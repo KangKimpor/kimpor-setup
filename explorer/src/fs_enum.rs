@@ -9,13 +9,21 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use windows::core::{Interface, HSTRING, PCWSTR};
-use windows::Win32::Foundation::{FILETIME, MAX_PATH, PROPERTYKEY};
+use windows::Win32::Foundation::{
+    CloseHandle, ERROR_FILE_NOT_FOUND, ERROR_NO_MORE_FILES, FILETIME, HANDLE, MAX_PATH,
+    PROPERTYKEY, RtlNtStatusToDosError,
+};
 use windows::Win32::Storage::FileSystem::{
-    FindClose, FindExInfoBasic, FindExSearchNameMatch, FindFirstFileExW, FindNextFileW,
-    GetDiskFreeSpaceExW, GetDriveTypeW, GetLogicalDriveStringsW, GetVolumeInformationW,
-    FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_READONLY,
-    FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_SYSTEM, FIND_FIRST_EX_LARGE_FETCH,
-    WIN32_FIND_DATAW,
+    CreateFileW, FindClose, FindExInfoBasic, FindExSearchNameMatch, FindFirstFileExW,
+    FindNextFileW, GetDiskFreeSpaceExW, GetDriveTypeW, GetLogicalDriveStringsW,
+    GetVolumeInformationW, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_HIDDEN,
+    FILE_ATTRIBUTE_READONLY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_SYSTEM,
+    FILE_FLAG_BACKUP_SEMANTICS, FILE_LIST_DIRECTORY, FILE_SHARE_DELETE, FILE_SHARE_READ,
+    FILE_SHARE_WRITE, FIND_FIRST_EX_LARGE_FETCH, OPEN_EXISTING, WIN32_FIND_DATAW,
+};
+use windows::Win32::System::IO::IO_STATUS_BLOCK;
+use windows::Wdk::Storage::FileSystem::{
+    FileFullDirectoryInformation, NtQueryDirectoryFile, FILE_FULL_DIR_INFORMATION,
 };
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, IPersistFile,
@@ -136,123 +144,301 @@ pub fn fast_file_type(ext: &str, is_dir: bool) -> Arc<str> {
     }
 }
 
-/// Enumerates a filesystem directory via `FindFirstFileExW` with `\\?\` long-path support.
+struct OwnedDirHandle(HANDLE);
+impl Drop for OwnedDirHandle {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = CloseHandle(self.0);
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct RawDirEntry {
+    buf: u32,
+    off: u32,
+}
+
+fn utf16_name_to_string(units: &[u16]) -> String {
+    if units.iter().all(|&u| u < 0x80) {
+        let bytes: Vec<u8> = units.iter().map(|&u| u as u8).collect();
+        // SAFETY: every unit was verified to be ASCII.
+        return unsafe { String::from_utf8_unchecked(bytes) };
+    }
+    String::from_utf16_lossy(units)
+}
+
+fn is_dot_entry(units: &[u16]) -> bool {
+    (units.len() == 1 && units[0] == b'.' as u16)
+        || (units.len() == 2 && units[0] == b'.' as u16 && units[1] == b'.' as u16)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_raw_disk_entry(
+    attrs: u32,
+    end_of_file: i64,
+    last_write_time: i64,
+    creation_time: i64,
+    units: &[u16],
+    display_dir: &str,
+    dir_has_sep: bool,
+    type_cache: &mut HashMap<String, (Arc<str>, Arc<str>)>,
+) -> FileEntry {
+    let is_dir = (attrs & FILE_ATTRIBUTE_DIRECTORY.0) != 0;
+    let is_hidden = (attrs & FILE_ATTRIBUTE_HIDDEN.0) != 0;
+    let is_system = (attrs & FILE_ATTRIBUTE_SYSTEM.0) != 0;
+    let is_readonly = (attrs & FILE_ATTRIBUTE_READONLY.0) != 0;
+    let is_reparse_point = (attrs & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0;
+
+    let name = utf16_name_to_string(units);
+    let mut key = String::with_capacity(display_dir.len() + 1 + name.len());
+    key.push_str(display_dir);
+    if !display_dir.is_empty() && !dir_has_sep {
+        key.push('\\');
+    }
+    key.push_str(&name);
+    let full_path = Path::new(&key).to_path_buf();
+    // Extract extension directly from the filename (no Path parsing/allocation).
+    let ext_slice = if is_dir {
+        ""
+    } else {
+        match name.rfind('.') {
+            Some(dot) if dot > 0 => &name[dot + 1..],
+            _ => "",
+        }
+    };
+    let ext_key_owned;
+    let ext_key: &str = if ext_slice.bytes().any(|b| b.is_ascii_uppercase()) {
+        ext_key_owned = ext_slice.to_ascii_lowercase();
+        &ext_key_owned
+    } else {
+        ext_slice
+    };
+    let cache_key = if is_dir { "\0dir" } else { ext_key };
+    let (ext, file_type) = if let Some((cached_ext, cached_type)) = type_cache.get(cache_key) {
+        let ext: Arc<str> = if cached_ext.as_ref() == ext_slice {
+            cached_ext.clone()
+        } else {
+            Arc::from(ext_slice)
+        };
+        (ext, cached_type.clone())
+    } else {
+        let ext: Arc<str> = Arc::from(ext_slice);
+        let ty = fast_file_type(ext_slice, is_dir);
+        type_cache.insert(cache_key.to_string(), (ext.clone(), ty.clone()));
+        (ext, ty)
+    };
+    let size = if is_dir { 0 } else { end_of_file.max(0) as u64 };
+    let is_zip = !is_dir && ext_key == "zip";
+    FileEntry {
+        name,
+        path: full_path,
+        // Regular disk items are addressed by `key`/`path`; consumers fall back to those when
+        // this virtual-item parsing name is empty, avoiding a duplicate allocation per entry.
+        parsing_name: String::new(),
+        key,
+        is_dir,
+        is_container: is_dir || is_zip,
+        is_hidden,
+        is_system,
+        is_readonly,
+        is_reparse_point,
+        size,
+        modified: last_write_time as u64,
+        created: creation_time as u64,
+        file_type,
+        extension: ext,
+        original_location: String::new(),
+        date_deleted: 0,
+        is_virtual: false,
+    }
+}
+
+/// Enumerates a filesystem directory with `\\?\` long-path support.
+///
+/// Uses a large-buffer `NtQueryDirectoryFile` scan (far fewer kernel transitions and no
+/// fixed `WIN32_FIND_DATAW` conversion per entry, which is slow when a folder holds tens of
+/// thousands of items) and builds the `FileEntry` values in parallel for large folders.
 pub fn enumerate_directory(
     dir: &Path,
     show_hidden: bool,
     cancel: &AtomicBool,
 ) -> std::io::Result<Vec<FileEntry>> {
     let long_dir = to_long_path(dir);
-    let mut pattern = long_dir.clone();
-    pattern.push("*");
-    let wide: Vec<u16> = OsStr::new(&pattern).encode_wide().chain([0]).collect();
-
-    let mut out = Vec::with_capacity(256);
-    let mut data = WIN32_FIND_DATAW::default();
-
-    unsafe {
-        let handle = FindFirstFileExW(
+    let wide: Vec<u16> = OsStr::new(&long_dir).encode_wide().chain([0]).collect();
+    let handle = unsafe {
+        CreateFileW(
             PCWSTR(wide.as_ptr()),
-            FindExInfoBasic,
-            (&mut data as *mut WIN32_FIND_DATAW).cast(),
-            FindExSearchNameMatch,
+            FILE_LIST_DIRECTORY.0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
             None,
-            FIND_FIRST_EX_LARGE_FETCH,
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS,
+            None,
         )
-        .map_err(|e| std::io::Error::from_raw_os_error(e.code().0))?;
+    }
+    .map_err(|e| std::io::Error::from_raw_os_error(e.code().0))?;
+    let handle = OwnedDirHandle(handle);
 
-        let display_dir = strip_verbatim_prefix(dir);
-        let dir_has_sep = display_dir.ends_with('\\') || display_dir.ends_with('/');
-        // Maps lowercased extension (or "\0dir" for folders) to shared (extension, type) labels.
-        let mut type_cache: HashMap<String, (Arc<str>, Arc<str>)> = HashMap::new();
-
+    // The kernel returns at most ~64 KB of directory entries per call.
+    const BUF_BYTES: usize = 64 * 1024;
+    let mut buffers: Vec<Vec<u64>> = Vec::new();
+    let mut raw_entries: Vec<RawDirEntry> = Vec::with_capacity(1024);
+    let mut first = true;
+    unsafe {
         loop {
             if cancel.load(Ordering::Relaxed) {
                 break;
             }
-            let len = data.cFileName.iter().position(|&c| c == 0).unwrap_or(data.cFileName.len());
-            let name = String::from_utf16_lossy(&data.cFileName[..len]);
-            if name != "." && name != ".." {
-                let attrs = data.dwFileAttributes;
-                let is_dir = (attrs & FILE_ATTRIBUTE_DIRECTORY.0) != 0;
-                let is_hidden = (attrs & FILE_ATTRIBUTE_HIDDEN.0) != 0;
-                let is_system = (attrs & FILE_ATTRIBUTE_SYSTEM.0) != 0;
-                let is_readonly = (attrs & FILE_ATTRIBUTE_READONLY.0) != 0;
-                let is_reparse_point = (attrs & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0;
-
-                if show_hidden || (!is_hidden && !is_system) {
-                    let mut key = String::with_capacity(display_dir.len() + 1 + name.len());
-                    key.push_str(&display_dir);
-                    if !display_dir.is_empty() && !dir_has_sep {
-                        key.push('\\');
+            let mut buf: Vec<u64> = vec![0u64; BUF_BYTES / 8];
+            let mut iosb = IO_STATUS_BLOCK::default();
+            let status = NtQueryDirectoryFile(
+                handle.0,
+                None,
+                None,
+                None,
+                &mut iosb,
+                buf.as_mut_ptr().cast(),
+                BUF_BYTES as u32,
+                FileFullDirectoryInformation,
+                false,
+                None,
+                first,
+            );
+            if status.0 < 0 {
+                if first {
+                    let code = RtlNtStatusToDosError(status);
+                    if code == ERROR_NO_MORE_FILES.0 || code == ERROR_FILE_NOT_FOUND.0 {
+                        return Ok(Vec::new());
                     }
-                    key.push_str(&name);
-                    let full_path = Path::new(&key).to_path_buf();
-                    // Extract extension directly from the filename (no Path parsing/allocation).
-                    let ext_slice = if is_dir {
-                        ""
-                    } else {
-                        match name.rfind('.') {
-                            Some(dot) if dot > 0 => &name[dot + 1..],
-                            _ => "",
-                        }
-                    };
-                    let ext_key_owned;
-                    let ext_key: &str = if ext_slice.bytes().any(|b| b.is_ascii_uppercase()) {
-                        ext_key_owned = ext_slice.to_ascii_lowercase();
-                        &ext_key_owned
-                    } else {
-                        ext_slice
-                    };
-                    let cache_key = if is_dir { "\0dir" } else { ext_key };
-                    let (ext, file_type) = if let Some((cached_ext, cached_type)) = type_cache.get(cache_key) {
-                        let ext: Arc<str> = if cached_ext.as_ref() == ext_slice {
-                            cached_ext.clone()
-                        } else {
-                            Arc::from(ext_slice)
-                        };
-                        (ext, cached_type.clone())
-                    } else {
-                        let ext: Arc<str> = Arc::from(ext_slice);
-                        let ty = fast_file_type(ext_slice, is_dir);
-                        type_cache.insert(cache_key.to_string(), (ext.clone(), ty.clone()));
-                        (ext, ty)
-                    };
-                    let size = if is_dir {
-                        0
-                    } else {
-                        ((data.nFileSizeHigh as u64) << 32) | (data.nFileSizeLow as u64)
-                    };
-                    let is_zip = !is_dir && ext_key == "zip";
-                    out.push(FileEntry {
-                        name,
-                        path: full_path,
-                        parsing_name: key.clone(),
-                        key,
-                        is_dir,
-                        is_container: is_dir || is_zip,
-                        is_hidden,
-                        is_system,
-                        is_readonly,
-                        is_reparse_point,
-                        size,
-                        modified: ft_to_u64(data.ftLastWriteTime),
-                        created: ft_to_u64(data.ftCreationTime),
-                        file_type,
-                        extension: ext,
-                        original_location: String::new(),
-                        date_deleted: 0,
-                        is_virtual: false,
-                    });
+                    return Err(std::io::Error::from_raw_os_error(code as i32));
+                }
+                break;
+            }
+            first = false;
+            let used = iosb.Information.min(BUF_BYTES);
+            if used == 0 {
+                break;
+            }
+            let base = buf.as_ptr().cast::<u8>();
+            let mut off = 0usize;
+            let mut any = false;
+            loop {
+                let header_end = off + std::mem::offset_of!(FILE_FULL_DIR_INFORMATION, FileName);
+                if header_end > used {
+                    break;
+                }
+                let info_ptr = base.add(off).cast::<FILE_FULL_DIR_INFORMATION>();
+                let name_bytes =
+                    std::ptr::read_unaligned(std::ptr::addr_of!((*info_ptr).FileNameLength)) as usize;
+                if header_end + name_bytes > used {
+                    break;
+                }
+                raw_entries.push(RawDirEntry {
+                    buf: buffers.len() as u32,
+                    off: off as u32,
+                });
+                any = true;
+                let next =
+                    std::ptr::read_unaligned(std::ptr::addr_of!((*info_ptr).NextEntryOffset)) as usize;
+                if next == 0 {
+                    break;
+                }
+                off += next;
+                if off >= used {
+                    break;
                 }
             }
-            if FindNextFileW(handle, &mut data).is_err() {
+            buffers.push(buf);
+            if !any {
                 break;
             }
         }
-        let _ = FindClose(handle);
     }
 
+    let display_dir = strip_verbatim_prefix(dir);
+    let dir_has_sep = display_dir.ends_with('\\') || display_dir.ends_with('/');
+    let display_dir = display_dir.as_str();
+    if raw_entries.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let build_slice = |slice: &[RawDirEntry]| -> Vec<FileEntry> {
+        let mut out = Vec::with_capacity(slice.len());
+        let mut type_cache: HashMap<String, (Arc<str>, Arc<str>)> = HashMap::new();
+        for raw in slice {
+            if cancel.load(Ordering::Relaxed) {
+                break;
+            }
+            let base = buffers[raw.buf as usize].as_ptr().cast::<u8>();
+            let off = raw.off as usize;
+            unsafe {
+                let info_ptr = base.add(off).cast::<FILE_FULL_DIR_INFORMATION>();
+                let attrs = std::ptr::read_unaligned(std::ptr::addr_of!((*info_ptr).FileAttributes));
+                let is_hidden = (attrs & FILE_ATTRIBUTE_HIDDEN.0) != 0;
+                let is_system = (attrs & FILE_ATTRIBUTE_SYSTEM.0) != 0;
+                if !show_hidden && (is_hidden || is_system) {
+                    continue;
+                }
+                let units_ptr = base
+                    .add(off + std::mem::offset_of!(FILE_FULL_DIR_INFORMATION, FileName))
+                    .cast::<u16>();
+                let units_len =
+                    std::ptr::read_unaligned(std::ptr::addr_of!((*info_ptr).FileNameLength)) as usize
+                        / 2;
+                let units = std::slice::from_raw_parts(units_ptr, units_len);
+                if is_dot_entry(units) {
+                    continue;
+                }
+                let end_of_file =
+                    std::ptr::read_unaligned(std::ptr::addr_of!((*info_ptr).EndOfFile));
+                let last_write_time =
+                    std::ptr::read_unaligned(std::ptr::addr_of!((*info_ptr).LastWriteTime));
+                let creation_time =
+                    std::ptr::read_unaligned(std::ptr::addr_of!((*info_ptr).CreationTime));
+                out.push(build_raw_disk_entry(
+                    attrs,
+                    end_of_file,
+                    last_write_time,
+                    creation_time,
+                    units,
+                    display_dir,
+                    dir_has_sep,
+                    &mut type_cache,
+                ));
+            }
+        }
+        out
+    };
+
+    let workers = if raw_entries.len() >= 1024 {
+        std::thread::available_parallelism()
+            .map(|p| p.get())
+            .unwrap_or(1)
+            .min(4)
+            .min(raw_entries.len())
+    } else {
+        1
+    };
+    if workers <= 1 {
+        return Ok(build_slice(&raw_entries));
+    }
+    let chunk_size = raw_entries.len().div_ceil(workers);
+    let parts: Vec<Vec<FileEntry>> = std::thread::scope(|scope| {
+        let mut handles = Vec::new();
+        for chunk in raw_entries.chunks(chunk_size) {
+            let build_slice = &build_slice;
+            handles.push(scope.spawn(move || build_slice(chunk)));
+        }
+        handles
+            .into_iter()
+            .map(|h| h.join().unwrap_or_default())
+            .collect()
+    });
+    let mut out = Vec::with_capacity(raw_entries.len());
+    for part in parts {
+        out.extend(part);
+    }
     Ok(out)
 }
 
@@ -990,6 +1176,63 @@ mod tests {
         by_ext("noext", "", "File", false);
         by_ext("b.ZIP", "ZIP", "Compressed (zipped) Folder", true);
         by_ext("subdir", "", "File folder", true);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn enumerate_directory_reports_metadata_unicode_names_and_hidden_filter() {
+        use windows::Win32::Storage::FileSystem::{
+            SetFileAttributesW, FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_NORMAL,
+        };
+        let dir = std::env::temp_dir().join(format!("kimpor-enum-meta-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("sub dir")).unwrap();
+        std::fs::write(dir.join("hello.TXT"), b"hello world").unwrap();
+        std::fs::write(dir.join("café-日本.txt"), b"unicode").unwrap();
+        let hidden = dir.join("secret.txt");
+        std::fs::write(&hidden, b"hidden").unwrap();
+        let hidden_wide: Vec<u16> = OsStr::new(&hidden).encode_wide().chain([0]).collect();
+        unsafe {
+            SetFileAttributesW(PCWSTR(hidden_wide.as_ptr()), FILE_ATTRIBUTE_HIDDEN).unwrap();
+        }
+
+        let cancel = AtomicBool::new(false);
+        let visible = enumerate_directory(&dir, false, &cancel).unwrap();
+        let mut names: Vec<&str> = visible.iter().map(|e| e.name.as_str()).collect();
+        names.sort_unstable();
+        assert_eq!(names, vec!["café-日本.txt", "hello.TXT", "sub dir"]);
+        let all = enumerate_directory(&dir, true, &cancel).unwrap();
+        assert!(all.iter().any(|e| e.name == "secret.txt" && e.is_hidden));
+        assert_eq!(all.len(), 4);
+
+        let hello = visible.iter().find(|e| e.name == "hello.TXT").unwrap();
+        let meta = std::fs::metadata(dir.join("hello.TXT")).unwrap();
+        assert_eq!(hello.size, meta.len());
+        assert_eq!(hello.size, 11);
+        assert!(!hello.is_dir && !hello.is_container && !hello.is_hidden);
+        assert_eq!(hello.modified, meta.last_write_time());
+        assert_eq!(hello.created, meta.creation_time());
+        assert_eq!(hello.extension.as_ref(), "TXT");
+        assert_eq!(hello.file_type.as_ref(), "Text Document");
+        assert!(hello.path.ends_with("hello.TXT"));
+        assert!(hello.key.ends_with("hello.TXT"));
+        assert!(hello.parsing_name.is_empty());
+        let sub = visible.iter().find(|e| e.name == "sub dir").unwrap();
+        assert!(sub.is_dir && sub.is_container && sub.size == 0);
+        assert_eq!(sub.file_type.as_ref(), "File folder");
+
+        // Empty and missing directories.
+        let empty = dir.join("empty");
+        std::fs::create_dir_all(&empty).unwrap();
+        assert!(enumerate_directory(&empty, false, &cancel).unwrap().is_empty());
+        let missing = dir.join("does-not-exist");
+        assert!(enumerate_directory(&missing, false, &cancel).is_err());
+        unsafe {
+            let _ = SetFileAttributesW(
+                PCWSTR(hidden_wide.as_ptr()),
+                FILE_ATTRIBUTE_NORMAL,
+            );
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

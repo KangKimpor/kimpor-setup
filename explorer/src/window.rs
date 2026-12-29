@@ -2263,7 +2263,11 @@ impl ExplorerWindow {
             let max_h = self.dip_to_px((self.layout.right_pane.bottom - self.layout.right_pane.top).max(200.0)) as u32;
             m.request_preview(PreviewRequest {
                 path: entry.path.clone(),
-                parsing_name: entry.parsing_name.clone(),
+                parsing_name: if entry.parsing_name.is_empty() {
+                    entry.key.clone()
+                } else {
+                    entry.parsing_name.clone()
+                },
                 max_w,
                 max_h,
                 generation: self.preview_gen,
@@ -2599,7 +2603,13 @@ impl ExplorerWindow {
                     let sources: Vec<String> = self.tabs[self.active_tab]
                         .selected_entries()
                         .into_iter()
-                        .map(|e| e.parsing_name.clone())
+                        .map(|e| {
+                            if !e.parsing_name.is_empty() {
+                                e.parsing_name.clone()
+                            } else {
+                                e.key.clone()
+                            }
+                        })
                         .filter(|s| !s.is_empty())
                         .collect();
                     if !sources.is_empty() {
@@ -4370,7 +4380,13 @@ impl ExplorerWindow {
                 let targets: Vec<String> = self.tabs[self.active_tab]
                     .selected_entries()
                     .into_iter()
-                    .map(|e| e.parsing_name.clone())
+                    .map(|e| {
+                        if !e.parsing_name.is_empty() {
+                            e.parsing_name.clone()
+                        } else {
+                            e.key.clone()
+                        }
+                    })
                     .filter(|s| !s.is_empty())
                     .collect();
                 if !targets.is_empty() {
@@ -4693,7 +4709,16 @@ impl ExplorerWindow {
         }
         let really_permanent = permanent || is_recycle;
         let first_name = sel[0].name.clone();
-        let sources: Vec<String> = sel.into_iter().map(|e| e.parsing_name.clone()).collect();
+        let sources: Vec<String> = sel
+            .into_iter()
+            .map(|e| {
+                if !e.parsing_name.is_empty() {
+                    e.parsing_name.clone()
+                } else {
+                    e.key.clone()
+                }
+            })
+            .collect();
 
         if really_permanent {
             // Defer MessageBoxW outside RefMut borrow (fixes #20)!
@@ -4891,7 +4916,13 @@ impl ExplorerWindow {
         let names: Vec<String> = self.tabs[self.active_tab]
             .selected_entries()
             .into_iter()
-            .map(|e| e.parsing_name.clone())
+            .map(|e| {
+                if !e.parsing_name.is_empty() {
+                    e.parsing_name.clone()
+                } else {
+                    e.key.clone()
+                }
+            })
             .collect();
         if !names.is_empty() {
             self.spawn_restore_bin(names);
