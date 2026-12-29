@@ -201,6 +201,13 @@ fn is_clean_op_hr(hr: HRESULT) -> bool {
     hr == S_OK || hr == COPYENGINE_S_DONT_PROCESS_CHILDREN || hr == COPYENGINE_S_KEEP_BOTH
 }
 
+/// True when `IFileOperation` or `IContextMenu::InvokeCommand` ended because the user cancelled.
+fn is_cancelled_hr(hr: HRESULT) -> bool {
+    const COPYENGINE_E_USER_CANCELLED: i32 = 0x8027_0000u32 as i32;
+    const HRESULT_ERROR_CANCELLED: i32 = 0x8007_04C7u32 as i32;
+    hr.0 == COPYENGINE_E_USER_CANCELLED || hr.0 == HRESULT_ERROR_CANCELLED
+}
+
 #[derive(Clone, Debug)]
 pub struct RecycledRecord {
     pub bin_parsing_name: String,
@@ -565,7 +572,12 @@ pub fn copy_items(sources: &[String], dest_dir: &Path, opts: OpOptions) -> Resul
             let perf = op.PerformOperations();
             let aborted = op.GetAnyOperationsAborted().map(|b| b.as_bool()).unwrap_or(true);
             let _ = op.Unadvise(cookie);
-            perf?;
+            if let Err(e) = perf {
+                if aborted || is_cancelled_hr(e.code()) {
+                    return Ok(OpOutcome { undo: None, aborted: true });
+                }
+                return Err(e);
+            }
 
             let rec = records.lock().unwrap();
             let undo = if !aborted && !rec.ambiguous && rec.copied.len() == sources.len() {
@@ -633,7 +645,12 @@ pub fn paste_shell_array(
         let perf = op.PerformOperations();
         let aborted = op.GetAnyOperationsAborted().map(|b| b.as_bool()).unwrap_or(true);
         let _ = op.Unadvise(cookie);
-        perf.map_err(|e| format!("Paste failed: {e}"))?;
+        if let Err(e) = perf {
+            if aborted || is_cancelled_hr(e.code()) {
+                return Ok(OpOutcome { undo: None, aborted: true });
+            }
+            return Err(format!("Paste failed: {e}"));
+        }
 
         let rec = records.lock().unwrap();
         let undo = if !aborted && !rec.ambiguous {
@@ -718,7 +735,12 @@ pub fn move_items(sources: &[String], dest_dir: &Path, opts: OpOptions) -> Resul
             let perf = op.PerformOperations();
             let aborted = op.GetAnyOperationsAborted().map(|b| b.as_bool()).unwrap_or(true);
             let _ = op.Unadvise(cookie);
-            perf?;
+            if let Err(e) = perf {
+                if aborted || is_cancelled_hr(e.code()) {
+                    return Ok(OpOutcome { undo: None, aborted: true });
+                }
+                return Err(e);
+            }
 
             let rec = records.lock().unwrap();
             let undo = if !aborted && !rec.ambiguous && rec.moved.len() == sources.len() {
@@ -759,6 +781,15 @@ pub fn rename_item_verified(
 
 /// Renames a file or folder via `IFileOperation::RenameItem` (never silently overwrites).
 pub fn rename_item(source: &Path, new_name: &str, opts: OpOptions) -> Result<(PathBuf, Option<UndoAction>), String> {
+    let (p, undo, _aborted) = rename_item_with_abort(source, new_name, opts)?;
+    Ok((p, undo))
+}
+
+fn rename_item_with_abort(
+    source: &Path,
+    new_name: &str,
+    opts: OpOptions,
+) -> Result<(PathBuf, Option<UndoAction>, bool), String> {
     let trimmed = new_name.trim();
     if trimmed.is_empty()
         || trimmed.contains(['\\', '/', ':', '*', '?', '"', '<', '>', '|'])
@@ -784,19 +815,24 @@ pub fn rename_item(source: &Path, new_name: &str, opts: OpOptions) -> Result<(Pa
         move_long_path_safe(source, &new_path)?;
         let undo = VerifiedPath::capture_identity_only(new_path.clone())
             .map(|target| UndoAction::Rename { target, old_name });
-        return Ok((new_path, undo));
+        return Ok((new_path, undo, false));
     }
 
     unsafe {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-        let res = (|| -> windows::core::Result<(PathBuf, Option<UndoAction>)> {
+        let res = (|| -> windows::core::Result<(PathBuf, Option<UndoAction>, bool)> {
             let item = create_shell_item(&source.to_string_lossy())?;
             let (op, records, cookie) = create_file_op(opts, FOF_ALLOWUNDO | FOFX_ADDUNDORECORD)?;
             op.RenameItem(&item, &HSTRING::from(trimmed), None)?;
             let perf = op.PerformOperations();
             let aborted = op.GetAnyOperationsAborted().map(|b| b.as_bool()).unwrap_or(true);
             let _ = op.Unadvise(cookie);
-            perf?;
+            if let Err(e) = perf {
+                if aborted || is_cancelled_hr(e.code()) {
+                    return Ok((source.to_path_buf(), None, true));
+                }
+                return Err(e);
+            }
 
             let rec = records.lock().unwrap();
             if !aborted && !rec.ambiguous && rec.renamed.len() == 1 {
@@ -807,9 +843,9 @@ pub fn rename_item(source: &Path, new_name: &str, opts: OpOptions) -> Result<(Pa
                         old_name: recorded_old.clone(),
                     }
                 });
-                Ok((actual_path.clone(), undo))
+                Ok((actual_path.clone(), undo, false))
             } else {
-                Ok((new_path, None))
+                Ok((new_path, None, aborted))
             }
         })();
         CoUninitialize();
@@ -883,7 +919,12 @@ pub fn delete_items(sources: &[String], permanent: bool, opts: OpOptions) -> Res
             let perf = op.PerformOperations();
             let aborted = op.GetAnyOperationsAborted().map(|b| b.as_bool()).unwrap_or(true);
             let _ = op.Unadvise(cookie);
-            perf?;
+            if let Err(e) = perf {
+                if aborted || is_cancelled_hr(e.code()) {
+                    return Ok(OpOutcome { undo: None, aborted: true });
+                }
+                return Err(e);
+            }
 
             let rec = records.lock().unwrap();
             let undo = if !permanent && !aborted && !rec.ambiguous && !rec.recycled.is_empty() {
@@ -1019,9 +1060,13 @@ pub fn create_file(
 
 /// Restores items from the Windows Recycle Bin by invoking the shell `"undelete"` verb.
 pub fn restore_from_recycle_bin(hwnd: HWND, parsing_names: &[String]) -> Result<(), String> {
+    restore_from_recycle_bin_checked(hwnd, parsing_names).map(|_| ())
+}
+
+fn restore_from_recycle_bin_checked(hwnd: HWND, parsing_names: &[String]) -> Result<bool, String> {
     unsafe {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-        let res = (|| -> windows::core::Result<()> {
+        let res = (|| -> windows::core::Result<bool> {
             for p in parsing_names {
                 let item = create_shell_item(p)?;
                 let menu: IContextMenu = item.BindToHandler(None, &BHID_SFUIObject)?;
@@ -1033,9 +1078,14 @@ pub fn restore_from_recycle_bin(hwnd: HWND, parsing_names: &[String]) -> Result<
                     nShow: SW_SHOWNORMAL.0,
                     ..Default::default()
                 };
-                menu.InvokeCommand(&ici)?;
+                if let Err(e) = menu.InvokeCommand(&ici) {
+                    if is_cancelled_hr(e.code()) {
+                        return Ok(true);
+                    }
+                    return Err(e);
+                }
             }
-            Ok(())
+            Ok(false)
         })();
         CoUninitialize();
         res.map_err(|e| format!("Restore failed: {e}"))
@@ -1518,7 +1568,11 @@ pub fn execute_undo(action: UndoAction, opts: OpOptions) -> Result<Option<UndoAc
     match action {
         UndoAction::Rename { target, old_name } => {
             target.verify_unchanged()?;
-            rename_item(&target.path, &old_name, opts).map(|_| None)
+            let (_, _, aborted) = rename_item_with_abort(&target.path, &old_name, opts)?;
+            if aborted && to_long_path(&target.path).exists() {
+                return Ok(Some(UndoAction::Rename { target, old_name }));
+            }
+            Ok(None)
         }
         UndoAction::Move { items } => {
             for (cur, _) in &items {
@@ -1572,7 +1626,16 @@ pub fn execute_undo(action: UndoAction, opts: OpOptions) -> Result<Option<UndoAc
                 }
             }
             let names: Vec<String> = items.iter().map(|r| r.bin_parsing_name.clone()).collect();
-            restore_from_recycle_bin(opts.hwnd.unwrap_or_default(), &names)?;
+            let aborted = restore_from_recycle_bin_checked(opts.hwnd.unwrap_or_default(), &names)?;
+            if aborted {
+                let remaining: Vec<RecycledRecord> = items
+                    .into_iter()
+                    .filter(|r| !to_long_path(&r.original_path).exists())
+                    .collect();
+                if !remaining.is_empty() {
+                    return Ok(Some(UndoAction::Recycle { items: remaining }));
+                }
+            }
             Ok(None)
         }
     }
@@ -1923,5 +1986,10 @@ mod tests {
         let _ = stack.pop();
         stack.restore_if_aborted(None);
         assert!(stack.is_empty());
+
+        // Verify both Shell cancellation HRESULTs are classified as aborted (not hard error)
+        assert!(is_cancelled_hr(HRESULT(0x8027_0000u32 as i32)));
+        assert!(is_cancelled_hr(HRESULT(0x8007_04C7u32 as i32)));
+        assert!(!is_cancelled_hr(S_OK));
     }
 }
