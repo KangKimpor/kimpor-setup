@@ -27,6 +27,8 @@ pub enum Location {
     Downloads,
     /// The "What's new" page a window shows once after an update (not saved in a session: it is only ever shown once).
     WhatsNew,
+    /// The pictures by month, as File Explorer's Gallery has them (see `folder_template::group_gallery_entries`).
+    Gallery,
 }
 
 impl Location {
@@ -53,7 +55,7 @@ impl Location {
         let s = s.trim().trim_matches('"').trim_end_matches('\\').to_ascii_lowercase();
         match s.as_str() {
             THIS_PC_PARSING | "shell:mycomputerfolder" | "shell:::{20d04fe0-3aea-1069-a2d8-08002b30309d}" => Some(Self::this_pc()),
-            HOME_SHELL_PARSING | "::{679f85cb-0220-4080-b29b-5540cc05aab6}" => Some(Self::Home),
+            HOME_SHELL_PARSING | "::{679f85cb-0220-4080-b29b-5540cc05aab6}" | "shell:quick access" => Some(Self::Home),
             "::{645ff040-5081-101b-9f08-00aa002f954e}" | "shell:recyclebinfolder" | "shell:::{645ff040-5081-101b-9f08-00aa002f954e}" => {
                 Some(Location::RecycleBin)
             }
@@ -61,6 +63,9 @@ impl Location {
             "rustyfiles:downloads" => Some(Location::Downloads),
             // (the Settings page, as a saved session names it)
             "rustyfiles:settings" => Some(Location::Settings),
+            // (the Gallery: Windows 11's names for its own, and as a saved session names ours)
+            "shell:gallery" | GALLERY_SHELL_NAME | "rustyfiles:gallery" | "::{e88865ea-0e1c-4e20-9aa6-edcd0212c87c}"
+            | "shell:::{e88865ea-0e1c-4e20-9aa6-edcd0212c87c}" => Some(Location::Gallery),
             _ => None,
         }
     }
@@ -146,9 +151,8 @@ impl Location {
             },
             Location::Search { root, .. } => Some(Location::Path(root.clone())),
             Location::DiskUsage(p) => Some(Location::Path(p.clone())),
-            Location::RecycleBin | Location::Settings | Location::Tag(_) | Location::Library { .. } | Location::Downloads | Location::WhatsNew => {
-                Some(Location::Home)
-            }
+            Location::RecycleBin | Location::Settings | Location::Tag(_) | Location::Library { .. } | Location::Downloads | Location::WhatsNew
+            | Location::Gallery => Some(Location::Home),
             Location::Shell { parsing, .. } if Self::from_saved_search_file(Path::new(parsing)).is_some() => {
                 Path::new(parsing).parent().map(|p| Location::Path(p.to_path_buf()))
             }
@@ -173,6 +177,7 @@ impl Location {
             Location::DiskUsage(p) => crate::tr::tr("Disk kullanımı — {name}").replace("{name}", &display_name(p)),
             Location::Downloads => "HyperDownload".into(),
             Location::WhatsNew => "Yenilikler".into(),
+            Location::Gallery => "Galeri".into(),
             Location::Path(p) => display_name(p),
         }
     }
@@ -184,6 +189,8 @@ pub fn shell_last_segment(parsing: &str) -> &str {
     t.rsplit('\\').next().unwrap_or(t)
 }
 
+/// The name a saved session gives [`Location::Gallery`]; [`Location::from_shell_name`] reads it back.
+pub const GALLERY_SHELL_NAME: &str = "kimpors:gallery";
 pub const HOME_SHELL_PARSING: &str = "::{f874310e-b6b7-47dc-bc84-b9e6b38f5903}";
 const THIS_PC_PARSING: &str = "::{20d04fe0-3aea-1069-a2d8-08002b30309d}";
 
@@ -450,6 +457,23 @@ mod tests {
         // Control Panel etc. stay with Explorer
         assert_eq!(Location::from_shell_name("::{26EE0668-A00A-44D7-9371-BEB064C98683}"), None);
         assert_eq!(Location::from_shell_name(r"C:\Windows"), None);
+    }
+
+    #[test]
+    fn the_gallery_is_a_place_of_its_own() {
+        for name in [GALLERY_SHELL_NAME, "Kimpors:Gallery", "shell:Gallery", r"SHELL:gallery\", "rustyfiles:gallery", "::{E88865EA-0E1C-4E20-9AA6-EDCD0212C87C}", "\"shell:::{e88865ea-0e1c-4e20-9aa6-edcd0212c87c}\""] {
+            assert_eq!(Location::from_shell_name(name), Some(Location::Gallery), "{name}");
+        }
+        assert_eq!(Location::from_shell_name("shell:Quick Access"), Some(Location::Home));
+        assert_eq!(Location::Gallery.title(), "Galeri");
+        assert_eq!(Location::Gallery.parent(), Some(Location::Home));
+        assert_eq!(Location::Gallery.path(), None);
+        assert_eq!(Location::Gallery.cloud_address(), None);
+        assert_eq!(Location::Gallery.cleaned(), Location::Gallery);
+        let mut h = History::new(Location::Home);
+        h.navigate(Location::Gallery);
+        assert_eq!(came_from(h.current(), &Location::Home), None);
+        assert_eq!(h.back(), Some(&Location::Home));
     }
 
     #[test]

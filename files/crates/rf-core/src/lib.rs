@@ -3,6 +3,10 @@
 pub mod cliphist;
 pub mod ical;
 pub mod addrcmd;
+pub mod col_filter;
+pub mod folder_template;
+pub mod path_complete;
+pub mod search_query;
 pub mod entry;
 pub mod filediff;
 pub mod format;
