@@ -854,11 +854,14 @@ pub fn enumerate_recent(limit: usize, cancel: &AtomicBool) -> Vec<FileEntry> {
             .min(8)
             .min(n);
         let next = std::sync::atomic::AtomicUsize::new(0);
+        // Set once the list is full, so nobody resolves the rest of a long history.
+        let enough = AtomicBool::new(false);
         let (tx, rx) = std::sync::mpsc::channel::<(usize, Option<PathBuf>)>();
         std::thread::scope(|scope| {
             for _ in 0..workers {
                 let tx = tx.clone();
                 let next = &next;
+                let enough = &enough;
                 let links = &lnks;
                 scope.spawn(move || {
                     unsafe {
@@ -872,7 +875,7 @@ pub fn enumerate_recent(limit: usize, cancel: &AtomicBool) -> Vec<FileEntry> {
                         let persist = link.as_ref().and_then(|l| l.cast::<IPersistFile>().ok());
                         if let (Some(link), Some(persist)) = (&link, &persist) {
                             let mut buf = [0u16; MAX_PATH as usize * 2];
-                            loop {
+                            while !enough.load(Ordering::Relaxed) {
                                 let i = next.fetch_add(1, Ordering::Relaxed);
                                 if i >= links.len() {
                                     break;
@@ -903,7 +906,7 @@ pub fn enumerate_recent(limit: usize, cancel: &AtomicBool) -> Vec<FileEntry> {
             drop(tx);
 
             // Process results in order as workers resolve them, stopping as soon as enough
-            // shortcuts have been resolved; warm workers exit once the receiver is dropped.
+            // shortcuts have been resolved.
             let mut slots: Vec<Option<Option<PathBuf>>> = (0..n).map(|_| None).collect();
             let mut idx = 0usize;
             while idx < n && out.len() < limit && !cancel.load(Ordering::Relaxed) {
@@ -969,6 +972,7 @@ pub fn enumerate_recent(limit: usize, cancel: &AtomicBool) -> Vec<FileEntry> {
                     is_virtual: false,
                 });
             }
+            enough.store(true, Ordering::Relaxed);
             drop(rx);
         });
     }
