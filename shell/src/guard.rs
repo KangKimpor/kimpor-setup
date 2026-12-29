@@ -23,8 +23,10 @@
 mod guard_core;
 
 use guard_core::{
-    run_guard, run_restore, startup_marker_path, GuardHost, ShellExit, ShellOwner, StatusSnapshot,
-    READY_EVENT_ENV, RESTORE_DONE_EVENT, RESTORE_IPC_EVENT, STARTUP_MARKERS,
+    is_winlogon_shell_entry, parse_install_state_json, restore_state_entry, run_guard, run_restore,
+    startup_marker_path, GuardHost, RegValueData, RegValueKind, RegistryBackend, RestoreIpcResult,
+    ShellExit, ShellOwner, StatusSnapshot, READY_EVENT_ENV, RESTORE_DONE_EVENT,
+    RESTORE_IN_PROGRESS_MUTEX, RESTORE_IPC_EVENT, STARTUP_MARKERS,
 };
 use std::fs::OpenOptions;
 use std::io::Write;
@@ -58,6 +60,15 @@ static SESSION_ENDING: AtomicBool = AtomicBool::new(false);
 fn main() {
     let arg = std::env::args().nth(1).unwrap_or_default();
     match arg.as_str() {
+        "--self-test" => {
+            // Side-effect-free readiness check for install.ps1 pre-flight validation (S1).
+            // Never touches the registry, console, logs, windows, Explorer, or ShellAppRuntime.
+            let mut machine = guard_core::GuardMachine::new(Duration::from_secs(60), 3);
+            let action = machine.on_shell_exit(ShellExit::Exited(1), Duration::from_secs(1));
+            let module_ok = unsafe { GetModuleHandleW(None).is_ok() };
+            let ok = module_ok && matches!(action, guard_core::Action::RestartShell { .. });
+            std::process::exit(if ok { 0 } else { 1 });
+        }
         "--status" => {
             attach_parent_console();
             let snap = collect_status();
@@ -73,6 +84,7 @@ fn main() {
                  - Via running guard  : {}\n\
                  - Winlogon\\Shell ok  : {}\n\
                  - Folder handlers ok : {}\n\
+                 - Shell & Dock gone  : {}\n\
                  - Runtime ended      : {}\n\
                  - Explorer verified  : {}\n\
                  - Details            : {}\n",
@@ -80,6 +92,7 @@ fn main() {
                 report.via_running_guard,
                 report.registry_verified,
                 report.folder_handlers_restored,
+                report.shell_and_dock_stopped,
                 report.runtime_verified_gone,
                 report.explorer_verified,
                 report.message,
@@ -222,6 +235,7 @@ struct Win32GuardHost {
     spawned_runtime_pid: Option<u32>,
     restore_event: Option<HANDLE>,
     restore_done_event: Option<HANDLE>,
+    restore_mutex: Option<HANDLE>,
 }
 
 impl Win32GuardHost {
@@ -250,12 +264,14 @@ impl Win32GuardHost {
             spawned_runtime_pid: None,
             restore_event,
             restore_done_event,
+            restore_mutex: None,
         }
     }
 }
 
 impl Drop for Win32GuardHost {
     fn drop(&mut self) {
+        self.release_restore_lock();
         unsafe {
             if let Some(h) = self.restore_event.take() {
                 let _ = CloseHandle(h);
@@ -342,31 +358,44 @@ impl GuardHost for Win32GuardHost {
         ended
     }
 
-    fn stop_shell_and_dock(&mut self) {
-        // Ask running Kimpor's Dock to quit cleanly.
+    fn stop_shell_and_dock(&mut self) -> bool {
+        // Ask running Kimpor's Dock to quit cleanly first.
         if let Some(dock) = kimpor_common::sibling(kimpor_common::DOCK_EXE) {
             let _ = std::process::Command::new(dock).arg("--quit").spawn();
         }
-        unsafe {
-            if let Ok(dock_hwnd) = FindWindowW(w!("KimporsDock"), w!("KimporsDockMain")) {
-                let _ = PostMessageW(Some(dock_hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+        let targets = find_shell_and_dock_windows();
+        for &(hwnd, _) in &targets {
+            unsafe {
+                let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
             }
-            if let Ok(shell_hwnd) = FindWindowW(kimpor_common::SHELL_WINDOW_CLASS, PCWSTR::null()) {
-                let mut pid = 0u32;
-                GetWindowThreadProcessId(shell_hwnd, Some(&mut pid));
-                let _ = PostMessageW(Some(shell_hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
-                if pid != 0 && pid != std::process::id() {
-                    if let Ok(h) = OpenProcess(PROCESS_SYNCHRONIZE | PROCESS_TERMINATE, false, pid)
-                    {
-                        if WaitForSingleObject(h, 2_000) != WAIT_OBJECT_0 {
-                            let _ = TerminateProcess(h, 1);
-                            let _ = WaitForSingleObject(h, 1_500);
-                        }
-                        let _ = CloseHandle(h);
+        }
+        let mut pids: Vec<u32> = targets.into_iter().map(|(_, pid)| pid).collect();
+        pids.sort_unstable();
+        pids.dedup();
+        for pid in pids {
+            if pid == 0 || pid == std::process::id() {
+                continue;
+            }
+            unsafe {
+                if let Ok(h) = OpenProcess(PROCESS_SYNCHRONIZE | PROCESS_TERMINATE, false, pid) {
+                    if WaitForSingleObject(h, 2_500) != WAIT_OBJECT_0 {
+                        let _ = TerminateProcess(h, 1);
+                        let _ = WaitForSingleObject(h, 2_000);
                     }
+                    let _ = CloseHandle(h);
                 }
             }
         }
+        // Verify neither kimpor-shell.exe nor kimpors-dock.exe still owns any window (S7).
+        let deadline = Instant::now() + Duration::from_millis(1_000);
+        while !self.shell_and_dock_stopped() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        self.shell_and_dock_stopped()
+    }
+
+    fn shell_and_dock_stopped(&self) -> bool {
+        find_shell_and_dock_windows().is_empty()
     }
 
     fn spawn_and_supervise_shell(&mut self) -> ShellExit {
@@ -539,16 +568,93 @@ impl GuardHost for Win32GuardHost {
     }
 
     fn delete_user_shell_value(&mut self) -> Result<bool, String> {
+        // Prefer restoring exact saved Original from install-state.json (S2); keep backup intact!
+        if let Some(state) = load_install_state(&self.config_dir) {
+            if let Some(entry) = state
+                .registry_entries
+                .iter()
+                .find(|e| is_winlogon_shell_entry(e))
+            {
+                let mut backend = Win32HkcuBackend;
+                return restore_state_entry(&mut backend, entry);
+            }
+        }
         delete_hkcu_shell_value_if_kimpor()
     }
 
     fn user_shell_value_points_to_kimpor(&self) -> bool {
         read_reg_shell(HKEY_CURRENT_USER)
-            .is_some_and(|v| v.to_lowercase().contains("kimpor-guard.exe"))
+            .is_some_and(|v| v.to_ascii_lowercase().contains("kimpor-guard.exe"))
     }
 
     fn restore_folder_handlers(&mut self) -> Result<(), String> {
+        // Prefer restoring exact saved Originals from install-state.json (S2); keep backup intact!
+        if let Some(state) = load_install_state(&self.config_dir) {
+            let mut backend = Win32HkcuBackend;
+            let mut errors = Vec::new();
+            for entry in state
+                .registry_entries
+                .iter()
+                .filter(|e| !is_winlogon_shell_entry(e))
+            {
+                if let Err(e) = restore_state_entry(&mut backend, entry) {
+                    errors.push(e);
+                }
+            }
+            if !errors.is_empty() {
+                return Err(errors.join("; "));
+            }
+            return Ok(());
+        }
         restore_kimpor_folder_handlers()
+    }
+
+    fn folder_handlers_point_to_kimpor(&self) -> bool {
+        for cmd_key in [
+            r"Software\Classes\Folder\shell\open\command",
+            r"Software\Classes\Directory\shell\open\command",
+            r"Software\Classes\Drive\shell\open\command",
+        ] {
+            if read_hkcu_string(cmd_key, "")
+                .as_deref()
+                .is_some_and(|v| v.to_ascii_lowercase().contains("kimpor-explorer.exe"))
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn acquire_restore_lock(&mut self) -> bool {
+        if self.restore_mutex.is_some() {
+            return true;
+        }
+        unsafe {
+            let Ok(m) = CreateMutexW(
+                None,
+                false,
+                &HSTRING::from(RESTORE_IN_PROGRESS_MUTEX),
+            ) else {
+                return true;
+            };
+            let w = WaitForSingleObject(m, 0);
+            if w == WAIT_OBJECT_0 || w == WAIT_ABANDONED {
+                self.restore_mutex = Some(m);
+                true
+            } else {
+                let _ = CloseHandle(m);
+                false
+            }
+        }
+    }
+
+    fn release_restore_lock(&mut self) {
+        if let Some(m) = self.restore_mutex.take() {
+            unsafe {
+                let _ = ReleaseMutex(m);
+                let _ = CloseHandle(m);
+            }
+        }
     }
 
     fn launch_and_verify_explorer(&mut self) -> Result<bool, String> {
@@ -574,14 +680,14 @@ impl GuardHost for Win32GuardHost {
         }
     }
 
-    fn request_running_guard_restore(&mut self) -> Result<bool, String> {
+    fn request_running_guard_restore(&mut self) -> RestoreIpcResult {
         unsafe {
             let Ok(req) = OpenEventW(
                 EVENT_MODIFY_STATE,
                 false,
                 &HSTRING::from(RESTORE_IPC_EVENT),
             ) else {
-                return Ok(false);
+                return RestoreIpcResult::NoRunningGuard;
             };
             let done = OpenEventW(
                 SYNCHRONIZATION_SYNCHRONIZE | EVENT_MODIFY_STATE,
@@ -589,8 +695,11 @@ impl GuardHost for Win32GuardHost {
                 &HSTRING::from(RESTORE_DONE_EVENT),
             )
             .ok();
-            if let Some(d) = done {
-                let _ = ResetEvent(d);
+            // Do not reset DONE if a recovery is already actively holding the mutex (S7).
+            if !is_restore_mutex_held() {
+                if let Some(d) = done {
+                    let _ = ResetEvent(d);
+                }
             }
             let set_res = SetEvent(req);
             let _ = CloseHandle(req);
@@ -598,18 +707,32 @@ impl GuardHost for Win32GuardHost {
                 if let Some(d) = done {
                     let _ = CloseHandle(d);
                 }
-                return Err("failed to signal running guard restore event".into());
+                return RestoreIpcResult::Failed(
+                    "failed to signal running guard restore event".into(),
+                );
             }
             if let Some(d) = done {
                 let waited = WaitForSingleObject(d, 15_000);
-                let _ = CloseHandle(d);
                 if waited == WAIT_OBJECT_0 {
-                    return Ok(true);
+                    let _ = CloseHandle(d);
+                    return RestoreIpcResult::Completed;
                 }
-                return Err("timed out waiting for running guard to complete restore".into());
+                // Check if the running guard is actively executing recovery (mutex held - S7).
+                if is_restore_mutex_held() {
+                    let extra = WaitForSingleObject(d, 20_000);
+                    let _ = CloseHandle(d);
+                    if extra == WAIT_OBJECT_0 {
+                        return RestoreIpcResult::Completed;
+                    }
+                    return RestoreIpcResult::InProgressTimedOut;
+                }
+                let _ = CloseHandle(d);
+                return RestoreIpcResult::Failed(
+                    "timed out waiting for running guard to complete restore".into(),
+                );
             }
             std::thread::sleep(Duration::from_secs(2));
-            Ok(true)
+            RestoreIpcResult::Completed
         }
     }
 
@@ -1077,4 +1200,258 @@ fn collect_status() -> StatusSnapshot {
             kimpor_common::Taskbar::Kimpor => "kimpor",
         },
     }
+}
+
+/// Checks if another recovery/restore currently holds `RESTORE_IN_PROGRESS_MUTEX` (S7).
+fn is_restore_mutex_held() -> bool {
+    unsafe {
+        let Ok(m) = OpenMutexW(
+            SYNCHRONIZATION_SYNCHRONIZE,
+            false,
+            &HSTRING::from(RESTORE_IN_PROGRESS_MUTEX),
+        ) else {
+            return false;
+        };
+        let w = WaitForSingleObject(m, 0);
+        if w == WAIT_OBJECT_0 || w == WAIT_ABANDONED {
+            let _ = ReleaseMutex(m);
+            let _ = CloseHandle(m);
+            false
+        } else {
+            let _ = CloseHandle(m);
+            true
+        }
+    }
+}
+
+/// Enumerates all windows owned by `kimpor-shell.exe` or `kimpors-dock.exe` (including hidden
+/// host/message windows) so `stop_shell_and_dock` can verify both actually exited (S7).
+fn find_shell_and_dock_windows() -> Vec<(HWND, u32)> {
+    let mut found: Vec<(HWND, u32)> = Vec::new();
+    unsafe {
+        if let Ok(h) = FindWindowW(kimpor_common::SHELL_WINDOW_CLASS, PCWSTR::null()) {
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(h, Some(&mut pid));
+            if pid != 0 && pid != std::process::id() {
+                found.push((h, pid));
+            }
+        }
+        if let Ok(h) = FindWindowW(w!("KimporsDock"), w!("KimporsDockMain")) {
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(h, Some(&mut pid));
+            if pid != 0 && pid != std::process::id() {
+                found.push((h, pid));
+            }
+        }
+        unsafe extern "system" fn enum_cb(hwnd: HWND, lp: LPARAM) -> windows::core::BOOL {
+            let list = &mut *(lp.0 as *mut Vec<(HWND, u32)>);
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(hwnd, Some(&mut pid));
+            if pid != 0 && pid != std::process::id() {
+                if let Some(name) = process_image_name(pid) {
+                    if name.eq_ignore_ascii_case(kimpor_common::SHELL_EXE)
+                        || name.eq_ignore_ascii_case(kimpor_common::DOCK_EXE)
+                    {
+                        if !list.iter().any(|&(h, _)| h == hwnd) {
+                            list.push((hwnd, pid));
+                        }
+                    }
+                }
+            }
+            windows::core::BOOL(1)
+        }
+        let _ = EnumWindows(Some(enum_cb), LPARAM(&mut found as *mut _ as isize));
+    }
+    found
+}
+
+fn load_install_state(config_dir: &Path) -> Option<guard_core::InstallStateRecord> {
+    let text = std::fs::read_to_string(config_dir.join("install-state.json")).ok()?;
+    parse_install_state_json(&text).ok()
+}
+
+struct Win32HkcuBackend;
+
+impl RegistryBackend for Win32HkcuBackend {
+    fn read_value(&self, subkey: &str, value_name: &str) -> Option<(RegValueKind, RegValueData)> {
+        unsafe {
+            let mut key = HKEY::default();
+            if RegOpenKeyExW(
+                HKEY_CURRENT_USER,
+                &HSTRING::from(subkey),
+                Some(0),
+                KEY_QUERY_VALUE,
+                &mut key,
+            ) != ERROR_SUCCESS
+            {
+                return None;
+            }
+            let val_h = HSTRING::from(value_name);
+            let val_ptr = if value_name.is_empty() {
+                PCWSTR::null()
+            } else {
+                PCWSTR(val_h.as_ptr())
+            };
+            let mut kind = REG_VALUE_TYPE::default();
+            let mut bytes = 0u32;
+            if RegQueryValueExW(key, val_ptr, None, Some(&mut kind), None, Some(&mut bytes))
+                != ERROR_SUCCESS
+            {
+                let _ = RegCloseKey(key);
+                return None;
+            }
+            let mut raw = vec![0u8; bytes as usize];
+            let mut size = bytes;
+            let res = RegQueryValueExW(
+                key,
+                val_ptr,
+                None,
+                Some(&mut kind),
+                if bytes > 0 { Some(raw.as_mut_ptr()) } else { None },
+                Some(&mut size),
+            );
+            let _ = RegCloseKey(key);
+            if res != ERROR_SUCCESS {
+                return None;
+            }
+            raw.truncate(size as usize);
+            match kind {
+                REG_SZ | REG_EXPAND_SZ => {
+                    let u16s: Vec<u16> = raw
+                        .chunks_exact(2)
+                        .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                        .collect();
+                    let len = u16s.iter().position(|&c| c == 0).unwrap_or(u16s.len());
+                    let s = String::from_utf16_lossy(&u16s[..len]);
+                    let k = if kind == REG_EXPAND_SZ {
+                        RegValueKind::ExpandString
+                    } else {
+                        RegValueKind::String
+                    };
+                    Some((k, RegValueData::String(s)))
+                }
+                REG_DWORD if raw.len() >= 4 => {
+                    let n = u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
+                    Some((RegValueKind::DWord, RegValueData::DWord(n)))
+                }
+                REG_BINARY => Some((RegValueKind::Binary, RegValueData::BinaryBase64(b64_encode(&raw)))),
+                _ => None,
+            }
+        }
+    }
+
+    fn write_value(
+        &mut self,
+        subkey: &str,
+        value_name: &str,
+        kind: &RegValueKind,
+        value: &RegValueData,
+    ) -> Result<(), String> {
+        unsafe {
+            let mut key = HKEY::default();
+            let err = RegCreateKeyExW(
+                HKEY_CURRENT_USER,
+                &HSTRING::from(subkey),
+                None,
+                PCWSTR::null(),
+                REG_OPTION_NON_VOLATILE,
+                KEY_SET_VALUE,
+                None,
+                &mut key,
+                None,
+            );
+            if err != ERROR_SUCCESS {
+                return Err(format!("RegCreateKeyExW({subkey}) failed: {}", err.0));
+            }
+            let val_h = HSTRING::from(value_name);
+            let val_ptr = if value_name.is_empty() {
+                PCWSTR::null()
+            } else {
+                PCWSTR(val_h.as_ptr())
+            };
+            let set_res = match (kind, value) {
+                (RegValueKind::String | RegValueKind::ExpandString, RegValueData::String(s)) => {
+                    let wide: Vec<u16> = s.encode_utf16().chain(std::iter::once(0)).collect();
+                    let bytes: Vec<u8> = wide.iter().flat_map(|w| w.to_le_bytes()).collect();
+                    let rk = if *kind == RegValueKind::ExpandString {
+                        REG_EXPAND_SZ
+                    } else {
+                        REG_SZ
+                    };
+                    RegSetValueExW(key, val_ptr, Some(0), rk, Some(&bytes))
+                }
+                (RegValueKind::DWord, RegValueData::DWord(n)) => {
+                    let bytes = n.to_le_bytes();
+                    RegSetValueExW(key, val_ptr, Some(0), REG_DWORD, Some(&bytes))
+                }
+                (RegValueKind::Binary, RegValueData::BinaryBase64(b64)) => {
+                    let bytes = b64_decode(b64).ok_or_else(|| "invalid base64 in install-state".to_string())?;
+                    RegSetValueExW(key, val_ptr, Some(0), REG_BINARY, Some(&bytes))
+                }
+                _ => {
+                    let _ = RegCloseKey(key);
+                    return Err("mismatched registry value kind and data".into());
+                }
+            };
+            let _ = RegCloseKey(key);
+            if set_res == ERROR_SUCCESS {
+                Ok(())
+            } else {
+                Err(format!("RegSetValueExW({subkey}\\{value_name}) failed: {}", set_res.0))
+            }
+        }
+    }
+
+    fn delete_value(&mut self, subkey: &str, value_name: &str) -> Result<(), String> {
+        delete_hkcu_value(subkey, value_name)
+    }
+}
+
+fn b64_encode(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((n >> 18) & 63) as usize] as char);
+        out.push(TABLE[((n >> 12) & 63) as usize] as char);
+        out.push(if chunk.len() > 1 { TABLE[((n >> 6) & 63) as usize] as char } else { '=' });
+        out.push(if chunk.len() > 2 { TABLE[(n & 63) as usize] as char } else { '=' });
+    }
+    out
+}
+
+fn b64_decode(s: &str) -> Option<Vec<u8>> {
+    fn val(b: u8) -> Option<u32> {
+        match b {
+            b'A'..=b'Z' => Some((b - b'A') as u32),
+            b'a'..=b'z' => Some((b - b'a' + 26) as u32),
+            b'0'..=b'9' => Some((b - b'0' + 52) as u32),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    }
+    let clean: Vec<u8> = s.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
+    if clean.len() % 4 != 0 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(clean.len() / 4 * 3);
+    for chunk in clean.chunks_exact(4) {
+        let a = val(chunk[0])?;
+        let b = val(chunk[1])?;
+        let c = if chunk[2] == b'=' { 0 } else { val(chunk[2])? };
+        let d = if chunk[3] == b'=' { 0 } else { val(chunk[3])? };
+        let n = (a << 18) | (b << 12) | (c << 6) | d;
+        out.push(((n >> 16) & 0xFF) as u8);
+        if chunk[2] != b'=' {
+            out.push(((n >> 8) & 0xFF) as u8);
+        }
+        if chunk[3] != b'=' {
+            out.push((n & 0xFF) as u8);
+        }
+    }
+    Some(out)
 }

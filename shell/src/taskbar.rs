@@ -54,6 +54,7 @@ pub const WM_TASKBAR_SHOW_DESKTOP: u32 = WM_APP + 62;
 pub const WM_TASKBAR_USE_DOCK: u32 = WM_APP + 63;
 pub const WM_TASKBAR_RESTORE_EXPLORER: u32 = WM_APP + 64;
 pub const WM_TASKBAR_PAINTED_OK: u32 = WM_APP + 65;
+pub const WM_TASKBAR_RENDER_FAILED: u32 = WM_APP + 66;
 
 const TIMER_POLL_WINDOWS: usize = 1;
 const TIMER_POLL_STATUS: usize = 2;
@@ -105,6 +106,7 @@ pub struct TaskbarWindow {
     factory: ID2D1Factory1,
     rt: Option<ID2D1HwndRenderTarget>,
     painted_once: bool,
+    consecutive_paint_errors: u32,
     font_clock_time: Option<IDWriteTextFormat>,
     font_clock_date: Option<IDWriteTextFormat>,
     font_icon: Option<IDWriteTextFormat>,
@@ -167,6 +169,7 @@ impl TaskbarWindow {
             factory: d2d.factory.clone(),
             rt: None,
             painted_once: false,
+            consecutive_paint_errors: 0,
             font_clock_time: d2d.ui_font(12.0, false, false).ok(),
             font_clock_date: d2d.ui_font(11.0, false, false).ok(),
             font_icon: d2d.icon_font(15.0).ok(),
@@ -248,15 +251,28 @@ impl TaskbarWindow {
             let _ = SetTimer(Some(hwnd), TIMER_POLL_STATUS, 3000, None);
         }
 
-        // Propagate Direct2D creation error instead of silently creating a blank taskbar (#3).
+        // Propagate Direct2D creation error AND verify first paint succeeds synchronously (#3, CONTRACT).
         let rt = d2d.create_hwnd_target(state.hwnd, state.width_px, state.height_px)?;
         state.rt = Some(rt);
         state.preview_popup = HoverPreview::create(d2d, theme, preview).ok();
         state.tray_overflow_popup = TrayOverflowPopup::create(d2d, theme).ok();
         state.refresh_windows();
         state.spawn_status_poll();
-        state.invalidate();
+        if !state.paint() {
+            unsafe {
+                let _ = DestroyWindow(state.hwnd);
+            }
+            return Err(windows::Win32::Foundation::E_FAIL.into());
+        }
         Ok(state)
+    }
+
+    pub fn has_painted(&self) -> bool {
+        self.painted_once
+    }
+
+    pub fn paint_now(&mut self) -> bool {
+        self.paint()
     }
 
     pub fn set_theme(&mut self, theme: Theme) {
@@ -364,6 +380,9 @@ impl TaskbarWindow {
     }
 
     pub fn activate_index(&mut self, idx: usize, new_instance: bool) {
+        if self.preview {
+            return;
+        }
         let Some(btn) = self.buttons.get(idx).cloned() else {
             return;
         };
@@ -664,7 +683,7 @@ impl TaskbarWindow {
         tray_host::update_icon_rects(rects);
     }
 
-    fn paint(&mut self) {
+    fn paint(&mut self) -> bool {
         if self.rt.is_none() && !self.hwnd.is_invalid() {
             if let Ok(rt) =
                 create_hwnd_target_from(&self.factory, self.hwnd, self.width_px, self.height_px)
@@ -677,7 +696,20 @@ impl TaskbarWindow {
                 self.rt = Some(rt);
             }
         }
-        let Some(rt) = self.rt.clone() else { return };
+        let Some(rt) = self.rt.clone() else {
+            self.consecutive_paint_errors = self.consecutive_paint_errors.saturating_add(1);
+            if self.consecutive_paint_errors >= 5 && !self.preview {
+                unsafe {
+                    let _ = PostMessageW(
+                        Some(self.host_hwnd),
+                        WM_TASKBAR_RENDER_FAILED,
+                        WPARAM(0),
+                        LPARAM(0),
+                    );
+                }
+            }
+            return false;
+        };
         let lay = self.layout();
         self.sync_tray_rects(&lay);
         let dpi = self.dpi.max(96) as f32;
@@ -895,6 +927,7 @@ impl TaskbarWindow {
 
             match rt.EndDraw(None, None) {
                 Ok(()) => {
+                    self.consecutive_paint_errors = 0;
                     if !self.painted_once {
                         self.painted_once = true;
                         let _ = PostMessageW(
@@ -904,12 +937,34 @@ impl TaskbarWindow {
                             LPARAM(0),
                         );
                     }
+                    true
                 }
                 Err(e) if e == D2DERR_RECREATE_TARGET.into() => {
                     self.rt = None;
                     self.bitmaps.clear();
+                    self.consecutive_paint_errors = self.consecutive_paint_errors.saturating_add(1);
+                    if self.consecutive_paint_errors >= 5 && !self.preview {
+                        let _ = PostMessageW(
+                            Some(self.host_hwnd),
+                            WM_TASKBAR_RENDER_FAILED,
+                            WPARAM(0),
+                            LPARAM(0),
+                        );
+                    }
+                    false
                 }
-                Err(_) => {}
+                Err(_) => {
+                    self.consecutive_paint_errors = self.consecutive_paint_errors.saturating_add(1);
+                    if self.consecutive_paint_errors >= 5 && !self.preview {
+                        let _ = PostMessageW(
+                            Some(self.host_hwnd),
+                            WM_TASKBAR_RENDER_FAILED,
+                            WPARAM(0),
+                            LPARAM(0),
+                        );
+                    }
+                    false
+                }
             }
         }
     }
@@ -969,7 +1024,12 @@ fn run_taskbar_menu_modal(snap: &TaskbarMenuSnapshot) -> usize {
             return 0;
         };
         if let Some(app) = &snap.app {
-            let _ = AppendMenuW(menu, MF_STRING, 101, w!("Open new window"));
+            let launch_flags = if snap.preview {
+                MF_STRING | MF_GRAYED
+            } else {
+                MF_STRING
+            };
+            let _ = AppendMenuW(menu, launch_flags, 101, w!("Open new window"));
             if app.pinned {
                 let _ = AppendMenuW(menu, MF_STRING, 103, w!("Unpin from taskbar"));
             } else {
@@ -986,15 +1046,15 @@ fn run_taskbar_menu_modal(snap: &TaskbarMenuSnapshot) -> usize {
                 let _ = AppendMenuW(menu, close_flags, 104, w!("Close window"));
             }
         } else {
-            // Disable switching next sign-in's taskbar in --preview (#12)!
-            let dock_flags = if snap.preview {
+            // Disable switching next sign-in's taskbar and launching external apps in --preview (#12)!
+            let sys_flags = if snap.preview {
                 MF_STRING | MF_GRAYED
             } else {
                 MF_STRING
             };
-            let _ = AppendMenuW(menu, dock_flags, 201, w!("Use Kimpor's Dock"));
-            let _ = AppendMenuW(menu, MF_STRING, 202, w!("Task Manager"));
-            let _ = AppendMenuW(menu, MF_STRING, 203, w!("Taskbar settings"));
+            let _ = AppendMenuW(menu, sys_flags, 201, w!("Use Kimpor's Dock"));
+            let _ = AppendMenuW(menu, sys_flags, 202, w!("Task Manager"));
+            let _ = AppendMenuW(menu, sys_flags, 203, w!("Taskbar settings"));
             if !snap.preview {
                 let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
                 let _ = AppendMenuW(menu, MF_STRING, 204, w!("Restore Windows Explorer..."));
@@ -1017,7 +1077,7 @@ fn run_taskbar_menu_modal(snap: &TaskbarMenuSnapshot) -> usize {
 
 fn apply_taskbar_menu_result(state: &mut TaskbarWindow, snap: TaskbarMenuSnapshot, cmd: usize) {
     match cmd {
-        101 => {
+        101 if !snap.preview => {
             if let Some(app) = snap.app {
                 launch_taskbar_target(&app.target, true);
             }
@@ -1058,8 +1118,8 @@ fn apply_taskbar_menu_result(state: &mut TaskbarWindow, snap: TaskbarMenuSnapsho
                 LPARAM(0),
             );
         },
-        202 => launch_task_manager(),
-        203 => launch_async("ms-settings:taskbar".into(), None, None),
+        202 if !snap.preview => launch_task_manager(),
+        203 if !snap.preview => launch_async("ms-settings:taskbar".into(), None, None),
         204 if !snap.preview => unsafe {
             let _ = PostMessageW(
                 Some(snap.host_hwnd),
@@ -1317,6 +1377,33 @@ unsafe extern "system" fn taskbar_wnd_proc(
     }
 }
 
+/// Pure layout helper for `TrayOverflowPopup`: chooses grid columns/visible rows that fit within
+/// the available work area without clipping icons, enabling vertical scrolling if needed.
+pub(crate) fn compute_tray_overflow_grid(
+    icon_count: usize,
+    avail_w_dip: f32,
+    avail_h_dip: f32,
+    default_cols: usize,
+    cell_dip: f32,
+    pad_dip: f32,
+) -> (usize, usize, usize, i32, i32) {
+    let count = icon_count.max(1);
+    let max_cols_fit = (((avail_w_dip - pad_dip * 2.0) / cell_dip).floor() as isize).max(1) as usize;
+    let max_rows_fit = (((avail_h_dip - pad_dip * 2.0) / cell_dip).floor() as isize).max(1) as usize;
+    let mut cols = count.min(default_cols.max(1)).min(max_cols_fit).max(1);
+    // If more rows than fit, expand columns up to what fits horizontally before scrolling.
+    if count.div_ceil(cols) > max_rows_fit && max_cols_fit > cols {
+        let needed_cols = count.div_ceil(max_rows_fit).min(max_cols_fit);
+        cols = needed_cols.max(cols);
+    }
+    let total_rows = count.div_ceil(cols).max(1);
+    let visible_rows = total_rows.min(max_rows_fit).max(1);
+    let scrollbar_extra = if total_rows > visible_rows { 6.0 } else { 0.0 };
+    let w_dip = (cols as f32 * cell_dip + pad_dip * 2.0 + scrollbar_extra).ceil() as i32;
+    let h_dip = (visible_rows as f32 * cell_dip + pad_dip * 2.0).ceil() as i32;
+    (cols, total_rows, visible_rows, w_dip, h_dip)
+}
+
 /// Floating tray overflow flyout supporting unlimited notification icons (#13).
 struct TrayOverflowPopup {
     hwnd: HWND,
@@ -1329,6 +1416,10 @@ struct TrayOverflowPopup {
     visible: bool,
     icons: Vec<TrayIcon>,
     hover_idx: Option<usize>,
+    cols: usize,
+    total_rows: usize,
+    visible_rows: usize,
+    scroll_row: usize,
 }
 
 impl TrayOverflowPopup {
@@ -1348,6 +1439,10 @@ impl TrayOverflowPopup {
             visible: false,
             icons: Vec::new(),
             hover_idx: None,
+            cols: Self::COLS,
+            total_rows: 1,
+            visible_rows: 1,
+            scroll_row: 0,
         });
         unsafe {
             let hinst = GetModuleHandleW(None)?;
@@ -1390,6 +1485,11 @@ impl TrayOverflowPopup {
 
     fn update_icons(&mut self, icons: Vec<TrayIcon>) {
         self.icons = icons;
+        self.total_rows = self.icons.len().div_ceil(self.cols.max(1)).max(1);
+        let max_scroll = self.total_rows.saturating_sub(self.visible_rows);
+        if self.scroll_row > max_scroll {
+            self.scroll_row = max_scroll;
+        }
         if self.icons.is_empty() {
             self.hide();
         } else if self.visible {
@@ -1406,11 +1506,22 @@ impl TrayOverflowPopup {
         }
         self.icons = icons;
         self.dpi = dpi;
-        let cols = self.icons.len().min(Self::COLS).max(1);
-        let rows = self.icons.len().div_ceil(Self::COLS).max(1);
-        let w_dip = (cols as f32 * Self::CELL_DIP + Self::PAD_DIP * 2.0).ceil() as i32;
-        let h_dip = (rows as f32 * Self::CELL_DIP + Self::PAD_DIP * 2.0).ceil() as i32;
+        self.scroll_row = 0;
         let work = primary_work_area_rect();
+        let s = dpi.max(96) as f32 / 96.0;
+        let avail_w_dip = ((work.right - work.left).max(1) as f32 / s - 24.0).max(60.0);
+        let avail_h_dip = ((work.bottom - work.top).max(1) as f32 / s - 24.0).max(60.0);
+        let (cols, total_rows, visible_rows, w_dip, h_dip) = compute_tray_overflow_grid(
+            self.icons.len(),
+            avail_w_dip,
+            avail_h_dip,
+            Self::COLS,
+            Self::CELL_DIP,
+            Self::PAD_DIP,
+        );
+        self.cols = cols;
+        self.total_rows = total_rows;
+        self.visible_rows = visible_rows;
         let r = fit_popup_above_anchor(w_dip, h_dip, 8, dpi, anchor, work);
         self.width_px = (r.right - r.left).max(1) as u32;
         self.height_px = (r.bottom - r.top).max(1) as u32;
@@ -1446,16 +1557,41 @@ impl TrayOverflowPopup {
         }
     }
 
-    fn cell_rect(&self, i: usize) -> D2D_RECT_F {
-        let col = (i % Self::COLS) as f32;
-        let row = (i / Self::COLS) as f32;
+    fn cell_rect_visible(&self, i: usize) -> Option<D2D_RECT_F> {
+        let cols = self.cols.max(1);
+        let row = i / cols;
+        if row < self.scroll_row || row >= self.scroll_row + self.visible_rows {
+            return None;
+        }
+        let col = (i % cols) as f32;
+        let vis_row = (row - self.scroll_row) as f32;
         let x0 = Self::PAD_DIP + col * Self::CELL_DIP;
-        let y0 = Self::PAD_DIP + row * Self::CELL_DIP;
-        rect_f(x0 + 2.0, y0 + 2.0, x0 + Self::CELL_DIP - 2.0, y0 + Self::CELL_DIP - 2.0)
+        let y0 = Self::PAD_DIP + vis_row * Self::CELL_DIP;
+        Some(rect_f(
+            x0 + 2.0,
+            y0 + 2.0,
+            x0 + Self::CELL_DIP - 2.0,
+            y0 + Self::CELL_DIP - 2.0,
+        ))
     }
 
     fn hit(&self, x: f32, y: f32) -> Option<usize> {
-        (0..self.icons.len()).find(|&i| contains(self.cell_rect(i), x, y))
+        (0..self.icons.len()).find(|&i| self.cell_rect_visible(i).is_some_and(|r| contains(r, x, y)))
+    }
+
+    fn scroll_by(&mut self, delta_rows: isize) {
+        let max_scroll = self.total_rows.saturating_sub(self.visible_rows);
+        if max_scroll == 0 {
+            return;
+        }
+        let next = (self.scroll_row as isize + delta_rows).clamp(0, max_scroll as isize) as usize;
+        if next != self.scroll_row {
+            self.scroll_row = next;
+            self.hover_idx = None;
+            unsafe {
+                let _ = InvalidateRect(Some(self.hwnd), None, false);
+            }
+        }
     }
 
     fn paint(&mut self) {
@@ -1484,7 +1620,9 @@ impl TrayOverflowPopup {
                 self.theme.surface_border,
             );
             for (i, ic) in self.icons.iter().enumerate() {
-                let r = self.cell_rect(i);
+                let Some(r) = self.cell_rect_visible(i) else {
+                    continue;
+                };
                 if self.hover_idx == Some(i) {
                     fill_rounded(&rt, r, 5.0, self.theme.item_hover);
                 }
@@ -1496,6 +1634,22 @@ impl TrayOverflowPopup {
                         rt.DrawBitmap(&bmp, Some(&ir), 1.0, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None);
                     }
                 }
+            }
+            if self.total_rows > self.visible_rows {
+                let track_top = Self::PAD_DIP;
+                let track_h = (h_dip - Self::PAD_DIP * 2.0).max(16.0);
+                let thumb_h = (track_h * self.visible_rows as f32 / self.total_rows as f32)
+                    .max(16.0)
+                    .min(track_h);
+                let max_s = (self.total_rows - self.visible_rows) as f32;
+                let frac = (self.scroll_row as f32 / max_s).clamp(0.0, 1.0);
+                let ty = track_top + frac * (track_h - thumb_h);
+                fill_rounded(
+                    &rt,
+                    rect_f(w_dip - 6.0, ty, w_dip - 3.0, ty + thumb_h),
+                    1.5,
+                    self.theme.text_muted,
+                );
             }
             if rt.EndDraw(None, None) == Err(D2DERR_RECREATE_TARGET.into()) {
                 self.rt = None;
@@ -1550,6 +1704,11 @@ unsafe extern "system" fn tray_overflow_proc(
                 state.hover_idx = h;
                 let _ = InvalidateRect(Some(hwnd), None, false);
             }
+            LRESULT(0)
+        }
+        WM_MOUSEWHEEL => {
+            let delta = ((wp.0 >> 16) as i16) as i32;
+            state.scroll_by(if delta > 0 { -1 } else { 1 });
             LRESULT(0)
         }
         WM_LBUTTONUP | WM_RBUTTONUP => {
@@ -1871,7 +2030,7 @@ unsafe extern "system" fn preview_card_proc(
             let target = hwnd_from_isize(state.target_hwnd);
             if !state.preview_mode && contains(HoverPreview::close_rect(), x, y) {
                 let _ = PostMessageW(Some(target), WM_CLOSE, WPARAM(0), LPARAM(0));
-            } else if state.target_hwnd != 0 {
+            } else if !state.preview_mode && state.target_hwnd != 0 {
                 activate_window(target);
             }
             state.hide();
@@ -1990,5 +2149,33 @@ pub fn taskbar_rect_for_primary_monitor(dpi: u32) -> RECT {
         top: mon.bottom - h,
         right: mon.right,
         bottom: mon.bottom,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tray_overflow_grid_fits_cramped_work_area_without_clipping() {
+        // 40 overflow icons in a cramped 220x140 DIP work area (e.g. high DPI small screen)
+        let (cols, total_rows, visible_rows, w_dip, h_dip) =
+            compute_tray_overflow_grid(40, 220.0, 140.0, 5, 34.0, 8.0);
+        assert!(cols >= 1);
+        assert!(w_dip as f32 <= 226.0, "width {w_dip} exceeded work area");
+        assert!(h_dip as f32 <= 140.0, "height {h_dip} exceeded work area");
+        assert!(visible_rows < total_rows, "must scroll instead of clipping");
+        assert_eq!(total_rows, 40usize.div_ceil(cols));
+    }
+
+    #[test]
+    fn tray_overflow_grid_expands_columns_before_scrolling_when_room_exists() {
+        // 30 icons in a wide 600x160 DIP work area: expands columns horizontally to avoid clipping.
+        let (cols, total_rows, visible_rows, w_dip, h_dip) =
+            compute_tray_overflow_grid(30, 600.0, 160.0, 5, 34.0, 8.0);
+        assert!(cols > 5);
+        assert_eq!(total_rows, visible_rows);
+        assert!(w_dip as f32 <= 600.0);
+        assert!(h_dip as f32 <= 160.0);
     }
 }

@@ -21,8 +21,9 @@ fn temp_dir(label: &str) -> PathBuf {
     dir
 }
 
-/// Builds a minimal valid 64-bit Windows PE header (MZ + PE\0\0 + AMD64 + PE32+ magic, 512 bytes).
-fn minimal_valid_pe_bytes() -> Vec<u8> {
+/// Builds a 512-byte fake PE stub (MZ + PE\0\0 + AMD64 + PE32+ magic, NO sections/entry point).
+/// Used as a negative fixture to prove `install.ps1` rejects fake PEs (S1).
+fn fake_512_byte_pe_bytes() -> Vec<u8> {
     let mut buf = vec![0u8; 512];
     buf[0] = b'M';
     buf[1] = b'Z';
@@ -35,16 +36,19 @@ fn minimal_valid_pe_bytes() -> Vec<u8> {
     buf
 }
 
-fn write_four_valid_exes(dir: &Path) {
-    let pe = minimal_valid_pe_bytes();
-    for bin in [
-        "kimpor-guard.exe",
-        "kimpor-shell.exe",
-        "kimpor-explorer.exe",
-        "kimpors-dock.exe",
-    ] {
-        std::fs::write(dir.join(bin), &pe).unwrap();
-    }
+/// Copies the real compiled `kimpor-guard.exe` and `kimpor-shell.exe` (which must pass both strict
+/// PE section/entry-point validation and `--self-test`), plus real built PE executables for
+/// `kimpor-explorer.exe` and `kimpors-dock.exe`, into `dir` (S1).
+fn write_four_real_exes(dir: &Path) {
+    let guard_bin = Path::new(env!("CARGO_BIN_EXE_kimpor-guard"));
+    let shell_bin = Path::new(env!("CARGO_BIN_EXE_kimpor-shell"));
+    assert!(guard_bin.is_file(), "built kimpor-guard.exe missing");
+    assert!(shell_bin.is_file(), "built kimpor-shell.exe missing");
+    std::fs::copy(guard_bin, dir.join("kimpor-guard.exe")).unwrap();
+    std::fs::copy(shell_bin, dir.join("kimpor-shell.exe")).unwrap();
+    // Use real compiled PE binaries for explorer/dock fixtures when testing shell crate in isolation.
+    std::fs::copy(guard_bin, dir.join("kimpor-explorer.exe")).unwrap();
+    std::fs::copy(guard_bin, dir.join("kimpors-dock.exe")).unwrap();
 }
 
 struct ThrowawayRegGuard {
@@ -115,10 +119,11 @@ fn install_script_refuses_missing_and_empty_or_non_pe_binaries() {
     let reg = ThrowawayRegGuard::new("invalid");
 
     // 1. Missing binary -> refused.
-    let pe = minimal_valid_pe_bytes();
-    for present in ["kimpor-guard.exe", "kimpor-shell.exe", "kimpors-dock.exe"] {
-        std::fs::write(src.join(present), &pe).unwrap();
-    }
+    let guard_bin = Path::new(env!("CARGO_BIN_EXE_kimpor-guard"));
+    let shell_bin = Path::new(env!("CARGO_BIN_EXE_kimpor-shell"));
+    std::fs::copy(guard_bin, src.join("kimpor-guard.exe")).unwrap();
+    std::fs::copy(shell_bin, src.join("kimpor-shell.exe")).unwrap();
+    std::fs::copy(guard_bin, src.join("kimpors-dock.exe")).unwrap();
     let out = run_ps(&[
         "-File",
         &install_script().to_string_lossy(),
@@ -159,6 +164,29 @@ fn install_script_refuses_missing_and_empty_or_non_pe_binaries() {
         String::from_utf8_lossy(&out2.stdout),
         String::from_utf8_lossy(&out2.stderr)
     );
+
+    // 3. 512-byte fake PE header with no real sections or entry point -> ALSO refused (S1)!
+    std::fs::write(src.join("kimpor-explorer.exe"), fake_512_byte_pe_bytes()).unwrap();
+    let out3 = run_ps(&[
+        "-File",
+        &install_script().to_string_lossy(),
+        "-ReplaceShell",
+        "-SourceDir",
+        &src.to_string_lossy(),
+        "-InstallDir",
+        &dst.to_string_lossy(),
+        "-ConfigDir",
+        &cfg.to_string_lossy(),
+        "-StartMenuDir",
+        &sm.to_string_lossy(),
+        "-RegistryRoot",
+        &reg.root_subkey,
+    ]);
+    assert!(
+        !out3.status.success(),
+        "must refuse 512-byte fake PE stub without usable sections/entry point"
+    );
+
     assert!(
         std::fs::read_dir(&dst).unwrap().next().is_none(),
         "must not stage anything when pre-flight validation fails"
@@ -177,7 +205,7 @@ fn install_preserves_existing_winlogon_values_versions_installs_and_restores_saf
     let cfg = temp_dir("roundtrip-cfg");
     let sm = temp_dir("roundtrip-sm");
     let reg = ThrowawayRegGuard::new("roundtrip");
-    write_four_valid_exes(&src);
+    write_four_real_exes(&src);
 
     // Pre-populate sibling Winlogon value (ExcludeProfileDirs) AND an existing Folder DelegateExecute
     // AND a user shortcut inside StartMenuDir that must NOT be deleted on -Restore!
@@ -356,4 +384,107 @@ fn install_script_refuses_replace_shell_and_restore_together() {
     let _ = std::fs::remove_dir_all(&dst);
     let _ = std::fs::remove_dir_all(&cfg);
     let _ = std::fs::remove_dir_all(&sm);
+}
+
+#[test]
+fn install_rollback_reverts_shortcuts_and_registry_and_pruning_preserves_custom_folders() {
+    let src = temp_dir("s8-src");
+    let dst = temp_dir("s8-dst");
+    let cfg = temp_dir("s8-cfg");
+    let sm = temp_dir("s8-sm");
+    let reg = ThrowawayRegGuard::new("s8");
+    write_four_real_exes(&src);
+
+    // 1. Place an unrelated folder inside versions\; pruning across 3 installs must NEVER touch it (S8).
+    let custom_dir = dst.join("versions").join("user-custom-backup");
+    std::fs::create_dir_all(&custom_dir).unwrap();
+    std::fs::write(custom_dir.join("keep.txt"), b"important").unwrap();
+
+    for _ in 0..3 {
+        let out = run_ps(&[
+            "-File",
+            &install_script().to_string_lossy(),
+            "-ReplaceShell",
+            "-SourceDir",
+            &src.to_string_lossy(),
+            "-InstallDir",
+            &dst.to_string_lossy(),
+            "-ConfigDir",
+            &cfg.to_string_lossy(),
+            "-StartMenuDir",
+            &sm.to_string_lossy(),
+            "-RegistryRoot",
+            &reg.root_subkey,
+        ]);
+        assert!(
+            out.status.success(),
+            "install failed: {}\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    assert!(
+        custom_dir.join("keep.txt").is_file(),
+        "version pruning must NEVER delete unrelated folders under versions\\"
+    );
+    // Verify no leftover atomic temp files in ConfigDir.
+    let tmp_files: Vec<_> = std::fs::read_dir(&cfg)
+        .unwrap()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().contains(".tmp."))
+        .collect();
+    assert!(tmp_files.is_empty(), "atomic state write left temp files behind");
+
+    // 2. Simulate failure during state-file write (a blocking file at ConfigDir path):
+    // BOTH registry writes AND Start Menu shortcuts must be rolled back (S8)!
+    let bad_cfg_parent = temp_dir("s8-badcfg");
+    let blocking_cfg_file = bad_cfg_parent.join("not-a-dir");
+    std::fs::write(&blocking_cfg_file, b"blocks directory creation").unwrap();
+    let sm2 = temp_dir("s8-sm2");
+    let reg2 = ThrowawayRegGuard::new("s8-rollback");
+
+    let out_fail = run_ps(&[
+        "-File",
+        &install_script().to_string_lossy(),
+        "-ReplaceShell",
+        "-SourceDir",
+        &src.to_string_lossy(),
+        "-InstallDir",
+        &dst.to_string_lossy(),
+        "-ConfigDir",
+        &blocking_cfg_file.to_string_lossy(),
+        "-StartMenuDir",
+        &sm2.to_string_lossy(),
+        "-RegistryRoot",
+        &reg2.root_subkey,
+    ]);
+    assert!(
+        !out_fail.status.success(),
+        "install must fail when install-state.json cannot be written"
+    );
+    // Registry Winlogon\Shell must be rolled back (absent).
+    let winlogon2 = format!(
+        r"HKCU\{}\Software\Microsoft\Windows NT\CurrentVersion\Winlogon",
+        reg2.root_subkey
+    );
+    let q_shell = Command::new("reg")
+        .args(["query", &winlogon2, "/v", "Shell"])
+        .output()
+        .unwrap();
+    assert!(
+        !q_shell.status.success(),
+        "Winlogon\\Shell must be rolled back on failure"
+    );
+    // Shortcuts must NOT remain in sm2!
+    assert!(
+        !sm2.join("Kimpor Explorer.lnk").exists(),
+        "Start Menu shortcuts must be rolled back on failure"
+    );
+
+    let _ = std::fs::remove_dir_all(&src);
+    let _ = std::fs::remove_dir_all(&dst);
+    let _ = std::fs::remove_dir_all(&cfg);
+    let _ = std::fs::remove_dir_all(&sm);
+    let _ = std::fs::remove_dir_all(&bad_cfg_parent);
+    let _ = std::fs::remove_dir_all(&sm2);
 }

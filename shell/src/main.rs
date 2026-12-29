@@ -1,22 +1,25 @@
 //! `kimpor-shell.exe` — Windows 11 style desktop, taskbar, Start menu, tray host, hotkeys,
 //! startup runner, and live taskbar switch between Windows 11 taskbar and Kimpor's Dock.
 //!
-//! Review-round-1 hardening:
-//! - Signals `KIMPOR_SHELL_READY_EVENT` ONLY after desktop AND taskbar (or dock) have actually
-//!   rendered/appeared; propagates Direct2D/taskbar creation errors so guard can recover (#3, #6).
-//! - Shell/Dock contract: keeps Windows 11 taskbar alive until `KimporsDock` (`KimporsDockMain`)
-//!   appears (bounded timeout); if dock is missing, fails to appear, or exits later, restores
-//!   Windows 11 taskbar & tray automatically without clobbering `shell.ini` (#6, CONTRACT).
-//! - `--preview` uses an isolated non-persisting config mode, never spawns the real dock, never
-//!   writes to `%APPDATA%\KimporsDock`, and disables all system-changing actions (#12).
-//! - Drains `start_menu::take_pending_taskbar_pins()` (no `Box::into_raw` in `LPARAM`) and never
-//!   holds `&mut ShellApp` across modal dialogs (#32).
+//! Contracts & safety:
+//! - `--self-test`: initializes COM + Direct2D + DirectWrite offscreen with zero windows, zero
+//!   registry/disk side effects, and exits 0 (used by `install.ps1` before switching shells).
+//! - `SETTINGS_CHANGED`: answers `LRESULT(1)` ONLY when the chosen taskbar is genuinely up
+//!   (Windows 11: taskbar created + painted AND tray host running; Kimpor: dock window exists and
+//!   handover accepted), else `LRESULT(0)`. Never blocks on the dock while handling it.
+//! - Watchdog generation (S3): advances ONLY when a real transition starts or is cancelled (never
+//!   on a duplicate `NoOp`), and monitors both dock process exit AND dock responsiveness
+//!   (`IsHungAppWindow` + `SendMessageTimeoutW(WM_NULL)`).
+//! - Re-entrancy safety (S10): stores `RefCell<ShellApp>` in `GWLP_USERDATA` and executes
+//!   synchronous Win32 window calls (`DestroyWindow`, `SetWindowPos`, `MessageBoxW`) outside
+//!   any active borrow.
 //!
 //! CLI:
-//!   kimpor-shell.exe            Run as the Windows shell (falls back to safe side-by-side mode
-//!                               if Explorer or another shell already owns `GetShellWindow()`)
-//!   kimpor-shell.exe --preview  Show desktop and taskbar in ordinary windows beside Explorer;
-//!                               changes nothing on the system
+//!   kimpor-shell.exe              Run as the Windows shell (falls back to side-by-side preview
+//!                                 if Explorer or another shell already owns `GetShellWindow()`)
+//!   kimpor-shell.exe --preview    Show desktop and taskbar in ordinary windows beside Explorer;
+//!                                 changes nothing on the system
+//!   kimpor-shell.exe --self-test  Side-effect-free startup self-test (exits 0 on success)
 
 #![windows_subsystem = "windows"]
 
@@ -44,14 +47,15 @@ use session::{
 use start_menu::{
     take_pending_taskbar_pins, StartMenu, WM_START_PIN_TASKBAR, WM_START_RESTORE_EXPLORER,
 };
+use std::cell::RefCell;
 use std::ffi::c_void;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use taskbar::{
     taskbar_rect_for_primary_monitor, TaskbarWindow, WM_TASKBAR_OPEN_START,
-    WM_TASKBAR_PAINTED_OK, WM_TASKBAR_RESTORE_EXPLORER, WM_TASKBAR_SHOW_DESKTOP,
-    WM_TASKBAR_USE_DOCK,
+    WM_TASKBAR_PAINTED_OK, WM_TASKBAR_RENDER_FAILED, WM_TASKBAR_RESTORE_EXPLORER,
+    WM_TASKBAR_SHOW_DESKTOP, WM_TASKBAR_USE_DOCK,
 };
 use theme::Theme;
 use windows::core::{w, PCWSTR};
@@ -69,21 +73,18 @@ const WM_DOCK_READY: u32 = WM_APP + 71;
 const WM_DOCK_FAILED_OR_EXITED: u32 = WM_APP + 72;
 
 const DOCK_APPEAR_TIMEOUT_MS: u64 = 5_000;
+const DOCK_HUNG_STRIKES_LIMIT: u32 = 3;
 const DOCK_WINDOW_CLASS: PCWSTR = w!("KimporsDock");
 const DOCK_WINDOW_TITLE: PCWSTR = w!("KimporsDockMain");
 
-static DOCK_SWITCH_GEN: AtomicU64 = AtomicU64::new(0);
+static ACTIVE_DOCK_GEN: AtomicU64 = AtomicU64::new(0);
 static SHUTTING_DOWN: AtomicBool = AtomicBool::new(false);
 
-/// Pure state transitions for the Shell <-> Dock taskbar handoff contract.
+/// Pure state transitions for the Shell <-> Dock taskbar handoff contract (S3 + CHANGED CONTRACT).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ActiveTaskbarState {
-    /// Our Windows 11 taskbar and tray host are active.
     Windows11,
-    /// We are waiting for `kimpors-dock.exe` to create `KimporsDockMain`; our Windows 11 taskbar
-    /// stays visible until the dock appears so the user is never left without a taskbar.
     SwitchingToDock { generation: u64 },
-    /// `kimpors-dock.exe` is active; our taskbar and tray host are torn down and we watch for dock exit.
     DockActive { generation: u64 },
 }
 
@@ -91,74 +92,86 @@ pub enum ActiveTaskbarState {
 pub enum DockTransition {
     NoOp,
     SpawnDockAndWait { generation: u64 },
+    /// Dock window already exists right now (e.g. dock called `notify_shell()`): accept immediately
+    /// and attach a watchdog on the existing dock window without spawning a duplicate process!
+    AcceptExistingDock { generation: u64 },
     CommitDockHandover,
     RevertToWindows11 { quit_dock_first: bool },
 }
 
-pub fn transition_on_request(
-    state: ActiveTaskbarState,
-    wanted: Taskbar,
-    next_gen: u64,
-) -> (ActiveTaskbarState, DockTransition) {
-    match (state, wanted) {
-        (ActiveTaskbarState::Windows11, Taskbar::Windows11) => (state, DockTransition::NoOp),
-        (ActiveTaskbarState::DockActive { .. }, Taskbar::Kimpor) => (state, DockTransition::NoOp),
-        (ActiveTaskbarState::SwitchingToDock { .. }, Taskbar::Kimpor) => {
-            (state, DockTransition::NoOp)
+/// Owns the generation counter so a `NoOp` NEVER bumps/invalidates an active dock watchdog (S3).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TaskbarSupervisor {
+    pub state: ActiveTaskbarState,
+    pub active_generation: u64,
+}
+
+impl Default for TaskbarSupervisor {
+    fn default() -> Self {
+        Self {
+            state: ActiveTaskbarState::Windows11,
+            active_generation: 0,
         }
-        (ActiveTaskbarState::Windows11, Taskbar::Kimpor) => (
-            ActiveTaskbarState::SwitchingToDock {
-                generation: next_gen,
-            },
-            DockTransition::SpawnDockAndWait {
-                generation: next_gen,
-            },
-        ),
-        (ActiveTaskbarState::SwitchingToDock { .. }, Taskbar::Windows11) => (
-            ActiveTaskbarState::Windows11,
-            DockTransition::RevertToWindows11 {
-                quit_dock_first: true,
-            },
-        ),
-        (ActiveTaskbarState::DockActive { .. }, Taskbar::Windows11) => (
-            ActiveTaskbarState::Windows11,
-            DockTransition::RevertToWindows11 {
-                quit_dock_first: true,
-            },
-        ),
     }
 }
 
-pub fn transition_on_dock_ready(
-    state: ActiveTaskbarState,
-    generation: u64,
-) -> (ActiveTaskbarState, DockTransition) {
-    match state {
-        ActiveTaskbarState::SwitchingToDock { generation: g } if g == generation => (
-            ActiveTaskbarState::DockActive { generation },
-            DockTransition::CommitDockHandover,
-        ),
-        _ => (state, DockTransition::NoOp),
+impl TaskbarSupervisor {
+    /// Handles a request to switch to `wanted`. When `wanted == Taskbar::Kimpor` and
+    /// `dock_already_exists == true`, accepts handover synchronously and attaches a watchdog.
+    pub fn request(&mut self, wanted: Taskbar, dock_already_exists: bool) -> DockTransition {
+        match (self.state, wanted) {
+            (ActiveTaskbarState::Windows11, Taskbar::Windows11) => DockTransition::NoOp,
+            (ActiveTaskbarState::DockActive { .. }, Taskbar::Kimpor) => DockTransition::NoOp,
+            (ActiveTaskbarState::SwitchingToDock { .. }, Taskbar::Kimpor) => {
+                // Critical S3 fix: NEVER bump `active_generation` on duplicate Kimpor request!
+                DockTransition::NoOp
+            }
+            (ActiveTaskbarState::Windows11, Taskbar::Kimpor) => {
+                self.active_generation += 1;
+                let g = self.active_generation;
+                if dock_already_exists {
+                    self.state = ActiveTaskbarState::DockActive { generation: g };
+                    DockTransition::AcceptExistingDock { generation: g }
+                } else {
+                    self.state = ActiveTaskbarState::SwitchingToDock { generation: g };
+                    DockTransition::SpawnDockAndWait { generation: g }
+                }
+            }
+            (ActiveTaskbarState::SwitchingToDock { .. }, Taskbar::Windows11)
+            | (ActiveTaskbarState::DockActive { .. }, Taskbar::Windows11) => {
+                self.active_generation += 1;
+                self.state = ActiveTaskbarState::Windows11;
+                DockTransition::RevertToWindows11 {
+                    quit_dock_first: true,
+                }
+            }
+        }
     }
-}
 
-pub fn transition_on_dock_lost(
-    state: ActiveTaskbarState,
-    generation: u64,
-) -> (ActiveTaskbarState, DockTransition) {
-    match state {
-        ActiveTaskbarState::SwitchingToDock { generation: g }
-        | ActiveTaskbarState::DockActive { generation: g }
-            if g == generation =>
-        {
-            (
-                ActiveTaskbarState::Windows11,
+    pub fn on_dock_ready(&mut self, generation: u64) -> DockTransition {
+        match self.state {
+            ActiveTaskbarState::SwitchingToDock { generation: g } if g == generation => {
+                self.state = ActiveTaskbarState::DockActive { generation };
+                DockTransition::CommitDockHandover
+            }
+            _ => DockTransition::NoOp,
+        }
+    }
+
+    pub fn on_dock_lost(&mut self, generation: u64) -> DockTransition {
+        match self.state {
+            ActiveTaskbarState::SwitchingToDock { generation: g }
+            | ActiveTaskbarState::DockActive { generation: g }
+                if g == generation =>
+            {
+                self.active_generation += 1;
+                self.state = ActiveTaskbarState::Windows11;
                 DockTransition::RevertToWindows11 {
                     quit_dock_first: false,
-                },
-            )
+                }
+            }
+            _ => DockTransition::NoOp,
         }
-        _ => (state, DockTransition::NoOp),
     }
 }
 
@@ -169,11 +182,11 @@ struct ShellApp {
     config_dir: PathBuf,
     settings_msg: u32,
     theme: Theme,
-    bar_state: ActiveTaskbarState,
+    supervisor: TaskbarSupervisor,
     session: SessionRegistration,
     desktop: Option<Box<DesktopWindow>>,
     taskbar: Option<Box<TaskbarWindow>>,
-    start_menu: Option<Box<StartMenu>>,
+    start_menu: Option<StartMenu>,
     hidden_by_show_desktop: Vec<isize>,
     desktop_painted: bool,
     bar_ready: bool,
@@ -181,18 +194,36 @@ struct ShellApp {
     exit_code: Option<i32>,
 }
 
+/// Win32 operations executed AFTER dropping the `RefCell<ShellApp>` borrow (S10).
+struct DeferredShellOps {
+    destroy_hwnds: Vec<HWND>,
+    reposition_windows: Vec<(HWND, HWND, RECT)>,
+    toggle_start: Option<(RECT, bool)>,
+    post_quit: Option<i32>,
+    ask_restore_explorer_confirm: bool,
+}
+
+impl Default for DeferredShellOps {
+    fn default() -> Self {
+        Self {
+            destroy_hwnds: Vec::new(),
+            reposition_windows: Vec::new(),
+            toggle_start: None,
+            post_quit: None,
+            ask_restore_explorer_confirm: false,
+        }
+    }
+}
+
 impl ShellApp {
-    fn create(d2d: D2d, preview_flag: bool) -> windows::core::Result<Box<Self>> {
+    fn create(d2d: D2d, preview_flag: bool) -> windows::core::Result<Box<RefCell<Self>>> {
         let real_shell = is_real_shell(preview_flag);
         let cfg_dir = if real_shell {
             config_dir()
+        } else if let Some(dir) = std::env::var_os("KIMPOR_CONFIG_DIR").filter(|v| !v.is_empty()) {
+            PathBuf::from(dir)
         } else {
-            // Preview uses an isolated path if KIMPOR_CONFIG_DIR is set, else a non-persisting temp dir.
-            if let Some(dir) = std::env::var_os("KIMPOR_CONFIG_DIR").filter(|v| !v.is_empty()) {
-                PathBuf::from(dir)
-            } else {
-                std::env::temp_dir().join(format!("kimpor-preview-{}", std::process::id()))
-            }
+            std::env::temp_dir().join(format!("kimpor-preview-{}", std::process::id()))
         };
         let theme = Theme::from_system();
         let wanted_initial = if real_shell {
@@ -201,14 +232,14 @@ impl ShellApp {
             Taskbar::Windows11
         };
 
-        let mut app = Box::new(Self {
+        let cell = Box::new(RefCell::new(Self {
             d2d,
             host_hwnd: HWND::default(),
             real_shell,
             config_dir: cfg_dir,
             settings_msg: 0,
             theme,
-            bar_state: ActiveTaskbarState::Windows11,
+            supervisor: TaskbarSupervisor::default(),
             session: SessionRegistration::default(),
             desktop: None,
             taskbar: None,
@@ -218,9 +249,9 @@ impl ShellApp {
             bar_ready: false,
             guard_signaled: false,
             exit_code: None,
-        });
+        }));
 
-        unsafe {
+        let (host_hwnd, settings_msg) = unsafe {
             let hinst = GetModuleHandleW(None)?;
             let cls = if real_shell {
                 kimpor_common::SHELL_WINDOW_CLASS
@@ -235,9 +266,8 @@ impl ShellApp {
             };
             RegisterClassW(&wc);
 
-            app.settings_msg = RegisterWindowMessageW(kimpor_common::SETTINGS_CHANGED);
-
-            let ptr = app.as_mut() as *mut Self as *const c_void;
+            let settings_msg = RegisterWindowMessageW(kimpor_common::SETTINGS_CHANGED);
+            let ptr: *const RefCell<Self> = &*cell;
             let hwnd = CreateWindowExW(
                 WINDOW_EX_STYLE(0),
                 cls,
@@ -250,10 +280,10 @@ impl ShellApp {
                 None,
                 None,
                 Some(hinst.into()),
-                Some(ptr),
+                Some(ptr.cast::<c_void>()),
             )?;
-            app.host_hwnd = hwnd;
-        }
+            (hwnd, settings_msg)
+        };
 
         let dpi = primary_monitor_dpi();
         let preview = !real_shell;
@@ -282,56 +312,64 @@ impl ShellApp {
             (desk, tb)
         };
 
-        // Always start with our Windows 11 taskbar visible first; if `wanted_initial == Kimpor`,
-        // we immediately start the dock and only hand over once `KimporsDockMain` appears (#6).
         let bottom_inset = if real_shell {
             TASKBAR_HEIGHT_DIP as f32
         } else {
             0.0
         };
 
-        app.desktop = Some(DesktopWindow::create(
-            &app.d2d,
-            app.host_hwnd,
-            preview,
-            desk_bounds,
-            bottom_inset,
-            app.config_dir.clone(),
-            app.theme,
-        )?);
+        {
+            let mut app = cell.borrow_mut();
+            app.host_hwnd = host_hwnd;
+            app.settings_msg = settings_msg;
 
-        app.start_menu = Some(StartMenu::create(
-            &app.d2d,
-            app.host_hwnd,
-            preview,
-            app.config_dir.clone(),
-            app.theme,
-        )?);
+            app.desktop = Some(DesktopWindow::create(
+                &app.d2d,
+                host_hwnd,
+                preview,
+                desk_bounds,
+                bottom_inset,
+                app.config_dir.clone(),
+                app.theme,
+            )?);
 
-        app.taskbar = Some(TaskbarWindow::create(
-            &app.d2d,
-            app.host_hwnd,
-            preview,
-            tb_bounds,
-            app.config_dir.clone(),
-            app.theme,
-        )?);
+            app.start_menu = Some(StartMenu::create(
+                &app.d2d,
+                host_hwnd,
+                preview,
+                app.config_dir.clone(),
+                app.theme,
+            )?);
 
-        if real_shell {
-            let desk_hwnd = app.desktop.as_ref().map_or(HWND::default(), |d| d.hwnd);
-            app.session.activate(desk_hwnd, app.host_hwnd);
-            let h_px = scale_dip(TASKBAR_HEIGHT_DIP, dpi);
-            app.session.reserve_taskbar_area(h_px);
-            tray_host::start(app.host_hwnd, scale_dip(16, dpi) as u32);
-            hotkeys::start(app.host_hwnd, Taskbar::Windows11);
-            startup::run_once_per_signin_async(app.config_dir.clone());
+            app.taskbar = Some(TaskbarWindow::create(
+                &app.d2d,
+                host_hwnd,
+                preview,
+                tb_bounds,
+                app.config_dir.clone(),
+                app.theme,
+            )?);
+            app.bar_ready = app.taskbar.as_ref().is_some_and(|t| t.has_painted());
 
-            if wanted_initial == Taskbar::Kimpor {
-                app.request_taskbar_mode(Taskbar::Kimpor);
+            if real_shell {
+                let desk_hwnd = app.desktop.as_ref().map_or(HWND::default(), |d| d.hwnd);
+                app.session.activate(desk_hwnd, host_hwnd);
+                let h_px = scale_dip(TASKBAR_HEIGHT_DIP, dpi);
+                app.session.reserve_taskbar_area(h_px);
+                if !tray_host::start(host_hwnd, scale_dip(16, dpi) as u32) {
+                    return Err(E_FAIL.into());
+                }
+                hotkeys::start(host_hwnd, Taskbar::Windows11);
+                startup::run_once_per_signin_async(app.config_dir.clone());
+
+                if wanted_initial == Taskbar::Kimpor {
+                    let mut ops = DeferredShellOps::default();
+                    let _ = app.request_taskbar_mode(Taskbar::Kimpor, false, &mut ops);
+                }
             }
         }
 
-        Ok(app)
+        Ok(cell)
     }
 
     fn maybe_signal_guard_ready(&mut self) {
@@ -341,75 +379,146 @@ impl ShellApp {
         }
     }
 
-    fn request_taskbar_mode(&mut self, wanted: Taskbar) {
+    /// Handles `SETTINGS_CHANGED` synchronously per the updated `kimpor_common::notify_shell()`
+    /// contract. NEVER blocks on the dock. Returns `true` (`LRESULT(1)`) ONLY when the chosen
+    /// taskbar is genuinely up!
+    fn handle_settings_changed(&mut self, ops: &mut DeferredShellOps) -> bool {
         if !self.real_shell {
-            return;
+            return false;
         }
-        let next_gen = DOCK_SWITCH_GEN.fetch_add(1, Ordering::SeqCst) + 1;
-        let (new_state, action) = transition_on_request(self.bar_state, wanted, next_gen);
-        self.bar_state = new_state;
-        self.execute_dock_transition(action);
+        let wanted = read_taskbar(&self.config_dir);
+        match wanted {
+            Taskbar::Windows11 => {
+                // Cancel any active dock watchdog without blocking on dock exit!
+                let action = self.supervisor.request(Taskbar::Windows11, false);
+                ACTIVE_DOCK_GEN.store(self.supervisor.active_generation, Ordering::SeqCst);
+                hotkeys::set_mode(Taskbar::Windows11);
+
+                let ok = self.ensure_win11_taskbar_and_tray_sync();
+                if ok && matches!(action, DockTransition::RevertToWindows11 { .. }) {
+                    // Schedule an async `TaskbarCreated` re-broadcast after the dock finishes quitting
+                    // so all tray icons re-register with our `Shell_TrayWnd`, without blocking here.
+                    let _ = std::thread::Builder::new()
+                        .name("tray-reask".into())
+                        .stack_size(64 << 10)
+                        .spawn(|| {
+                            for _ in 0..20 {
+                                let has_dock = unsafe {
+                                    FindWindowW(DOCK_WINDOW_CLASS, DOCK_WINDOW_TITLE).is_ok()
+                                };
+                                if !has_dock {
+                                    break;
+                                }
+                                std::thread::sleep(Duration::from_millis(50));
+                            }
+                            if tray_host::is_running() {
+                                tray_host::broadcast_taskbar_created();
+                            }
+                        });
+                }
+                ok
+            }
+            Taskbar::Kimpor => {
+                let dock_hwnd = unsafe {
+                    FindWindowW(DOCK_WINDOW_CLASS, DOCK_WINDOW_TITLE)
+                        .ok()
+                        .filter(|h| !h.is_invalid())
+                };
+                if let Some(dh) = dock_hwnd {
+                    let action = self.supervisor.request(Taskbar::Kimpor, true);
+                    match action {
+                        DockTransition::NoOp => {
+                            matches!(self.supervisor.state, ActiveTaskbarState::DockActive { .. })
+                        }
+                        DockTransition::AcceptExistingDock { generation } => {
+                            ACTIVE_DOCK_GEN.store(generation, Ordering::SeqCst);
+                            self.commit_dock_handover(ops);
+                            let host_raw = self.host_hwnd.0 as isize;
+                            let dock_raw = dh.0 as isize;
+                            let _ = std::thread::Builder::new()
+                                .name("dock-watchdog".into())
+                                .stack_size(128 << 10)
+                                .spawn(move || {
+                                    watch_dock_window(host_raw, dock_raw, generation);
+                                });
+                            true
+                        }
+                        _ => false,
+                    }
+                } else {
+                    // Dock window does not exist yet: start async launch without blocking,
+                    // and return 0 because Kimpor's Dock is NOT up yet!
+                    let _ = self.request_taskbar_mode(Taskbar::Kimpor, false, ops);
+                    false
+                }
+            }
+        }
     }
 
-    fn on_dock_ready(&mut self, generation: u64) {
+    fn request_taskbar_mode(
+        &mut self,
+        wanted: Taskbar,
+        quit_dock_if_win11: bool,
+        ops: &mut DeferredShellOps,
+    ) -> bool {
         if !self.real_shell {
-            return;
+            return false;
         }
-        let (new_state, action) = transition_on_dock_ready(self.bar_state, generation);
-        self.bar_state = new_state;
-        self.execute_dock_transition(action);
-    }
-
-    fn on_dock_lost(&mut self, generation: u64) {
-        if !self.real_shell || SHUTTING_DOWN.load(Ordering::Relaxed) {
-            return;
-        }
-        // NOTE: Do NOT overwrite `shell.ini` when recovering from a missing/crashed dock (#CONTRACT).
-        let (new_state, action) = transition_on_dock_lost(self.bar_state, generation);
-        self.bar_state = new_state;
-        self.execute_dock_transition(action);
-    }
-
-    fn execute_dock_transition(&mut self, action: DockTransition) {
+        let dock_exists = unsafe {
+            FindWindowW(DOCK_WINDOW_CLASS, DOCK_WINDOW_TITLE)
+                .ok()
+                .filter(|h| !h.is_invalid())
+        };
+        let action = self.supervisor.request(wanted, dock_exists.is_some());
         match action {
-            DockTransition::NoOp => {}
+            DockTransition::NoOp => {
+                // CRITICAL (S3): Do NOT touch ACTIVE_DOCK_GEN on NoOp!
+                match wanted {
+                    Taskbar::Windows11 => {
+                        self.taskbar.as_ref().is_some_and(|t| t.has_painted())
+                            && tray_host::is_running()
+                    }
+                    Taskbar::Kimpor => {
+                        matches!(self.supervisor.state, ActiveTaskbarState::DockActive { .. })
+                    }
+                }
+            }
             DockTransition::SpawnDockAndWait { generation } => {
-                // Keep our Windows 11 taskbar and tray host active until `KimporsDockMain` appears!
+                ACTIVE_DOCK_GEN.store(generation, Ordering::SeqCst);
                 let host_raw = self.host_hwnd.0 as isize;
                 let _ = std::thread::Builder::new()
                     .name("dock-watchdog".into())
                     .stack_size(128 << 10)
                     .spawn(move || supervise_dock_lifetime(host_raw, generation));
+                false
+            }
+            DockTransition::AcceptExistingDock { generation } => {
+                ACTIVE_DOCK_GEN.store(generation, Ordering::SeqCst);
+                self.commit_dock_handover(ops);
+                if let Some(dh) = dock_exists {
+                    let host_raw = self.host_hwnd.0 as isize;
+                    let dock_raw = dh.0 as isize;
+                    let _ = std::thread::Builder::new()
+                        .name("dock-watchdog".into())
+                        .stack_size(128 << 10)
+                        .spawn(move || watch_dock_window(host_raw, dock_raw, generation));
+                }
+                true
             }
             DockTransition::CommitDockHandover => {
-                if let Some(s) = &mut self.start_menu {
-                    s.hide();
-                }
-                hotkeys::set_mode(Taskbar::Kimpor);
-                tray_host::stop();
-                if let Some(tb) = self.taskbar.take() {
-                    unsafe {
-                        let _ = DestroyWindow(tb.hwnd);
-                    }
-                }
-                self.session.reserve_taskbar_area(0);
-                if let Some(d) = &mut self.desktop {
-                    d.set_work_bottom_inset(0.0);
-                }
-                self.bar_ready = true;
-                self.maybe_signal_guard_ready();
+                self.commit_dock_handover(ops);
+                true
             }
             DockTransition::RevertToWindows11 { quit_dock_first } => {
-                // Invalidate any older dock watchdog generation.
-                DOCK_SWITCH_GEN.fetch_add(1, Ordering::SeqCst);
+                ACTIVE_DOCK_GEN.store(self.supervisor.active_generation, Ordering::SeqCst);
                 hotkeys::set_mode(Taskbar::Windows11);
-                if quit_dock_first {
+                if quit_dock_first && quit_dock_if_win11 {
                     let host_raw = self.host_hwnd.0 as isize;
                     let _ = std::thread::Builder::new()
                         .name("switch-to-win11".into())
                         .stack_size(128 << 10)
                         .spawn(move || {
-                            spawn_dock("--quit");
+                            let _ = spawn_dock("--quit");
                             for _ in 0..30 {
                                 let has_dock = unsafe {
                                     FindWindowW(DOCK_WINDOW_CLASS, DOCK_WINDOW_TITLE).is_ok()
@@ -431,47 +540,99 @@ impl ShellApp {
                                 );
                             }
                         });
+                    false
                 } else {
-                    self.ensure_win11_taskbar_active();
+                    self.ensure_win11_taskbar_and_tray_sync()
                 }
             }
         }
     }
 
-    fn ensure_win11_taskbar_active(&mut self) {
-        if !self.real_shell || self.bar_state != ActiveTaskbarState::Windows11 {
+    fn on_dock_ready(&mut self, generation: u64, ops: &mut DeferredShellOps) {
+        if !self.real_shell {
             return;
         }
-        if self.taskbar.is_some() {
+        if self.supervisor.on_dock_ready(generation) == DockTransition::CommitDockHandover {
+            self.commit_dock_handover(ops);
+        }
+    }
+
+    fn on_dock_lost(&mut self, generation: u64, ops: &mut DeferredShellOps) {
+        if !self.real_shell || SHUTTING_DOWN.load(Ordering::Relaxed) {
             return;
+        }
+        if matches!(
+            self.supervisor.on_dock_lost(generation),
+            DockTransition::RevertToWindows11 { .. }
+        ) {
+            ACTIVE_DOCK_GEN.store(self.supervisor.active_generation, Ordering::SeqCst);
+            hotkeys::set_mode(Taskbar::Windows11);
+            if !self.ensure_win11_taskbar_and_tray_sync() {
+                self.begin_shutdown(1, ops);
+            }
+        }
+    }
+
+    fn commit_dock_handover(&mut self, ops: &mut DeferredShellOps) {
+        if let Some(s) = &self.start_menu {
+            s.hide();
+        }
+        hotkeys::set_mode(Taskbar::Kimpor);
+        tray_host::stop();
+        if let Some(tb) = self.taskbar.take() {
+            ops.destroy_hwnds.push(tb.hwnd);
+        }
+        self.session.reserve_taskbar_area(0);
+        if let Some(d) = &mut self.desktop {
+            d.set_work_bottom_inset(0.0);
+        }
+        self.bar_ready = true;
+        self.maybe_signal_guard_ready();
+    }
+
+    /// Synchronously ensures our Windows 11 taskbar is created+painted AND tray host is running.
+    fn ensure_win11_taskbar_and_tray_sync(&mut self) -> bool {
+        if !self.real_shell || self.supervisor.state != ActiveTaskbarState::Windows11 {
+            return false;
         }
         let dpi = primary_monitor_dpi();
-        let bounds = taskbar_rect_for_primary_monitor(dpi);
-        match TaskbarWindow::create(
-            &self.d2d,
-            self.host_hwnd,
-            false,
-            bounds,
-            self.config_dir.clone(),
-            self.theme,
-        ) {
-            Ok(tb) => {
-                self.taskbar = Some(tb);
-                self.session
-                    .reserve_taskbar_area(scale_dip(TASKBAR_HEIGHT_DIP, dpi));
-                if let Some(d) = &mut self.desktop {
-                    d.set_work_bottom_inset(TASKBAR_HEIGHT_DIP as f32);
+        if self.taskbar.is_none() {
+            let bounds = taskbar_rect_for_primary_monitor(dpi);
+            match TaskbarWindow::create(
+                &self.d2d,
+                self.host_hwnd,
+                false,
+                bounds,
+                self.config_dir.clone(),
+                self.theme,
+            ) {
+                Ok(tb) => {
+                    self.taskbar = Some(tb);
                 }
-                tray_host::start(self.host_hwnd, scale_dip(16, dpi) as u32);
+                Err(_) => return false,
             }
-            Err(_) => {
-                // Never leave the user with zero taskbar (#CONTRACT): exit non-zero so guard recovers!
-                self.shutdown(1);
+        } else if let Some(tb) = &mut self.taskbar {
+            if !tb.has_painted() && !tb.paint_now() {
+                return false;
             }
         }
+
+        let tray_ok = tray_host::start(self.host_hwnd, scale_dip(16, dpi) as u32);
+        if !tray_ok {
+            return false;
+        }
+
+        self.session
+            .reserve_taskbar_area(scale_dip(TASKBAR_HEIGHT_DIP, dpi));
+        if let Some(d) = &mut self.desktop {
+            d.set_work_bottom_inset(TASKBAR_HEIGHT_DIP as f32);
+        }
+        self.bar_ready = true;
+        self.maybe_signal_guard_ready();
+        self.taskbar.as_ref().is_some_and(|t| t.has_painted()) && tray_host::is_running()
     }
 
-    fn toggle_start(&mut self, focus_search: bool) {
+    fn prepare_toggle_start(&self, focus_search: bool, ops: &mut DeferredShellOps) {
         let anchor = if let Some(tb) = &self.taskbar {
             tb.window_rect()
         } else {
@@ -483,9 +644,7 @@ impl ShellApp {
                 bottom: mon.bottom,
             }
         };
-        if let Some(start) = &mut self.start_menu {
-            start.toggle(anchor, focus_search);
-        }
+        ops.toggle_start = Some((anchor, focus_search));
     }
 
     fn toggle_show_desktop(&mut self) {
@@ -520,10 +679,10 @@ impl ShellApp {
         self.hidden_by_show_desktop = minimized;
     }
 
-    fn handle_hotkey(&mut self, action: usize) {
+    fn handle_hotkey(&mut self, action: usize, ops: &mut DeferredShellOps) {
         match action {
-            hotkeys::HK_START => self.toggle_start(false),
-            hotkeys::HK_SEARCH => self.toggle_start(true),
+            hotkeys::HK_START => self.prepare_toggle_start(false, ops),
+            hotkeys::HK_SEARCH => self.prepare_toggle_start(true, ops),
             hotkeys::HK_EXPLORER => util::open_folder(None, false),
             hotkeys::HK_SHOW_DESKTOP => self.toggle_show_desktop(),
             hotkeys::HK_RUN => util::open_run_dialog(),
@@ -584,81 +743,51 @@ impl ShellApp {
         if let Some(t) = &mut self.taskbar {
             t.set_theme(self.theme);
         }
-        if let Some(s) = &mut self.start_menu {
+        if let Some(s) = &self.start_menu {
             s.set_theme(self.theme);
         }
     }
 
-    fn handle_display_change(&mut self) {
+    fn handle_display_change(&mut self, ops: &mut DeferredShellOps) {
         if !self.real_shell {
             return;
         }
         let mon = primary_monitor_rect();
         let dpi = primary_monitor_dpi();
         if let Some(d) = &self.desktop {
-            unsafe {
-                let _ = SetWindowPos(
-                    d.hwnd,
-                    Some(HWND_BOTTOM),
-                    mon.left,
-                    mon.top,
-                    mon.right - mon.left,
-                    mon.bottom - mon.top,
-                    SWP_NOACTIVATE,
-                );
-            }
+            ops.reposition_windows.push((d.hwnd, HWND_BOTTOM, mon));
         }
         if let Some(t) = &self.taskbar {
             let r = taskbar_rect_for_primary_monitor(dpi);
-            unsafe {
-                let _ = SetWindowPos(
-                    t.hwnd,
-                    Some(HWND_TOPMOST),
-                    r.left,
-                    r.top,
-                    r.right - r.left,
-                    r.bottom - r.top,
-                    SWP_NOACTIVATE,
-                );
-            }
+            ops.reposition_windows.push((t.hwnd, HWND_TOPMOST, r));
             self.session
                 .reserve_taskbar_area(scale_dip(TASKBAR_HEIGHT_DIP, dpi));
         }
     }
 
-    fn shutdown(&mut self, exit_code: i32) {
+    fn begin_shutdown(&mut self, exit_code: i32, ops: &mut DeferredShellOps) {
         SHUTTING_DOWN.store(true, Ordering::SeqCst);
-        DOCK_SWITCH_GEN.fetch_add(1, Ordering::SeqCst);
+        ACTIVE_DOCK_GEN.fetch_add(1, Ordering::SeqCst);
         if self.real_shell
             && matches!(
-                self.bar_state,
+                self.supervisor.state,
                 ActiveTaskbarState::DockActive { .. } | ActiveTaskbarState::SwitchingToDock { .. }
             )
         {
-            spawn_dock("--quit");
+            let _ = spawn_dock("--quit");
         }
         hotkeys::stop();
         tray_host::stop();
         self.session.deactivate();
-        if let Some(s) = self.start_menu.take() {
-            unsafe {
-                let _ = DestroyWindow(s.hwnd);
-            }
-        }
+        let _ = self.start_menu.take();
         if let Some(t) = self.taskbar.take() {
-            unsafe {
-                let _ = DestroyWindow(t.hwnd);
-            }
+            ops.destroy_hwnds.push(t.hwnd);
         }
         if let Some(d) = self.desktop.take() {
-            unsafe {
-                let _ = DestroyWindow(d.hwnd);
-            }
+            ops.destroy_hwnds.push(d.hwnd);
         }
         self.exit_code = Some(exit_code);
-        unsafe {
-            PostQuitMessage(exit_code);
-        }
+        ops.post_quit = Some(exit_code);
     }
 }
 
@@ -667,9 +796,6 @@ fn spawn_dock(arg: &str) -> Option<std::process::Child> {
     std::process::Command::new(dock).arg(arg).spawn().ok()
 }
 
-/// Spawns `kimpors-dock.exe --autostart` (if not already up), waits up to 5s for `KimporsDockMain`,
-/// posts `WM_DOCK_READY`, and then monitors the dock process so if it exits for any reason we post
-/// `WM_DOCK_FAILED_OR_EXITED` and immediately restore the Windows 11 taskbar!
 fn supervise_dock_lifetime(host_raw: isize, generation: u64) {
     let host = HWND(host_raw as *mut c_void);
     let post_lost = || unsafe {
@@ -692,18 +818,16 @@ fn supervise_dock_lifetime(host_raw: isize, generation: u64) {
         None
     };
 
-    // Wait up to DOCK_APPEAR_TIMEOUT_MS for `KimporsDockMain` to appear.
     let deadline = Instant::now() + Duration::from_millis(DOCK_APPEAR_TIMEOUT_MS);
     let mut dock_hwnd = existing_hwnd;
     while dock_hwnd.is_none() && Instant::now() < deadline {
         if SHUTTING_DOWN.load(Ordering::Relaxed)
-            || DOCK_SWITCH_GEN.load(Ordering::SeqCst) != generation
+            || ACTIVE_DOCK_GEN.load(Ordering::SeqCst) != generation
         {
             return;
         }
         if let Some(ch) = spawned_child.as_mut() {
             if let Ok(Some(_)) = ch.try_wait() {
-                // Dock exited immediately (crashed or refused to start)!
                 dock_hwnd = unsafe { FindWindowW(DOCK_WINDOW_CLASS, DOCK_WINDOW_TITLE).ok() };
                 if dock_hwnd.is_none() {
                     post_lost();
@@ -724,7 +848,6 @@ fn supervise_dock_lifetime(host_raw: isize, generation: u64) {
         return;
     };
 
-    // Hand over taskbar & tray ownership to the dock now that its window exists.
     unsafe {
         let _ = PostMessageW(
             Some(host),
@@ -734,49 +857,102 @@ fn supervise_dock_lifetime(host_raw: isize, generation: u64) {
         );
     }
 
-    // Monitor the dock process until it exits or generation is superseded.
+    watch_dock_window(host_raw, dock_hwnd.0 as isize, generation);
+}
+
+/// Watches an active `KimporsDockMain` window for process exit OR unresponsiveness (S3).
+fn watch_dock_window(host_raw: isize, dock_raw: isize, generation: u64) {
+    let host = HWND(host_raw as *mut c_void);
+    let dock_hwnd = HWND(dock_raw as *mut c_void);
     let mut pid = 0u32;
     unsafe {
         GetWindowThreadProcessId(dock_hwnd, Some(&mut pid));
     }
-    if pid != 0 {
-        if let Ok(h) = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, pid) } {
-            loop {
-                if SHUTTING_DOWN.load(Ordering::Relaxed)
-                    || DOCK_SWITCH_GEN.load(Ordering::SeqCst) != generation
-                {
-                    unsafe {
-                        let _ = CloseHandle(h);
-                    }
-                    return;
-                }
-                let w = unsafe { WaitForSingleObject(h, 500) };
-                if w == WAIT_OBJECT_0 || w == WAIT_FAILED {
-                    unsafe {
-                        let _ = CloseHandle(h);
-                    }
-                    break;
-                }
-            }
-        }
+    let proc_handle = if pid != 0 {
+        unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, pid).ok() }
     } else {
-        loop {
-            if SHUTTING_DOWN.load(Ordering::Relaxed)
-                || DOCK_SWITCH_GEN.load(Ordering::SeqCst) != generation
-            {
-                return;
+        None
+    };
+
+    let mut hung_strikes = 0u32;
+    loop {
+        if SHUTTING_DOWN.load(Ordering::Relaxed)
+            || ACTIVE_DOCK_GEN.load(Ordering::SeqCst) != generation
+        {
+            if let Some(h) = proc_handle {
+                unsafe {
+                    let _ = CloseHandle(h);
+                }
             }
-            if unsafe { !IsWindow(Some(dock_hwnd)).as_bool() } {
+            return;
+        }
+
+        if let Some(h) = proc_handle {
+            let w = unsafe { WaitForSingleObject(h, 1_500) };
+            if w == WAIT_OBJECT_0 || w == WAIT_FAILED {
+                unsafe {
+                    let _ = CloseHandle(h);
+                }
                 break;
             }
-            std::thread::sleep(Duration::from_millis(500));
+        } else {
+            std::thread::sleep(Duration::from_millis(1_500));
+        }
+
+        if !unsafe { IsWindow(Some(dock_hwnd)).as_bool() } {
+            if let Some(h) = proc_handle {
+                unsafe {
+                    let _ = CloseHandle(h);
+                }
+            }
+            break;
+        }
+
+        if !is_window_responsive(dock_hwnd) {
+            hung_strikes += 1;
+            if hung_strikes >= DOCK_HUNG_STRIKES_LIMIT {
+                if let Some(h) = proc_handle {
+                    unsafe {
+                        let _ = CloseHandle(h);
+                    }
+                }
+                break;
+            }
+        } else {
+            hung_strikes = 0;
         }
     }
 
     if !SHUTTING_DOWN.load(Ordering::Relaxed)
-        && DOCK_SWITCH_GEN.load(Ordering::SeqCst) == generation
+        && ACTIVE_DOCK_GEN.load(Ordering::SeqCst) == generation
     {
-        post_lost();
+        unsafe {
+            let _ = PostMessageW(
+                Some(host),
+                WM_DOCK_FAILED_OR_EXITED,
+                WPARAM(generation as usize),
+                LPARAM(0),
+            );
+        }
+    }
+}
+
+fn is_window_responsive(hwnd: HWND) -> bool {
+    unsafe {
+        if !IsWindow(Some(hwnd)).as_bool() || IsHungAppWindow(hwnd).as_bool() {
+            return false;
+        }
+        let mut res = 0usize;
+        SendMessageTimeoutW(
+            hwnd,
+            WM_NULL,
+            WPARAM(0),
+            LPARAM(0),
+            SMTO_ABORTIFHUNG | SMTO_BLOCK,
+            1_500,
+            Some(&mut res),
+        )
+        .0 != 0
     }
 }
 
@@ -791,149 +967,218 @@ unsafe extern "system" fn host_wnd_proc(
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, cs.lpCreateParams as isize);
         return DefWindowProcW(hwnd, msg, wp, lp);
     }
-    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut ShellApp;
+    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const RefCell<ShellApp>;
     if ptr.is_null() {
         return DefWindowProcW(hwnd, msg, wp, lp);
     }
+    let cell = &*ptr;
 
-    // Handle confirmation dialog BEFORE borrowing `&mut ShellApp` to prevent re-entrancy UB (#32).
-    if msg == WM_TASKBAR_RESTORE_EXPLORER {
-        let is_real = (&*ptr).real_shell;
-        if is_real {
-            let res = MessageBoxW(
-                None,
-                w!("Restore Windows Explorer as your desktop shell now?"),
-                w!("Kimpor Shell"),
-                MB_YESNO | MB_ICONQUESTION,
+    let mut ops = DeferredShellOps::default();
+    let result = {
+        let Ok(mut app) = cell.try_borrow_mut() else {
+            return DefWindowProcW(hwnd, msg, wp, lp);
+        };
+
+        if msg != 0 && msg == app.settings_msg {
+            let ok = app.handle_settings_changed(&mut ops);
+            Some(LRESULT(if ok { 1 } else { 0 }))
+        } else if app.session.shell_hook_msg != 0 && msg == app.session.shell_hook_msg {
+            app.handle_shell_hook(wp.0, lp.0);
+            Some(LRESULT(0))
+        } else {
+            match msg {
+                WM_DESKTOP_PAINTED_OK => {
+                    app.desktop_painted = true;
+                    app.maybe_signal_guard_ready();
+                    Some(LRESULT(0))
+                }
+                WM_TASKBAR_PAINTED_OK => {
+                    app.bar_ready = true;
+                    app.maybe_signal_guard_ready();
+                    Some(LRESULT(0))
+                }
+                WM_TASKBAR_RENDER_FAILED => {
+                    // Ongoing render failure (S6): exit non-zero so guard restarts/recovers.
+                    if app.real_shell {
+                        app.begin_shutdown(2, &mut ops);
+                    }
+                    Some(LRESULT(0))
+                }
+                WM_DOCK_READY => {
+                    app.on_dock_ready(wp.0 as u64, &mut ops);
+                    Some(LRESULT(0))
+                }
+                WM_DOCK_FAILED_OR_EXITED => {
+                    app.on_dock_lost(wp.0 as u64, &mut ops);
+                    Some(LRESULT(0))
+                }
+                WM_FINISH_SWITCH_WIN11 => {
+                    if !app.ensure_win11_taskbar_and_tray_sync() {
+                        app.begin_shutdown(1, &mut ops);
+                    }
+                    Some(LRESULT(0))
+                }
+                tray_host::WM_TRAY_UPDATED => {
+                    if let Some(tb) = &mut app.taskbar {
+                        tb.refresh_tray();
+                    }
+                    Some(LRESULT(0))
+                }
+                hotkeys::WM_SHELL_HOTKEY => {
+                    app.handle_hotkey(wp.0, &mut ops);
+                    Some(LRESULT(0))
+                }
+                WM_TASKBAR_OPEN_START => {
+                    app.prepare_toggle_start(wp.0 != 0, &mut ops);
+                    Some(LRESULT(0))
+                }
+                WM_TASKBAR_SHOW_DESKTOP => {
+                    app.toggle_show_desktop();
+                    Some(LRESULT(0))
+                }
+                WM_TASKBAR_USE_DOCK => {
+                    if app.real_shell {
+                        let _ = write_taskbar(&app.config_dir, Taskbar::Kimpor);
+                        let _ = app.request_taskbar_mode(Taskbar::Kimpor, false, &mut ops);
+                    }
+                    Some(LRESULT(0))
+                }
+                WM_TASKBAR_RESTORE_EXPLORER => {
+                    if app.real_shell {
+                        ops.ask_restore_explorer_confirm = true;
+                    }
+                    Some(LRESULT(0))
+                }
+                WM_START_PIN_TASKBAR => {
+                    for (name, target) in take_pending_taskbar_pins() {
+                        if let Some(tb) = &mut app.taskbar {
+                            tb.pin_app(name, target);
+                        }
+                    }
+                    Some(LRESULT(0))
+                }
+                WM_START_RESTORE_EXPLORER => {
+                    if app.real_shell {
+                        app.begin_shutdown(guard_core::EXIT_RESTORE_EXPLORER as i32, &mut ops);
+                    }
+                    Some(LRESULT(0))
+                }
+                WM_SETTINGCHANGE => {
+                    app.refresh_theme();
+                    if wp.0 == SPI_SETDESKWALLPAPER.0 as usize {
+                        if let Some(d) = &app.desktop {
+                            d.reload_wallpaper();
+                        }
+                    }
+                    Some(LRESULT(0))
+                }
+                WM_DWMCOLORIZATIONCOLORCHANGED => {
+                    app.refresh_theme();
+                    Some(LRESULT(0))
+                }
+                WM_DISPLAYCHANGE => {
+                    app.handle_display_change(&mut ops);
+                    Some(LRESULT(0))
+                }
+                WM_QUERYENDSESSION => Some(LRESULT(1)),
+                WM_ENDSESSION => {
+                    if wp.0 != 0 {
+                        app.begin_shutdown(guard_core::EXIT_SESSION_END as i32, &mut ops);
+                    }
+                    Some(LRESULT(0))
+                }
+                WM_CLOSE => {
+                    app.begin_shutdown(0, &mut ops);
+                    Some(LRESULT(0))
+                }
+                _ => None,
+            }
+        }
+    }; // RefCell<ShellApp> borrow DROPPED before any synchronous Win32 window calls (S10)!
+
+    // Execute deferred Win32 calls safely outside any `&mut ShellApp` borrow.
+    for h in ops.destroy_hwnds {
+        if !h.is_invalid() {
+            let _ = DestroyWindow(h);
+        }
+    }
+    for (h, z, r) in ops.reposition_windows {
+        if !h.is_invalid() {
+            let _ = SetWindowPos(
+                h,
+                Some(z),
+                r.left,
+                r.top,
+                r.right - r.left,
+                r.bottom - r.top,
+                SWP_NOACTIVATE,
             );
-            if res == IDYES && IsWindow(Some(hwnd)).as_bool() {
-                let fresh = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut ShellApp;
-                if !fresh.is_null() {
-                    (&mut *fresh).shutdown(guard_core::EXIT_RESTORE_EXPLORER as i32);
+        }
+    }
+    if let Some((anchor, focus_search)) = ops.toggle_start {
+        if let Ok(app) = cell.try_borrow() {
+            if let Some(s) = &app.start_menu {
+                s.toggle(anchor, focus_search);
+            }
+        }
+    }
+    if ops.ask_restore_explorer_confirm {
+        let res = MessageBoxW(
+            None,
+            w!("Restore Windows Explorer as your desktop shell now?"),
+            w!("Kimpor Shell"),
+            MB_YESNO | MB_ICONQUESTION,
+        );
+        if res == IDYES && IsWindow(Some(hwnd)).as_bool() {
+            let mut shut_ops = DeferredShellOps::default();
+            if let Ok(mut app) = cell.try_borrow_mut() {
+                app.begin_shutdown(guard_core::EXIT_RESTORE_EXPLORER as i32, &mut shut_ops);
+            }
+            for h in shut_ops.destroy_hwnds {
+                if !h.is_invalid() {
+                    let _ = DestroyWindow(h);
                 }
             }
+            if let Some(code) = shut_ops.post_quit {
+                PostQuitMessage(code);
+            }
         }
-        return LRESULT(0);
+    }
+    if let Some(code) = ops.post_quit {
+        PostQuitMessage(code);
     }
 
-    let app = &mut *ptr;
+    result.unwrap_or_else(|| DefWindowProcW(hwnd, msg, wp, lp))
+}
 
-    if msg != 0 && msg == app.settings_msg {
-        if app.real_shell {
-            let wanted = read_taskbar(&app.config_dir);
-            app.request_taskbar_mode(wanted);
+/// Side-effect-free startup self-test for `install.ps1` (S1): verifies COM + Direct2D + DirectWrite
+/// initialize cleanly without creating any window, touching the registry, or writing any file.
+fn run_self_test() -> i32 {
+    unsafe {
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        let hr = OleInitialize(None);
+        if hr.is_err() {
+            return 2;
         }
-        return LRESULT(0);
-    }
-    if app.session.shell_hook_msg != 0 && msg == app.session.shell_hook_msg {
-        app.handle_shell_hook(wp.0, lp.0);
-        return LRESULT(0);
-    }
-
-    match msg {
-        WM_DESKTOP_PAINTED_OK => {
-            app.desktop_painted = true;
-            app.maybe_signal_guard_ready();
-            LRESULT(0)
-        }
-        WM_TASKBAR_PAINTED_OK => {
-            app.bar_ready = true;
-            app.maybe_signal_guard_ready();
-            LRESULT(0)
-        }
-        WM_DOCK_READY => {
-            app.on_dock_ready(wp.0 as u64);
-            LRESULT(0)
-        }
-        WM_DOCK_FAILED_OR_EXITED => {
-            app.on_dock_lost(wp.0 as u64);
-            LRESULT(0)
-        }
-        WM_FINISH_SWITCH_WIN11 => {
-            app.ensure_win11_taskbar_active();
-            LRESULT(0)
-        }
-        tray_host::WM_TRAY_UPDATED => {
-            if let Some(tb) = &mut app.taskbar {
-                tb.refresh_tray();
-            }
-            LRESULT(0)
-        }
-        hotkeys::WM_SHELL_HOTKEY => {
-            app.handle_hotkey(wp.0);
-            LRESULT(0)
-        }
-        WM_TASKBAR_OPEN_START => {
-            app.toggle_start(wp.0 != 0);
-            LRESULT(0)
-        }
-        WM_TASKBAR_SHOW_DESKTOP => {
-            app.toggle_show_desktop();
-            LRESULT(0)
-        }
-        WM_TASKBAR_USE_DOCK => {
-            if app.real_shell {
-                let _ = write_taskbar(&app.config_dir, Taskbar::Kimpor);
-                app.request_taskbar_mode(Taskbar::Kimpor);
-            }
-            LRESULT(0)
-        }
-        WM_START_PIN_TASKBAR => {
-            for (name, target) in take_pending_taskbar_pins() {
-                if let Some(tb) = &mut app.taskbar {
-                    tb.pin_app(name, target);
-                }
-            }
-            LRESULT(0)
-        }
-        WM_START_RESTORE_EXPLORER => {
-            if app.real_shell {
-                app.shutdown(guard_core::EXIT_RESTORE_EXPLORER as i32);
-            }
-            LRESULT(0)
-        }
-        WM_SETTINGCHANGE => {
-            app.refresh_theme();
-            if wp.0 == SPI_SETDESKWALLPAPER.0 as usize {
-                if let Some(d) = &app.desktop {
-                    d.reload_wallpaper();
-                }
-            }
-            LRESULT(0)
-        }
-        WM_DWMCOLORIZATIONCOLORCHANGED => {
-            app.refresh_theme();
-            LRESULT(0)
-        }
-        WM_DISPLAYCHANGE => {
-            app.handle_display_change();
-            LRESULT(0)
-        }
-        WM_QUERYENDSESSION => LRESULT(1),
-        WM_ENDSESSION => {
-            if wp.0 != 0 {
-                app.shutdown(guard_core::EXIT_SESSION_END as i32);
-            }
-            LRESULT(0)
-        }
-        WM_CLOSE => {
-            app.shutdown(0);
-            LRESULT(0)
-        }
-        _ => DefWindowProcW(hwnd, msg, wp, lp),
+        let ok = D2d::new().is_ok();
+        OleUninitialize();
+        if ok { 0 } else { 3 }
     }
 }
 
 fn main() {
+    if std::env::args().any(|a| a == "--self-test") {
+        std::process::exit(run_self_test());
+    }
+
     let preview = std::env::args().any(|a| a == "--preview");
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-        // OleInitialize is required for desktop OLE Drag & Drop (RegisterDragDrop / DoDragDrop).
         let _ = OleInitialize(None);
     }
 
     let exit_code = match D2d::new().and_then(|d2d| ShellApp::create(d2d, preview)) {
-        Ok(mut app) => {
+        Ok(app_cell) => {
             let mut msg = MSG::default();
             unsafe {
                 while GetMessageW(&mut msg, None, 0, 0).as_bool() {
@@ -941,10 +1186,19 @@ fn main() {
                     DispatchMessageW(&msg);
                 }
             }
-            let code = app.exit_code.unwrap_or(msg.wParam.0 as i32);
+            let code = app_cell
+                .borrow()
+                .exit_code
+                .unwrap_or(msg.wParam.0 as i32);
             hotkeys::stop();
             tray_host::stop();
-            app.session.deactivate();
+            let host_hwnd = app_cell.borrow().host_hwnd;
+            if !host_hwnd.is_invalid() {
+                unsafe {
+                    SetWindowLongPtrW(host_hwnd, GWLP_USERDATA, 0);
+                }
+            }
+            app_cell.borrow_mut().session.deactivate();
             code
         }
         Err(_) => 1,
@@ -962,15 +1216,24 @@ mod tests {
 
     #[test]
     fn dock_handover_keeps_taskbar_until_dock_appears_and_reverts_if_dock_crashes() {
-        let s0 = ActiveTaskbarState::Windows11;
-        // Request switch to Kimpor -> enters SwitchingToDock (Windows 11 taskbar still alive!)
-        let (s1, tr1) = transition_on_request(s0, Taskbar::Kimpor, 1);
-        assert_eq!(s1, ActiveTaskbarState::SwitchingToDock { generation: 1 });
+        let mut sup = TaskbarSupervisor::default();
+
+        // Request switch to Kimpor (dock not up yet) -> enters SwitchingToDock (gen 1)
+        let tr1 = sup.request(Taskbar::Kimpor, false);
+        assert_eq!(sup.state, ActiveTaskbarState::SwitchingToDock { generation: 1 });
         assert_eq!(tr1, DockTransition::SpawnDockAndWait { generation: 1 });
+        assert_eq!(sup.active_generation, 1);
+
+        // CRITICAL S3 regression test: a second switch-to-Kimpor request while switching MUST NOT
+        // bump active_generation (otherwise it would kill the running watchdog!).
+        let tr_dup = sup.request(Taskbar::Kimpor, false);
+        assert_eq!(tr_dup, DockTransition::NoOp);
+        assert_eq!(sup.active_generation, 1);
+        assert_eq!(sup.state, ActiveTaskbarState::SwitchingToDock { generation: 1 });
 
         // Dock fails to appear -> immediately reverts to Windows11 without calling --quit.
-        let (s_fail, tr_fail) = transition_on_dock_lost(s1, 1);
-        assert_eq!(s_fail, ActiveTaskbarState::Windows11);
+        let tr_fail = sup.on_dock_lost(1);
+        assert_eq!(sup.state, ActiveTaskbarState::Windows11);
         assert_eq!(
             tr_fail,
             DockTransition::RevertToWindows11 {
@@ -978,20 +1241,25 @@ mod tests {
             }
         );
 
-        // Request switch again (gen 2), dock appears -> commits handover!
-        let (s2, _) = transition_on_request(ActiveTaskbarState::Windows11, Taskbar::Kimpor, 2);
-        let (s3, tr3) = transition_on_dock_ready(s2, 2);
-        assert_eq!(s3, ActiveTaskbarState::DockActive { generation: 2 });
+        // Request switch again (gen 3), dock appears -> commits handover!
+        let tr2 = sup.request(Taskbar::Kimpor, false);
+        let gen2 = sup.active_generation;
+        assert_eq!(tr2, DockTransition::SpawnDockAndWait { generation: gen2 });
+        let tr3 = sup.on_dock_ready(gen2);
+        assert_eq!(sup.state, ActiveTaskbarState::DockActive { generation: gen2 });
         assert_eq!(tr3, DockTransition::CommitDockHandover);
 
-        // Stale gen 1 notification is ignored while gen 2 is active.
-        let (s_stale, tr_stale) = transition_on_dock_lost(s3, 1);
-        assert_eq!(s_stale, s3);
-        assert_eq!(tr_stale, DockTransition::NoOp);
+        // Duplicate Kimpor request while DockActive ALSO leaves active_generation untouched!
+        assert_eq!(sup.request(Taskbar::Kimpor, true), DockTransition::NoOp);
+        assert_eq!(sup.active_generation, gen2);
 
-        // Dock crashes later (gen 2) -> reverts to Windows11 automatically!
-        let (s4, tr4) = transition_on_dock_lost(s3, 2);
-        assert_eq!(s4, ActiveTaskbarState::Windows11);
+        // Stale gen 1 notification is ignored while gen2 is active.
+        assert_eq!(sup.on_dock_lost(1), DockTransition::NoOp);
+        assert_eq!(sup.state, ActiveTaskbarState::DockActive { generation: gen2 });
+
+        // Dock crashes or hangs later (gen2) -> reverts to Windows11 automatically!
+        let tr4 = sup.on_dock_lost(gen2);
+        assert_eq!(sup.state, ActiveTaskbarState::Windows11);
         assert_eq!(
             tr4,
             DockTransition::RevertToWindows11 {
@@ -999,9 +1267,15 @@ mod tests {
             }
         );
 
+        // Existing dock already present (e.g. dock called notify_shell()) -> AcceptExistingDock immediately!
+        let tr_existing = sup.request(Taskbar::Kimpor, true);
+        let gen3 = sup.active_generation;
+        assert_eq!(tr_existing, DockTransition::AcceptExistingDock { generation: gen3 });
+        assert_eq!(sup.state, ActiveTaskbarState::DockActive { generation: gen3 });
+
         // User requests Windows11 while dock is active -> quits dock first then restores Windows11.
-        let (s5, tr5) = transition_on_request(s3, Taskbar::Windows11, 3);
-        assert_eq!(s5, ActiveTaskbarState::Windows11);
+        let tr5 = sup.request(Taskbar::Windows11, true);
+        assert_eq!(sup.state, ActiveTaskbarState::Windows11);
         assert_eq!(
             tr5,
             DockTransition::RevertToWindows11 {
