@@ -187,7 +187,6 @@ impl App {
         let (tx, rx) = channel();
         let out = Poster { tx, wake: wnd::wake };
         let (monitor, scale) = primary_monitor();
-        wnd::create(Id::Main)?;
         let (dock, bar) = (Dock::new()?, Bar::new()?);
         if cfg.first_run {
             cfg.pins = apps::default_pins();
@@ -244,9 +243,6 @@ impl App {
     }
 
     fn start(&mut self, autostart: bool) -> Result<()> {
-        if self.replace_active() {
-            self.take_over();
-        }
         self.dock.items.push(Item::new(Kind::Launcher, true));
         let clear = self.ctx.cfg.clear_icons;
         let pins: Vec<AppInfo> = self.ctx.cfg.pins.iter().filter_map(|p| apps::pinned(p, clear)).collect();
@@ -258,18 +254,39 @@ impl App {
             self.dock.revive(i);
         }
         self.sync_windows();
+        self.bar.update();
+        self.st.dark = crate::sys::theme::is_dark();
+        // Prepare GPU-backed surfaces before creating KimporsDockMain so Kimpor Shell never
+        // drops its Windows 11 taskbar unless we can genuinely serve as the taskbar.
+        self.ctx.measure_monitor();
+        self.dock.resize(&mut self.ctx)?;
+        self.bar.resize(&self.ctx);
+        wnd::show(self.edge, false);
+        self.edge_shown = false;
+
+        wnd::create(Id::Main)?;
+        let kimpor_shell = kimpor_common::shell_running();
+        if !cfg!(feature = "snapshot") {
+            let dir = kimpor_common::config_dir();
+            if should_claim_taskbar_on_manual_start(autostart, kimpor_shell, kimpor_common::read_taskbar(&dir)) {
+                let _ = kimpor_common::write_taskbar(&dir, kimpor_common::Taskbar::Kimpor);
+                let _ = kimpor_common::notify_shell();
+            }
+        }
+        if self.replace_active() {
+            self.take_over();
+        }
         self.load_icons(false);
         self.check_trash();
         if self.ctx.cfg.first_run {
             self.ctx.cfg.first_run = false;
-            if should_save_on_start(true, autostart, kimpor_common::shell_running()) {
+            if should_save_on_start(true, autostart, kimpor_shell) {
                 self.ctx.cfg.save();
             }
         }
-        self.bar.update();
-        self.st.dark = crate::sys::theme::is_dark();
         self.ctx.worker.send(Cmd::Glance);
-        self.layout()?;
+        tray::resize(bar::tray_icon(self.ctx.scale) as u32);
+        self.reserve();
         let list = self.tracker.windows();
         let over = self.overlaps(&list);
         self.over_is(over);
@@ -1598,22 +1615,32 @@ impl App {
                 }
             }
             Do::SetOutput(id) => self.ctx.worker.send(Cmd::Output(id)),
-            Do::Windows11Taskbar => self.switch_to_windows11_taskbar(),
-            Do::Quit => self.running = false,
+            Do::Windows11Taskbar => self.handover_and_quit(),
+            Do::Quit => {
+                if menu_quit_hands_over(kimpor_common::shell_running()) {
+                    self.handover_and_quit();
+                } else {
+                    self.running = false;
+                }
+            }
             Do::Size | Do::Magnify => {}
         }
     }
 
-    fn switch_to_windows11_taskbar(&mut self) {
-        let _ = write_windows11_taskbar(&kimpor_common::config_dir());
-        taskbar::watch(false);
-        hooks::stop();
-        tray::stop();
-        self.release_space();
-        self.shell.flush();
-        self.switched_taskbar = true;
-        let _ = kimpor_common::notify_shell();
-        self.running = false;
+    fn handover_and_quit(&mut self) {
+        let dir = kimpor_common::config_dir();
+        match handover_to_windows11(|tb| kimpor_common::write_taskbar(&dir, tb), kimpor_common::notify_shell) {
+            HandoverOutcome::Quit => {
+                taskbar::watch(false);
+                hooks::stop();
+                tray::stop();
+                self.release_space();
+                self.shell.flush();
+                self.switched_taskbar = true;
+                self.running = false;
+            }
+            HandoverOutcome::KeepRunning(msg) => notify_error(msg),
+        }
     }
 
     fn slide(&mut self, d: Do, v: f32) {
@@ -2559,8 +2586,50 @@ fn settings_menu_options(kimpor_shell: bool, has_explorer: bool) -> SettingsMenu
     }
 }
 
-fn write_windows11_taskbar(dir: &std::path::Path) -> std::io::Result<()> {
-    kimpor_common::write_taskbar(dir, kimpor_common::Taskbar::Windows11)
+/// Under the Kimpor shell, starting the dock by hand (not `--autostart`) while the stored choice
+/// is `Windows11` switches the shell over to `Kimpor`.
+fn should_claim_taskbar_on_manual_start(autostart: bool, kimpor_shell: bool, stored: kimpor_common::Taskbar) -> bool {
+    !autostart && kimpor_shell && stored != kimpor_common::Taskbar::Kimpor
+}
+
+/// Under the Kimpor shell, menu Quit must hand over to the Windows 11 taskbar so the user is
+/// never left with no taskbar. External `WM_CLOSE` / `--quit` bypasses this and only quits.
+fn menu_quit_hands_over(kimpor_shell: bool) -> bool {
+    kimpor_shell
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum HandoverOutcome {
+    Quit,
+    KeepRunning(String),
+}
+
+fn handover_to_windows11(
+    mut write: impl FnMut(kimpor_common::Taskbar) -> std::io::Result<()>,
+    notify: impl FnOnce() -> bool,
+) -> HandoverOutcome {
+    if let Err(e) = write(kimpor_common::Taskbar::Windows11) {
+        return HandoverOutcome::KeepRunning(format!(
+            "Could not switch to the Windows 11 taskbar (failed to save shell.ini: {e}).\n\nKimpor's Dock will stay running so you keep a taskbar."
+        ));
+    }
+    if !notify() {
+        let _ = write(kimpor_common::Taskbar::Kimpor);
+        return HandoverOutcome::KeepRunning(
+            "Could not switch to the Windows 11 taskbar because Kimpor Shell did not respond.\n\nKimpor's Dock will stay running so you keep a taskbar.".into(),
+        );
+    }
+    HandoverOutcome::Quit
+}
+
+fn notify_error(msg: String) {
+    if cfg!(feature = "snapshot") {
+        return;
+    }
+    let _ = std::thread::Builder::new().name("alert".into()).stack_size(128 << 10).spawn(move || {
+        let text = windows::core::HSTRING::from(msg);
+        unsafe { MessageBoxW(None, &text, windows::core::w!("Kimpor's Dock"), MB_ICONERROR) };
+    });
 }
 
 #[cfg(test)]
@@ -2579,6 +2648,14 @@ mod tests {
     }
 
     #[test]
+    fn manual_start_under_kimpor_shell_claims_taskbar_when_windows11() {
+        assert!(should_claim_taskbar_on_manual_start(false, true, kimpor_common::Taskbar::Windows11));
+        assert!(!should_claim_taskbar_on_manual_start(false, true, kimpor_common::Taskbar::Kimpor));
+        assert!(!should_claim_taskbar_on_manual_start(true, true, kimpor_common::Taskbar::Windows11));
+        assert!(!should_claim_taskbar_on_manual_start(false, false, kimpor_common::Taskbar::Windows11));
+    }
+
+    #[test]
     fn settings_menu_adapts_to_shell() {
         assert_eq!(
             settings_menu_options(false, true),
@@ -2588,6 +2665,8 @@ mod tests {
             settings_menu_options(true, false),
             SettingsMenuOptions { replace_taskbar: false, open_at_login: false, windows11_taskbar: true }
         );
+        assert!(menu_quit_hands_over(true));
+        assert!(!menu_quit_hands_over(false));
     }
 
     #[test]
@@ -2604,13 +2683,34 @@ mod tests {
     }
 
     #[test]
-    fn switching_to_windows11_taskbar_writes_shell_ini() {
+    fn handover_to_windows11_handles_success_and_failures() {
         let dir = std::env::temp_dir().join(format!("kimpors-dock-switch-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         kimpor_common::write_taskbar(&dir, kimpor_common::Taskbar::Kimpor).unwrap();
+
+        // Write fails: keep running, notify is never called, stored value stays Kimpor.
+        let mut notified = false;
+        let out = handover_to_windows11(
+            |_| Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "locked")),
+            || {
+                notified = true;
+                true
+            },
+        );
+        assert!(matches!(out, HandoverOutcome::KeepRunning(ref m) if m.contains("shell.ini")));
+        assert!(!notified);
         assert_eq!(kimpor_common::read_taskbar(&dir), kimpor_common::Taskbar::Kimpor);
-        write_windows11_taskbar(&dir).unwrap();
+
+        // Notify fails: keep running, stored value reverted back to Kimpor.
+        let out = handover_to_windows11(|tb| kimpor_common::write_taskbar(&dir, tb), || false);
+        assert!(matches!(out, HandoverOutcome::KeepRunning(ref m) if m.contains("Kimpor Shell")));
+        assert_eq!(kimpor_common::read_taskbar(&dir), kimpor_common::Taskbar::Kimpor);
+
+        // Both succeed: stored value is Windows11 and dock quits.
+        let out = handover_to_windows11(|tb| kimpor_common::write_taskbar(&dir, tb), || true);
+        assert_eq!(out, HandoverOutcome::Quit);
         assert_eq!(kimpor_common::read_taskbar(&dir), kimpor_common::Taskbar::Windows11);
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

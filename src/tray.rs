@@ -216,7 +216,7 @@ unsafe fn run() {
         match tray_mode(kimpor_common::shell_running(), !real.is_invalid()) {
             Mode::Standalone => {
                 // Wait briefly if Kimpor shell is still tearing down its own Shell_TrayWnd.
-                for _ in 0..40 {
+                for _ in 0..120 {
                     if !taskbar::kimpor_shell_tray_present() {
                         break;
                     }
