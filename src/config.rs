@@ -1,11 +1,13 @@
 //! Settings: a small `key=value` file in %APPDATA%\KimporsDock.
 
+use kimpor_common::Style;
 use std::path::PathBuf;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Config {
     /// Icon size in dips.
     pub icon: f32,
+    pub style: Option<Style>,
     /// Peak magnification, 1 = off.
     pub magnify: f32,
     pub autohide: bool,
@@ -31,6 +33,7 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             icon: 48.0,
+            style: None,
             magnify: 1.5,
             autohide: false,
             fullscreen: true,
@@ -56,17 +59,32 @@ impl Config {
     }
 
     pub fn save(&self) {
+        let _ = self.try_save();
+    }
+
+    pub fn try_save(&self) -> std::io::Result<()> {
         let p = path();
-        let _ = std::fs::create_dir_all(p.parent().unwrap());
+        std::fs::create_dir_all(p.parent().unwrap())?;
         // Write-then-rename: a crash mid-write must not lose the pins.
         let tmp = p.with_extension("tmp");
-        if std::fs::write(&tmp, self.format()).is_ok() {
-            let _ = std::fs::rename(&tmp, &p);
-        }
+        std::fs::write(&tmp, self.format())?;
+        std::fs::rename(tmp, p)
+    }
+
+    pub fn glass(&self) -> bool {
+        self.style != Some(Style::Windows11)
+    }
+
+    pub fn magnification(&self) -> f32 {
+        if self.glass() { self.magnify } else { 1.0 }
+    }
+
+    pub fn glass_icons(&self) -> bool {
+        self.glass() && self.clear_icons
     }
 
     fn parse(s: &str) -> Self {
-        let mut c = Self { first_run: false, hidden: vec![], ..Self::default() };
+        let mut c = Self { first_run: false, style: Style::from_config(s), hidden: vec![], ..Self::default() };
         for line in s.lines() {
             let Some((k, v)) = line.split_once('=') else { continue };
             let v = v.trim();
@@ -95,6 +113,9 @@ impl Config {
             "icon={}\nmagnify={}\nautohide={}\nfullscreen={}\nclear_icons={}\nreplace={}\nin_captures={}\ntray={}\n",
             self.icon, self.magnify, b(self.autohide), b(self.fullscreen), b(self.clear_icons), b(self.replace), b(self.in_captures), b(self.tray)
         );
+        if let Some(style) = self.style {
+            s += &format!("style={}\n", style.name());
+        }
         if let Some(t) = self.taskbar {
             s += &format!("taskbar={t}\n");
         }
@@ -116,6 +137,10 @@ mod tests {
     fn round_trips() {
         let c = Config { icon: 52.0, autohide: true, fullscreen: false, clear_icons: true, replace: false, taskbar: Some(2), pins: vec!["C:\\a b=c.lnk".into()], first_run: false, ..Default::default() };
         assert_eq!(Config::parse(&c.format()), c);
+        for style in [Style::MacGlass, Style::Windows11] {
+            let c = Config { style: Some(style), ..c.clone() };
+            assert_eq!(Config::parse(&c.format()), c);
+        }
     }
 
     #[test]

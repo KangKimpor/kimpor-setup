@@ -28,7 +28,6 @@ pub enum Id {
     DockInput,
     Bar,
     /// A hair along the top of the screen that notices the pointer while the bar is away.
-    Edge,
     Panel,
     Hud,
     Menu,
@@ -44,7 +43,7 @@ pub enum Id {
 impl Id {
     fn from(v: isize) -> Option<Self> {
         use Id::*;
-        [Main, Dock, DockInput, Bar, Edge, Panel, Hud, Menu, Preview, Pad, Switch, Tip].into_iter().find(|i| *i as isize == v)
+        [Main, Dock, DockInput, Bar, Panel, Hud, Menu, Preview, Pad, Switch, Tip].into_iter().find(|i| *i as isize == v)
     }
 }
 
@@ -247,10 +246,10 @@ pub fn place(hwnd: HWND, r: RECT) {
     }
 }
 
-/// Moves a window and leaves everything else about it alone.
-pub fn shift(hwnd: HWND, x: i32, y: i32) {
+/// Resizes a layer without changing its stacking order.
+pub fn reshape(hwnd: HWND, r: RECT) {
     unsafe {
-        let _ = SetWindowPos(hwnd, None, x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_NOREDRAW);
+        let _ = SetWindowPos(hwnd, None, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
     }
 }
 
@@ -261,6 +260,9 @@ pub fn raise_topmost(hwnd: HWND) {
 }
 
 pub fn show(hwnd: HWND, on: bool) {
+    if cfg!(feature = "snapshot") && on {
+        return;
+    }
     unsafe {
         let _ = ShowWindow(hwnd, if on { SW_SHOWNA } else { SW_HIDE });
         if !on {
@@ -303,6 +305,7 @@ pub fn pasted() -> String {
 /// where it was a key that asked and not a click on us, we send some. (Borrowing the input queue of
 /// the app in front would work too, but if that app hangs, so do we.)
 pub fn focus(hwnd: HWND) {
+    if cfg!(feature = "snapshot") { return; }
     use windows::Win32::UI::Input::KeyboardAndMouse::VIRTUAL_KEY;
     for _ in 0..3 {
         unsafe {
@@ -335,9 +338,6 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 let _ = TrackMouseEvent(&mut t);
             }
             let (x, y) = xy();
-            if id == Id::Edge {
-                show(hwnd, false); // at once: a click may follow, and that is for the app below
-            }
             push(Event::Move(id, x, y));
         }
         WM_MOUSELEAVE => {
@@ -415,6 +415,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
         WM_TOGGLE => push(Event::Hook(HookKey::ControlCenter)),
         WM_SHOW_SETTINGS => push(Event::ShowSettings),
         WM_DISPLAYCHANGE | WM_DPICHANGED if id == Id::Main => push(Event::DisplayChanged),
+        WM_DWMCOLORIZATIONCOLORCHANGED if id == Id::Main => push(Event::SettingsChanged),
         WM_SETTINGCHANGE if id == Id::Main => push(match wp.0 as u32 {
             x if x == SPI_SETDESKWALLPAPER.0 => Event::WallpaperChanged,
             x if x == SPI_SETWORKAREA.0 => Event::WorkAreaChanged,

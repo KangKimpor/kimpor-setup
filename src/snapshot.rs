@@ -7,6 +7,8 @@
 
 use crate::app::App;
 use crate::capture::Job;
+use kimpor_common::Style;
+use std::path::Path;
 use crate::gfx::{Gpu, Shot};
 use crate::wnd::{Event, HookKey, Id};
 use std::env::var;
@@ -23,8 +25,7 @@ pub struct Desktop {
 
 impl Default for Desktop {
     fn default() -> Self {
-        let size = var("KIMPOR_SHOT_SIZE").unwrap_or_default();
-        let (w, h) = size.split_once('x').and_then(|(a, b)| Some((a.parse().ok()?, b.parse().ok()?))).unwrap_or((0, 0));
+        let (w, h) = monitor().map(|(r, _)| (r.right as usize, r.bottom as usize)).unwrap_or_default();
         let px = var("KIMPOR_SHOT_IN").ok().and_then(|p| std::fs::read(p).ok()).unwrap_or_default();
         assert_eq!(px.len(), w * h * 4, "KIMPOR_SHOT_IN must be raw BGRA of KIMPOR_SHOT_SIZE");
         Self { px, w, h }
@@ -75,6 +76,19 @@ impl Desktop {
     }
 }
 
+pub fn monitor() -> Option<(RECT, f32)> {
+    let size = var("KIMPOR_SHOT_SIZE").ok()?;
+    let (w, h) = size.split_once('x')?;
+    let (right, bottom) = (w.parse::<i32>().ok()?, h.parse::<i32>().ok()?);
+    let scale = var("KIMPOR_SHOT_SCALE").map(|s| s.parse::<f32>().unwrap()).unwrap_or(1.0);
+    assert!(right > 0 && bottom > 0 && (1.0..=3.0).contains(&scale));
+    Some((RECT { left: 0, top: 0, right, bottom }, scale))
+}
+
+pub fn dark() -> Option<bool> {
+    var("KIMPOR_SHOT_DARK").ok().map(|s| s == "1")
+}
+
 /// Measuring speed rather than looks: frames are not copied.
 pub fn benching() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -103,11 +117,11 @@ fn regressions(app: &mut App) {
     app.handle(Event::Hook(HookKey::ControlCenter));
     assert!(app.popups().1, "Control Center did not reopen");
     // The wheel right after edit mode, when the tile under the cursor no longer exists.
-    let (x, y) = app.panel_point(0.5, 7.15);
+    let (x, y) = app.panel_edit_point();
     app.handle(Event::Down(Id::Panel, x, y));
     app.handle(Event::Up(Id::Panel, x, y));
     run(app, 60);
-    let (x, y) = app.panel_point(0.05, 7.1);
+    let (x, y) = app.panel_edit_point();
     app.handle(Event::Move(Id::Panel, x, y));
     app.handle(Event::Key(Id::Panel, 0x1b));
     run(app, 60);
@@ -187,19 +201,17 @@ fn aside(app: &mut App) {
     away(app);
     pass(app, 200);
     assert_eq!(app.in_view(), (false, false), "answered to a pointer passing by");
+    app.handle(Event::Move(Id::Main, w * 0.5, 0.0));
+    pass(app, 500);
+    assert_eq!(app.in_view(), (false, false), "the top edge revealed the strip");
+
     app.handle(Event::Move(Id::DockInput, w * 0.5, h - 1.0));
     pass(app, 500);
-    assert_eq!(app.in_view(), (false, true), "the dock did not come");
+    assert_eq!(app.in_view(), (true, true), "the bottom edge did not reveal the whole strip");
     app.handle(Event::Leave(Id::DockInput));
-    away(app);
-    pass(app, 900);
-    assert_eq!(app.in_view(), (false, false), "the dock did not leave");
-
-    app.handle(Event::Move(Id::Edge, w * 0.5, 0.0));
-    pass(app, 500);
-    assert_eq!(app.in_view(), (true, false), "the bar did not come");
+    app.handle(Event::Move(Id::Bar, w * 0.08, h - 10.0));
     pass(app, 1200);
-    assert_eq!(app.in_view(), (true, false), "the bar left from under the pointer");
+    assert_eq!(app.in_view(), (true, true), "the strip left from under the pointer");
     app.handle(Event::Leave(Id::Bar));
     away(app);
     pass(app, 900);
@@ -207,7 +219,8 @@ fn aside(app: &mut App) {
 
     app.handle(Event::Hook(HookKey::ControlCenter));
     pass(app, 1200);
-    assert_eq!((app.in_view().0, app.popups().1), (true, true), "Control Center without its bar");
+    assert!(app.popups().1, "Control Center did not open");
+    assert_eq!(app.in_view(), (true, true), "Control Center without its strip");
     app.handle(Event::Key(Id::Panel, 0x1b));
     pass(app, 1000);
     assert_eq!(app.in_view(), (false, false), "the bar outstayed Control Center");
@@ -259,10 +272,29 @@ fn a_rest(app: &mut App) {
 }
 
 pub fn run() -> Result<()> {
-    let dir = var("KIMPOR_SHOT_OUT").unwrap_or_else(|_| ".".into());
-    // Without settings of its own it would take over the desktop of whoever runs it.
-    assert!(var("KIMPOR_CONFIG_DIR").is_ok(), "KIMPOR_CONFIG_DIR is not set");
+    let dir = var("KIMPOR_SHOT_OUT").map(std::path::PathBuf::from).unwrap_or_else(|_| ".".into());
+    let config = Path::new(&var("KIMPOR_CONFIG_DIR").expect("KIMPOR_CONFIG_DIR is not set")).join("config.ini");
+    assert!(std::fs::read_to_string(config).is_ok_and(|s| s.lines().any(|l| l.trim() == "replace=0")));
+    assert!(var("KIMPOR_SHOT_IN").is_ok() && monitor().is_some(), "missing offscreen desktop");
     let mut app = App::new(false)?;
+    if benching() {
+        bench(&mut app);
+        app.shutdown();
+        return Ok(());
+    }
+    for style in [Style::MacGlass, Style::Windows11] {
+        app.shot_style(style)?;
+        let out = dir.join(style.name());
+        std::fs::create_dir_all(&out).map_err(|_| windows::core::Error::from(E_FAIL))?;
+        frames(&mut app, &out, style)?;
+        regressions(&mut app);
+    }
+    app.shutdown();
+    Ok(())
+}
+
+fn frames(app: &mut App, dir: &Path, style: Style) -> Result<()> {
+    let dir = dir.display();
     let settle = |app: &mut App, frames: usize| {
         for _ in 0..frames {
             app.frame(DT);
@@ -279,53 +311,52 @@ pub fn run() -> Result<()> {
     app.composite(&format!("{dir}/menu-asked.bgra"))?;
     app.handle(Event::Key(Id::Menu, 0x1b));
     let save = |app: &App, name: &str| app.composite(&format!("{dir}/{name}.bgra"));
-    settle(&mut app, 60);
-    if var("KIMPOR_BENCH").is_ok() {
-        bench(&mut app);
-        app.shutdown();
-        return Ok(());
-    }
+    settle(app, 60);
     save(&app, "dock-rest")?;
 
     let (w, h) = app.size();
     for (name, f) in [("dock-hover", 0.50), ("dock-hover-left", 0.40)] {
         app.handle(Event::Move(Id::DockInput, w * f, h - 40.0));
-        settle(&mut app, 60);
+        settle(app, 60);
         save(&app, name)?;
     }
     app.handle(Event::RightUp(Id::DockInput, w * 0.40, h - 40.0));
-    settle(&mut app, 60);
+    settle(app, 60);
     save(&app, "menu-app")?;
     app.handle(Event::Down(Id::Menu, 5.0, 5.0));
     app.handle(Event::Leave(Id::DockInput));
-    settle(&mut app, 60);
+    settle(app, 60);
 
     app.handle(Event::Hook(HookKey::ControlCenter));
     let mut at = 0;
     for ms in [50, 100, 150, 220, 320] {
         let frame = ms * 120 / 1000;
-        settle(&mut app, frame - at);
+        settle(app, frame - at);
         at = frame;
         save(&app, &format!("panel-{ms:03}ms"))?;
     }
-    settle(&mut app, 120);
+    settle(app, 120);
     std::thread::sleep(std::time::Duration::from_millis(1500));
-    settle(&mut app, 60);
-    save(&app, "panel")?;
-    let (x, y) = app.panel_point(0.55, 6.55);
+    settle(app, 60);
+    assert!(app.popups().1 && app.control_anchor().1 == app.strip_top(), "Control Center lost its strip anchor");
+    if style == Style::Windows11 {
+        assert!(app.flat_without_capture(), "Windows 11 style captured a backdrop");
+    }
+    save(app, "panel")?;
+    let (x, y) = app.panel_sound_point(0.55);
     app.handle(Event::Down(Id::Panel, x, y));
-    settle(&mut app, 30);
+    settle(app, 30);
     save(&app, "panel-drag")?;
     app.handle(Event::Up(Id::Panel, x, y));
-    let (x, y) = app.panel_point(0.5, 7.15);
+    let (x, y) = app.panel_edit_point();
     app.handle(Event::Down(Id::Panel, x, y));
     app.handle(Event::Up(Id::Panel, x, y));
-    settle(&mut app, 120);
+    settle(app, 120);
     save(&app, "panel-edit")?;
     app.handle(Event::Key(Id::Panel, 0x1b));
-    settle(&mut app, 60);
-    app.handle(Event::RightUp(Id::Bar, 200.0, 10.0));
-    settle(&mut app, 60);
+    settle(app, 60);
+    app.handle(Event::RightUp(Id::Bar, 100.0, app.strip_top() + 10.0));
+    settle(app, 60);
     save(&app, "menu-settings")?;
     app.clear_icons();
     for _ in 0..60 {
@@ -341,32 +372,29 @@ pub fn run() -> Result<()> {
         std::thread::sleep(std::time::Duration::from_millis(8));
         app.frame(DT);
     });
-    wait(&mut app, 100);
+    wait(app, 100);
     app.handle(Event::Move(Id::DockInput, w * 0.5, h - 1.0));
-    wait(&mut app, 16);
+    wait(app, 16);
     save(&app, "aside-dock-coming")?;
-    wait(&mut app, 60);
-    app.handle(Event::Move(Id::Edge, w * 0.5, 0.0));
-    wait(&mut app, 60);
+    wait(app, 60);
+    wait(app, 60);
     save(&app, "aside-both")?;
     app.handle(Event::Hook(HookKey::Launcher));
-    wait(&mut app, 90);
+    wait(app, 90);
     save(&app, "pad")?;
     app.handle(Event::Wheel(Id::Pad, -3.0));
-    wait(&mut app, 60);
+    wait(app, 60);
     save(&app, "pad-scrolled")?;
     "co".chars().for_each(|c| app.handle(Event::Char(Id::Pad, c)));
-    wait(&mut app, 60);
+    wait(app, 60);
     save(&app, "pad-search")?;
     app.handle(Event::Hook(HookKey::Launcher));
-    wait(&mut app, 60);
+    wait(app, 60);
     app.handle(Event::Hook(HookKey::Switch(false)));
-    wait(&mut app, 90);
+    wait(app, 90);
     save(&app, "switch")?;
     app.handle(Event::Hook(HookKey::SwitchOff));
-    wait(&mut app, 60);
+    wait(app, 60);
     app.cover(false);
-    regressions(&mut app);
-    app.shutdown();
     Ok(())
 }

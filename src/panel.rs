@@ -134,6 +134,8 @@ pub struct Panel {
     pub hwnd: HWND,
     pub surface: Option<Surface>,
     pub win: RECT,
+    scale: f32,
+    max_rows: usize,
     pub open: bool,
     slots: Vec<Slot>,
     edit: bool,
@@ -158,6 +160,8 @@ impl Panel {
             hwnd: wnd::create(Id::Panel)?,
             surface: None,
             win: RECT::default(),
+            scale: 1.0,
+            max_rows: 0,
             open: false,
             slots: vec![],
             edit: false,
@@ -176,12 +180,25 @@ impl Panel {
         })
     }
 
+    #[cfg(feature = "snapshot")]
+    pub fn sound_point(&self, fraction: f32) -> (f32, f32) {
+        let i = self.slots.iter().position(|slot| slot.tile == Sound).expect("sound test tile");
+        let (start, end, y) = self.slider_track(i, self.scale);
+        (self.win.left as f32 + lerp(start, end, fraction), self.win.top as f32 + y)
+    }
+
+    #[cfg(feature = "snapshot")]
+    pub fn edit_point(&self) -> (f32, f32) {
+        let e = self.edit_btn;
+        (self.win.left as f32 + e.x + e.w * 0.5, self.win.top as f32 + e.y + e.h * 0.5)
+    }
+
     pub fn visible(&self) -> bool {
         self.surface.is_some()
     }
 
     /// Flows visible tiles into the grid, first fit, and returns them with the row count.
-    fn flow(ctx: &Ctx, st: &State, edit: bool) -> (Vec<(Tile, R, bool)>, usize) {
+    fn flow(ctx: &Ctx, st: &State, edit: bool, s: f32) -> (Vec<(Tile, R, bool)>, usize) {
         let has_explorer = crate::taskbar::has_explorer();
         let mut used = [[false; 4]; 16];
         let mut out = vec![];
@@ -200,29 +217,33 @@ impl Panel {
                 row[x..x + w].fill(true);
             }
             rows = rows.max(y + h);
-            let s = ctx.scale;
             let r = R { x: (SIDE + x as f32 * PITCH) * s, y: (SIDE + y as f32 * PITCH) * s, w: (w as f32 * PITCH - GAP) * s, h: (h as f32 * PITCH - GAP) * s };
             out.push((tile, r, on));
         }
         (out, rows)
     }
 
-    /// Prepares an invisible panel hanging from `anchor` (screen px). The caller fills the
+    /// Prepares an invisible panel opening above `anchor` (screen px). The caller fills the
     /// backdrop and then calls `reveal`.
     pub fn prepare(&mut self, ctx: &Ctx, st: &State, anchor: (f32, f32)) -> Result<()> {
-        let s = ctx.scale;
+        // Keep the edit grid on screen even at high scale, including the button below it.
+        let (_, rows) = Self::flow(ctx, st, true, 1.0);
+        let tall = rows as f32 * PITCH + 34.0 + SIDE * 2.0;
+        let available = anchor.1 - ctx.monitor.top as f32;
+        let s = ctx.scale.min(available / (tall - SIDE + 8.0));
+        self.scale = s;
+        self.max_rows = rows;
         let w = ((WIDTH + SIDE * 2.0) * s).ceil() as i32;
-        // Tall enough for edit mode, so toggling it never has to rebuild the surface.
-        let (_, rows) = Self::flow(ctx, st, true);
-        let h = ((rows as f32 * PITCH + 34.0 + SIDE * 2.0) * s).ceil() as i32;
+        let h = (tall * s).floor() as i32;
         let right = ctx.monitor.right + ((SIDE - 12.0) * s) as i32;
-        let top = (anchor.1 - (SIDE - 10.0) * s) as i32;
-        self.win = RECT { left: right - w, right, top, bottom: (top + h).min(ctx.monitor.bottom) };
+        let bottom = (anchor.1 + (SIDE - 8.0) * s) as i32;
+        let top = bottom - h;
+        self.win = RECT { left: right - w, right, top, bottom };
         self.surface = None; // a window can only have one composition target
-        self.surface = Some(Surface::new(&ctx.g, self.hwnd, w as u32, (self.win.bottom - top).max(1) as u32, true)?);
+        self.surface = Some(Surface::new(&ctx.g, self.hwnd, w as u32, (self.win.bottom - top).max(1) as u32, ctx.cfg.glass())?);
         wnd::place(self.hwnd, self.win);
         self.edit = false;
-        self.anchor = (anchor.0 - self.win.left as f32, SIDE * s);
+        self.anchor = (anchor.0 - self.win.left as f32, anchor.1 - top as f32);
         self.slots.clear();
         self.age = 0.0;
         self.edit_p.set(0.0);
@@ -256,13 +277,15 @@ impl Panel {
 
     /// Moves tiles to where they belong now; new ones grow out of the drop at the anchor.
     pub fn relayout(&mut self, ctx: &Ctx, st: &State) {
-        let s = ctx.scale;
-        let (tiles, rows) = Self::flow(ctx, st, self.edit);
+        let s = self.scale;
+        let (tiles, rows) = Self::flow(ctx, st, self.edit, s);
+        let offset = self.max_rows.saturating_sub(rows) as f32 * PITCH * s;
         // Tile numbers are about to change.
         (self.down, self.over) = (None, None);
         let first = self.slots.is_empty();
         let mut old = std::mem::take(&mut self.slots);
-        for (tile, to, enabled) in tiles {
+        for (tile, mut to, enabled) in tiles {
+            to.y += offset;
             let prev = old.iter().position(|o| o.tile == tile).map(|i| old.swap_remove(i));
             let slot = match prev {
                 Some(mut o) => {
@@ -290,7 +313,7 @@ impl Panel {
             self.slots.push(slot);
         }
         let (w, h) = (150.0 * s, 26.0 * s);
-        let to = R { x: SIDE * s + (WIDTH * s - w) * 0.5, y: (SIDE + rows as f32 * PITCH + 4.0) * s, w, h };
+        let to = R { x: SIDE * s + (WIDTH * s - w) * 0.5, y: (SIDE + rows as f32 * PITCH + 4.0) * s + offset, w, h };
         self.edit_btn = to;
         self.edit_p.to = 1.0;
         self.dirty = true;
@@ -325,8 +348,8 @@ impl Panel {
         (r.x + 40.0 * s, r.x + r.w - right * s, r.y + 43.0 * s)
     }
 
-    fn part_at(&self, ctx: &Ctx, x: f32, y: f32) -> Option<Part> {
-        let s = ctx.scale;
+    fn part_at(&self, x: f32, y: f32) -> Option<Part> {
+        let s = self.scale;
         if self.edit_btn.has(x, y) {
             return Some(Part::Edit);
         }
@@ -345,8 +368,8 @@ impl Panel {
         })
     }
 
-    fn slide(&mut self, ctx: &Ctx, i: usize, x: f32) -> Action {
-        let (a, b, _) = self.slider_track(i, ctx.scale);
+    fn slide(&mut self, i: usize, x: f32) -> Action {
+        let (a, b, _) = self.slider_track(i, self.scale);
         let v = ((x - a) / (b - a)).clamp(0.0, 1.0);
         self.dirty = true;
         if self.slots[i].tile == Sound {
@@ -358,12 +381,12 @@ impl Panel {
         }
     }
 
-    pub fn on_move(&mut self, ctx: &Ctx, sx: f32, sy: f32) -> Option<Action> {
+    pub fn on_move(&mut self, sx: f32, sy: f32) -> Option<Action> {
         let (x, y) = (sx - self.win.left as f32, sy - self.win.top as f32);
         if let Some(Part::Slider(i)) = self.down {
-            return Some(self.slide(ctx, i, x));
+            return Some(self.slide(i, x));
         }
-        let over = self.part_at(ctx, x, y);
+        let over = self.part_at(x, y);
         if over != self.over {
             self.over = over;
             self.dirty = true;
@@ -376,17 +399,17 @@ impl Panel {
         self.dirty = true;
     }
 
-    pub fn on_down(&mut self, ctx: &Ctx, sx: f32, sy: f32) -> Option<Action> {
+    pub fn on_down(&mut self, sx: f32, sy: f32) -> Option<Action> {
         if !self.open {
             return None;
         }
         let (x, y) = (sx - self.win.left as f32, sy - self.win.top as f32);
         self.dirty = true;
-        self.down = self.part_at(ctx, x, y);
+        self.down = self.part_at(x, y);
         self.over = self.down;
         match self.down {
             None => Some(Action::Close),
-            Some(Part::Slider(i)) => Some(self.slide(ctx, i, x)),
+            Some(Part::Slider(i)) => Some(self.slide(i, x)),
             _ => None,
         }
     }
@@ -395,7 +418,7 @@ impl Panel {
         let (x, y) = (sx - self.win.left as f32, sy - self.win.top as f32);
         self.dirty = true;
         let down = self.down.take()?;
-        if self.part_at(ctx, x, y) != Some(down) {
+        if self.part_at(x, y) != Some(down) {
             return None;
         }
         match down {
@@ -483,7 +506,8 @@ impl Panel {
 
     pub fn draw(&mut self, ctx: &mut Ctx, st: &State) -> Result<()> {
         let Some(surface) = self.surface.take() else { return Ok(()) };
-        let s = ctx.scale;
+        let s = self.scale;
+        let monitor_scale = std::mem::replace(&mut ctx.scale, s);
         let vis = self.vis.x.clamp(0.0, 1.0);
         ctx.shapes.clear();
         let mut q = std::mem::take(&mut ctx.quads);
@@ -508,12 +532,12 @@ impl Panel {
             let a = smooth(0.80, 1.0, slot.p.x) * dim;
             if a > 0.0 {
                 let knob = if matches!(self.down, Some(Part::Slider(j)) if std::ptr::eq(&self.slots[j], slot)) { self.knob.x } else { 0.0 };
-                content(ctx, &mut q, slot, r, k, surface.ink(), a * vis, fill, st, self.level.x, self.bright.x, knob, self.over);
+                content(ctx, &mut q, slot, r, k, ctx.ink(&surface), a * vis, fill, st, self.level.x, self.bright.x, knob, self.over);
             }
             if self.edit {
                 let inset = if small { 9.0 } else { 5.0 };
                 let (bx, by) = (r.x + inset * s, r.y + inset * s);
-                let (plate, sign) = if surface.ink() == WHITE { ([0.93, 0.93, 0.95, 1.0], INK) } else { ([0.42, 0.42, 0.45, 1.0], WHITE) };
+                let (plate, sign) = if ctx.ink(&surface) == WHITE { ([0.93, 0.93, 0.95, 1.0], INK) } else { ([0.42, 0.42, 0.45, 1.0], WHITE) };
                 q.disc(bx, by, 9.0 * s, alpha(plate, a.max(0.8) * vis));
                 let g = ctx.glyph(if slot.enabled { '\u{E738}' } else { '\u{E710}' }, 9.0);
                 q.mask_centered(&g, bx, by, alpha(sign, vis));
@@ -526,11 +550,12 @@ impl Panel {
         let (ex, ey) = (lerp(self.anchor.0, e.x + e.w * 0.5, ep), lerp(self.anchor.1, e.y + e.h * 0.5, ep));
         ctx.shapes.push(Shape { cx: ex, cy: ey, hx: ew * 0.5, hy: e.h * 0.5 * closing, radius: e.h * 0.5, fill: 0.0, lift: self.edit_hover.x * 0.6, opacity: ep.clamp(0.0, 1.0) });
         let t = ctx.label(if self.edit { "Done" } else { "Edit Controls" }, Face::Regular, 12.0, 0.0);
-        q.mask_centered(&t, ex, ey - 0.5 * s, alpha(surface.ink(), smooth(0.7, 1.0, ep) * 0.92 * vis));
+        q.mask_centered(&t, ex, ey - 0.5 * s, alpha(ctx.ink(&surface), smooth(0.7, 1.0, ep) * 0.92 * vis));
 
         let o = Optics { frost: 0.88, goo: 34.0 * s * smooth(0.02, 0.45, loose), opacity: smooth(0.0, 0.7, vis), tint: 0.52, ..ctx.optics() };
-        let r = surface.draw(&ctx.g, &o, &ctx.shapes, &q);
+        let r = ctx.draw_surface(&surface, &o, &mut q);
         ctx.quads = q;
+        ctx.scale = monitor_scale;
         self.surface = Some(surface);
         self.dirty = false;
         r
@@ -680,10 +705,10 @@ impl Hud {
         let s = ctx.scale;
         let (w, h) = (((HUD_W + 2.0 * SIDE) * s) as i32, ((HUD_H + 2.0 * SIDE) * s) as i32);
         let right = ctx.monitor.right + ((SIDE - 12.0) * s) as i32;
-        let top = top - ((SIDE - 10.0) * s) as i32;
-        self.win = RECT { left: right - w, right, top, bottom: top + h };
+        let bottom = top + ((SIDE - 8.0) * s) as i32;
+        self.win = RECT { left: right - w, right, top: bottom - h, bottom };
         self.surface = None;
-        self.surface = Some(Surface::new(&ctx.g, self.hwnd, w as u32, h as u32, true)?);
+        self.surface = Some(Surface::new(&ctx.g, self.hwnd, w as u32, h as u32, ctx.cfg.glass())?);
         wnd::place(self.hwnd, self.win);
         self.vis.set(0.0);
         self.level.set(level);
@@ -739,10 +764,10 @@ impl Hud {
         q.clear();
         let a = smooth(0.4, 1.0, v);
         let g = ctx.glyph(volume_icon(self.level.to, self.muted), 17.0);
-        q.mask_centered(&g, cx - hx + 24.0 * s, cy, alpha(surface.ink(), a));
-        slider(&mut q, s, cx - hx + 46.0 * s, cx + hx - 20.0 * s, cy, self.level.x, alpha(surface.ink(), a), 0.0);
+        q.mask_centered(&g, cx - hx + 24.0 * s, cy, alpha(ctx.ink(&surface), a));
+        slider(&mut q, s, cx - hx + 46.0 * s, cx + hx - 20.0 * s, cy, self.level.x, alpha(ctx.ink(&surface), a), 0.0);
         let o = Optics { frost: 0.8, opacity: v.clamp(0.0, 1.0), tint: 0.5, ..ctx.optics() };
-        let r = surface.draw(&ctx.g, &o, &ctx.shapes, &q);
+        let r = ctx.draw_surface(&surface, &o, &mut q);
         ctx.quads = q;
         self.dirty = false;
         r

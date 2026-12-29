@@ -102,15 +102,16 @@ impl Pad {
         })
     }
 
-    pub fn prepare(&mut self, ctx: &Ctx) -> Result<()> {
+    pub fn prepare(&mut self, ctx: &Ctx, strip_top: i32) -> Result<()> {
         let (s, m) = (ctx.scale, ctx.monitor);
         self.surface = None; // a window can only have one composition target
-        self.tall = TALL.min((m.bottom - m.top) as f32 / s - 60.0); // small displays get fewer rows
+        let available = (strip_top - m.top) as f32 / s;
+        self.tall = TALL.min((available - SIDE - 8.0).max(SEARCH + 32.0));
         let (w, h) = (((WIDE + SIDE * 2.0) * s).ceil() as i32, ((self.tall + SIDE * 2.0) * s).ceil() as i32);
         let left = (m.left + m.right - w) / 2;
-        let top = m.top + ((m.bottom - m.top - h) as f32 * 0.46) as i32;
+        let top = (strip_top + ctx.px(SIDE - 8.0) as i32 - h).max(m.top - ctx.px(SIDE) as i32);
         self.win = RECT { left, top, right: left + w, bottom: top + h };
-        self.surface = Some(Surface::new(&ctx.g, self.hwnd, w as u32, h as u32, true)?);
+        self.surface = Some(Surface::new(&ctx.g, self.hwnd, w as u32, h as u32, ctx.cfg.glass())?);
         wnd::place(self.hwnd, self.win);
         self.typed.clear();
         self.reload();
@@ -455,7 +456,7 @@ impl Pad {
         ctx.shapes.push(Shape { cx, cy, hx: WIDE * 0.5 * s * k, hy: self.tall * 0.5 * s * k, radius: 30.0 * s, fill: 0.0, lift: 0.0, opacity: 1.0 });
         let mut q = std::mem::take(&mut ctx.quads);
         q.clear();
-        let (ink, a) = (surface.ink(), smooth(0.25, 0.95, v));
+        let (ink, a) = (ctx.ink(&surface), smooth(0.25, 0.95, v));
         // From dips on the glass to pixels on the surface.
         let px = |x: f32, y: f32| (cx + ((x + SIDE) * s - cx) * k, cy + ((y + SIDE) * s - cy) * k);
 
@@ -467,7 +468,8 @@ impl Pad {
         let (tx, ty) = px(PAD + 40.0, SEARCH * 0.5);
         q.mask_scaled(&t, tx + t.w * 0.5 * k, ty - s, k, alpha(ink, if hint { 0.45 } else { 1.0 } * a));
         let caret = tx + if hint { -2.0 * s } else { (t.w + 1.5 * s) * k };
-        q.fill(caret, ty - 11.0 * s, 1.6 * s, 22.0 * s, 0.8 * s, [0.04, 0.48, 1.0, a]);
+        let accent = if ctx.cfg.glass() { [0.04, 0.48, 1.0, 1.0] } else { ctx.accent };
+        q.fill(caret, ty - 11.0 * s, 1.6 * s, 22.0 * s, 0.8 * s, alpha(accent, a));
         let (lx, ly) = px(0.0, SEARCH);
         q.fill(lx, ly, WIDE * s * k, 1.0, 0.0, alpha(ink, 0.14 * a));
 
@@ -488,7 +490,7 @@ impl Pad {
             if self.chosen == Some(i) {
                 let (hx, hy) = px(x, SEARCH + y + CELL.1 * 0.5);
                 let on = fade(y + 14.0).min(fade(y + CELL.1 - 14.0));
-                q.push(Kind::Fill, hx, hy, (CELL.0 * 0.5 - 2.0) * s * k, (CELL.1 * 0.5 - 1.0) * s * k, 17.0 * s, 0.0, 0.0, alpha(ink, 0.13 * a * on), None);
+                q.push(Kind::Fill, hx, hy, (CELL.0 * 0.5 - 2.0) * s * k, (CELL.1 * 0.5 - 1.0) * s * k, (if ctx.cfg.glass() { 17.0 } else { 5.0 }) * s, 0.0, 0.0, alpha(if ctx.cfg.glass() { ink } else { accent }, 0.13 * a * on), None);
             }
             let (ix, iy) = px(x, SEARCH + mid);
             let half = ICON * 0.5 * s * k * if self.pressed == Some(i) { 0.92 } else { 1.0 };
@@ -518,7 +520,7 @@ impl Pad {
             q.mask_scaled(&t, nx, ny, k, alpha(ink, 0.95 * a * fade(low)));
         }
         let o = Optics { frost: 0.98, refraction: 20.0 * s, bevel: 15.0 * s, tint: 0.74, opacity: v.clamp(0.0, 1.0), ..ctx.optics() };
-        let r = surface.draw(&ctx.g, &o, &ctx.shapes, &q);
+        let r = ctx.draw_surface(&surface, &o, &mut q);
         ctx.quads = q;
         self.dirty = false;
         r

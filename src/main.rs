@@ -22,6 +22,7 @@ mod preview;
 mod reg;
 #[cfg(feature = "snapshot")]
 mod snapshot;
+mod strip;
 mod switch;
 mod sys;
 mod taskbar;
@@ -128,18 +129,30 @@ fn main() {
 
     let default_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
-        taskbar::rescue(false);
+        if !cfg!(feature = "snapshot") {
+            taskbar::rescue(false);
+        }
         default_hook(info);
     }));
     unsafe {
-        SetUnhandledExceptionFilter(Some(on_crash));
+        if !cfg!(feature = "snapshot") {
+            SetUnhandledExceptionFilter(Some(on_crash));
+        }
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
     }
     if let Err(e) = run(autostart, settings) {
-        taskbar::rescue(false);
-        let text = windows::core::HSTRING::from(format!("Kimpor's Dock could not start.\n\n{e}"));
-        unsafe { MessageBoxW(None, &text, windows::core::w!("Kimpor's Dock"), MB_ICONERROR) };
+        #[cfg(feature = "snapshot")]
+        {
+            eprintln!("Offscreen benchmark failed: {e}");
+            std::process::exit(1);
+        }
+        #[cfg(not(feature = "snapshot"))]
+        {
+            taskbar::rescue(false);
+            let text = windows::core::HSTRING::from(format!("Kimpor's Dock could not start.\n\n{e}"));
+            unsafe { MessageBoxW(None, &text, windows::core::w!("Kimpor's Dock"), MB_ICONERROR) };
+        }
     }
     // Everything is put away by now. Leaving the ordinary way runs the unload code of every DLL,
     // and Intel's shader compiler sometimes spins in there forever on a core of its own.
