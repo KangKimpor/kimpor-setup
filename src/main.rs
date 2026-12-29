@@ -146,6 +146,12 @@ fn main_loop(autostart: bool) -> windows::core::Result<()> {
         }
         while let Some(e) = wnd::pop() {
             app.handle(e);
+            if !app.running {
+                break;
+            }
+        }
+        if !app.running {
+            break;
         }
         let now = Instant::now();
         // After a pause, start with one nominal frame rather than a leap.

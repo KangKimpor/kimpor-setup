@@ -461,7 +461,20 @@ fn run(a: Ask, work: &mut WorkState) {
                     work.applied_bottom = applied_bottom;
                     if next != live_work {
                         unsafe {
-                            let _ = SystemParametersInfoW(SPI_SETWORKAREA, 0, Some((&mut next as *mut RECT).cast()), SPIF_SENDCHANGE);
+                            // Update work area without SPIF_SENDCHANGE's synchronous broadcast, so
+                            // flushing this worker thread from the UI thread can never deadlock.
+                            let _ = SystemParametersInfoW(
+                                SPI_SETWORKAREA,
+                                0,
+                                Some((&mut next as *mut RECT).cast()),
+                                SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+                            );
+                            let _ = SendNotifyMessageW(
+                                HWND_BROADCAST,
+                                WM_SETTINGCHANGE,
+                                WPARAM(SPI_SETWORKAREA.0 as usize),
+                                LPARAM(0),
+                            );
                         }
                     }
                 }
