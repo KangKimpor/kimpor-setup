@@ -364,8 +364,10 @@ pub fn update(cx: &mut App, f: impl FnOnce(&mut Settings)) {
         if directlook_reload {
             crate::look::ipc::send(crate::look::ipc::Msg::Reload, false);
         }
-        // after the save: the dock process reads the file when it is told to reload
-        crate::dock::control::sync_process(&s);
+        // Upstream's dock and desktop cover are disabled in Kimpor's Files: never spawn or sync them from saved settings.
+        if false {
+            crate::dock::control::sync_process(&s);
+        }
     });
     // (Ferry follows its settings: started, stopped, started anew, or shown to others differently)
     crate::ferry::apply(cx);
@@ -409,8 +411,10 @@ pub fn update_live(cx: &mut App, f: impl FnOnce(&mut Settings)) {
                 let snapshot = cx.global::<Settings>().clone();
                 std::thread::spawn(move || {
                     snapshot.save();
-                    // the running dock takes the look from the file: tell it, or it hears of a slider only at its next look at the file
-                    crate::dock::control::sync_process(&snapshot);
+                    // Upstream's dock and desktop cover are disabled in Kimpor's Files: never spawn or sync them from saved settings.
+                    if false {
+                        crate::dock::control::sync_process(&snapshot);
+                    }
                 });
             });
         }
@@ -1062,8 +1066,8 @@ mod lenient_tests {
     }
 
     #[test]
-    fn windows_file_explorer_theme_defaults_off_and_round_trips() {
-        assert!(!Settings::default().windows_file_explorer_theme);
+    fn windows_file_explorer_theme_defaults_on_and_round_trips() {
+        assert!(Settings::default().windows_file_explorer_theme);
         assert_eq!(Settings::default().sidebar_width, DEFAULT_SIDEBAR_WIDTH);
         assert_eq!(Settings::default().explorer_sidebar_width, None);
         assert_eq!(Settings::default().sidebar_width_for_explorer_look(), DEFAULT_EXPLORER_SIDEBAR_WIDTH);
@@ -1071,13 +1075,13 @@ mod lenient_tests {
             Settings { sidebar_width: 420., ..Default::default() }.sidebar_width_for_explorer_look(),
             420.
         );
-        assert!(!Settings::parse_lenient("theme = \"dark\"\n").unwrap().windows_file_explorer_theme, "older settings files omit the new option");
+        assert!(Settings::parse_lenient("theme = \"dark\"\n").unwrap().windows_file_explorer_theme, "older settings files omit the new option");
 
-        let enabled = Settings { windows_file_explorer_theme: true, explorer_sidebar_width: Some(410.), ..Default::default() };
-        let text = toml::to_string_pretty(&enabled).unwrap();
-        assert!(text.contains("windows_file_explorer_theme = true"));
+        let disabled = Settings { windows_file_explorer_theme: false, explorer_sidebar_width: Some(410.), ..Default::default() };
+        let text = toml::to_string_pretty(&disabled).unwrap();
+        assert!(text.contains("windows_file_explorer_theme = false"));
         let back = Settings::parse_lenient(&text).unwrap();
-        assert!(back.windows_file_explorer_theme);
+        assert!(!back.windows_file_explorer_theme);
         assert_eq!(back.explorer_sidebar_width, Some(410.));
         assert_eq!(back.sidebar_width_for_explorer_look(), 410.);
     }
@@ -1700,14 +1704,14 @@ dock_own_notifications = 3
     }
 
     #[test]
-    fn backspace_defaults_to_history_and_parent_mode_round_trips() {
-        assert!(!Settings::default().backspace_to_parent);
+    fn backspace_defaults_to_parent_and_history_mode_round_trips() {
+        assert!(Settings::default().backspace_to_parent);
         let older = Settings::parse_lenient("theme = \"dark\"\n").unwrap();
-        assert!(!older.backspace_to_parent);
+        assert!(older.backspace_to_parent);
 
-        let custom = Settings { backspace_to_parent: true, ..Default::default() };
+        let custom = Settings { backspace_to_parent: false, ..Default::default() };
         let text = toml::to_string_pretty(&custom).unwrap();
-        assert!(Settings::parse_lenient(&text).unwrap().backspace_to_parent);
+        assert!(!Settings::parse_lenient(&text).unwrap().backspace_to_parent);
     }
 
     /// Opening Home instead of This PC is the default (also for a settings file written before the switch existed), and a user

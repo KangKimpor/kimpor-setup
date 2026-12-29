@@ -2658,6 +2658,22 @@ pub struct Settings {
     /// The address of the Settings page shown last (`dock/look`); empty: Settings opens on the Overview.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub settings_page: String,
+    /// Dedicated Windows 11 Details Pane (`Alt+Shift+P`), independent from the Preview Pane.
+    pub details_pane_open: bool,
+    /// Explorer-style Details / Large Thumbnails quick-toggle buttons on the right of the status bar.
+    pub statusbar_view_toggles: bool,
+    /// Show free space on the current drive in the status bar.
+    pub statusbar_free_space: bool,
+    /// Enhanced path, `%ENV%`, `shell:`, and recent-folder autocomplete in the address bar.
+    pub address_autocomplete: bool,
+    /// Visual Explorer-style Search Options filter chip bar (Scope, Date, Kind, Size).
+    pub search_filter_bar: bool,
+    /// Explorer-style per-column filter dropdown chevrons in Details view.
+    pub column_header_filters: bool,
+    /// Auto-apply smart Explorer templates by folder type (Pictures/Downloads/Music/Videos) when a folder has no custom saved layout.
+    pub folder_auto_templates: bool,
+    /// Show Explorer-style Gallery entry in the sidebar for chronological photo browsing.
+    pub show_gallery: bool,
 }
 
 /// Settings -> Files: the number after the name of several items renamed to one name with F2 (issue 5754).
@@ -2848,7 +2864,7 @@ impl Default for Settings {
             auto_update: false,
             beta_updates: UpdateChannel::Stable,
             dismissed_update: None,
-            show_whats_new: true,
+            show_whats_new: false,
             whats_new_seen: String::new(),
             first_start_ms: 0,
             starts: 0,
@@ -2899,7 +2915,7 @@ impl Default for Settings {
             menu_side_buttons: true,
             menu_show_all: false,
             new_tab_address: false,
-            backspace_to_parent: false,
+            backspace_to_parent: true,
             drive_menu_on_path_click: false,
             this_pc_opens_home: true,
             tc_keys: false,
@@ -2931,12 +2947,12 @@ impl Default for Settings {
             animations: AnimPref::System,
             selection_fade_ms: default_selection_fade_ms(),
             folder_animations: FolderAnimPref::Off,
-            windows_file_explorer_theme: false,
+            windows_file_explorer_theme: true,
             menu_material: MenuMaterial::default(),
             compact_window: false,
-            explorer_metrics: false,
+            explorer_metrics: true,
             compact_menus: false,
-            commandbar_over_list: false,
+            commandbar_over_list: true,
             commandbar_on_home: false,
             commandbar_on_home_explorer_look: true,
             picker_search_everywhere: false,
@@ -3112,7 +3128,7 @@ impl Default for Settings {
             sidebar_drive_free: false,
             sidebar_eject_button: true,
             sidebar_network_drives_apart: false,
-            sidebar_tree: false,
+            sidebar_tree: true,
             sidebar_tree_follow: true,
             address_commands: true,
             address_real_names: false,
@@ -3320,6 +3336,14 @@ impl Default for Settings {
             ferry_auto_accept_trusted: true,
             settings_recent: Vec::new(),
             settings_page: String::new(),
+            details_pane_open: false,
+            statusbar_view_toggles: true,
+            statusbar_free_space: true,
+            address_autocomplete: true,
+            search_filter_bar: true,
+            column_header_filters: true,
+            folder_auto_templates: true,
+            show_gallery: true,
         }
     }
 }

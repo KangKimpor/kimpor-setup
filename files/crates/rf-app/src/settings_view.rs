@@ -257,7 +257,7 @@ fn desc_short(text: &str, at: usize) -> String {
 /// The settings whose description is a warning that must stay whole (what the switch does to Windows' sign-in or asks the
 /// administrator for).
 fn never_cut(title: &str) -> bool {
-    [t!("Yönetici izni gereken özellikler"), t!("Windows kabuğu olarak rustyfiles (deneysel)")].contains(&title)
+    [t!("Yönetici izni gereken özellikler")].contains(&title)
 }
 
 /// The inline link is part of the same selectable string as the path or
@@ -5202,6 +5202,20 @@ fn appearance(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
         Some(t!("Video veya ses dosyaları seçildiğinde durum çubuğunda toplam süreyi gösterir")),
         sw("statusbar-media-duration", p, s.statusbar_media_duration, |s, v| s.statusbar_media_duration = v),
     )));
+    v.push((ag(AppearanceGroup::Window), card(
+        p,
+        L::LayoutGrid,
+        t!("Durum çubuğunda görünüm düğmeleri"),
+        Some(t!("Durum çubuğunun sağında Ayrıntılar ve Büyük simgeler hızlı geçiş düğmelerini gösterir")),
+        sw("statusbar-view-toggles", p, s.statusbar_view_toggles, |s, v| s.statusbar_view_toggles = v),
+    )));
+    v.push((ag(AppearanceGroup::Window), card(
+        p,
+        L::HardDrive,
+        t!("Durum çubuğunda boş alan"),
+        Some(t!("Durum çubuğunda açık sürücünün kullanılabilir boş alanını gösterir")),
+        sw("statusbar-free-space", p, s.statusbar_free_space, |s, v| s.statusbar_free_space = v),
+    )));
     // (a status bar row, from Performance, M22: it shows something in the window and makes nothing faster)
     v.push((ag(AppearanceGroup::Window), card(
         p,
@@ -5211,6 +5225,13 @@ fn appearance(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
         sw("perf-info", p, s.show_perf_info, |s, v| s.show_perf_info = v),
     )));
     v.push((ag(AppearanceGroup::Preview), card(p, L::PanelRight, t!("Önizleme paneli"), Some("Alt+P"), sw("preview", p, s.preview_open, |s, v| s.preview_open = v))));
+    v.push((ag(AppearanceGroup::Preview), card(
+        p,
+        L::Info,
+        t!("Ayrıntılar paneli"),
+        Some(t!("Önizleme panelinden bağımsız olarak dosya ayrıntılarını sağda gösterir")),
+        sw("details-pane", p, s.details_pane_open, |s, v| s.details_pane_open = v),
+    )));
     v.push((ag(AppearanceGroup::Preview), card(
         p,
         L::PanelBottom,
@@ -5312,7 +5333,7 @@ fn appearance(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
     let eject = s.sidebar_eject_button;
     let net_apart = s.sidebar_network_drives_apart;
     let recycle_place = s.sidebar_recycle_place;
-    let (tree_on, tree_follow) = (s.sidebar_tree, s.sidebar_tree_follow);
+    let (tree_on, tree_follow, show_gallery) = (s.sidebar_tree, s.sidebar_tree_follow, s.show_gallery);
     let pp = *p;
     v.push((ag(AppearanceGroup::Sidebar), expander(
         "sidebar",
@@ -5419,6 +5440,9 @@ fn appearance(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
                 })),
                 sub(&pp, t!("Açık klasörü izle"), Some(t!("Gezindikçe ağaç, açık klasöre giden dalı açar, klasörü seçili gösterir ve görünür yere kaydırır")), switch("sb-tree-follow", &pp, tree_follow, move |_, cx| {
                     settings::update(cx, |s| s.sidebar_tree_follow = !tree_follow)
+                })),
+                sub(&pp, t!("Kenar çubuğunda Galeri"), Some(t!("Fotoğrafları kronolojik olarak gezmek için kenar çubuğunda Galeri bölümünü gösterir")), switch("sb-gallery", &pp, show_gallery, move |_, cx| {
+                    settings::update(cx, |s| s.show_gallery = !show_gallery)
                 })),
             ]
         },
@@ -6094,6 +6118,20 @@ fn layout(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
         ),
         card(
             p,
+            L::ListFilter,
+            t!("Sütun başlığı filtreleri"),
+            Some(t!("Ayrıntılar görünümünde sütun başlıklarının yanında filtre oklarını gösterir")),
+            sw("col-header-filters", p, s.column_header_filters, |s, v| s.column_header_filters = v),
+        ),
+        card(
+            p,
+            L::LayoutGrid,
+            t!("Klasör türüne göre akıllı şablonlar"),
+            Some(t!("Özel düzeni olmayan Resimler, İndirilenler, Müzik ve Videolar klasörlerine uygun görünümü uygular")),
+            sw("folder-auto-templates", p, s.folder_auto_templates, |s, v| s.folder_auto_templates = v),
+        ),
+        card(
+            p,
             L::ListTree,
             t!("Gruplandır"),
             None,
@@ -6490,6 +6528,13 @@ fn files(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
     ));
     v.push(card(
         p,
+        L::Sparkles,
+        t!("Adres çubuğunda akıllı tamamlama"),
+        Some(t!("Yol, %ENV%, shell: ve son klasörler için otomatik tamamlama önerileri gösterir")),
+        sw("addr-autocomplete", p, s.address_autocomplete, |s, v| s.address_autocomplete = v),
+    ));
+    v.push(card(
+        p,
         L::HardDrive,
         t!("Yol çubuğunda sürücüye tıklayınca sürücü listesini aç"),
         Some(t!("Adres çubuğunun başındaki sürücü harfine (C:) tıklamak, Alt+F1 / Alt+F2 listesini o panel için açar. Sürücünün kökü için listede mevcut sürücüyü seçin.")),
@@ -6715,6 +6760,13 @@ fn files(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
         t!("Yazarken alt klasörlerde de ara"),
         Some(t!("Arama kutusu Enter beklemeden açık klasörün tamamını arar; kapalıyken yalnızca görünen klasör süzülür")),
         sw("search-as-you-type", p, s.search_as_you_type, |s, v| s.search_as_you_type = v),
+    ));
+    v.push(card(
+        p,
+        L::ListFilter,
+        t!("Arama filtre çubuğu"),
+        Some(t!("Arama sırasında Kapsam, Tarih, Tür ve Boyut için hızlı filtre düğmelerini gösterir")),
+        sw("search-filter-bar", p, s.search_filter_bar, |s, v| s.search_filter_bar = v),
     ));
     v.push(card(
         p,
@@ -8580,8 +8632,50 @@ fn advanced(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
             .child(turn_on_line(p, "catch-explorer-background", 50., line, t!("Şimdi aç"), |_, cx| settings::update(cx, |s| s.run_in_background = true)))
             .into_any_element()
     };
-    // Explorer takeover, Win+E hooking, and Explorer-window interception stay disabled in Kimpor's Files.
-    let _ = catch_explorer;
+    // Default file manager (per-user HKCU via KimporsDock.Files, matching set-default-files.ps1).
+    let dfm_title = t!("Klasörler, Win+E ve Dosya Gezgini rustyfiles'ta açılsın");
+    let dfm_desc = t!("Klasörler, Win+E ve Dosya Gezgini'nin kendisi rustyfiles'ta açılır, yalnızca bu Windows kullanıcısı için. Dosya Gezgini'ni geri almak için kapatın.");
+    let dfm_switch = switch("dfm", p, dfm_on, move |window, cx| {
+        let done = crate::settings_risky::default_fm(if dfm_on { crate::settings_risky::Fm::Off } else { crate::settings_risky::Fm::On });
+        crate::settings_risky::refresh_after(done, cx);
+        if !dfm_on {
+            crate::settings_risky::ask_default_fm(false, window, cx);
+        }
+        window.refresh();
+    });
+    out.push(
+        v_flex()
+            .gap_2()
+            .child(card(p, L::FolderOpen, dfm_title, Some(dfm_desc), dfm_switch))
+            .child(catch_explorer)
+            .into_any_element(),
+    );
+    if dfm_on && let Some(other) = rf_win::default_fm::other_folder_handler(rf_win::default_fm::CLASSES) {
+        let name = other
+            .program
+            .as_ref()
+            .and_then(|p| p.file_name())
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| other.command.clone());
+        let mut msg = t!("{program} klasörleri açan program olarak kayıtlı: Windows klasörleri onunla açar, rustyfiles'ın varsayılan dosya yöneticisi ayarı geçerli olmaz.")
+            .replace("{program}", &name);
+        if !other.program_exists {
+            msg.push(' ');
+            msg.push_str(t!("Bu program artık bulunamıyor, bu yüzden klasörler açılmıyor olabilir (\"Uygulama bulunamadı\")."));
+        }
+        out.push(card(
+            p,
+            L::TriangleAlert,
+            t!("Klasörleri başka bir program açıyor"),
+            Some(&msg),
+            button("dfm-takeover", p, t!("Yine de rustyfiles kullansın"), move |window, cx| {
+                let done = crate::settings_risky::default_fm(crate::settings_risky::Fm::TakeOver);
+                crate::settings_risky::refresh_after(done, cx);
+                crate::settings_risky::ask_default_fm(true, window, cx);
+                window.refresh();
+            }),
+        ));
+    }
     // (Explorer's own icon on the taskbar starts Explorer itself, which the switches above may not catch: issue 4618)
     #[cfg(windows)]
     out.push(crate::taskbar_pin::row(p, cx));
@@ -8614,44 +8708,19 @@ fn advanced(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
         }
         out.push(row.into_any_element());
     }
-    // rustyfiles as the Windows shell from the next sign-in (experimental): the per-user Winlogon Shell value names the guard, which
-    // gives Explorer back on its own when the shell cannot run (rf_win::shell_switch). Only an installed copy has the guard.
-    part_at(out.len(), Sub::WindowsExplorer);
-    // (not in the Store edition: Winlogon would have to start the guard from the package's folder, which changes with every Store
-    // update, and a sign-in whose shell is gone falls back to Explorer only through that same guard)
-    if let Some(guard) = std::env::current_exe().ok().and_then(|e| rf_win::shell_switch::guard_next_to(&e)).filter(|_| !rf_win::package::is_packaged()) {
-        let on = rf_win::shell_switch::is_on(&guard);
-        out.push(card(
-            p,
-            L::Monitor,
-            t!("Windows kabuğu olarak rustyfiles (deneysel)"),
-            Some(t!("Bir sonraki oturum açışından itibaren Explorer yerine rustyfiles'ın masaüstü, dock'u ve Başlat'ı açılır. Kapatıp oturumu yeniden açınca Explorer geri gelir. Bir sorun olursa ya da oturum açarken Shift basılı tutulursa Explorer kendiliğinden açılır.")),
-            switch("shell-switch", p, on, move |window, cx| {
-                let guard = guard.clone();
-                if on {
-                    shell_off(&guard);
-                    window.refresh();
-                    return;
-                }
-                ask_shell_on(guard, window, cx, |_| {});
-            }),
-        ));
-    }
-    // Default file manager / folder takeover stays disabled in Kimpor's Files so Explorer and Win+E
-    // remain untouched alongside Kimpor's Dock.
-    let _ = dfm_on;
+    // Windows Winlogon Shell replacement is removed in Kimpor's Files: Kimpor's Dock owns the shell.
     part_at(out.len(), Sub::FilesArchives);
     out.push(archives);
     // rustyfiles and Windows › Open and Save windows (design 1.1.3, M14): the switch heads an expander with what belongs to it, so
     // its rows show whatever the switch says (dimmed while it is off) and the page no longer reads as six unrelated cards
     part_at(out.len(), Sub::WindowsDialogs);
-    // other apps' Open / Save / folder dialogs show rustyfiles (needs rustyfiles_dialog.dll)
+    // other apps' Open / Save / folder dialogs show Kimpor's Files (needs kimpors_files_dialog.dll)
     // (issue 4165: Smart App Control blocks the unsigned dialog DLL inside browsers, so the card says so while it is on)
     let dialogs_desc: String = {
         let base = if has_dll {
             t!("Uygulamaların dosya açma, kaydetme ve klasör seçme pencereleri rustyfiles ile açılır. Pencereye kendi seçeneklerini ekleyen uygulamalarda Windows'un penceresi açılır. Açık uygulamalarda, yeniden başlatınca geçerli olur.")
         } else {
-            t!("rustyfiles_dialog.dll bulunamadı: rustyfiles'ı kurulum betiğiyle kurun.")
+            t!("kimpors_files_dialog.dll bulunamadı: build-bundle.ps1 ile derleyip paketleyin.")
         };
         if rf_win::smart_app_control::is_on() { format!("{base} {}", t!("Akıllı Uygulama Denetimi açık: rustyfiles imzalanana kadar tarayıcılarda indirmeler engellenebilir.")) } else { base.to_string() }
     };
@@ -8688,7 +8757,7 @@ fn advanced(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
     let folders: Vec<(String, String)> = s.dialog_folders.iter().map(|(a, d)| (a.clone(), d.clone())).collect();
     // Without the DLL no "Turn on" can do anything (`set_dialogs` returns): the rows say why, with no button, instead of a line whose
     // button does nothing (review of M14).
-    let no_dll = t!("rustyfiles_dialog.dll bulunamadı: rustyfiles'ı kurulum betiğiyle kurun.");
+    let no_dll = t!("kimpors_files_dialog.dll bulunamadı: build-bundle.ps1 ile derleyip paketleyin.");
     out.push(need_expander(
         "dialogs",
         p,
@@ -9125,14 +9194,20 @@ fn download_update_now(cx: &mut App) {
     .detach();
 }
 
-const REPO_URL: &str = "https://github.com/gelenmedya/rustyfiles";
-const SITE_URL: &str = "https://rustyfiles.com";
+#[allow(dead_code)]
+const REPO_URL: &str = "https://github.com/KangKimpor/kimpors-dock";
+#[allow(dead_code)]
+const SITE_URL: &str = "https://github.com/KangKimpor/kimpors-dock";
+#[allow(dead_code)]
 pub(crate) const DISCORD_URL: &str = "https://discord.gg/rustyfiles";
+#[allow(dead_code)]
 pub(crate) const SOURCEFORGE_REVIEW_URL: &str = "https://sourceforge.net/projects/rustyfiles/reviews/";
+#[allow(dead_code)]
 pub(crate) const STORE_REVIEW_URL: &str = "ms-windows-store://review/?ProductId=9N240DPGLG00";
+#[allow(dead_code)]
 const REDDIT_URL: &str = "https://www.reddit.com/r/rustyfilesapp/";
-const ISSUES_URL: &str = "https://github.com/gelenmedya/rustyfiles/issues/new";
-const IDEAS_URL: &str = "https://github.com/gelenmedya/rustyfiles/discussions/categories/ideas";
+const ISSUES_URL: &str = "https://github.com/KangKimpor/kimpors-dock/issues/new";
+const IDEAS_URL: &str = "https://github.com/KangKimpor/kimpors-dock/discussions";
 
 /// The bug form on GitHub with what a reporter rarely writes and we always ask for filled in: the version and build, and the
 /// setup around it (Windows build, architecture, scale, mode, material, language). Many reports waited for a "which version?"
@@ -9180,7 +9255,7 @@ fn query_value(v: &str) -> String {
     }
     out
 }
-const RELEASES_URL: &str = "https://github.com/gelenmedya/rustyfiles/releases";
+const RELEASES_URL: &str = "https://github.com/KangKimpor/kimpors-dock/releases";
 
 /// The About page's top: the logo beside the name (the brand wordmark, as on rustyfiles.com and the speed test card), drawn once per
 /// theme at twice its size so it stays sharp up to 200 % scaling.
@@ -9216,13 +9291,11 @@ fn about(p: &Palette, cx: &mut App) -> Vec<AnyElement> {
         card(
             p,
             L::FolderOpen,
-            "rustyfiles",
+            "Kimpor's Files",
             Some(&version),
-            button("copy-ver", p, t!("Kopyala"), move |_, cx| cx.write_to_clipboard(ClipboardItem::new_string(format!("rustyfiles {ver}")))),
+            button("copy-ver", p, t!("Kopyala"), move |_, cx| cx.write_to_clipboard(ClipboardItem::new_string(format!("Kimpor's Files {ver}")))),
         ),
         section(p, "GitHub"),
-        link_row(p, "gh-star", L::Star, t!("GitHub'da yıldız ver"), Some(t!("rustyfiles işinize yarıyorsa başkalarının da bulmasına yardım eder.")), |_, _| open_url(REPO_URL)),
-        link_row(p, "coffee", L::Coffee, t!("Geliştiriciye bir kahve ısmarla"), Some(t!("rustyfiles'ı tek başıma geliştiriyorum; her destek, devam etmeme yardım eder.")), |_, _| open_url(crate::installer::DONATE)),
         link_row(p, "gh-issue", L::MessageSquare, t!("Hata bildir"), Some(t!("Sürüm ve sistem bilgileri forma eklenir; göndermeden önce görüp değiştirebilirsin.")), |window, cx| {
             let url = bug_report_url(window, cx);
             std::thread::spawn(move || {
@@ -9231,10 +9304,6 @@ fn about(p: &Palette, cx: &mut App) -> Vec<AnyElement> {
         }),
         link_row(p, "gh-idea", L::Sparkles, t!("Öneride bulun"), None, |_, _| open_url(IDEAS_URL)),
         link_row(p, "gh-notes", L::ScrollText, t!("Sürüm notları"), None, |_, _| open_url(RELEASES_URL)),
-        section(p, t!("Topluluk")),
-        link_row(p, "site", L::Globe, t!("Web sitesi"), Some("rustyfiles.com"), |_, _| open_url(SITE_URL)),
-        link_row(p, "discord", L::Users, t!("Discord sunucusu"), Some(t!("Soru sor, fikir paylaş, yeni sürümlerden haberdar ol.")), |_, _| open_url(DISCORD_URL)),
-        link_row(p, "reddit", L::MessageCircle, "Reddit", Some("r/rustyfilesapp"), |_, _| open_url(REDDIT_URL)),
         div()
             .px_1()
             .text_xs()
@@ -10725,10 +10794,10 @@ mod placement_tests {
         assert_eq!(on("files", "rustyfiles'ın ad dizini (hızlı)").as_deref(), Some("FileSearch"));
         assert_eq!(on("files", "Boyut biçimi").as_deref(), Some("GeneralLanguage"));
         assert_eq!(on("files", "Silmeden önce sor").as_deref(), Some("FilesDelete"));
-        assert_eq!(on("advanced", "Windows kabuğu olarak rustyfiles (deneysel)").as_deref(), Some("WindowsExplorer"));
         // (the Windows category's three pages, M14: rows of the old Integration page and of General's startup page)
         assert_eq!(on("advanced", "Klasörleri başka bir program açıyor").as_deref(), Some("WindowsExplorer"));
         assert_eq!(on("advanced", "Explorer pencereleri rustyfiles'a taşınsın").as_deref(), Some("WindowsExplorer"));
+        assert!(include_str!("settings_view.rs").contains("let dfm_title = t!(\"Klasörler, Win+E ve Dosya Gezgini rustyfiles'ta açılsın\");"));
         assert_eq!(on("advanced", "Pencere kapatılınca arka planda çalışmaya devam et").as_deref(), Some("WindowsStartup"));
         assert_eq!(on("advanced", "Tepsi simgesini gizle").as_deref(), Some("WindowsStartup"));
         assert_eq!(on("advanced", "Aç / Kaydet pencerelerinde rustyfiles").as_deref(), Some("WindowsDialogs"));
@@ -10758,7 +10827,7 @@ mod bug_report_tests {
         let setup = super::setup_line(true, 26300, "x86_64", 150, "shell mode", "Glass", "tr");
         assert_eq!(setup, "Windows 11, build 26300, x86_64, 150 %, shell mode, Glass, tr");
         let url = super::bug_report_url_with("1.3.4-beta.1 · e19b908 · 2026.12.23 05:10", &setup);
-        assert!(url.starts_with("https://github.com/gelenmedya/rustyfiles/issues/new?template=bug_report.yml&version=1.3.4-beta.1%20%C2%B7%20e19b908"), "{url}");
+        assert!(url.starts_with("https://github.com/KangKimpor/kimpors-dock/issues/new?template=bug_report.yml&version=1.3.4-beta.1%20%C2%B7%20e19b908"), "{url}");
         assert!(url.contains("&windows=Windows%2011%2C%20build%2026300%2C%20x86_64%2C%20150%20%25%2C%20shell%20mode"), "{url}");
         assert!(!url.contains(' ') && !url.contains('·'), "everything is encoded: {url}");
         assert_eq!(super::query_value("a-b_c.d~e"), "a-b_c.d~e");

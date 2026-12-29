@@ -162,14 +162,12 @@ pub(crate) fn default_fm(job: Fm) -> std::sync::mpsc::Receiver<()> {
 
 fn write_default_fm(job: Fm) {
     let classes = rf_win::default_fm::CLASSES;
-    let r = match job {
-        Fm::Off => rf_win::default_fm::disable(classes),
-        // Kimpor's Files is an on-demand Dock companion: Explorer and Win+E stay the system default,
-        // and we never overwrite an existing upstream rustyfiles or other file manager registration.
-        Fm::On | Fm::TakeOver => {
-            log::info!("default file manager takeover is disabled in Kimpor's Files ({job:?})");
-            Ok(())
-        }
+    let exe = std::env::current_exe().ok().map(|e| rf_win::package::launch_path(&e).display().to_string());
+    let r = match (job, exe) {
+        (Fm::Off, _) => rf_win::default_fm::disable(classes),
+        (Fm::On, Some(exe)) => rf_win::default_fm::enable(&exe, classes),
+        (Fm::TakeOver, Some(exe)) => rf_win::default_fm::take_over_folders(&exe, classes),
+        (_, None) => Ok(()),
     };
     if let Err(e) = r {
         log::warn!("default file manager, {job:?}: {e:#}");

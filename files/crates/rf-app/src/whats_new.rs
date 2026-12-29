@@ -36,7 +36,7 @@ use crate::theme::{self, Palette};
 /// The bundled pages, one file per release. A new release's file is listed here (a test fails for a file in the folder that is not).
 const FILES: &[&str] = &[include_str!("../whats_new/1.3.3.toml"), include_str!("../whats_new/1.3.4-beta.3.toml"), include_str!("../whats_new/1.3.4.toml")];
 
-const NOTES_URL: &str = "https://github.com/gelenmedya/rustyfiles/releases/tag/v";
+const NOTES_URL: &str = "https://github.com/KangKimpor/kimpors-dock/releases/tag/v";
 
 /// A text in both languages.
 #[derive(Debug, Deserialize)]
@@ -199,12 +199,13 @@ pub fn offer(cx: &mut App) {
     if OFFERED.swap(true, Ordering::Relaxed) {
         return;
     }
-    let (seen, enabled, first_start_ms) = {
+    let (seen, enabled, _first_start_ms) = {
         let s = cx.global::<crate::settings::Settings>();
         (s.whats_new_seen.clone(), s.show_whats_new, s.first_start_ms)
     };
-    let now_ms = chrono::Utc::now().timestamp_millis();
-    let d = decide(&seen, &running_version(), enabled, is_existing_install(first_start_ms, now_ms), releases());
+    let _now_ms = chrono::Utc::now().timestamp_millis();
+    // Avoid auto-opening upstream release notes on fresh Kimpor's Files installs (empty record).
+    let d = decide(&seen, &running_version(), enabled && !seen.is_empty(), false, releases());
     if let Some(v) = d.record {
         crate::settings::update(cx, |s| s.whats_new_seen = v);
     }
@@ -384,7 +385,7 @@ fn hero(p: &Palette, release: &Release, turkish: bool) -> AnyElement {
                 .gap_2()
                 .items_center()
                 .child(Icon::new(L::Sparkles).size(icon::MD).text_color(p.accent))
-                .child(div().text_sm().font_weight(FontWeight::MEDIUM).text_color(p.accent).child(format!("rustyfiles {}", release.version))),
+                .child(div().text_sm().font_weight(FontWeight::MEDIUM).text_color(p.accent).child(format!("Kimpor's Files {}", release.version))),
         )
         .child(div().text_3xl().font_weight(FontWeight::BOLD).whitespace_normal().child(release.title.shown(turkish).to_string()))
         .child(div().text_base().text_color(p.text_secondary).whitespace_normal().child(release.subtitle.shown(turkish).to_string()))

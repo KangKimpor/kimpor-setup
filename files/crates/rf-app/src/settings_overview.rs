@@ -33,33 +33,30 @@ const fn tile(id: &'static str, title: Option<&'static str>, home: Option<Sub>) 
     Tile { id, title, home }
 }
 
-/// The twelve, in the FAQ's order (design 1.H): how rustyfiles runs, glass, the icons' growth, the update channel, the taskbar that
-/// slides up, HyperIsland, Alt+Tab, live wallpapers, every command, every tray icon, the taskbar layout, where folders from other
-/// programs open.
+/// The twelve most asked file-manager settings for Kimpor's Files.
 pub(crate) const MOST_ASKED: [Tile; 12] = [
-    tile("preset:run_mode", Some("rustyfiles nasıl çalışsın"), Some(Sub::WindowsExplorer)),
+    tile("windows_file_explorer_theme", Some("Windows Dosya Gezgini gibi görünsün"), None),
     tile("preset:glass", Some("Cam"), Some(Sub::AppearanceGlass)),
-    tile("dock_magnify", None, None),
-    tile("beta_updates", Some("Güncelleme kanalı"), None),
-    tile("shell_taskbar_fully_hidden", None, None),
-    tile("dock_hyperisland", None, None),
-    // (the switcher's own switch since M28, the Alt+Tab page's hero)
-    tile("shell_own_switcher", None, None),
-    tile("desktop_live_wallpaper", None, None),
+    tile("sidebar_tree", Some("Klasör ağacı"), None),
+    tile("preview_open", Some("Önizleme paneli"), None),
+    tile("details_pane_open", Some("Ayrıntılar paneli"), None),
+    tile("address_autocomplete", Some("Adres çubuğunda akıllı tamamlama"), None),
+    tile("folder_auto_templates", Some("Klasör türüne göre akıllı şablonlar"), None),
+    tile("search_index", Some("Windows Arama dizini (dosya içerikleri, kind:, size:)"), None),
     tile("menu_show_all", Some("Tüm komutları göster"), None),
-    tile("dock_tray_all_icons", None, None),
-    tile("dock_apps_left", None, None),
+    tile("dual_pane_new_tabs", Some("Yeni sekmeleri çift bölmeyle aç"), None),
     tile("launch_in_new_window", Some("Başka programlardan açılan klasörler şurada açılsın"), None),
+    tile("show_gallery", Some("Kenar çubuğunda Galeri"), None),
 ];
 
 /// The features' hero switches as chips (design 4.10): the field (or `org:` the organizer's own file), the name, the icon.
 pub(crate) const FEATURES: [(&str, &str, L); 8] = [
-    ("dock_enabled", "Dock", L::PanelBottom),
-    ("shell_desktop_cover", "Masaüstü", L::Monitor),
+    ("windows_file_explorer_theme", "Dosya Gezgini görünümü", L::Folder),
+    ("sidebar_tree", "Klasör ağacı", L::FolderTree),
+    ("preview_open", "Önizleme paneli", L::PanelRight),
+    ("details_pane_open", "Ayrıntılar paneli", L::Info),
     ("directlook_enabled", "DirectLook", L::Eye),
     ("quick_search", "HyperSearch", L::Search),
-    ("dock_hyperisland", "HyperIsland", L::Sparkles),
-    ("cursor_blur", "HyperMouse", L::MousePointer),
     ("ferry_enabled", "Ferry", L::Send),
     ("org:auto_enabled", "Dosya düzenleyici", L::WandSparkles),
 ];
@@ -120,21 +117,22 @@ fn on_off(on: bool) -> &'static str {
 
 /// A tile's value in words and its live control (`None`: the tile only goes to its home).
 fn value_and_control(id: &'static str, p: &Palette, s: &Settings, cx: &mut App) -> (String, Option<AnyElement>) {
-    use crate::settings_view::{glass_preset_name, glass_preset_select, launch_window_choices, launch_window_control, run_mode_words_now, sw, update_channel_control, update_channels};
+    use crate::settings_view::{glass_preset_name, glass_preset_select, launch_window_choices, launch_window_control, sw};
+    let _ = cx;
     match id {
-        "preset:run_mode" => (run_mode_words_now(s, cx).unwrap_or_default().to_string(), None),
+        "windows_file_explorer_theme" => (on_off(s.windows_file_explorer_theme).to_string(), Some(sw("ov-explorer-theme", p, s.windows_file_explorer_theme, |s, v| s.windows_file_explorer_theme = v))),
         "preset:glass" => (glass_preset_name(crate::glass_preset::of(s)).to_string(), Some(glass_preset_select(p, s))),
-        "beta_updates" => (update_channels().into_iter().find(|(c, _)| *c == s.beta_updates).map(|(_, l)| l).unwrap_or_default(), Some(update_channel_control(p, s))),
+        "sidebar_tree" => (on_off(s.sidebar_tree).to_string(), Some(sw("ov-sidebar-tree", p, s.sidebar_tree, |s, v| s.sidebar_tree = v))),
+        "preview_open" => (on_off(s.preview_open).to_string(), Some(sw("ov-preview-open", p, s.preview_open, |s, v| s.preview_open = v))),
+        "details_pane_open" => (on_off(s.details_pane_open).to_string(), Some(sw("ov-details-pane", p, s.details_pane_open, |s, v| s.details_pane_open = v))),
+        "address_autocomplete" => (on_off(s.address_autocomplete).to_string(), Some(sw("ov-addr-autocomplete", p, s.address_autocomplete, |s, v| s.address_autocomplete = v))),
+        "folder_auto_templates" => (on_off(s.folder_auto_templates).to_string(), Some(sw("ov-folder-templates", p, s.folder_auto_templates, |s, v| s.folder_auto_templates = v))),
+        "search_index" => (on_off(s.search_index).to_string(), Some(sw("ov-search-index", p, s.search_index, |s, v| s.search_index = v))),
         "menu_show_all" => (on_off(s.menu_show_all).to_string(), Some(sw("menu-all", p, s.menu_show_all, |s, v| s.menu_show_all = v))),
+        "dual_pane_new_tabs" => (on_off(s.dual_pane_new_tabs).to_string(), Some(sw("ov-dual-pane", p, s.dual_pane_new_tabs, |s, v| s.dual_pane_new_tabs = v))),
         "launch_in_new_window" => (launch_window_choices().into_iter().find(|(c, _)| *c == s.launch_in_new_window).map(|(_, l)| l).unwrap_or_default(), Some(launch_window_control(p, s))),
-        "desktop_live_wallpaper" => match crate::desktop_page::switch_of(s, id) {
-            Some((on, set)) => (on_off(on).to_string(), Some(crate::settings_view::switch("desktop-live-wallpaper", p, on, move |_, cx| settings::update(cx, |s| set(s, !on))))),
-            None => (String::new(), None),
-        },
-        _ => match crate::dock_page::mirror(p, s, id) {
-            Some((control, value)) => (value.unwrap_or_default(), Some(control)),
-            None => (String::new(), None),
-        },
+        "show_gallery" => (on_off(s.show_gallery).to_string(), Some(sw("ov-gallery", p, s.show_gallery, |s, v| s.show_gallery = v))),
+        _ => (String::new(), None),
     }
 }
 
@@ -279,16 +277,18 @@ pub(crate) fn page(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
     out
 }
 
-/// A feature's state: on, and whether its switch can be used now (the Dock's, while the shell holds it on, cannot).
+/// A feature's state: on, and whether its switch can be used now.
 fn feature_state(id: &str, s: &Settings, cx: &mut App) -> (bool, bool) {
     match id {
-        "shell_desktop_cover" => crate::desktop_page::switch_of(s, id).map_or((false, false), |(on, _)| (on, true)),
+        "windows_file_explorer_theme" => (s.windows_file_explorer_theme, true),
+        "sidebar_tree" => (s.sidebar_tree, true),
+        "preview_open" => (s.preview_open, true),
+        "details_pane_open" => (s.details_pane_open, true),
         "directlook_enabled" => (s.directlook_enabled, true),
         "quick_search" => (s.quick_search, true),
-        "cursor_blur" => (s.cursor_blur, true),
         "ferry_enabled" => (s.ferry_enabled, true),
         "org:auto_enabled" => (crate::organizer::state(cx).file.auto_enabled, true),
-        _ => crate::dock_page::switch_of(s, id).map_or((false, false), |(on, live, _)| (on, live)),
+        _ => (false, false),
     }
 }
 
@@ -296,21 +296,15 @@ fn feature_state(id: &str, s: &Settings, cx: &mut App) -> (bool, bool) {
 /// own file).
 fn set_feature(id: &'static str, on: bool, window: &mut Window, cx: &mut App) {
     match id {
-        "shell_desktop_cover" => {
-            if let Some((_, set)) = crate::desktop_page::switch_of(cx.global::<Settings>(), id) {
-                settings::update(cx, |s| set(s, on));
-            }
-        }
+        "windows_file_explorer_theme" => settings::update(cx, |s| s.windows_file_explorer_theme = on),
+        "sidebar_tree" => settings::update(cx, |s| s.sidebar_tree = on),
+        "preview_open" => settings::update(cx, |s| s.preview_open = on),
+        "details_pane_open" => settings::update(cx, |s| s.details_pane_open = on),
         "directlook_enabled" => crate::settings_view::set_directlook(on, window, cx),
         "quick_search" => settings::update(cx, |s| s.quick_search = on),
-        "cursor_blur" => settings::update(cx, |s| s.cursor_blur = on),
         "ferry_enabled" => settings::update(cx, |s| s.ferry_enabled = on),
         "org:auto_enabled" => crate::organizer::update(cx, |f| f.auto_enabled = on),
-        _ => {
-            if let Some((_, _, set)) = crate::dock_page::switch_of(cx.global::<Settings>(), id) {
-                settings::update(cx, |s| set(s, on));
-            }
-        }
+        _ => {}
     }
     window.refresh();
 }

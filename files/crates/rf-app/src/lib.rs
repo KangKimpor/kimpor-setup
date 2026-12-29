@@ -825,7 +825,10 @@ pub(crate) fn activate_main_services(cx: &mut App) {
     if std::env::var_os("RUSTYFILES_CONFIG_DIR").is_none() || std::env::var_os("RUSTYFILES_STATE_API").is_some() {
         state_api::apply(s.state_api, cx);
     }
-    dock::control::start_if_wanted(&s);
+    // Upstream's dock and desktop cover are disabled in Kimpor's Files: Kimpor's Dock owns the shell.
+    if false {
+        dock::control::start_if_wanted(&s);
+    }
     // Kimpor's Files leaves Win+E and Explorer to Windows (Kimpor's Dock handles the desktop shell).
     // the folder organizer's watchers (only if a rule runs by itself); not in helper processes
     organizer::init(cx);
@@ -1523,7 +1526,8 @@ pub fn main() {
     // Not for a test copy that runs beside the real app.
     if std::env::args().nth(1).as_deref() == Some(background::START_ARG) && std::env::var_os("RUSTYFILES_MULTI_INSTANCE").is_none() {
         let age = rf_win::process_age_ms();
-        let started = dock::control::start_early(&settings::Settings::load());
+        // Upstream's dock and desktop cover are disabled in Kimpor's Files: Kimpor's Dock owns the shell.
+        let started = if false { dock::control::start_early(&settings::Settings::load()) } else { false };
         let after_explorer = rf_win::explorer_age_ms().map(|e| e.saturating_sub(rf_win::process_age_ms()));
         log::info!(
             target: "rustyfiles::start",

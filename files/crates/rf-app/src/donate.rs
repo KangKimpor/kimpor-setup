@@ -31,16 +31,8 @@ pub struct Facts {
 
 static FACTS: Mutex<Option<Facts>> = Mutex::new(None);
 
-/// Reads the saved speed test on a helper thread (called at start-up and after a test).
-pub fn refresh() {
-    std::thread::Builder::new()
-        .name("rf-donate".into())
-        .spawn(|| {
-            let f = crate::bench::last_results().map(|r| facts(&r)).unwrap_or_default();
-            *FACTS.lock().unwrap_or_else(|e| e.into_inner()) = Some(f);
-        })
-        .ok();
-}
+/// Disabled in Kimpor's Files (upstream donation strip silenced).
+pub fn refresh() {}
 
 fn ratio(slow: f64, fast: f64) -> Option<f64> {
     (fast > 0.0 && slow / fast >= MIN_RATIO).then_some(slow / fast)
@@ -97,41 +89,13 @@ fn thousands(n: u64) -> String {
     out
 }
 
-/// Every message the strip can show, in order; `starts` = how many times rustyfiles was opened.
-pub fn messages(starts: u32) -> Vec<String> {
-    let facts = FACTS.lock().unwrap_or_else(|e| e.into_inner()).clone().unwrap_or_default();
-    messages_for(&facts, starts)
+/// Every message the strip can show (silenced in Kimpor's Files).
+pub fn messages(_starts: u32) -> Vec<String> {
+    Vec::new()
 }
 
-pub fn messages_for(f: &Facts, starts: u32) -> Vec<String> {
-    let ask = t!("Geliştirmeye devam edebilmem için bir kahveyle destek olur musun?");
-    let mut v = vec![t!("Merhaba, ben Özer. rustyfiles'ı tek başıma, boş zamanlarımda geliştiriyorum. İşine yarıyorsa bana bir kahve ısmarlar mısın?").to_string()];
-    if let Some((files, x)) = f.open {
-        v.push(format!(
-            "{} {ask}",
-            t!("Bu bilgisayardaki hız testinde rustyfiles {files} dosyalık bir klasörü Dosya Gezgini'nden {x} kat hızlı açtı.").replace("{files}", &thousands(files as u64)).replace("{x}", &times(x))
-        ));
-    }
-    v.push(t!("rustyfiles'ı şimdiye kadar {n} kez açtın; demek ki işine yarıyor. Bir kahveyle destek olursan bir sonraki özellik biraz daha çabuk gelir.").replace("{n}", &thousands(starts as u64)));
-    if let Some(x) = f.memory {
-        v.push(format!("{} {ask}", t!("Bu bilgisayardaki hız testinde rustyfiles aynı klasörü gösterirken, Görev Yöneticisi'ne göre Dosya Gezgini'nden {x} kat daha az bellek kullandı.").replace("{x}", &times(x))));
-    }
-    v.push(t!("rustyfiles ücretsiz, reklamsız ve açık kaynak; öyle de kalacak. Yaşaması, senin gibi kullananların küçük desteklerine bağlı.").to_string());
-    if let Some(x) = f.copy {
-        v.push(format!("{} {ask}", t!("Bu bilgisayardaki hız testinde rustyfiles dosyaları Windows'tan {x} kat hızlı kopyaladı.").replace("{x}", &times(x))));
-    }
-    if let Some(x) = f.unzip {
-        v.push(format!("{} {ask}", t!("Bu bilgisayardaki hız testinde rustyfiles bir ZIP arşivini Windows'tan {x} kat hızlı çıkardı.").replace("{x}", &times(x))));
-    }
-    v.push(t!("Bu dosya yöneticisinin arkasında tek bir kişi ve epey kahve var. Bir fincanı da senden olursa çok sevinirim.").to_string());
-    if let Some((ms, entries)) = f.search {
-        v.push(format!(
-            "{} {ask}",
-            t!("Bu bilgisayardaki hız testinde rustyfiles {entries} öğe arasında adla aramayı {ms} ms'de bitirdi.").replace("{entries}", &thousands(entries)).replace("{ms}", &format!("{ms:.0}"))
-        ));
-    }
-    v.push(t!("Kullandığın için teşekkür ederim. Projeyi sürdürmeme yardım etmek istersen, küçük bir bağış bile çok şey ifade eder.").to_string());
-    v
+pub fn messages_for(_f: &Facts, _starts: u32) -> Vec<String> {
+    Vec::new()
 }
 
 #[cfg(test)]
@@ -143,11 +107,7 @@ mod tests {
         assert_eq!(ratio(1228.0, 780.0).map(|x| (x * 10.0).round() / 10.0), Some(1.6));
         assert_eq!(ratio(162.0, 155.0), None); // 4 % less memory: not a claim
         assert_eq!(ratio(100.0, 0.0), None);
-        let plain = super::messages_for(&Facts::default(), 12);
-        let measured = super::messages_for(&Facts { open: Some((100_000, 1.57)), memory: Some(2.0), copy: Some(3.2), unzip: None, search: Some((40.0, 101_000)) }, 12);
-        assert_eq!(plain.len(), 5);
-        assert_eq!(measured.len(), 9);
-        let (n, x) = (super::thousands(100_000), super::times(1.57));
-        assert!(measured.iter().any(|m| m.contains(&n) && m.contains(&x)), "{measured:?}");
+        assert!(super::messages_for(&Facts::default(), 12).is_empty());
+        assert!(super::messages(12).is_empty());
     }
 }

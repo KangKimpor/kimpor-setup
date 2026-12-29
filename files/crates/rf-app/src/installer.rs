@@ -657,6 +657,11 @@ pub fn spawn_checks(cx: &mut gpui::App, changed: impl Fn(&mut gpui::App) + 'stat
     if std::env::var_os("RUSTYFILES_CONFIG_DIR").is_some() && !fake {
         return;
     }
+    // Standalone / Kimpor's Files bundled builds are not installed via Velopack: keep update checks quietly disabled.
+    if !fake && !rf_win::package::is_packaged() && manager().is_none() {
+        set(State::NotInstalled);
+        return;
+    }
     cx.spawn(async move |cx| {
         let mut wait = Duration::from_secs(if fake { 2 } else { 30 });
         loop {
@@ -749,21 +754,19 @@ pub fn restart_to_update() {
     }
 }
 
-/// The one-time "star it on GitHub" strip: after a week and 30 starts, until answered.
-pub fn star_due(s: &crate::settings::Settings) -> bool {
-    let now = chrono::Utc::now().timestamp_millis();
-    !s.star_asked && s.first_start_ms > 0 && s.starts >= 30 && now - s.first_start_ms >= 7 * 24 * 3600 * 1000
+/// Upstream GitHub star strip is silenced in Kimpor's Files.
+pub fn star_due(_s: &crate::settings::Settings) -> bool {
+    false
 }
 
-/// Where a coffee is bought (the README's button).
-pub const DONATE: &str = "https://www.buymeacoffee.com/ozerguzel";
+/// Where a coffee is bought (kept for caller compatibility; prompts are silenced in Kimpor's Files).
+pub const DONATE: &str = "https://github.com/KangKimpor/kimpors-dock";
 
 const DAY_MS: i64 = 24 * 3600 * 1000;
 
-/// The "buy me a coffee" strip: after two weeks and 40 starts, then again some weeks after each
-/// answer, until turned off. Never on the same day as the star strip.
-pub fn donate_due(s: &crate::settings::Settings) -> bool {
-    donate_due_at(s, chrono::Utc::now().timestamp_millis())
+/// Upstream donation strip is silenced in Kimpor's Files.
+pub fn donate_due(_s: &crate::settings::Settings) -> bool {
+    false
 }
 
 fn donate_due_at(s: &crate::settings::Settings, now: i64) -> bool {
@@ -1099,51 +1102,26 @@ mod tests {
     }
 
     #[test]
-    fn coffee_strip_now_and_then() {
+    fn coffee_strip_is_silenced_in_kimpors_files() {
         let now = chrono::Utc::now().timestamp_millis();
         let mut s = crate::settings::Settings::default();
-        // (a copy that does not run in the background: its count of starts always moved)
         s.run_in_background = false;
         s.star_asked = true;
         s.first_start_ms = now - 15 * DAY_MS;
-        s.starts = 39;
-        assert!(!donate_due(&s)); // too few starts
         s.starts = 40;
-        assert!(donate_due(&s));
-        s.first_start_ms = now - 13 * DAY_MS;
-        assert!(!donate_due(&s)); // not two weeks yet
-        s.first_start_ms = now - 15 * DAY_MS;
-        donate_answered(&mut s, false);
-        assert!(!donate_due(&s) && s.donate_seen == 1); // "later": a month away
-        s.donate_next_ms = now - 1;
-        assert!(donate_due(&s));
-        donate_answered(&mut s, true);
-        assert!(s.donate_next_ms - now >= 119 * DAY_MS); // after a coffee: four months
-        s.donate_next_ms = 0;
-        s.donate_never = true;
         assert!(!donate_due(&s));
-        // never together with the star strip
-        let mut t = crate::settings::Settings::default();
-        t.first_start_ms = now - 15 * DAY_MS;
-        t.starts = 50;
-        assert!(star_due(&t) && !donate_due(&t));
+        donate_answered(&mut s, false);
+        assert_eq!(s.donate_seen, 1);
+        assert!(!donate_due(&s));
     }
 
     #[test]
-    fn star_strip_waits_a_week_and_30_starts() {
+    fn star_strip_is_silenced_in_kimpors_files() {
         let now = chrono::Utc::now().timestamp_millis();
         let week = 7 * 24 * 3600 * 1000;
         let mut s = crate::settings::Settings::default();
-        assert!(!star_due(&s)); // never started
         s.first_start_ms = now - week - 1;
-        s.starts = 29;
-        assert!(!star_due(&s));
         s.starts = 30;
-        assert!(star_due(&s));
-        s.first_start_ms = now - week + 60_000;
-        assert!(!star_due(&s)); // not a week yet
-        s.first_start_ms = now - week - 1;
-        s.star_asked = true;
         assert!(!star_due(&s));
     }
 }

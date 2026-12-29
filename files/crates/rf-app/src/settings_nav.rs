@@ -242,14 +242,14 @@ pub fn cat_of(sub: Sub) -> Cat {
     info(sub).cat
 }
 
-/// Whether a sub-page has something on this system. On Linux the Dock and the rustyfiles desktop do not exist yet (they are
-/// Windows' shell), and their pages were empty: they are left out of the list, the search and the links to them.
+/// Whether a sub-page has something on this system. Kimpor's Files runs alongside Kimpor's Dock, which already owns the taskbar,
+/// dock, top bar, launcher, and Alt+Tab, so upstream's Dock, Alt+Tab, and Desktop pages are hidden from navigation and search.
 /// An add-on's page is there only while the add-on is installed (design 1.10: the store's row says what it adds).
 pub fn on_this_system(sub: Sub) -> bool {
     if crate::addons_page::id_of_page(sub).is_some() {
         return crate::addons_page::has_page(sub);
     }
-    !(cfg!(target_os = "linux") && matches!(sub, Sub::DockGeneral | Sub::DockLook | Sub::DockLeft | Sub::DockMiddle | Sub::DockRight | Sub::DockAltTab | Sub::Desktop))
+    !matches!(sub, Sub::DockGeneral | Sub::DockLook | Sub::DockLeft | Sub::DockMiddle | Sub::DockRight | Sub::DockAltTab | Sub::Desktop)
 }
 
 /// A category's sub-pages that are ready, in order.
@@ -570,19 +570,17 @@ mod tests {
             let want = MOVED.iter().find(|m| m.0 == pair).map_or(i.sub, |m| m.1);
             assert_eq!(place_from_arg(&pair).place, Some(Place::sub(want)), "{:?}", i.sub);
         }
-        // every category has at least one sub-page that is ready (else it would be an empty entry in the list); on Linux the Dock
-        // and desktop's category has none since its Windows page left for "rustyfiles ve Windows" (M14), and the list leaves it out
+        // every category has at least one sub-page that is ready (else it would be an empty entry in the list); Dock and desktop
+        // are hidden in Kimpor's Files because Kimpor's Dock owns the shell
         for (cat, _, _) in CATS {
-            assert!(!subs(cat).is_empty() || matches!(cat, Cat::Tabs | Cat::ContextMenu) || (cfg!(target_os = "linux") && cat == Cat::Shell), "{cat:?} has nothing ready");
+            assert!(!subs(cat).is_empty() || matches!(cat, Cat::Tabs | Cat::ContextMenu | Cat::Shell), "{cat:?} has nothing ready");
         }
     }
 
     #[test]
-    fn the_dock_and_desktop_pages_are_left_out_on_linux_only() {
+    fn the_dock_and_desktop_pages_are_hidden_in_kimpors_files() {
         let shell: Vec<Sub> = subs(Cat::Shell).iter().map(|i| i.sub).collect();
-        for sub in [Sub::DockGeneral, Sub::DockLook, Sub::DockLeft, Sub::DockMiddle, Sub::DockRight, Sub::DockAltTab, Sub::Desktop] {
-            assert_eq!(shell.contains(&sub), !cfg!(target_os = "linux"), "{sub:?}");
-        }
+        assert!(shell.is_empty(), "Cat::Shell should be hidden: {shell:?}");
         // (the Windows pages are a category of their own on every system: setting the default file manager works on Linux too)
         let windows: Vec<Sub> = subs(Cat::Windows).iter().map(|i| i.sub).collect();
         assert_eq!(windows, [Sub::WindowsExplorer, Sub::WindowsStartup, Sub::WindowsDialogs]);

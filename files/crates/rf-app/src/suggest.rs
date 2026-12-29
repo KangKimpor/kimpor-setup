@@ -67,7 +67,8 @@ fn settled(t: Tip, s: &Settings, f: &Facts) -> bool {
             Tip::CatchExplorer => s.catch_explorer_windows,
             Tip::Archives => s.quick_setup_clicked.iter().any(|k| k == "archives"),
             Tip::Admin => f.admin,
-            Tip::Dock => s.dock_enabled,
+            // Kimpor's Dock already owns the dock, taskbar, top bar, launcher, and Alt+Tab.
+            Tip::Dock => true,
             Tip::Background => s.run_in_background,
         }
 }
@@ -122,31 +123,8 @@ enum InvitationAnswer {
     Never,
 }
 
-/// One place on Home. An unanswered invitation keeps it for every visit that local day, even after a restart.
-fn invitation_due(s: &Settings, f: &Facts) -> Option<Invitation> {
-    if s.tips_off || f.busy || f.other_strip || same_day(s.strip_answered_ms, f.now_ms) {
-        return None;
-    }
-    let age = f.now_ms.saturating_sub(s.first_start_ms);
-    if s.first_start_ms <= 0 || s.starts < 5 || age < 5 * DAY_MS {
-        return None;
-    }
-    let ready = |shown, answered, next| {
-        shown == 0 || (next > 0 && f.now_ms >= next) || (answered < shown && same_day(shown, f.now_ms))
-    };
-    // A Discord reminder can fall due partway through the review's day, even after the review was answered.
-    if ready(s.discord_shown_ms, s.discord_answered_ms, s.discord_next_ms)
-        && !same_day(s.review_shown_ms.max(s.review_answered_ms), f.now_ms)
-    {
-        return Some(Invitation::Discord);
-    }
-    // If both were waiting, leave a week after the Discord reminder too.
-    let discord = s.discord_shown_ms.max(s.discord_answered_ms);
-    if age >= 14 * DAY_MS && discord > 0 && f.now_ms.saturating_sub(discord) >= 7 * DAY_MS
-        && ready(s.review_shown_ms, s.review_answered_ms, s.review_next_ms)
-    {
-        return Some(Invitation::Review);
-    }
+/// Upstream Discord, SourceForge, and Microsoft Store review prompts are silenced in Kimpor's Files.
+fn invitation_due(_s: &Settings, _f: &Facts) -> Option<Invitation> {
     None
 }
 
@@ -219,8 +197,7 @@ pub fn answered(t: Tip, s: &mut Settings, now_ms: i64) {
 
 #[cfg(test)]
 mod tests {
-    use super::{DAY_MS, Facts, Tip, answered, due, note_wanted};
-    use super::{Invitation, Invitation::{Discord, Review}, InvitationAnswer, invitation_due};
+    use super::{DAY_MS, Facts, Tip, answered, due, invitation_due, note_wanted};
     use crate::settings::Settings;
 
     const NOW: i64 = 1_800_000_000_000;
@@ -248,149 +225,10 @@ mod tests {
     }
 
     #[test]
-    fn discord_waits_five_days_and_five_starts_with_or_without_quick_setup() {
-        let mut s = used_for(5, 5);
-        assert_eq!(invitation_due(&s, &at(NOW - 1)), None);
-        assert_eq!(invitation_due(&used_for(20, 4), &at(NOW)), None);
-        assert_eq!(invitation_due(&s, &at(NOW)), Some(Discord));
-        s.quick_setup_closed = false;
-        assert_eq!(invitation_due(&s, &at(NOW)), Some(Discord));
-        s.first_start_ms = 0;
+    fn invitations_are_silenced_in_kimpors_files() {
+        let s = used_for(30, 50);
         assert_eq!(invitation_due(&s, &at(NOW)), None);
-    }
-
-    #[test]
-    fn discord_waits_out_a_copy_and_the_day_of_a_star_or_coffee_strip() {
-        use chrono::TimeZone;
-        let noon = chrono::Local.with_ymd_and_hms(2026, 12, 15, 12, 0, 0).unwrap().timestamp_millis();
-        let mut s = Settings { first_start_ms: noon - 20 * DAY_MS, starts: 50, ..Default::default() };
-        assert_eq!(invitation_due(&s, &Facts { busy: true, ..at(noon) }), None);
-        assert_eq!(invitation_due(&s, &Facts { other_strip: true, ..at(noon) }), None);
-        s.strip_answered_ms = noon;
-        assert_eq!(invitation_due(&s, &at(noon + DAY_MS / 3)), None);
-        assert_eq!(invitation_due(&s, &at(noon + DAY_MS)), Some(Discord));
-        s.tips_off = true;
-        assert_eq!(invitation_due(&s, &at(noon + DAY_MS)), None);
-    }
-
-    #[test]
-    fn review_waits_two_weeks_and_a_week_from_discords_answer_or_showing() {
-        let mut s = used_for(14, 5);
-        assert_eq!(invitation_due(&s, &at(NOW)), Some(Discord), "the first Home visit");
-        let shown = NOW - 7 * DAY_MS;
-        Discord.shown(&mut s, shown);
-        assert_eq!(invitation_due(&s, &at(NOW - 1)), None);
-        assert_eq!(invitation_due(&s, &at(NOW)), Some(Review), "Discord went unanswered");
-        s.first_start_ms += 1;
-        assert_eq!(invitation_due(&s, &at(NOW)), None, "not quite two weeks");
-        s.first_start_ms -= 1;
-        Discord.answered(&mut s, InvitationAnswer::Never, shown + 100);
-        assert_eq!(invitation_due(&s, &at(NOW + 99)), None);
-        assert_eq!(invitation_due(&s, &at(NOW + 100)), Some(Review));
-    }
-
-    #[test]
-    fn review_waits_out_a_copy_and_the_day_of_a_star_or_coffee_strip() {
-        let mut s = used_for(20, 50);
-        Discord.shown(&mut s, NOW - 10 * DAY_MS);
-        assert_eq!(invitation_due(&s, &Facts { busy: true, ..at(NOW) }), None);
-        assert_eq!(invitation_due(&s, &Facts { other_strip: true, ..at(NOW) }), None);
-        s.strip_answered_ms = NOW;
-        assert_eq!(invitation_due(&s, &at(NOW)), None);
-        assert_eq!(invitation_due(&s, &at(NOW + 2 * DAY_MS)), Some(Review));
-        s.quick_setup_closed = false;
-        assert_eq!(invitation_due(&s, &at(NOW + 2 * DAY_MS)), Some(Review));
-        s.tips_off = true;
-        assert_eq!(invitation_due(&s, &at(NOW + 2 * DAY_MS)), None);
-    }
-
-    #[test]
-    fn the_first_invitation_on_home_keeps_the_day_even_after_an_answer() {
-        use chrono::TimeZone;
-        let noon = chrono::Local.with_ymd_and_hms(2026, 12, 15, 12, 0, 0).unwrap().timestamp_millis();
-        let mut s = Settings { first_start_ms: noon - 40 * DAY_MS, starts: 5, ..Default::default() };
-        Discord.shown(&mut s, noon - 30 * DAY_MS);
-        Discord.answered(&mut s, InvitationAnswer::Later, noon - 30 * DAY_MS);
-        assert_eq!(invitation_due(&s, &at(noon - 1)), Some(Review));
-        let mut morning = s.clone();
-        Review.shown(&mut morning, noon - 1);
-        assert_eq!(invitation_due(&morning, &at(noon)), Some(Review), "Discord became due at noon");
-        Review.answered(&mut morning, InvitationAnswer::Open, noon);
-        assert_eq!(invitation_due(&morning, &at(noon + 1)), None);
-        assert_eq!(invitation_due(&morning, &at(noon + DAY_MS)), Some(Discord));
-
-        assert_eq!(invitation_due(&s, &at(noon)), Some(Discord), "both were waiting");
-        Discord.shown(&mut s, noon);
-        Discord.answered(&mut s, InvitationAnswer::Later, noon);
-        assert_eq!(invitation_due(&s, &at(noon + 1)), None);
-        assert_eq!(invitation_due(&s, &at(noon + 7 * DAY_MS)), Some(Review));
-    }
-
-    fn ready_for(card: Invitation, now: i64) -> Settings {
-        let mut s = Settings { first_start_ms: now - 20 * DAY_MS, starts: 5, ..Default::default() };
-        if card == Review {
-            Discord.shown(&mut s, now - 10 * DAY_MS);
-            Discord.answered(&mut s, InvitationAnswer::Never, now - 10 * DAY_MS);
-        }
-        assert_eq!(invitation_due(&s, &at(now)), Some(card));
-        s
-    }
-
-    #[test]
-    fn opening_or_declining_either_invitation_ends_it() {
-        for card in [Discord, Review] {
-            for answer in [InvitationAnswer::Open, InvitationAnswer::Never] {
-                let mut s = ready_for(card, NOW);
-                card.shown(&mut s, NOW);
-                assert_eq!(invitation_due(&s, &at(NOW + 1)), Some(card), "a redraw");
-                card.answered(&mut s, answer, NOW + 1);
-                assert_eq!(invitation_due(&s, &at(NOW + 1)), None);
-                assert_ne!(invitation_due(&s, &at(NOW + 60 * DAY_MS)), Some(card));
-            }
-        }
-    }
-
-    #[test]
-    fn later_allows_one_more_showing_a_month_after_the_answer() {
-        for card in [Discord, Review] {
-            let mut s = ready_for(card, NOW);
-            card.shown(&mut s, NOW);
-            card.answered(&mut s, InvitationAnswer::Later, NOW + 100);
-            let again = NOW + 100 + 30 * DAY_MS;
-            assert_ne!(invitation_due(&s, &at(again - 1)), Some(card));
-            assert_eq!(invitation_due(&s, &at(again)), Some(card));
-            card.shown(&mut s, again);
-            assert_eq!(invitation_due(&s, &at(again)), Some(card));
-            assert_ne!(invitation_due(&s, &at(again + 31 * DAY_MS)), Some(card), "the reminder was seen");
-            card.answered(&mut s, InvitationAnswer::Later, again + 1);
-            assert_ne!(invitation_due(&s, &at(again + 31 * DAY_MS)), Some(card));
-        }
-    }
-
-    #[test]
-    fn ignoring_an_invitation_gets_one_more_day_after_a_month() {
-        use chrono::TimeZone;
-        let midnight = chrono::Local.with_ymd_and_hms(2026, 12, 16, 0, 0, 0).unwrap().timestamp_millis();
-        for card in [Discord, Review] {
-            let mut s = ready_for(card, midnight - DAY_MS / 2);
-            card.shown(&mut s, midnight - DAY_MS / 2);
-            assert_eq!(invitation_due(&s, &at(midnight - 1)), Some(card), "back on Home that evening");
-            assert_eq!(invitation_due(&s, &at(midnight)), None);
-            let again = midnight + 30 * DAY_MS;
-            assert_ne!(invitation_due(&s, &at(again - 1)), Some(card));
-            assert_eq!(invitation_due(&s, &at(again)), Some(card));
-            card.shown(&mut s, again);
-            assert_eq!(invitation_due(&s, &at(again + 1)), Some(card));
-            assert_ne!(invitation_due(&s, &at(again + 60 * DAY_MS)), Some(card), "no third day");
-        }
-    }
-
-    #[test]
-    fn only_the_review_link_changes_in_the_store_edition() {
-        assert_eq!(Review.url(false), "https://sourceforge.net/projects/rustyfiles/reviews/");
-        assert_eq!(Review.url(true), "ms-windows-store://review/?ProductId=9N240DPGLG00");
-        assert_eq!(Discord.url(false), crate::settings_view::DISCORD_URL);
-        assert_eq!(Discord.url(true), Discord.url(false));
+        assert_eq!(invitation_due(&s, &Facts { busy: false, other_strip: false, ..at(NOW) }), None);
     }
 
     #[test]
@@ -401,9 +239,7 @@ mod tests {
         assert_eq!(due(&used_for(2, 5), &f), Some(Tip::CatchExplorer), "folders open here: the Explorer windows next");
         let mut s = used_for(3, 12);
         s.catch_explorer_windows = true;
-        assert_eq!(due(&s, &f), Some(Tip::Dock));
-        s.dock_enabled = true;
-        assert_eq!(due(&s, &f), None, "everything is on");
+        assert_eq!(due(&s, &f), None, "dock tip is silenced in Kimpor's Files");
     }
 
     #[test]
@@ -412,7 +248,7 @@ mod tests {
         assert_eq!(due(&s, &at(NOW)), Some(Tip::FileManager));
         answered(Tip::FileManager, &mut s, NOW);
         assert_eq!(due(&s, &at(NOW + DAY_MS / 2)), None, "one a day");
-        assert_eq!(due(&s, &at(NOW + DAY_MS)), Some(Tip::Dock), "the file manager is not offered again");
+        assert_eq!(due(&s, &at(NOW + DAY_MS)), None, "the file manager is not offered again and dock tip is silenced");
     }
 
     #[test]
@@ -565,6 +401,7 @@ impl Item {
             return false;
         }
         match self {
+            Item::Dock => return false,
             Item::Dialogs => n.has_dialog_dll || n.dialogs,
             Item::Admin => crate::admin_helper::OFFERED || n.admin,
             _ => true,
