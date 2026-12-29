@@ -85,12 +85,41 @@ pub fn pixels(path: &str, clear: bool) -> Option<Vec<u8>> {
 }
 
 pub fn find(path: &str, clear: bool) -> Option<Seen> {
-    let (data, n) = read(path, clear)?;
-    let (head, _) = split(&data)?;
-    let age = fs::metadata(file(path, clear)).and_then(|m| m.modified()).ok().and_then(|t| SystemTime::now().duration_since(t).ok());
+    use std::io::Read;
+    let to = file(path, clear);
+    let mut f = fs::File::open(&to).ok()?;
+    let meta = f.metadata().ok()?;
+    let file_len = meta.len() as usize;
+    // Read only the header instead of the full 64 KB pixel payload.
+    let mut buf = [0u8; 4096];
+    let mut filled = 0usize;
+    while filled < buf.len() && filled < file_len {
+        let n = f.read(&mut buf[filled..]).ok()?;
+        if n == 0 {
+            break;
+        }
+        filled += n;
+        if buf[..filled].iter().filter(|b| **b == b'\n').count() >= 6 {
+            break;
+        }
+    }
+    let header_bytes = &buf[..filled];
+    let mut rest = header_bytes;
+    let mut head = [""; 6];
+    for h in &mut head {
+        let n = rest.iter().position(|b| *b == b'\n')?;
+        *h = std::str::from_utf8(&rest[..n]).ok()?;
+        rest = &rest[n + 1..];
+    }
+    let header_len = header_bytes.len() - rest.len();
+    let px_len = file_len.checked_sub(header_len)?;
+    if head[0] != MAGIC || !head[1].eq_ignore_ascii_case(path) || (px_len != 0 && px_len != PIXELS) {
+        return None;
+    }
+    let age = meta.modified().ok().and_then(|t| SystemTime::now().duration_since(t).ok());
     let stale = head[2].parse() != Ok(stamp(path)) || age.is_some_and(|a| a > STALE);
     let info = (!head[3].is_empty()).then(|| AppInfo { id: Identity { aumid: head[4].into(), exe: head[5].into() }, name: head[3].into(), path: path.into() });
-    Some(Seen { info, icon: n > 0, stale })
+    Some(Seen { info, icon: px_len > 0, stale })
 }
 
 fn store(path: &str, clear: bool, info: Option<&AppInfo>, px: &[u8]) {
