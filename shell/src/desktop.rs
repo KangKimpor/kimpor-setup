@@ -1,21 +1,34 @@
 //! Direct2D + DirectWrite desktop window: wallpaper, User + Public Desktop icons,
-//! grid drag-reposition, external file drop, keyboard navigation, and right-click context menus.
+//! identity-based selection, grid drag-reposition, OLE Drag & Drop in/out, Cut/Copy/Paste
+//! (`CF_HDROP` + `Preferred DropEffect`), inline `F2` rename, explicit Recycle/Permanent delete
+//! with checked `IFileOperation` results, and Windows 11 + system `IContextMenu` ("Show more options").
 //!
-//! All disk enumeration, WIC wallpaper decoding, icon extraction, and file operations run off
-//! the UI thread. In `--preview` mode the desktop runs in an ordinary overlapped window and
-//! never mutates the real Desktop folder or system z-order.
+//! Review-round-1 fixes:
+//! - Propagates Direct2D render-target creation error & posts `WM_DESKTOP_PAINTED_OK` after first
+//!   successful `EndDraw` (#3).
+//! - Selection tracks canonical path identity (`HashSet<String>`), never unstable `usize` indices (#10).
+//! - Explicit Recycle (`FOFX_RECYCLEONDELETE | FOF_ALLOWUNDO`) vs Permanent delete flags, checking
+//!   `PerformOperations()` + `GetAnyOperationsAborted()` and reporting failures (#10).
+//! - `--preview` writes zero files (`desktop-colour.txt`, `desktop-layout.ini`) and disables all
+//!   mutating file/system actions (#12).
+//! - Snapshots targets and drops `&mut DesktopWindow` before modal `TrackPopupMenu`/`IContextMenu`/`MessageBoxW` (#32).
+//! - Full OLE DnD in/out, Cut/Copy/Paste, F2 inline rename, and system `IContextMenu` ("Show more options") (#35).
 
 use crate::d2d::{
     bitmap_from_bgra, create_hwnd_target_from, draw_text, fill_rect, fill_rounded, rect_f,
     stroke_rounded, D2d,
 };
 use crate::theme::{rgba, Theme};
-use crate::util::{extract_shell_icon, launch_async, open_folder, shell_execute_sync, take_pwstr, RgbaIcon};
+use crate::util::{
+    extract_shell_icon, launch_async, open_folder, shell_execute_sync, take_pwstr, RgbaIcon,
+};
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
-use std::ffi::c_void;
+use std::ffi::{c_void, OsStr};
+use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
-use windows::core::{w, HSTRING, PCWSTR};
+use windows::core::{implement, w, BOOL, Interface, Ref, Result as WinResult, HSTRING, PCSTR, PCWSTR};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Direct2D::Common::{D2D1_COLOR_F, D2D_RECT_F};
 use windows::Win32::Graphics::Direct2D::{
@@ -29,25 +42,64 @@ use windows::Win32::Storage::FileSystem::{
     FILE_NOTIFY_CHANGE_FILE_NAME, FILE_NOTIFY_CHANGE_LAST_WRITE,
 };
 use windows::Win32::System::Com::{
-    CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_ALL, COINIT_APARTMENTTHREADED,
-    COINIT_DISABLE_OLE1DDE, COINIT_MULTITHREADED,
+    CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, IDataObject, CLSCTX_ALL,
+    COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, COINIT_MULTITHREADED, DVASPECT_CONTENT,
+    FORMATETC, TYMED_HGLOBAL,
 };
+use windows::Win32::System::DataExchange::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::System::Registry::*;
-use windows::Win32::System::Threading::WaitForSingleObject;
-use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, ReleaseCapture, SetCapture, SetFocus, VK_CONTROL, VK_DELETE, VK_DOWN, VK_F5,
-    VK_LEFT, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_UP,
+use windows::Win32::System::Memory::*;
+use windows::Win32::System::Ole::{
+    DoDragDrop, IDropSource, IDropSource_Impl, IDropTarget, IDropTarget_Impl, RegisterDragDrop,
+    ReleaseStgMedium, RevokeDragDrop, CF_HDROP, DROPEFFECT, DROPEFFECT_COPY, DROPEFFECT_LINK,
+    DROPEFFECT_MOVE, DROPEFFECT_NONE,
 };
+use windows::Win32::System::Registry::*;
+use windows::Win32::System::SystemServices::{
+    MK_CONTROL, MK_LBUTTON, MK_RBUTTON, MK_SHIFT, MODIFIERKEYS_FLAGS,
+};
+use windows::Win32::System::Threading::WaitForSingleObject;
+use windows::Win32::UI::Controls::EM_SETSEL;
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetKeyState, ReleaseCapture, SetCapture, SetFocus, VK_A, VK_C, VK_CONTROL, VK_DELETE, VK_DOWN,
+    VK_ESCAPE, VK_F2, VK_F5, VK_LEFT, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_UP, VK_V, VK_X,
+};
+use windows::Win32::UI::Shell::Common::ITEMIDLIST;
 use windows::Win32::UI::Shell::{
-    DragAcceptFiles, DragFinish, DragQueryFileW, FileOperation, IFileOperation, IShellItem,
-    SHCreateItemFromParsingName, SHGetKnownFolderPath, FOLDERID_Desktop, FOLDERID_PublicDesktop,
-    FOF_ALLOWUNDO, HDROP, KF_FLAG_DEFAULT,
+    DefSubclassProc, DragQueryFileW, FileOperation, IContextMenu, IContextMenu2, IContextMenu3,
+    IFileOperation, IShellItem, RemoveWindowSubclass, SHCreateDataObject,
+    SHCreateItemFromParsingName, SHCreateShellItemArrayFromIDLists, SHGetKnownFolderPath,
+    SHParseDisplayName, SetWindowSubclass, BHID_DataObject, BHID_SFUIObject, CMF_EXPLORE,
+    CMF_NORMAL, CMIC_MASK_PTINVOKE, CMINVOKECOMMANDINFOEX, DROPFILES, FOFX_RECYCLEONDELETE,
+    FOF_ALLOWUNDO, FOF_WANTNUKEWARNING, FOLDERID_Desktop, FOLDERID_PublicDesktop, HDROP,
+    KF_FLAG_DEFAULT, SEE_MASK_UNICODE,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 pub const WM_DESKTOP_DATA: u32 = WM_APP + 30;
 pub const WM_DESKTOP_DIR_CHANGED: u32 = WM_APP + 31;
+pub const WM_DESKTOP_PAINTED_OK: u32 = WM_APP + 32;
+const WM_DESKTOP_OP_ERROR: u32 = WM_APP + 33;
+const WM_DESKTOP_COMMIT_RENAME: u32 = WM_APP + 34;
+const WM_DESKTOP_CANCEL_RENAME: u32 = WM_APP + 35;
+
+// Active system IContextMenu2/IContextMenu3 while "Show more options" is open.
+thread_local! {
+    static ACTIVE_SYS_CM2: RefCell<Option<IContextMenu2>> = const { RefCell::new(None) };
+    static ACTIVE_SYS_CM3: RefCell<Option<IContextMenu3>> = const { RefCell::new(None) };
+    static LAST_OP_ERROR: RefCell<Option<String>> = const { RefCell::new(None) };
+}
+
+/// Canonical path identity key so selection NEVER drifts to a different file across refreshes (#10).
+pub fn path_identity(path: &Path) -> String {
+    path.to_string_lossy().to_lowercase()
+}
+
+/// Filters a selection set against the current item identities, keeping only still-existing items.
+pub fn retain_existing_selection(selected: &mut HashSet<String>, current_ids: &[String]) {
+    let alive: HashSet<&str> = current_ids.iter().map(|s| s.as_str()).collect();
+    selected.retain(|k| alive.contains(k.as_str()));
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum IconSize {
@@ -99,6 +151,7 @@ struct WallpaperData {
 
 #[derive(Clone)]
 struct DesktopItemData {
+    id: String,
     name: String,
     path: PathBuf,
     is_dir: bool,
@@ -109,6 +162,7 @@ struct DesktopItemData {
 enum WorkerMsg {
     Wallpaper(WallpaperData),
     Items(Vec<DesktopItemData>),
+    OpError(String),
 }
 
 struct DesktopItem {
@@ -117,13 +171,20 @@ struct DesktopItem {
     bitmap: Option<ID2D1Bitmap>,
 }
 
+struct RenameEditor {
+    edit_hwnd: HWND,
+    target_path: PathBuf,
+}
+
 pub struct DesktopWindow {
     pub hwnd: HWND,
+    host_hwnd: HWND,
     preview: bool,
     config_dir: PathBuf,
     theme: Theme,
     factory: ID2D1Factory1,
     rt: Option<ID2D1HwndRenderTarget>,
+    painted_once: bool,
     label_font: Option<IDWriteTextFormat>,
     width: u32,
     height: u32,
@@ -137,16 +198,21 @@ pub struct DesktopWindow {
     items: Vec<DesktopItem>,
     saved_positions: HashMap<String, (i32, i32)>,
     icon_size: IconSize,
-    selected: HashSet<usize>,
-    hover: Option<usize>,
-    anchor: Option<usize>,
+    /// Selection tracked strictly by canonical path identity (`path_identity(&item.path)`).
+    selected: HashSet<String>,
+    hover_id: Option<String>,
+    anchor_id: Option<String>,
 
     // Drag / rubber-band state
-    dragging_item: Option<usize>,
+    dragging_id: Option<String>,
     drag_start: (f32, f32),
     drag_cur: (f32, f32),
     drag_moved: bool,
     rubber_band: Option<(f32, f32, f32, f32)>,
+
+    // Inline F2 rename editor
+    rename_editor: Option<RenameEditor>,
+    ole_drop_registered: bool,
 
     rx: Receiver<WorkerMsg>,
     tx: Sender<WorkerMsg>,
@@ -155,21 +221,28 @@ pub struct DesktopWindow {
 impl DesktopWindow {
     pub fn create(
         d2d: &D2d,
+        host_hwnd: HWND,
         preview: bool,
         bounds: RECT,
         work_bottom_inset: f32,
         config_dir: PathBuf,
         theme: Theme,
-    ) -> windows::core::Result<Box<Self>> {
+    ) -> WinResult<Box<Self>> {
         let (tx, rx) = mpsc::channel();
-        let saved_positions = load_layout(&config_dir);
+        let saved_positions = if preview {
+            HashMap::new()
+        } else {
+            load_layout(&config_dir)
+        };
         let mut state = Box::new(Self {
             hwnd: HWND::default(),
+            host_hwnd,
             preview,
             config_dir,
             theme,
             factory: d2d.factory.clone(),
             rt: None,
+            painted_once: false,
             label_font: d2d.ui_font_multiline(12.0, true).ok(),
             width: (bounds.right - bounds.left).max(1) as u32,
             height: (bounds.bottom - bounds.top).max(1) as u32,
@@ -182,13 +255,15 @@ impl DesktopWindow {
             saved_positions,
             icon_size: IconSize::Medium,
             selected: HashSet::new(),
-            hover: None,
-            anchor: None,
-            dragging_item: None,
+            hover_id: None,
+            anchor_id: None,
+            dragging_id: None,
             drag_start: (0.0, 0.0),
             drag_cur: (0.0, 0.0),
             drag_moved: false,
             rubber_band: None,
+            rename_editor: None,
+            ole_drop_registered: false,
             rx,
             tx,
         });
@@ -251,18 +326,28 @@ impl DesktopWindow {
                     bounds.bottom - bounds.top,
                     SWP_NOACTIVATE,
                 );
-                DragAcceptFiles(hwnd, true);
+                // Register OLE IDropTarget so external files can be dragged/copied/moved onto Desktop.
+                let target: IDropTarget = DesktopDropTarget {
+                    desktop_hwnd: hwnd,
+                    tx: state.tx.clone(),
+                    cached_paths: RefCell::new(Vec::new()),
+                }
+                .into();
+                if RegisterDragDrop(hwnd, &target).is_ok() {
+                    state.ole_drop_registered = true;
+                }
             } else {
                 crate::theme::apply_dwm_style(hwnd, theme.is_dark, true);
             }
         }
 
-        state.rt = d2d
-            .create_hwnd_target(state.hwnd, state.width, state.height)
-            .ok();
+        // Propagate Direct2D render target creation error so guard knows if desktop cannot render (#3).
+        let rt = d2d.create_hwnd_target(state.hwnd, state.width, state.height)?;
+        state.rt = Some(rt);
         state.reload_wallpaper();
         state.reload_items();
         state.start_directory_watchers();
+        state.invalidate();
         Ok(state)
     }
 
@@ -283,14 +368,21 @@ impl DesktopWindow {
         let tx = self.tx.clone();
         let hwnd_raw = self.hwnd.0 as isize;
         let cfg_dir = self.config_dir.clone();
+        let preview = self.preview;
         let _ = std::thread::Builder::new()
             .name("desktop-wallpaper".into())
             .stack_size(256 << 10)
             .spawn(move || {
                 let data = load_wallpaper_async();
-                if let Some((r, g, b)) = average_wallpaper_rgb(&data.bgra) {
-                    let _ = std::fs::create_dir_all(&cfg_dir);
-                    let _ = std::fs::write(cfg_dir.join("desktop-colour.txt"), format!("{r} {g} {b}\n"));
+                // NEVER write desktop-colour.txt in --preview mode (#12)!
+                if !preview {
+                    if let Some((r, g, b)) = average_wallpaper_rgb(&data.bgra) {
+                        let _ = std::fs::create_dir_all(&cfg_dir);
+                        let _ = std::fs::write(
+                            cfg_dir.join("desktop-colour.txt"),
+                            format!("{r} {g} {b}\n"),
+                        );
+                    }
                 }
                 let _ = tx.send(WorkerMsg::Wallpaper(data));
                 unsafe {
@@ -307,7 +399,8 @@ impl DesktopWindow {
     pub fn reload_items(&self) {
         let tx = self.tx.clone();
         let hwnd_raw = self.hwnd.0 as isize;
-        let icon_px = ((self.icon_size.icon_dip() * self.dpi as f32 / 96.0).round() as i32).clamp(24, 96);
+        let icon_px = ((self.icon_size.icon_dip() * self.dpi as f32 / 96.0).round() as i32)
+            .clamp(24, 96);
         let _ = std::thread::Builder::new()
             .name("desktop-items".into())
             .stack_size(512 << 10)
@@ -380,6 +473,17 @@ impl DesktopWindow {
                     self.rebuild_items(raw_items);
                     dirty = true;
                 }
+                WorkerMsg::OpError(err) => {
+                    LAST_OP_ERROR.with(|c| *c.borrow_mut() = Some(err));
+                    unsafe {
+                        let _ = PostMessageW(
+                            Some(self.hwnd),
+                            WM_DESKTOP_OP_ERROR,
+                            WPARAM(0),
+                            LPARAM(0),
+                        );
+                    }
+                }
             }
         }
         if dirty {
@@ -408,7 +512,7 @@ impl DesktopWindow {
                     .as_ref()
                     .and_then(|ic| bitmap_from_bgra(rt, ic.width, ic.height, &ic.bgra).ok())
             });
-            if let Some(&pos) = self.saved_positions.get(&data.name) {
+            if let Some(&pos) = self.saved_positions.get(&data.id) {
                 if pos.0 >= 0 && pos.1 >= 0 && occupied.insert(pos) {
                     built.push(DesktopItem {
                         data,
@@ -441,8 +545,31 @@ impl DesktopWindow {
                 bitmap: bmp,
             });
         }
+        let ids: Vec<String> = built.iter().map(|i| i.data.id.clone()).collect();
+        retain_existing_selection(&mut self.selected, &ids);
+        if let Some(a) = &self.anchor_id {
+            if !ids.iter().any(|x| x == a) {
+                self.anchor_id = None;
+            }
+        }
+        if let Some(h) = &self.hover_id {
+            if !ids.iter().any(|x| x == h) {
+                self.hover_id = None;
+            }
+        }
         self.items = built;
-        self.selected.retain(|&i| i < self.items.len());
+    }
+
+    fn selected_paths(&self) -> Vec<PathBuf> {
+        self.items
+            .iter()
+            .filter(|i| self.selected.contains(&i.data.id))
+            .map(|i| i.data.path.clone())
+            .collect()
+    }
+
+    fn find_by_id(&self, id: &str) -> Option<usize> {
+        self.items.iter().position(|i| i.data.id == id)
     }
 
     fn scale(&self) -> f32 {
@@ -478,11 +605,11 @@ impl DesktopWindow {
         (col, row)
     }
 
-    fn hit_test(&self, x: f32, y: f32) -> Option<usize> {
-        for (i, item) in self.items.iter().enumerate() {
+    fn hit_test_id(&self, x: f32, y: f32) -> Option<String> {
+        for item in &self.items {
             let r = self.cell_rect(item.grid);
             if x >= r.left && x <= r.right && y >= r.top && y <= r.bottom {
-                return Some(i);
+                return Some(item.data.id.clone());
             }
         }
         None
@@ -515,7 +642,9 @@ impl DesktopWindow {
 
     fn paint(&mut self) {
         if self.rt.is_none() && !self.hwnd.is_invalid() {
-            if let Ok(rt) = create_hwnd_target_from(&self.factory, self.hwnd, self.width, self.height) {
+            if let Ok(rt) =
+                create_hwnd_target_from(&self.factory, self.hwnd, self.width, self.height)
+            {
                 self.rt = Some(rt);
                 self.upload_wallpaper();
                 if let Some(rt) = &self.rt {
@@ -537,23 +666,29 @@ impl DesktopWindow {
             rt.BeginDraw();
             rt.Clear(Some(&self.bg_color));
 
-            // 1. Wallpaper
             if let (Some(bmp), Some(wp)) = (&self.wallpaper_bmp, &self.wallpaper_raw) {
-                draw_wallpaper(&rt, bmp, wp.width as f32, wp.height as f32, w_dip, h_dip, wp.style);
+                draw_wallpaper(
+                    &rt,
+                    bmp,
+                    wp.width as f32,
+                    wp.height as f32,
+                    w_dip,
+                    h_dip,
+                    wp.style,
+                );
             }
 
-            // 2. Desktop icons
             let icon_sz = self.icon_size.icon_dip();
-            for (i, item) in self.items.iter().enumerate() {
+            for item in &self.items {
                 let mut r = self.cell_rect(item.grid);
-                if self.drag_moved && self.dragging_item == Some(i) {
+                if self.drag_moved && self.dragging_id.as_deref() == Some(item.data.id.as_str()) {
                     let dx = self.drag_cur.0 - self.drag_start.0;
                     let dy = self.drag_cur.1 - self.drag_start.1;
                     r = rect_f(r.left + dx, r.top + dy, r.right + dx, r.bottom + dy);
                 }
 
-                let is_sel = self.selected.contains(&i);
-                let is_hov = self.hover == Some(i);
+                let is_sel = self.selected.contains(&item.data.id);
+                let is_hov = self.hover_id.as_deref() == Some(item.data.id.as_str());
                 if is_sel {
                     fill_rounded(&rt, r, 6.0, self.theme.selection_fill);
                     stroke_rounded(&rt, r, 6.0, 1.0, self.theme.selection_border);
@@ -581,7 +716,12 @@ impl DesktopWindow {
                 }
 
                 if let Some(fmt) = &self.label_font {
-                    let label_rect = rect_f(r.left + 3.0, icon_rect.bottom + 4.0, r.right - 3.0, r.bottom - 2.0);
+                    let label_rect = rect_f(
+                        r.left + 3.0,
+                        icon_rect.bottom + 4.0,
+                        r.right - 3.0,
+                        r.bottom - 2.0,
+                    );
                     let shadow_rect = rect_f(
                         label_rect.left + 1.0,
                         label_rect.top + 1.0,
@@ -589,33 +729,49 @@ impl DesktopWindow {
                         label_rect.bottom + 1.0,
                     );
                     draw_text(&rt, fmt, &item.data.name, shadow_rect, rgba(0, 0, 0, 0.78));
-                    draw_text(&rt, fmt, &item.data.name, label_rect, rgba(255, 255, 255, 0.98));
+                    draw_text(
+                        &rt,
+                        fmt,
+                        &item.data.name,
+                        label_rect,
+                        rgba(255, 255, 255, 0.98),
+                    );
                 }
             }
 
-            // 3. Rubber-band selection rectangle
             if let Some((x0, y0, x1, y1)) = self.rubber_band {
                 let rr = rect_f(x0.min(x1), y0.min(y1), x0.max(x1), y0.max(y1));
                 fill_rect(&rt, rr, self.theme.selection_fill);
                 stroke_rounded(&rt, rr, 1.0, 1.0, self.theme.selection_border);
             }
 
-            if rt.EndDraw(None, None) == Err(D2DERR_RECREATE_TARGET.into()) {
-                self.rt = None;
-                self.wallpaper_bmp = None;
-                for item in &mut self.items {
-                    item.bitmap = None;
+            match rt.EndDraw(None, None) {
+                Ok(()) => {
+                    if !self.painted_once {
+                        self.painted_once = true;
+                        let _ = PostMessageW(
+                            Some(self.host_hwnd),
+                            WM_DESKTOP_PAINTED_OK,
+                            WPARAM(0),
+                            LPARAM(0),
+                        );
+                    }
                 }
+                Err(e) if e == D2DERR_RECREATE_TARGET.into() => {
+                    self.rt = None;
+                    self.wallpaper_bmp = None;
+                    for item in &mut self.items {
+                        item.bitmap = None;
+                    }
+                }
+                Err(_) => {}
             }
         }
     }
 
-    fn open_item(&self, idx: usize) {
-        let Some(item) = self.items.get(idx) else {
-            return;
-        };
-        let path_str = item.data.path.to_string_lossy().into_owned();
-        if item.data.is_dir {
+    fn open_path(&self, path: &Path, is_dir: bool) {
+        let path_str = path.to_string_lossy().into_owned();
+        if is_dir {
             open_folder(Some(&path_str), false);
         } else {
             launch_async(path_str, None, None);
@@ -630,14 +786,21 @@ impl DesktopWindow {
                     .to_lowercase()
                     .cmp(&b.data.name.to_lowercase())
             }),
-            1 => self.items.sort_by(|a, b| b.data.modified.cmp(&a.data.modified)),
+            1 => self
+                .items
+                .sort_by(|a, b| b.data.modified.cmp(&a.data.modified)),
             2 => self.items.sort_by(|a, b| {
                 b.data.is_dir.cmp(&a.data.is_dir).then_with(|| {
                     a.data
                         .path
                         .extension()
                         .cmp(&b.data.path.extension())
-                        .then_with(|| a.data.name.to_lowercase().cmp(&b.data.name.to_lowercase()))
+                        .then_with(|| {
+                            a.data
+                                .name
+                                .to_lowercase()
+                                .cmp(&b.data.name.to_lowercase())
+                        })
                 })
             }),
             _ => {}
@@ -648,280 +811,810 @@ impl DesktopWindow {
             let col = (idx as i32) / max_rows;
             let row = (idx as i32) % max_rows;
             item.grid = (col, row);
-            self.saved_positions.insert(item.data.name.clone(), item.grid);
+            self.saved_positions.insert(item.data.id.clone(), item.grid);
         }
-        save_layout(&self.config_dir, &self.saved_positions);
+        if !self.preview {
+            save_layout(&self.config_dir, &self.saved_positions);
+        }
         self.invalidate();
     }
 
-    fn show_context_menu(&mut self, screen_pt: POINT, hit: Option<usize>) {
+    fn begin_inline_rename(&mut self) {
+        if self.preview {
+            return;
+        }
+        self.cancel_inline_rename();
+        let target_id = self
+            .anchor_id
+            .as_deref()
+            .filter(|id| self.selected.contains(*id))
+            .or_else(|| self.selected.iter().next().map(|s| s.as_str()))
+            .map(|s| s.to_string());
+        let Some(id) = target_id else { return };
+        let Some(idx) = self.find_by_id(&id) else {
+            return;
+        };
+        let item = &self.items[idx];
+        let path = item.data.path.clone();
+        let file_name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| item.data.name.clone());
+        let cell = self.cell_rect(item.grid);
+        let s = self.scale();
+        let icon_h = self.icon_size.icon_dip();
+        let x = ((cell.left + 2.0) * s).round() as i32;
+        let y = ((cell.top + icon_h + 8.0) * s).round() as i32;
+        let w = ((cell.right - cell.left - 4.0) * s).round().max(72.0) as i32;
+        let h = (24.0 * s).round().max(22.0) as i32;
+
         unsafe {
-            let Ok(menu) = CreatePopupMenu() else { return };
-            const ID_OPEN: usize = 1001;
-            const ID_OPEN_KIMPOR: usize = 1002;
-            const ID_COPY_PATH: usize = 1003;
-            const ID_DELETE: usize = 1004;
-            const ID_PROPS: usize = 1005;
-            const ID_VIEW_LARGE: usize = 2001;
-            const ID_VIEW_MED: usize = 2002;
-            const ID_VIEW_SMALL: usize = 2003;
-            const ID_SORT_NAME: usize = 2010;
-            const ID_SORT_DATE: usize = 2011;
-            const ID_SORT_TYPE: usize = 2012;
-            const ID_REFRESH: usize = 2020;
-            const ID_NEW_FOLDER: usize = 2030;
-            const ID_NEW_TEXT: usize = 2031;
-            const ID_TERMINAL: usize = 2040;
-            const ID_DISPLAY: usize = 2041;
-            const ID_PERSONALIZE: usize = 2042;
-
-            if let Some(idx) = hit {
-                let is_dir = self.items.get(idx).is_some_and(|i| i.data.is_dir);
-                let _ = AppendMenuW(menu, MF_STRING, ID_OPEN, w!("Open"));
-                if is_dir {
-                    let _ = AppendMenuW(menu, MF_STRING, ID_OPEN_KIMPOR, w!("Open in Kimpor Explorer"));
-                }
-                let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-                let _ = AppendMenuW(menu, MF_STRING, ID_COPY_PATH, w!("Copy path"));
-                if !self.preview {
-                    let _ = AppendMenuW(menu, MF_STRING, ID_DELETE, w!("Delete (Recycle Bin)"));
-                }
-                let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-                let _ = AppendMenuW(menu, MF_STRING, ID_PROPS, w!("Properties"));
-            } else {
-                let chk = |active: bool| {
-                    if active {
-                        MF_STRING | MF_CHECKED
-                    } else {
-                        MF_STRING
-                    }
-                };
-                let _ = AppendMenuW(menu, chk(self.icon_size == IconSize::Large), ID_VIEW_LARGE, w!("Large icons"));
-                let _ = AppendMenuW(menu, chk(self.icon_size == IconSize::Medium), ID_VIEW_MED, w!("Medium icons"));
-                let _ = AppendMenuW(menu, chk(self.icon_size == IconSize::Small), ID_VIEW_SMALL, w!("Small icons"));
-                let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-                let _ = AppendMenuW(menu, MF_STRING, ID_SORT_NAME, w!("Sort by Name"));
-                let _ = AppendMenuW(menu, MF_STRING, ID_SORT_DATE, w!("Sort by Date modified"));
-                let _ = AppendMenuW(menu, MF_STRING, ID_SORT_TYPE, w!("Sort by Type"));
-                let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-                let _ = AppendMenuW(menu, MF_STRING, ID_REFRESH, w!("Refresh"));
-                if !self.preview {
-                    let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-                    let _ = AppendMenuW(menu, MF_STRING, ID_NEW_FOLDER, w!("New folder"));
-                    let _ = AppendMenuW(menu, MF_STRING, ID_NEW_TEXT, w!("New text document"));
-                }
-                let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-                let _ = AppendMenuW(menu, MF_STRING, ID_TERMINAL, w!("Open in Terminal"));
-                let _ = AppendMenuW(menu, MF_STRING, ID_DISPLAY, w!("Display settings"));
-                let _ = AppendMenuW(menu, MF_STRING, ID_PERSONALIZE, w!("Personalize"));
-            }
-
-            let _ = SetForegroundWindow(self.hwnd);
-            let cmd = TrackPopupMenu(
-                menu,
-                TPM_RIGHTBUTTON | TPM_RETURNCMD,
-                screen_pt.x,
-                screen_pt.y,
+            let Ok(hinst) = GetModuleHandleW(None) else {
+                return;
+            };
+            let Ok(edit) = CreateWindowExW(
+                WS_EX_CLIENTEDGE,
+                w!("EDIT"),
+                &HSTRING::from(&file_name),
+                WS_CHILD | WS_VISIBLE | WINDOW_STYLE(ES_AUTOHSCROLL as u32 | ES_CENTER as u32),
+                x,
+                y,
+                w,
+                h,
+                Some(self.hwnd),
                 None,
-                self.hwnd,
+                Some(hinst.into()),
                 None,
+            ) else {
+                return;
+            };
+            let _ = SetWindowSubclass(
+                edit,
+                Some(rename_edit_subclass),
+                1,
+                self.hwnd.0 as usize,
             );
-            let _ = DestroyMenu(menu);
-
-            match cmd.0 as usize {
-                ID_OPEN => {
-                    if let Some(i) = hit {
-                        self.open_item(i);
-                    }
-                }
-                ID_OPEN_KIMPOR => {
-                    if let Some(item) = hit.and_then(|i| self.items.get(i)) {
-                        open_folder(Some(&item.data.path.to_string_lossy()), true);
-                    }
-                }
-                ID_COPY_PATH => {
-                    if let Some(item) = hit.and_then(|i| self.items.get(i)) {
-                        copy_text_to_clipboard(&item.data.path.to_string_lossy());
-                    }
-                }
-                ID_DELETE if !self.preview => self.delete_selected(false),
-                ID_PROPS => {
-                    if let Some(item) = hit.and_then(|i| self.items.get(i)) {
-                        let p = item.data.path.to_string_lossy().into_owned();
-                        let _ = std::thread::spawn(move || {
-                            shell_execute_sync(&p, None, Some("properties"));
-                        });
-                    }
-                }
-                ID_VIEW_LARGE => {
-                    self.icon_size = IconSize::Large;
-                    self.reload_items();
-                }
-                ID_VIEW_MED => {
-                    self.icon_size = IconSize::Medium;
-                    self.reload_items();
-                }
-                ID_VIEW_SMALL => {
-                    self.icon_size = IconSize::Small;
-                    self.reload_items();
-                }
-                ID_SORT_NAME => self.sort_items(0),
-                ID_SORT_DATE => self.sort_items(1),
-                ID_SORT_TYPE => self.sort_items(2),
-                ID_REFRESH => {
-                    self.reload_wallpaper();
-                    self.reload_items();
-                }
-                ID_NEW_FOLDER if !self.preview => create_desktop_entry(true),
-                ID_NEW_TEXT if !self.preview => create_desktop_entry(false),
-                ID_TERMINAL => launch_async("wt.exe".into(), None, None),
-                ID_DISPLAY => launch_async("ms-settings:display".into(), None, None),
-                ID_PERSONALIZE => launch_async("ms-settings:personalization".into(), None, None),
-                _ => {}
-            }
+            let _ = SetFocus(Some(edit));
+            // Select stem (without extension) for regular files, full name for folders.
+            let stem_len = if item.data.is_dir {
+                file_name.encode_utf16().count()
+            } else {
+                file_name
+                    .rfind('.')
+                    .filter(|&dot| dot > 0)
+                    .map(|dot| file_name[..dot].encode_utf16().count())
+                    .unwrap_or_else(|| file_name.encode_utf16().count())
+            };
+            let _ = SendMessageW(edit, EM_SETSEL, Some(WPARAM(0)), Some(LPARAM(stem_len as isize)));
+            self.rename_editor = Some(RenameEditor {
+                edit_hwnd: edit,
+                target_path: path,
+            });
         }
     }
 
-    fn delete_selected(&self, permanent: bool) {
-        if self.preview || self.selected.is_empty() {
+    fn commit_inline_rename(&mut self) {
+        let Some(ed) = self.rename_editor.take() else {
+            return;
+        };
+        let new_name = unsafe {
+            let len = GetWindowTextLengthW(ed.edit_hwnd);
+            let mut buf = vec![0u16; len.max(0) as usize + 1];
+            let got = GetWindowTextW(ed.edit_hwnd, &mut buf);
+            let _ = RemoveWindowSubclass(ed.edit_hwnd, Some(rename_edit_subclass), 1);
+            let _ = DestroyWindow(ed.edit_hwnd);
+            String::from_utf16_lossy(&buf[..got.max(0) as usize])
+                .trim()
+                .to_string()
+        };
+        if new_name.is_empty()
+            || ed
+                .target_path
+                .file_name()
+                .is_some_and(|cur| cur.to_string_lossy() == new_name)
+        {
             return;
         }
-        let paths: Vec<PathBuf> = self
-            .selected
-            .iter()
-            .filter_map(|&i| self.items.get(i).map(|it| it.data.path.clone()))
-            .collect();
-        if paths.is_empty() {
-            return;
-        }
-        if permanent {
-            let prompt = HSTRING::from(format!(
-                "Are you sure you want to permanently delete {} item(s)?",
-                paths.len()
-            ));
-            let res = unsafe {
-                MessageBoxW(
-                    Some(self.hwnd),
-                    &prompt,
-                    w!("Delete permanently"),
-                    MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2,
-                )
-            };
-            if res != IDYES {
-                return;
-            }
-        }
+        let tx = self.tx.clone();
+        let desktop_hwnd_raw = self.hwnd.0 as isize;
+        let path = ed.target_path;
         let _ = std::thread::Builder::new()
-            .name("desktop-delete".into())
+            .name("desktop-rename".into())
             .stack_size(256 << 10)
-            .spawn(move || unsafe {
-                let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
-                if let Ok(op) =
-                    CoCreateInstance::<_, IFileOperation>(&FileOperation, None, CLSCTX_ALL)
-                {
-                    if !permanent {
-                        let _ = op.SetOperationFlags(FOF_ALLOWUNDO);
-                    }
-                    for p in &paths {
-                        if let Ok(item) = SHCreateItemFromParsingName::<_, _, IShellItem>(
-                            &HSTRING::from(p.as_os_str()),
-                            None,
-                        ) {
-                            let _ = op.DeleteItem(&item, None);
-                        }
-                    }
-                    let _ = op.PerformOperations();
+            .spawn(move || {
+                if let Err(e) = rename_file_via_shell(&path, &new_name) {
+                    send_op_error(&tx, desktop_hwnd_raw, format!("Rename failed: {e}"));
                 }
-                CoUninitialize();
             });
     }
 
-    fn handle_drop_files(&self, hdrop: HDROP) {
-        if self.preview {
-            unsafe { DragFinish(hdrop) };
+    fn cancel_inline_rename(&mut self) {
+        if let Some(ed) = self.rename_editor.take() {
+            unsafe {
+                let _ = RemoveWindowSubclass(ed.edit_hwnd, Some(rename_edit_subclass), 1);
+                let _ = DestroyWindow(ed.edit_hwnd);
+            }
+        }
+    }
+
+    fn copy_or_cut_selected(&self, is_cut: bool) {
+        if self.preview && is_cut {
             return;
         }
-        let mut files = Vec::new();
-        unsafe {
-            let count = DragQueryFileW(hdrop, u32::MAX, None);
-            for i in 0..count {
-                let len = DragQueryFileW(hdrop, i, None);
-                if len > 0 {
-                    let mut buf = vec![0u16; len as usize + 1];
-                    DragQueryFileW(hdrop, i, Some(&mut buf));
-                    files.push(PathBuf::from(String::from_utf16_lossy(
-                        &buf[..len as usize],
-                    )));
-                }
-            }
-            DragFinish(hdrop);
+        let paths = self.selected_paths();
+        if !paths.is_empty() {
+            let _ = set_clipboard_files(self.hwnd, &paths, is_cut);
         }
+    }
+
+    fn paste_into_desktop(&self) {
+        if self.preview {
+            return;
+        }
+        let Some((paths, is_cut)) = get_clipboard_files(self.hwnd) else {
+            return;
+        };
         let Some(dest_dir) = user_desktop_dir() else {
             return;
         };
-        let _ = std::thread::Builder::new()
-            .name("desktop-drop".into())
-            .stack_size(256 << 10)
-            .spawn(move || unsafe {
-                let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
-                if let (Ok(op), Ok(dest)) = (
-                    CoCreateInstance::<_, IFileOperation>(&FileOperation, None, CLSCTX_ALL),
-                    SHCreateItemFromParsingName::<_, _, IShellItem>(
-                        &HSTRING::from(dest_dir.as_os_str()),
-                        None,
-                    ),
-                ) {
-                    let _ = op.SetOperationFlags(FOF_ALLOWUNDO);
-                    for src in &files {
-                        if src.parent().is_some_and(|p| p == dest_dir) {
-                            continue;
-                        }
-                        if let Ok(item) = SHCreateItemFromParsingName::<_, _, IShellItem>(
-                            &HSTRING::from(src.as_os_str()),
-                            None,
-                        ) {
-                            let _ = op.CopyItem(&item, &dest, PCWSTR::null(), None);
-                        }
-                    }
-                    let _ = op.PerformOperations();
-                }
-                CoUninitialize();
-            });
+        spawn_file_transfer(
+            self.tx.clone(),
+            self.hwnd.0 as isize,
+            paths,
+            dest_dir,
+            is_cut,
+        );
     }
 
     fn on_key_down(&mut self, vk: u16) {
-        match windows::Win32::UI::Input::KeyboardAndMouse::VIRTUAL_KEY(vk) {
+        let ctrl = unsafe { GetKeyState(VK_CONTROL.0 as i32) < 0 };
+        let key = windows::Win32::UI::Input::KeyboardAndMouse::VIRTUAL_KEY(vk);
+        if ctrl {
+            match key {
+                VK_C => self.copy_or_cut_selected(false),
+                VK_X if !self.preview => self.copy_or_cut_selected(true),
+                VK_V if !self.preview => self.paste_into_desktop(),
+                VK_A => {
+                    self.selected = self.items.iter().map(|i| i.data.id.clone()).collect();
+                    self.invalidate();
+                }
+                _ => {}
+            }
+            return;
+        }
+
+        match key {
             VK_F5 => {
                 self.reload_wallpaper();
                 self.reload_items();
             }
+            VK_F2 if !self.preview => self.begin_inline_rename(),
             VK_RETURN => {
-                let sel: Vec<usize> = self.selected.iter().copied().collect();
-                for i in sel {
-                    self.open_item(i);
+                let to_open: Vec<(PathBuf, bool)> = self
+                    .items
+                    .iter()
+                    .filter(|i| self.selected.contains(&i.data.id))
+                    .map(|i| (i.data.path.clone(), i.data.is_dir))
+                    .collect();
+                for (p, is_dir) in to_open {
+                    self.open_path(&p, is_dir);
                 }
-            }
-            VK_DELETE if !self.preview => {
-                let shift = unsafe { GetKeyState(VK_SHIFT.0 as i32) < 0 };
-                self.delete_selected(shift);
             }
             VK_DOWN | VK_UP | VK_LEFT | VK_RIGHT => {
                 if self.items.is_empty() {
                     return;
                 }
-                let cur = self.anchor.unwrap_or(0).min(self.items.len() - 1);
-                let next = match windows::Win32::UI::Input::KeyboardAndMouse::VIRTUAL_KEY(vk) {
+                let cur = self
+                    .anchor_id
+                    .as_deref()
+                    .and_then(|id| self.find_by_id(id))
+                    .unwrap_or(0);
+                let next = match key {
                     VK_DOWN | VK_RIGHT => (cur + 1) % self.items.len(),
                     _ => (cur + self.items.len() - 1) % self.items.len(),
                 };
+                let next_id = self.items[next].data.id.clone();
                 self.selected.clear();
-                self.selected.insert(next);
-                self.anchor = Some(next);
+                self.selected.insert(next_id.clone());
+                self.anchor_id = Some(next_id);
                 self.invalidate();
             }
             _ => {}
         }
     }
+}
+
+impl Drop for DesktopWindow {
+    fn drop(&mut self) {
+        self.cancel_inline_rename();
+        if self.ole_drop_registered && !self.hwnd.is_invalid() {
+            unsafe {
+                let _ = RevokeDragDrop(self.hwnd);
+            }
+            self.ole_drop_registered = false;
+        }
+    }
+}
+
+/// Snapshot taken BEFORE releasing `&mut DesktopWindow` for modal menus/dialogs (#32).
+struct DesktopMenuSnapshot {
+    hwnd: HWND,
+    preview: bool,
+    pt: POINT,
+    icon_size: IconSize,
+    can_paste: bool,
+    hit_path: Option<(PathBuf, bool)>,
+    selected_paths: Vec<PathBuf>,
+}
+
+const DM_OPEN: usize = 1001;
+const DM_OPEN_KIMPOR: usize = 1002;
+const DM_CUT: usize = 1003;
+const DM_COPY: usize = 1004;
+const DM_COPY_PATH: usize = 1005;
+const DM_RENAME: usize = 1006;
+const DM_DELETE: usize = 1007;
+const DM_PROPS: usize = 1008;
+const DM_MORE_OPTIONS: usize = 1009;
+const DM_VIEW_LARGE: usize = 2001;
+const DM_VIEW_MED: usize = 2002;
+const DM_VIEW_SMALL: usize = 2003;
+const DM_SORT_NAME: usize = 2010;
+const DM_SORT_DATE: usize = 2011;
+const DM_SORT_TYPE: usize = 2012;
+const DM_REFRESH: usize = 2020;
+const DM_PASTE: usize = 2025;
+const DM_NEW_FOLDER: usize = 2030;
+const DM_NEW_TEXT: usize = 2031;
+const DM_TERMINAL: usize = 2040;
+const DM_DISPLAY: usize = 2041;
+const DM_PERSONALIZE: usize = 2042;
+
+fn run_desktop_menu_modal(snap: &DesktopMenuSnapshot) -> usize {
+    unsafe {
+        let Ok(menu) = CreatePopupMenu() else {
+            return 0;
+        };
+        if let Some((_, is_dir)) = &snap.hit_path {
+            let _ = AppendMenuW(menu, MF_STRING, DM_OPEN, w!("Open"));
+            if *is_dir {
+                let _ = AppendMenuW(menu, MF_STRING, DM_OPEN_KIMPOR, w!("Open in Kimpor Explorer"));
+            }
+            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+            if !snap.preview {
+                let _ = AppendMenuW(menu, MF_STRING, DM_CUT, w!("Cut\tCtrl+X"));
+            }
+            let _ = AppendMenuW(menu, MF_STRING, DM_COPY, w!("Copy\tCtrl+C"));
+            let _ = AppendMenuW(menu, MF_STRING, DM_COPY_PATH, w!("Copy as path"));
+            if !snap.preview {
+                if snap.selected_paths.len() == 1 {
+                    let _ = AppendMenuW(menu, MF_STRING, DM_RENAME, w!("Rename\tF2"));
+                }
+                let _ = AppendMenuW(menu, MF_STRING, DM_DELETE, w!("Delete (Recycle Bin)\tDel"));
+            }
+            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+            let _ = AppendMenuW(menu, MF_STRING, DM_PROPS, w!("Properties"));
+            if !snap.preview {
+                let _ = AppendMenuW(menu, MF_STRING, DM_MORE_OPTIONS, w!("Show more options"));
+            }
+        } else {
+            let chk = |active: bool| {
+                if active {
+                    MF_STRING | MF_CHECKED
+                } else {
+                    MF_STRING
+                }
+            };
+            let _ = AppendMenuW(menu, chk(snap.icon_size == IconSize::Large), DM_VIEW_LARGE, w!("Large icons"));
+            let _ = AppendMenuW(menu, chk(snap.icon_size == IconSize::Medium), DM_VIEW_MED, w!("Medium icons"));
+            let _ = AppendMenuW(menu, chk(snap.icon_size == IconSize::Small), DM_VIEW_SMALL, w!("Small icons"));
+            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+            let _ = AppendMenuW(menu, MF_STRING, DM_SORT_NAME, w!("Sort by Name"));
+            let _ = AppendMenuW(menu, MF_STRING, DM_SORT_DATE, w!("Sort by Date modified"));
+            let _ = AppendMenuW(menu, MF_STRING, DM_SORT_TYPE, w!("Sort by Type"));
+            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+            let _ = AppendMenuW(menu, MF_STRING, DM_REFRESH, w!("Refresh\tF5"));
+            if !snap.preview {
+                let paste_flags = if snap.can_paste {
+                    MF_STRING
+                } else {
+                    MF_STRING | MF_GRAYED
+                };
+                let _ = AppendMenuW(menu, paste_flags, DM_PASTE, w!("Paste\tCtrl+V"));
+                let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+                let _ = AppendMenuW(menu, MF_STRING, DM_NEW_FOLDER, w!("New folder"));
+                let _ = AppendMenuW(menu, MF_STRING, DM_NEW_TEXT, w!("New text document"));
+            }
+            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+            let _ = AppendMenuW(menu, MF_STRING, DM_TERMINAL, w!("Open in Terminal"));
+            let _ = AppendMenuW(menu, MF_STRING, DM_DISPLAY, w!("Display settings"));
+            let _ = AppendMenuW(menu, MF_STRING, DM_PERSONALIZE, w!("Personalize"));
+        }
+
+        let _ = SetForegroundWindow(snap.hwnd);
+        let cmd = TrackPopupMenu(
+            menu,
+            TPM_RIGHTBUTTON | TPM_RETURNCMD,
+            snap.pt.x,
+            snap.pt.y,
+            None,
+            snap.hwnd,
+            None,
+        );
+        let _ = DestroyMenu(menu);
+        cmd.0 as usize
+    }
+}
+
+/// Hosts Windows' native COM `IContextMenu` ("Show more options") for third-party shell extensions (#35).
+fn show_system_context_menu(owner: HWND, paths: &[PathBuf], pt: POINT) {
+    if paths.is_empty() {
+        return;
+    }
+    unsafe {
+        let mut pidls: Vec<*const ITEMIDLIST> = Vec::with_capacity(paths.len());
+        for p in paths {
+            let mut pidl = std::ptr::null_mut();
+            if SHParseDisplayName(&HSTRING::from(p.as_os_str()), None, &mut pidl, 0, None).is_ok()
+                && !pidl.is_null()
+            {
+                pidls.push(pidl as *const ITEMIDLIST);
+            }
+        }
+        if pidls.is_empty() {
+            return;
+        }
+        let array = SHCreateShellItemArrayFromIDLists(&pidls);
+        for p in &pidls {
+            CoTaskMemFree(Some((*p).cast()));
+        }
+        let Ok(array) = array else { return };
+        let Ok(cm) = array.BindToHandler::<_, IContextMenu>(None, &BHID_SFUIObject) else {
+            return;
+        };
+        let cm2 = cm.cast::<IContextMenu2>().ok();
+        let cm3 = cm.cast::<IContextMenu3>().ok();
+
+        let Ok(hmenu) = CreatePopupMenu() else {
+            return;
+        };
+        const ID_FIRST: u32 = 1;
+        const ID_LAST: u32 = 0x7FFF;
+        if cm
+            .QueryContextMenu(hmenu, 0, ID_FIRST, ID_LAST, CMF_NORMAL | CMF_EXPLORE)
+            .is_err()
+        {
+            let _ = DestroyMenu(hmenu);
+            return;
+        }
+
+        ACTIVE_SYS_CM2.with(|c| *c.borrow_mut() = cm2);
+        ACTIVE_SYS_CM3.with(|c| *c.borrow_mut() = cm3);
+        let _ = SetForegroundWindow(owner);
+        let chosen = TrackPopupMenu(
+            hmenu,
+            TPM_RIGHTBUTTON | TPM_RETURNCMD,
+            pt.x,
+            pt.y,
+            None,
+            owner,
+            None,
+        );
+        ACTIVE_SYS_CM2.with(|c| *c.borrow_mut() = None);
+        ACTIVE_SYS_CM3.with(|c| *c.borrow_mut() = None);
+
+        if chosen.0 as u32 >= ID_FIRST {
+            let verb_id = (chosen.0 as u32 - ID_FIRST) as usize;
+            let ici = CMINVOKECOMMANDINFOEX {
+                cbSize: std::mem::size_of::<CMINVOKECOMMANDINFOEX>() as u32,
+                fMask: SEE_MASK_UNICODE | CMIC_MASK_PTINVOKE,
+                hwnd: owner,
+                lpVerb: PCSTR(verb_id as *const u8),
+                lpVerbW: PCWSTR(verb_id as *const u16),
+                nShow: SW_SHOWNORMAL.0,
+                ptInvoke: pt,
+                ..Default::default()
+            };
+            let _ = cm.InvokeCommand((&ici as *const CMINVOKECOMMANDINFOEX).cast());
+        }
+        let _ = DestroyMenu(hmenu);
+    }
+}
+
+fn confirm_and_delete(hwnd: HWND, tx: Sender<WorkerMsg>, paths: Vec<PathBuf>, permanent: bool) {
+    if paths.is_empty() {
+        return;
+    }
+    if permanent {
+        let prompt = HSTRING::from(format!(
+            "Are you sure you want to permanently delete {} item(s)?",
+            paths.len()
+        ));
+        let res = unsafe {
+            MessageBoxW(
+                Some(hwnd),
+                &prompt,
+                w!("Delete permanently"),
+                MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2,
+            )
+        };
+        if res != IDYES {
+            return;
+        }
+    }
+    let hwnd_raw = hwnd.0 as isize;
+    let _ = std::thread::Builder::new()
+        .name("desktop-delete".into())
+        .stack_size(256 << 10)
+        .spawn(move || {
+            if let Err(e) = delete_files_via_shell(&paths, permanent) {
+                send_op_error(&tx, hwnd_raw, format!("Delete failed: {e}"));
+            }
+        });
+}
+
+fn delete_files_via_shell(paths: &[PathBuf], permanent: bool) -> Result<(), String> {
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+        let res = (|| -> Result<(), String> {
+            let op: IFileOperation = CoCreateInstance(&FileOperation, None, CLSCTX_ALL)
+                .map_err(|e| format!("CoCreateInstance(IFileOperation): {e}"))?;
+            // Explicit recycle vs permanent delete flags (#10).
+            let flags = if permanent {
+                FOF_WANTNUKEWARNING
+            } else {
+                FOF_ALLOWUNDO | FOFX_RECYCLEONDELETE
+            };
+            op.SetOperationFlags(flags)
+                .map_err(|e| format!("SetOperationFlags: {e}"))?;
+            for p in paths {
+                let item: IShellItem =
+                    SHCreateItemFromParsingName(&HSTRING::from(p.as_os_str()), None)
+                        .map_err(|e| format!("item '{}': {e}", p.display()))?;
+                op.DeleteItem(&item, None)
+                    .map_err(|e| format!("DeleteItem '{}': {e}", p.display()))?;
+            }
+            op.PerformOperations()
+                .map_err(|e| format!("PerformOperations: {e}"))?;
+            if op.GetAnyOperationsAborted().is_ok_and(|ab| ab.as_bool()) {
+                return Err("operation was cancelled or partially aborted".into());
+            }
+            Ok(())
+        })();
+        CoUninitialize();
+        res
+    }
+}
+
+fn rename_file_via_shell(path: &Path, new_name: &str) -> Result<(), String> {
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+        let res = (|| -> Result<(), String> {
+            let op: IFileOperation = CoCreateInstance(&FileOperation, None, CLSCTX_ALL)
+                .map_err(|e| format!("CoCreateInstance(IFileOperation): {e}"))?;
+            op.SetOperationFlags(FOF_ALLOWUNDO)
+                .map_err(|e| format!("SetOperationFlags: {e}"))?;
+            let item: IShellItem =
+                SHCreateItemFromParsingName(&HSTRING::from(path.as_os_str()), None)
+                    .map_err(|e| format!("item '{}': {e}", path.display()))?;
+            op.RenameItem(&item, &HSTRING::from(new_name), None)
+                .map_err(|e| format!("RenameItem: {e}"))?;
+            op.PerformOperations()
+                .map_err(|e| format!("PerformOperations: {e}"))?;
+            if op.GetAnyOperationsAborted().is_ok_and(|ab| ab.as_bool()) {
+                return Err("rename was cancelled or aborted".into());
+            }
+            Ok(())
+        })();
+        CoUninitialize();
+        res
+    }
+}
+
+fn spawn_file_transfer(
+    tx: Sender<WorkerMsg>,
+    hwnd_raw: isize,
+    paths: Vec<PathBuf>,
+    dest_dir: PathBuf,
+    is_move: bool,
+) {
+    let _ = std::thread::Builder::new()
+        .name("desktop-transfer".into())
+        .stack_size(256 << 10)
+        .spawn(move || unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+            let res = (|| -> Result<(), String> {
+                let op: IFileOperation = CoCreateInstance(&FileOperation, None, CLSCTX_ALL)
+                    .map_err(|e| format!("CoCreateInstance: {e}"))?;
+                op.SetOperationFlags(FOF_ALLOWUNDO)
+                    .map_err(|e| format!("SetOperationFlags: {e}"))?;
+                let dest: IShellItem =
+                    SHCreateItemFromParsingName(&HSTRING::from(dest_dir.as_os_str()), None)
+                        .map_err(|e| format!("dest '{}': {e}", dest_dir.display()))?;
+                let mut queued = 0usize;
+                for src in &paths {
+                    if is_move && src.parent().is_some_and(|p| p == dest_dir) {
+                        continue;
+                    }
+                    let item: IShellItem =
+                        SHCreateItemFromParsingName(&HSTRING::from(src.as_os_str()), None)
+                            .map_err(|e| format!("source '{}': {e}", src.display()))?;
+                    if is_move {
+                        op.MoveItem(&item, &dest, PCWSTR::null(), None)
+                            .map_err(|e| format!("MoveItem: {e}"))?;
+                    } else {
+                        op.CopyItem(&item, &dest, PCWSTR::null(), None)
+                            .map_err(|e| format!("CopyItem: {e}"))?;
+                    }
+                    queued += 1;
+                }
+                if queued > 0 {
+                    op.PerformOperations()
+                        .map_err(|e| format!("PerformOperations: {e}"))?;
+                    if op.GetAnyOperationsAborted().is_ok_and(|ab| ab.as_bool()) {
+                        return Err("file transfer was cancelled or partially aborted".into());
+                    }
+                }
+                Ok(())
+            })();
+            CoUninitialize();
+            if let Err(e) = res {
+                send_op_error(&tx, hwnd_raw, format!("File operation failed: {e}"));
+            }
+        });
+}
+
+fn send_op_error(tx: &Sender<WorkerMsg>, hwnd_raw: isize, msg: String) {
+    let _ = tx.send(WorkerMsg::OpError(msg));
+    unsafe {
+        let _ = PostMessageW(
+            Some(HWND(hwnd_raw as *mut c_void)),
+            WM_DESKTOP_DATA,
+            WPARAM(0),
+            LPARAM(0),
+        );
+    }
+}
+
+/// Starts an OLE `DoDragDrop` drag-out session for desktop items so they can be dragged into
+/// Kimpor Explorer, Windows apps, browsers, etc. (#35).
+fn start_ole_drag_out(paths: &[PathBuf]) {
+    if paths.is_empty() {
+        return;
+    }
+    unsafe {
+        let mut pidls: Vec<*const ITEMIDLIST> = Vec::with_capacity(paths.len());
+        for p in paths {
+            let mut pidl = std::ptr::null_mut();
+            if SHParseDisplayName(&HSTRING::from(p.as_os_str()), None, &mut pidl, 0, None).is_ok()
+                && !pidl.is_null()
+            {
+                pidls.push(pidl as *const ITEMIDLIST);
+            }
+        }
+        if pidls.is_empty() {
+            return;
+        }
+        let data_obj: Option<IDataObject> = SHCreateShellItemArrayFromIDLists(&pidls)
+            .ok()
+            .and_then(|arr| arr.BindToHandler(None, &BHID_DataObject).ok())
+            .or_else(|| SHCreateDataObject(None, Some(&pidls), None).ok());
+        for p in &pidls {
+            CoTaskMemFree(Some((*p).cast()));
+        }
+        let Some(data_obj) = data_obj else { return };
+        let source: IDropSource = DesktopDropSource.into();
+        let mut effect = DROPEFFECT_NONE;
+        let _ = DoDragDrop(
+            &data_obj,
+            &source,
+            DROPEFFECT_COPY | DROPEFFECT_MOVE | DROPEFFECT_LINK,
+            &mut effect,
+        );
+    }
+}
+
+#[implement(IDropSource)]
+struct DesktopDropSource;
+
+#[allow(non_snake_case)]
+impl IDropSource_Impl for DesktopDropSource_Impl {
+    fn QueryContinueDrag(
+        &self,
+        fescape_pressed: BOOL,
+        grf_key_state: MODIFIERKEYS_FLAGS,
+    ) -> windows::core::HRESULT {
+        if fescape_pressed.as_bool() {
+            return DRAGDROP_S_CANCEL;
+        }
+        if (grf_key_state.0 & (MK_LBUTTON.0 | MK_RBUTTON.0)) == 0 {
+            return DRAGDROP_S_DROP;
+        }
+        S_OK
+    }
+
+    fn GiveFeedback(&self, _dw_effect: DROPEFFECT) -> windows::core::HRESULT {
+        DRAGDROP_S_USEDEFAULTCURSORS
+    }
+}
+
+#[implement(IDropTarget)]
+struct DesktopDropTarget {
+    desktop_hwnd: HWND,
+    tx: Sender<WorkerMsg>,
+    cached_paths: RefCell<Vec<PathBuf>>,
+}
+
+impl DesktopDropTarget {
+    fn compute_effect(&self, key_state: MODIFIERKEYS_FLAGS, dest: &Path) -> DROPEFFECT {
+        let ctrl = (key_state.0 & MK_CONTROL.0) != 0;
+        let shift = (key_state.0 & MK_SHIFT.0) != 0;
+        if ctrl {
+            return DROPEFFECT_COPY;
+        }
+        if shift {
+            return DROPEFFECT_MOVE;
+        }
+        let paths = self.cached_paths.borrow();
+        if let Some(first) = paths.first() {
+            let s_drv: String = first.to_string_lossy().chars().take(2).collect();
+            let d_drv: String = dest.to_string_lossy().chars().take(2).collect();
+            if s_drv.eq_ignore_ascii_case(&d_drv) && s_drv.ends_with(':') {
+                return DROPEFFECT_MOVE;
+            }
+        }
+        DROPEFFECT_COPY
+    }
+}
+
+#[allow(non_snake_case)]
+impl IDropTarget_Impl for DesktopDropTarget_Impl {
+    fn DragEnter(
+        &self,
+        data_obj: Ref<IDataObject>,
+        grf_key_state: MODIFIERKEYS_FLAGS,
+        _pt: &POINTL,
+        pdw_effect: *mut DROPEFFECT,
+    ) -> WinResult<()> {
+        let paths = data_obj.as_ref().map(extract_hdrop_paths).unwrap_or_default();
+        let has = !paths.is_empty();
+        *self.cached_paths.borrow_mut() = paths;
+        let eff = if has {
+            user_desktop_dir()
+                .map(|d| self.compute_effect(grf_key_state, &d))
+                .unwrap_or(DROPEFFECT_NONE)
+        } else {
+            DROPEFFECT_NONE
+        };
+        unsafe {
+            if !pdw_effect.is_null() {
+                *pdw_effect = eff;
+            }
+        }
+        Ok(())
+    }
+
+    fn DragOver(
+        &self,
+        grf_key_state: MODIFIERKEYS_FLAGS,
+        _pt: &POINTL,
+        pdw_effect: *mut DROPEFFECT,
+    ) -> WinResult<()> {
+        let has = !self.cached_paths.borrow().is_empty();
+        let eff = if has {
+            user_desktop_dir()
+                .map(|d| self.compute_effect(grf_key_state, &d))
+                .unwrap_or(DROPEFFECT_NONE)
+        } else {
+            DROPEFFECT_NONE
+        };
+        unsafe {
+            if !pdw_effect.is_null() {
+                *pdw_effect = eff;
+            }
+        }
+        Ok(())
+    }
+
+    fn DragLeave(&self) -> WinResult<()> {
+        self.cached_paths.borrow_mut().clear();
+        Ok(())
+    }
+
+    fn Drop(
+        &self,
+        data_obj: Ref<IDataObject>,
+        grf_key_state: MODIFIERKEYS_FLAGS,
+        pt: &POINTL,
+        pdw_effect: *mut DROPEFFECT,
+    ) -> WinResult<()> {
+        let _ = pt;
+        let paths = data_obj
+            .as_ref()
+            .map(extract_hdrop_paths)
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| self.cached_paths.borrow().clone());
+        self.cached_paths.borrow_mut().clear();
+        let mut eff = DROPEFFECT_NONE;
+        if !paths.is_empty() {
+            if let Some(dest) = user_desktop_dir() {
+                eff = self.compute_effect(grf_key_state, &dest);
+                let is_move = eff == DROPEFFECT_MOVE;
+                spawn_file_transfer(
+                    self.tx.clone(),
+                    self.desktop_hwnd.0 as isize,
+                    paths,
+                    dest,
+                    is_move,
+                );
+            }
+        }
+        unsafe {
+            if !pdw_effect.is_null() {
+                *pdw_effect = eff;
+            }
+        }
+        Ok(())
+    }
+}
+
+fn extract_hdrop_paths(data_obj: &IDataObject) -> Vec<PathBuf> {
+    let fmt = FORMATETC {
+        cfFormat: CF_HDROP.0,
+        ptd: std::ptr::null_mut(),
+        dwAspect: DVASPECT_CONTENT.0,
+        lindex: -1,
+        tymed: TYMED_HGLOBAL.0 as u32,
+    };
+    unsafe {
+        let Ok(mut stg) = data_obj.GetData(&fmt) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        let hdrop = HDROP(stg.u.hGlobal.0);
+        let count = DragQueryFileW(hdrop, u32::MAX, None);
+        for i in 0..count {
+            let len = DragQueryFileW(hdrop, i, None);
+            if len > 0 {
+                let mut buf = vec![0u16; len as usize + 1];
+                let got = DragQueryFileW(hdrop, i, Some(&mut buf));
+                if got > 0 {
+                    out.push(PathBuf::from(String::from_utf16_lossy(&buf[..got as usize])));
+                }
+            }
+        }
+        ReleaseStgMedium(&mut stg);
+        out
+    }
+}
+
+unsafe extern "system" fn rename_edit_subclass(
+    hwnd: HWND,
+    msg: u32,
+    wp: WPARAM,
+    lp: LPARAM,
+    _uid: usize,
+    ref_data: usize,
+) -> LRESULT {
+    let parent = HWND(ref_data as *mut c_void);
+    match msg {
+        WM_KEYDOWN => {
+            let vk = windows::Win32::UI::Input::KeyboardAndMouse::VIRTUAL_KEY(wp.0 as u16);
+            if vk == VK_RETURN {
+                let _ = PostMessageW(Some(parent), WM_DESKTOP_COMMIT_RENAME, WPARAM(0), LPARAM(0));
+                return LRESULT(0);
+            }
+            if vk == VK_ESCAPE {
+                let _ = PostMessageW(Some(parent), WM_DESKTOP_CANCEL_RENAME, WPARAM(0), LPARAM(0));
+                return LRESULT(0);
+            }
+        }
+        WM_KILLFOCUS => {
+            let _ = PostMessageW(Some(parent), WM_DESKTOP_COMMIT_RENAME, WPARAM(0), LPARAM(0));
+        }
+        _ => {}
+    }
+    DefSubclassProc(hwnd, msg, wp, lp)
 }
 
 unsafe extern "system" fn desktop_wnd_proc(
@@ -935,12 +1628,268 @@ unsafe extern "system" fn desktop_wnd_proc(
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, cs.lpCreateParams as isize);
         return DefWindowProcW(hwnd, msg, wp, lp);
     }
+
+    // Forward owner-drawn submenu messages to active COM IContextMenu2/3 ("Show more options").
+    if matches!(msg, WM_INITMENUPOPUP | WM_DRAWITEM | WM_MEASUREITEM | WM_MENUCHAR) {
+        let handled = ACTIVE_SYS_CM3.with(|c| {
+            if let Some(cm3) = c.borrow().as_ref() {
+                let mut res = LRESULT(0);
+                if cm3.HandleMenuMsg2(msg, wp, lp, Some(&mut res)).is_ok() {
+                    return Some(res);
+                }
+            }
+            None
+        });
+        if let Some(res) = handled {
+            return res;
+        }
+        let handled2 = ACTIVE_SYS_CM2.with(|c| {
+            if let Some(cm2) = c.borrow().as_ref() {
+                return cm2.HandleMenuMsg(msg, wp, lp).is_ok();
+            }
+            false
+        });
+        if handled2 {
+            return LRESULT(0);
+        }
+    }
+
     let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut DesktopWindow;
     if ptr.is_null() {
         return DefWindowProcW(hwnd, msg, wp, lp);
     }
-    let state = &mut *ptr;
 
+    // Modal error dialog outside `&mut DesktopWindow` borrow (#32).
+    if msg == WM_DESKTOP_OP_ERROR {
+        let err = LAST_OP_ERROR.with(|c| c.borrow_mut().take());
+        if let Some(e) = err {
+            let text = HSTRING::from(e);
+            let _ = MessageBoxW(Some(hwnd), &text, w!("Kimpor Desktop"), MB_OK | MB_ICONERROR);
+        }
+        return LRESULT(0);
+    }
+
+    // Keyboard Delete outside `&mut DesktopWindow` borrow so MessageBoxW cannot re-enter (#32).
+    if msg == WM_KEYDOWN
+        && windows::Win32::UI::Input::KeyboardAndMouse::VIRTUAL_KEY(wp.0 as u16) == VK_DELETE
+    {
+        let del_req = {
+            let state = &mut *ptr;
+            if state.preview {
+                None
+            } else {
+                let paths = state.selected_paths();
+                let shift = GetKeyState(VK_SHIFT.0 as i32) < 0;
+                (!paths.is_empty()).then_some((state.tx.clone(), paths, shift))
+            }
+        };
+        if let Some((tx, paths, permanent)) = del_req {
+            confirm_and_delete(hwnd, tx, paths, permanent);
+        }
+        return LRESULT(0);
+    }
+
+    // Context menu outside `&mut DesktopWindow` borrow (#32).
+    if msg == WM_RBUTTONUP {
+        let snap = {
+            let state = &mut *ptr;
+            state.cancel_inline_rename();
+            let s = state.scale();
+            let x = (lp.0 as i16) as f32 / s;
+            let y = ((lp.0 >> 16) as i16) as f32 / s;
+            let hit_id = state.hit_test_id(x, y);
+            let hit_path = if let Some(ref id) = hit_id {
+                if !state.selected.contains(id) {
+                    state.selected.clear();
+                    state.selected.insert(id.clone());
+                    state.anchor_id = Some(id.clone());
+                    state.invalidate();
+                }
+                state
+                    .find_by_id(id)
+                    .map(|i| (state.items[i].data.path.clone(), state.items[i].data.is_dir))
+            } else {
+                None
+            };
+            let mut pt = POINT::default();
+            let _ = GetCursorPos(&mut pt);
+            DesktopMenuSnapshot {
+                hwnd: state.hwnd,
+                preview: state.preview,
+                pt,
+                icon_size: state.icon_size,
+                can_paste: has_clipboard_files(),
+                hit_path,
+                selected_paths: state.selected_paths(),
+            }
+        };
+
+        let cmd = run_desktop_menu_modal(&snap);
+        if cmd == DM_MORE_OPTIONS && !snap.preview {
+            show_system_context_menu(snap.hwnd, &snap.selected_paths, snap.pt);
+            return LRESULT(0);
+        }
+        if cmd == DM_DELETE && !snap.preview {
+            let tx = {
+                let fresh = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut DesktopWindow;
+                (!fresh.is_null()).then(|| (&*fresh).tx.clone())
+            };
+            if let Some(tx) = tx {
+                confirm_and_delete(hwnd, tx, snap.selected_paths, false);
+            }
+            return LRESULT(0);
+        }
+
+        if cmd != 0 && IsWindow(Some(hwnd)).as_bool() {
+            let fresh = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut DesktopWindow;
+            if !fresh.is_null() {
+                let state = &mut *fresh;
+                match cmd {
+                    DM_OPEN => {
+                        if let Some((p, is_dir)) = &snap.hit_path {
+                            state.open_path(p, *is_dir);
+                        }
+                    }
+                    DM_OPEN_KIMPOR => {
+                        if let Some((p, _)) = &snap.hit_path {
+                            open_folder(Some(&p.to_string_lossy()), true);
+                        }
+                    }
+                    DM_CUT if !snap.preview => {
+                        let _ = set_clipboard_files(hwnd, &snap.selected_paths, true);
+                    }
+                    DM_COPY => {
+                        let _ = set_clipboard_files(hwnd, &snap.selected_paths, false);
+                    }
+                    DM_COPY_PATH => {
+                        let joined = snap
+                            .selected_paths
+                            .iter()
+                            .map(|p| format!("\"{}\"", p.display()))
+                            .collect::<Vec<_>>()
+                            .join("\r\n");
+                        if !joined.is_empty() {
+                            copy_text_to_clipboard(&joined);
+                        }
+                    }
+                    DM_RENAME if !snap.preview => state.begin_inline_rename(),
+                    DM_PROPS => {
+                        if let Some((p, _)) = &snap.hit_path {
+                            let s = p.to_string_lossy().into_owned();
+                            let _ = std::thread::spawn(move || {
+                                shell_execute_sync(&s, None, Some("properties"));
+                            });
+                        }
+                    }
+                    DM_VIEW_LARGE => {
+                        state.icon_size = IconSize::Large;
+                        state.reload_items();
+                    }
+                    DM_VIEW_MED => {
+                        state.icon_size = IconSize::Medium;
+                        state.reload_items();
+                    }
+                    DM_VIEW_SMALL => {
+                        state.icon_size = IconSize::Small;
+                        state.reload_items();
+                    }
+                    DM_SORT_NAME => state.sort_items(0),
+                    DM_SORT_DATE => state.sort_items(1),
+                    DM_SORT_TYPE => state.sort_items(2),
+                    DM_REFRESH => {
+                        state.reload_wallpaper();
+                        state.reload_items();
+                    }
+                    DM_PASTE if !snap.preview => state.paste_into_desktop(),
+                    DM_NEW_FOLDER if !snap.preview => {
+                        create_desktop_entry(true, state.tx.clone(), hwnd.0 as isize);
+                    }
+                    DM_NEW_TEXT if !snap.preview => {
+                        create_desktop_entry(false, state.tx.clone(), hwnd.0 as isize);
+                    }
+                    DM_TERMINAL => launch_async("wt.exe".into(), None, None),
+                    DM_DISPLAY => launch_async("ms-settings:display".into(), None, None),
+                    DM_PERSONALIZE => launch_async("ms-settings:personalization".into(), None, None),
+                    _ => {}
+                }
+            }
+        }
+        return LRESULT(0);
+    }
+
+    // Handle OLE drag-out when dragging desktop icons onto another window (outside `&mut` borrow).
+    if msg == WM_MOUSEMOVE {
+        let ole_drag_paths = {
+            let state = &mut *ptr;
+            let s = state.scale();
+            let x = (lp.0 as i16) as f32 / s;
+            let y = ((lp.0 >> 16) as i16) as f32 / s;
+            if state.dragging_id.is_some() {
+                state.drag_cur = (x, y);
+                let dist = (x - state.drag_start.0).hypot(y - state.drag_start.1);
+                if dist > 6.0 {
+                    state.drag_moved = true;
+                    // If pointer is over another window (e.g. Kimpor Explorer) in real shell mode,
+                    // seamlessly escalate to OLE DoDragDrop!
+                    if !state.preview {
+                        let mut pt = POINT::default();
+                        if GetCursorPos(&mut pt).is_ok() {
+                            let under = WindowFromPoint(pt);
+                            let root = GetAncestor(under, GA_ROOT);
+                            if !root.is_invalid() && root != hwnd {
+                                let paths = state.selected_paths();
+                                state.dragging_id = None;
+                                state.drag_moved = false;
+                                let _ = ReleaseCapture();
+                                state.invalidate();
+                                Some(paths)
+                            } else {
+                                state.invalidate();
+                                None
+                            }
+                        } else {
+                            state.invalidate();
+                            None
+                        }
+                    } else {
+                        state.invalidate();
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else if let Some((x0, y0, _, _)) = state.rubber_band {
+                state.rubber_band = Some((x0, y0, x, y));
+                let rr = rect_f(x0.min(x), y0.min(y), x0.max(x), y0.max(y));
+                state.selected.clear();
+                for item in &state.items {
+                    let cr = state.cell_rect(item.grid);
+                    if cr.left < rr.right
+                        && cr.right > rr.left
+                        && cr.top < rr.bottom
+                        && cr.bottom > rr.top
+                    {
+                        state.selected.insert(item.data.id.clone());
+                    }
+                }
+                state.invalidate();
+                None
+            } else {
+                let h = state.hit_test_id(x, y);
+                if h != state.hover_id {
+                    state.hover_id = h;
+                    state.invalidate();
+                }
+                None
+            }
+        };
+        if let Some(paths) = ole_drag_paths {
+            start_ole_drag_out(&paths);
+        }
+        return LRESULT(0);
+    }
+
+    let state = &mut *ptr;
     match msg {
         WM_WINDOWPOSCHANGING if !state.preview => {
             let wp_info = &mut *(lp.0 as *mut WINDOWPOS);
@@ -973,39 +1922,16 @@ unsafe extern "system" fn desktop_wnd_proc(
             state.reload_items();
             LRESULT(0)
         }
-        WM_MOUSEMOVE => {
-            let s = state.scale();
-            let x = (lp.0 as i16) as f32 / s;
-            let y = ((lp.0 >> 16) as i16) as f32 / s;
-            if state.dragging_item.is_some() {
-                state.drag_cur = (x, y);
-                if (x - state.drag_start.0).hypot(y - state.drag_start.1) > 6.0 {
-                    state.drag_moved = true;
-                }
-                state.invalidate();
-                return LRESULT(0);
-            }
-            if let Some((x0, y0, _, _)) = state.rubber_band {
-                state.rubber_band = Some((x0, y0, x, y));
-                let rr = rect_f(x0.min(x), y0.min(y), x0.max(x), y0.max(y));
-                state.selected.clear();
-                for (i, item) in state.items.iter().enumerate() {
-                    let cr = state.cell_rect(item.grid);
-                    if cr.left < rr.right && cr.right > rr.left && cr.top < rr.bottom && cr.bottom > rr.top {
-                        state.selected.insert(i);
-                    }
-                }
-                state.invalidate();
-                return LRESULT(0);
-            }
-            let h = state.hit_test(x, y);
-            if h != state.hover {
-                state.hover = h;
-                state.invalidate();
-            }
+        WM_DESKTOP_COMMIT_RENAME => {
+            state.commit_inline_rename();
+            LRESULT(0)
+        }
+        WM_DESKTOP_CANCEL_RENAME => {
+            state.cancel_inline_rename();
             LRESULT(0)
         }
         WM_LBUTTONDOWN => {
+            state.cancel_inline_rename();
             let _ = SetFocus(Some(hwnd));
             let s = state.scale();
             let x = (lp.0 as i16) as f32 / s;
@@ -1013,24 +1939,29 @@ unsafe extern "system" fn desktop_wnd_proc(
             let ctrl = GetKeyState(VK_CONTROL.0 as i32) < 0;
             let shift = GetKeyState(VK_SHIFT.0 as i32) < 0;
 
-            if let Some(hit) = state.hit_test(x, y) {
+            if let Some(hit_id) = state.hit_test_id(x, y) {
                 if ctrl {
-                    if !state.selected.remove(&hit) {
-                        state.selected.insert(hit);
+                    if !state.selected.remove(&hit_id) {
+                        state.selected.insert(hit_id.clone());
                     }
                 } else if shift {
-                    let a = state.anchor.unwrap_or(hit);
-                    let (lo, hi) = (a.min(hit), a.max(hit));
+                    let a_idx = state
+                        .anchor_id
+                        .as_deref()
+                        .and_then(|id| state.find_by_id(id))
+                        .unwrap_or(0);
+                    let h_idx = state.find_by_id(&hit_id).unwrap_or(a_idx);
+                    let (lo, hi) = (a_idx.min(h_idx), a_idx.max(h_idx));
                     state.selected.clear();
-                    for i in lo..=hi {
-                        state.selected.insert(i);
+                    for item in &state.items[lo..=hi] {
+                        state.selected.insert(item.data.id.clone());
                     }
-                } else if !state.selected.contains(&hit) {
+                } else if !state.selected.contains(&hit_id) {
                     state.selected.clear();
-                    state.selected.insert(hit);
+                    state.selected.insert(hit_id.clone());
                 }
-                state.anchor = Some(hit);
-                state.dragging_item = Some(hit);
+                state.anchor_id = Some(hit_id.clone());
+                state.dragging_id = Some(hit_id);
                 state.drag_start = (x, y);
                 state.drag_cur = (x, y);
                 state.drag_moved = false;
@@ -1047,19 +1978,20 @@ unsafe extern "system" fn desktop_wnd_proc(
         }
         WM_LBUTTONUP => {
             let _ = ReleaseCapture();
-            if let Some(idx) = state.dragging_item.take() {
+            if let Some(drag_id) = state.dragging_id.take() {
                 if state.drag_moved {
                     let target = state.pixel_to_cell(state.drag_cur.0, state.drag_cur.1);
                     let occupied = state
                         .items
                         .iter()
-                        .enumerate()
-                        .any(|(i, it)| i != idx && it.grid == target);
+                        .any(|it| it.data.id != drag_id && it.grid == target);
                     if !occupied {
-                        if let Some(item) = state.items.get_mut(idx) {
+                        if let Some(item) = state.items.iter_mut().find(|i| i.data.id == drag_id) {
                             item.grid = target;
-                            state.saved_positions.insert(item.data.name.clone(), target);
-                            save_layout(&state.config_dir, &state.saved_positions);
+                            state.saved_positions.insert(item.data.id.clone(), target);
+                            if !state.preview {
+                                save_layout(&state.config_dir, &state.saved_positions);
+                            }
                         }
                     }
                 }
@@ -1075,34 +2007,16 @@ unsafe extern "system" fn desktop_wnd_proc(
             let s = state.scale();
             let x = (lp.0 as i16) as f32 / s;
             let y = ((lp.0 >> 16) as i16) as f32 / s;
-            if let Some(hit) = state.hit_test(x, y) {
-                state.open_item(hit);
-            }
-            LRESULT(0)
-        }
-        WM_RBUTTONUP => {
-            let s = state.scale();
-            let x = (lp.0 as i16) as f32 / s;
-            let y = ((lp.0 >> 16) as i16) as f32 / s;
-            let hit = state.hit_test(x, y);
-            if let Some(i) = hit {
-                if !state.selected.contains(&i) {
-                    state.selected.clear();
-                    state.selected.insert(i);
-                    state.invalidate();
+            if let Some(hit_id) = state.hit_test_id(x, y) {
+                if let Some(i) = state.find_by_id(&hit_id) {
+                    let (p, d) = (state.items[i].data.path.clone(), state.items[i].data.is_dir);
+                    state.open_path(&p, d);
                 }
             }
-            let mut pt = POINT::default();
-            let _ = GetCursorPos(&mut pt);
-            state.show_context_menu(pt, hit);
             LRESULT(0)
         }
         WM_KEYDOWN => {
             state.on_key_down(wp.0 as u16);
-            LRESULT(0)
-        }
-        WM_DROPFILES => {
-            state.handle_drop_files(HDROP(wp.0 as *mut c_void));
             LRESULT(0)
         }
         WM_CLOSE if state.preview => {
@@ -1112,6 +2026,130 @@ unsafe extern "system" fn desktop_wnd_proc(
         WM_CLOSE => LRESULT(0),
         _ => DefWindowProcW(hwnd, msg, wp, lp),
     }
+}
+
+fn drop_effect_format() -> u32 {
+    unsafe { RegisterClipboardFormatW(w!("Preferred DropEffect")) }
+}
+
+fn set_clipboard_files(hwnd: HWND, paths: &[PathBuf], is_cut: bool) -> bool {
+    if paths.is_empty() {
+        return false;
+    }
+    let mut wide_list: Vec<u16> = Vec::new();
+    for p in paths {
+        wide_list.extend(OsStr::new(p).encode_wide());
+        wide_list.push(0);
+    }
+    wide_list.push(0);
+    let header_size = std::mem::size_of::<DROPFILES>();
+    let total_bytes = header_size + wide_list.len() * 2;
+    unsafe {
+        if OpenClipboard(Some(hwnd)).is_err() {
+            return false;
+        }
+        let _ = EmptyClipboard();
+        let ok = (|| -> bool {
+            let Ok(hmem) = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, total_bytes) else {
+                return false;
+            };
+            let ptr = GlobalLock(hmem);
+            if ptr.is_null() {
+                return false;
+            }
+            let df = DROPFILES {
+                pFiles: header_size as u32,
+                pt: POINT { x: 0, y: 0 },
+                fNC: false.into(),
+                fWide: true.into(),
+            };
+            std::ptr::copy_nonoverlapping(
+                &df as *const DROPFILES as *const u8,
+                ptr.cast::<u8>(),
+                header_size,
+            );
+            std::ptr::copy_nonoverlapping(
+                wide_list.as_ptr().cast::<u8>(),
+                ptr.cast::<u8>().add(header_size),
+                wide_list.len() * 2,
+            );
+            let _ = GlobalUnlock(hmem);
+            if SetClipboardData(CF_HDROP.0 as u32, Some(HANDLE(hmem.0))).is_err() {
+                return false;
+            }
+            let fmt = drop_effect_format();
+            if fmt != 0 {
+                if let Ok(heff) = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, 4) {
+                    let eptr = GlobalLock(heff);
+                    if !eptr.is_null() {
+                        *(eptr.cast::<u32>()) = if is_cut {
+                            DROPEFFECT_MOVE.0
+                        } else {
+                            DROPEFFECT_COPY.0
+                        };
+                        let _ = GlobalUnlock(heff);
+                        let _ = SetClipboardData(fmt, Some(HANDLE(heff.0)));
+                    }
+                }
+            }
+            true
+        })();
+        let _ = CloseClipboard();
+        ok
+    }
+}
+
+fn get_clipboard_files(hwnd: HWND) -> Option<(Vec<PathBuf>, bool)> {
+    unsafe {
+        if IsClipboardFormatAvailable(CF_HDROP.0 as u32).is_err() {
+            return None;
+        }
+        if OpenClipboard(Some(hwnd)).is_err() {
+            return None;
+        }
+        let result = (|| -> Option<(Vec<PathBuf>, bool)> {
+            let h = GetClipboardData(CF_HDROP.0 as u32).ok()?;
+            let hdrop = HDROP(h.0);
+            let count = DragQueryFileW(hdrop, u32::MAX, None);
+            if count == 0 {
+                return None;
+            }
+            let mut paths = Vec::with_capacity(count as usize);
+            for i in 0..count {
+                let len = DragQueryFileW(hdrop, i, None);
+                if len > 0 {
+                    let mut buf = vec![0u16; len as usize + 1];
+                    let got = DragQueryFileW(hdrop, i, Some(&mut buf));
+                    if got > 0 {
+                        paths.push(PathBuf::from(String::from_utf16_lossy(&buf[..got as usize])));
+                    }
+                }
+            }
+            if paths.is_empty() {
+                return None;
+            }
+            let mut is_cut = false;
+            let fmt = drop_effect_format();
+            if fmt != 0 && IsClipboardFormatAvailable(fmt).is_ok() {
+                if let Ok(heff) = GetClipboardData(fmt) {
+                    let ptr = GlobalLock(HGLOBAL(heff.0));
+                    if !ptr.is_null() {
+                        let eff = *(ptr.cast::<u32>());
+                        is_cut =
+                            (eff & DROPEFFECT_MOVE.0) != 0 && (eff & DROPEFFECT_COPY.0) == 0;
+                        let _ = GlobalUnlock(HGLOBAL(heff.0));
+                    }
+                }
+            }
+            Some((paths, is_cut))
+        })();
+        let _ = CloseClipboard();
+        result
+    }
+}
+
+fn has_clipboard_files() -> bool {
+    unsafe { IsClipboardFormatAvailable(CF_HDROP.0 as u32).is_ok() }
 }
 
 fn draw_wallpaper(
@@ -1148,7 +2186,13 @@ fn draw_wallpaper(
                     let mut x = 0.0;
                     while x < dw {
                         let dst = rect_f(x, y, x + iw, y + ih);
-                        rt.DrawBitmap(bmp, Some(&dst), 1.0, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None);
+                        rt.DrawBitmap(
+                            bmp,
+                            Some(&dst),
+                            1.0,
+                            D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                            None,
+                        );
                         x += iw;
                     }
                     y += ih;
@@ -1228,12 +2272,15 @@ fn load_wallpaper_async() -> WallpaperData {
 fn read_hkcu_string(subkey: PCWSTR, name: PCWSTR) -> Option<String> {
     unsafe {
         let mut key = HKEY::default();
-        if RegOpenKeyExW(HKEY_CURRENT_USER, subkey, Some(0), KEY_QUERY_VALUE, &mut key) != ERROR_SUCCESS {
+        if RegOpenKeyExW(HKEY_CURRENT_USER, subkey, Some(0), KEY_QUERY_VALUE, &mut key)
+            != ERROR_SUCCESS
+        {
             return None;
         }
         let mut size = 0u32;
         let mut kind = REG_VALUE_TYPE::default();
-        if RegQueryValueExW(key, name, None, Some(&mut kind), None, Some(&mut size)) != ERROR_SUCCESS
+        if RegQueryValueExW(key, name, None, Some(&mut kind), None, Some(&mut size))
+            != ERROR_SUCCESS
             || size < 2
         {
             let _ = RegCloseKey(key);
@@ -1241,8 +2288,14 @@ fn read_hkcu_string(subkey: PCWSTR, name: PCWSTR) -> Option<String> {
         }
         let mut buf = vec![0u16; (size as usize + 1) / 2];
         let mut cap = (buf.len() * 2) as u32;
-        let ok = RegQueryValueExW(key, name, None, None, Some(buf.as_mut_ptr().cast()), Some(&mut cap))
-            == ERROR_SUCCESS;
+        let ok = RegQueryValueExW(
+            key,
+            name,
+            None,
+            None,
+            Some(buf.as_mut_ptr().cast()),
+            Some(&mut cap),
+        ) == ERROR_SUCCESS;
         let _ = RegCloseKey(key);
         if !ok {
             return None;
@@ -1266,8 +2319,7 @@ fn read_desktop_bg_color() -> D2D1_COLOR_F {
 }
 
 fn read_wallpaper_style() -> WallpaperStyle {
-    let tile = read_hkcu_string(w!(r"Control Panel\Desktop"), w!("TileWallpaper"))
-        .as_deref()
+    let tile = read_hkcu_string(w!(r"Control Panel\Desktop"), w!("TileWallpaper")).as_deref()
         == Some("1");
     if tile {
         return WallpaperStyle::Tile;
@@ -1312,7 +2364,7 @@ fn enumerate_desktop_items(icon_px: i32) -> Vec<DesktopItemData> {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
     }
     let mut out = Vec::new();
-    let mut seen_names = HashSet::new();
+    let mut seen_ids = HashSet::new();
     for dir in desktop_directories() {
         let Ok(entries) = std::fs::read_dir(&dir) else {
             continue;
@@ -1333,6 +2385,10 @@ fn enumerate_desktop_items(icon_px: i32) -> Vec<DesktopItemData> {
             if (attrs & (FILE_ATTRIBUTE_HIDDEN.0 | FILE_ATTRIBUTE_SYSTEM.0)) != 0 {
                 continue;
             }
+            let id = path_identity(&path);
+            if !seen_ids.insert(id.clone()) {
+                continue;
+            }
             let display = if file_name.to_lowercase().ends_with(".lnk")
                 || file_name.to_lowercase().ends_with(".url")
             {
@@ -1342,9 +2398,6 @@ fn enumerate_desktop_items(icon_px: i32) -> Vec<DesktopItemData> {
             } else {
                 file_name.to_string()
             };
-            if !seen_names.insert(display.to_lowercase()) {
-                continue;
-            }
             let modified = meta
                 .modified()
                 .ok()
@@ -1352,6 +2405,7 @@ fn enumerate_desktop_items(icon_px: i32) -> Vec<DesktopItemData> {
                 .map_or(0, |d| d.as_secs());
             let icon = extract_shell_icon(&path.to_string_lossy(), icon_px);
             out.push(DesktopItemData {
+                id,
                 name: display,
                 path,
                 is_dir: meta.is_dir(),
@@ -1365,7 +2419,7 @@ fn enumerate_desktop_items(icon_px: i32) -> Vec<DesktopItemData> {
     out
 }
 
-fn create_desktop_entry(is_folder: bool) {
+fn create_desktop_entry(is_folder: bool, tx: Sender<WorkerMsg>, hwnd_raw: isize) {
     let Some(dir) = user_desktop_dir() else {
         return;
     };
@@ -1386,10 +2440,13 @@ fn create_desktop_entry(is_folder: bool) {
                 };
                 let p = dir.join(name);
                 if !p.exists() {
-                    if is_folder {
-                        let _ = std::fs::create_dir(&p);
+                    let res = if is_folder {
+                        std::fs::create_dir(&p)
                     } else {
-                        let _ = std::fs::write(&p, b"");
+                        std::fs::write(&p, b"")
+                    };
+                    if let Err(e) = res {
+                        send_op_error(&tx, hwnd_raw, format!("Could not create '{}': {e}", p.display()));
                     }
                     break;
                 }
@@ -1398,8 +2455,6 @@ fn create_desktop_entry(is_folder: bool) {
 }
 
 fn copy_text_to_clipboard(text: &str) {
-    use windows::Win32::System::DataExchange::*;
-    use windows::Win32::System::Memory::*;
     let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
     let bytes = wide.len() * 2;
     unsafe {
@@ -1408,7 +2463,11 @@ fn copy_text_to_clipboard(text: &str) {
             if let Ok(hmem) = GlobalAlloc(GMEM_MOVEABLE, bytes) {
                 let dst = GlobalLock(hmem);
                 if !dst.is_null() {
-                    std::ptr::copy_nonoverlapping(wide.as_ptr().cast::<u8>(), dst.cast::<u8>(), bytes);
+                    std::ptr::copy_nonoverlapping(
+                        wide.as_ptr().cast::<u8>(),
+                        dst.cast::<u8>(),
+                        bytes,
+                    );
                     let _ = GlobalUnlock(hmem);
                     let _ = SetClipboardData(13 /* CF_UNICODETEXT */, Some(HANDLE(hmem.0)));
                 }
@@ -1425,11 +2484,11 @@ fn load_layout(config_dir: &Path) -> HashMap<String, (i32, i32)> {
     };
     for line in text.lines() {
         let mut parts = line.split('\t');
-        let (Some(name), Some(c), Some(r)) = (parts.next(), parts.next(), parts.next()) else {
+        let (Some(id), Some(c), Some(r)) = (parts.next(), parts.next(), parts.next()) else {
             continue;
         };
         if let (Ok(c), Ok(r)) = (c.parse::<i32>(), r.parse::<i32>()) {
-            map.insert(name.to_string(), (c, r));
+            map.insert(id.to_string(), (c, r));
         }
     }
     map
@@ -1443,4 +2502,30 @@ fn save_layout(config_dir: &Path, map: &HashMap<String, (i32, i32)>) {
         .collect();
     lines.sort();
     let _ = std::fs::write(config_dir.join("desktop-layout.ini"), lines.concat());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn identity_selection_survives_insertions_reordering_and_deletions() {
+        let a = path_identity(Path::new(r"C:\Users\Por\Desktop\A.txt"));
+        let b = path_identity(Path::new(r"C:\Users\Por\Desktop\B.txt"));
+        let c = path_identity(Path::new(r"C:\Users\Por\Desktop\C.txt"));
+        let new_first = path_identity(Path::new(r"C:\Users\Por\Desktop\0_New.txt"));
+
+        let mut selected: HashSet<String> = [b.clone()].into_iter().collect();
+
+        // A new item is inserted at index 0 and A is deleted; selection MUST stay strictly on B!
+        retain_existing_selection(&mut selected, &[new_first.clone(), b.clone(), c.clone()]);
+        assert_eq!(selected.len(), 1);
+        assert!(selected.contains(&b));
+        assert!(!selected.contains(&new_first));
+        assert!(!selected.contains(&a));
+
+        // If B itself is deleted externally, selection becomes empty (never shifts to C!).
+        retain_existing_selection(&mut selected, &[new_first, c]);
+        assert!(selected.is_empty());
+    }
 }
