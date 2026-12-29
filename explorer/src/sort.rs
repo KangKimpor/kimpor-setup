@@ -5,64 +5,95 @@ use std::cmp::Ordering;
 
 /// Natural logical string comparison: embedded ASCII digit runs compare numerically
 /// (`file2.txt` < `file10.txt`), non-digits compare case-insensitively across Unicode.
+/// Allocation-free: digit runs are compared in place and ASCII text takes a byte fast path.
 pub fn natural_cmp(a: &str, b: &str) -> Ordering {
-    let mut ia = a.chars().peekable();
-    let mut ib = b.chars().peekable();
+    let mut a = a;
+    let mut b = b;
 
     loop {
-        match (ia.peek().copied(), ib.peek().copied()) {
-            (None, None) => return Ordering::Equal,
-            (None, Some(_)) => return Ordering::Less,
-            (Some(_), None) => return Ordering::Greater,
-            (Some(ca), Some(cb)) if ca.is_ascii_digit() && cb.is_ascii_digit() => {
-                // Collect digit runs and compare numerically.
-                let mut da = String::new();
-                while let Some(&c) = ia.peek() {
-                    if c.is_ascii_digit() {
-                        da.push(c);
-                        ia.next();
-                    } else {
-                        break;
-                    }
-                }
-                let mut db = String::new();
-                while let Some(&c) = ib.peek() {
-                    if c.is_ascii_digit() {
-                        db.push(c);
-                        ib.next();
-                    } else {
-                        break;
-                    }
-                }
-                let ta = da.trim_start_matches('0');
-                let tb = db.trim_start_matches('0');
-                let ord = ta.len().cmp(&tb.len()).then_with(|| ta.cmp(tb));
-                if ord != Ordering::Equal {
-                    return ord;
-                }
-                // Tie-break on leading zeros (fewer leading zeros first, matching Explorer).
-                let z_ord = da.len().cmp(&db.len());
-                if z_ord != Ordering::Equal {
-                    return z_ord;
-                }
+        let (Some(ba), Some(bb)) = (
+            a.as_bytes().first().copied(),
+            b.as_bytes().first().copied(),
+        ) else {
+            return match (a.is_empty(), b.is_empty()) {
+                (true, true) => Ordering::Equal,
+                (true, false) => Ordering::Less,
+                (false, true) => Ordering::Greater,
+                _ => unreachable!(),
+            };
+        };
+
+        if ba.is_ascii_digit() && bb.is_ascii_digit() {
+            // Compare digit runs in place without allocating Strings (runs are ASCII, so byte
+            // offsets are always valid UTF-8 boundaries).
+            let ab = a.as_bytes();
+            let bb_s = b.as_bytes();
+            let ra = ab.iter().position(|c| !c.is_ascii_digit()).unwrap_or(ab.len());
+            let rb = bb_s.iter().position(|c| !c.is_ascii_digit()).unwrap_or(bb_s.len());
+            let run_a = &ab[..ra];
+            let run_b = &bb_s[..rb];
+            let ta = &run_a[run_a.iter().position(|&c| c != b'0').unwrap_or(run_a.len())..];
+            let tb = &run_b[run_b.iter().position(|&c| c != b'0').unwrap_or(run_b.len())..];
+            let ord = ta.len().cmp(&tb.len()).then_with(|| ta.cmp(tb));
+            if ord != Ordering::Equal {
+                return ord;
             }
-            (Some(ca), Some(cb)) => {
-                ia.next();
-                ib.next();
-                let mut la = ca.to_lowercase();
-                let mut lb = cb.to_lowercase();
-                loop {
-                    match (la.next(), lb.next()) {
-                        (Some(x), Some(y)) if x == y => continue,
-                        (Some(x), Some(y)) => return x.cmp(&y),
-                        (None, None) => break,
-                        (None, Some(_)) => return Ordering::Less,
-                        (Some(_), None) => return Ordering::Greater,
-                    }
-                }
+            // Tie-break on leading zeros (fewer leading zeros first, matching Explorer).
+            let z_ord = run_a.len().cmp(&run_b.len());
+            if z_ord != Ordering::Equal {
+                return z_ord;
+            }
+            a = &a[ra..];
+            b = &b[rb..];
+            continue;
+        }
+
+        if ba.is_ascii() && bb.is_ascii() {
+            let la = ba.to_ascii_lowercase();
+            let lb = bb.to_ascii_lowercase();
+            if la != lb {
+                return la.cmp(&lb);
+            }
+            a = &a[1..];
+            b = &b[1..];
+            continue;
+        }
+
+        // General Unicode case folding (handles multi-char lowercase expansions).
+        // Slices are always on UTF-8 char boundaries.
+        let ca = a.chars().next().unwrap_or('\u{FFFD}');
+        let cb = b.chars().next().unwrap_or('\u{FFFD}');
+        a = &a[ca.len_utf8()..];
+        b = &b[cb.len_utf8()..];
+        let mut la = ca.to_lowercase();
+        let mut lb = cb.to_lowercase();
+        loop {
+            match (la.next(), lb.next()) {
+                (Some(x), Some(y)) if x == y => continue,
+                (Some(x), Some(y)) => return x.cmp(&y),
+                (None, None) => break,
+                (None, Some(_)) => return Ordering::Less,
+                (Some(_), None) => return Ordering::Greater,
             }
         }
     }
+}
+
+/// Case-insensitive lowercase-prefix match without allocating a lowercased copy of `name`.
+/// `needle_lower` must already be lowercased (matches `name.to_lowercase().starts_with(needle_lower)`).
+pub fn lowercase_starts_with(name: &str, needle_lower: &str) -> bool {
+    let mut needle = needle_lower.chars();
+    let mut want = needle.next();
+    for ch in name.chars() {
+        for lc in ch.to_lowercase() {
+            match want {
+                Some(w) if w == lc => want = needle.next(),
+                Some(_) => return false,
+                None => return true,
+            }
+        }
+    }
+    want.is_none()
 }
 
 /// Sorts entries in place with folders always before files (Windows Explorer behavior).
@@ -82,7 +113,11 @@ pub fn sort_entries(entries: &mut [FileEntry], column: SortColumn, order: SortOr
             SortOrder::Ascending => primary,
             SortOrder::Descending => primary.reverse(),
         };
-        ordered.then_with(|| natural_cmp(&a.name, &b.name))
+        if column == SortColumn::Name {
+            ordered
+        } else {
+            ordered.then_with(|| natural_cmp(&a.name, &b.name))
+        }
     });
 }
 
@@ -94,91 +129,152 @@ pub enum DisplayItem {
 }
 
 /// Builds the display order, optionally grouping sorted entries into labeled sections.
+/// Allocation-free per entry for Name/Date/Size groupings (fixed rank buckets).
 pub fn build_display_items(entries: &[FileEntry], group_by: GroupBy, now_filetime: u64) -> Vec<DisplayItem> {
     if group_by == GroupBy::None {
         return (0..entries.len()).map(DisplayItem::Entry).collect();
     }
 
-    // Group entries while preserving order within each group.
-    let mut groups: Vec<(i32, String, Vec<usize>)> = Vec::new();
-    for (idx, entry) in entries.iter().enumerate() {
-        let (rank, label) = group_key(entry, group_by, now_filetime);
-        if let Some(g) = groups.iter_mut().find(|g| g.1 == label) {
-            g.2.push(idx);
-        } else {
-            groups.push((rank, label, vec![idx]));
+    match group_by {
+        GroupBy::None => unreachable!(),
+        GroupBy::Name => {
+            const LABELS: &[&str] = &["0 - 9", "A - H", "I - P", "Q - Z", "Other"];
+            build_fixed_buckets(entries, LABELS, |e| name_group_rank(e))
+        }
+        GroupBy::DateModified => {
+            const LABELS: &[&str] = &[
+                "Today",
+                "Yesterday",
+                "Earlier this week",
+                "Earlier this month",
+                "Earlier this year",
+                "A long time ago",
+                "Unspecified",
+            ];
+            build_fixed_buckets(entries, LABELS, |e| date_group_rank(e, now_filetime))
+        }
+        GroupBy::Size => {
+            const LABELS: &[&str] = &[
+                "Folders",
+                "Empty (0 KB)",
+                "Tiny (0 - 16 KB)",
+                "Small (16 KB - 1 MB)",
+                "Medium (1 - 128 MB)",
+                "Large (128 MB - 1 GB)",
+                "Huge (> 1 GB)",
+            ];
+            build_fixed_buckets(entries, LABELS, |e| size_group_rank(e))
+        }
+        GroupBy::Type => {
+            // Type labels vary by extension/file type, so map distinct labels once instead of
+            // allocating a label String for every entry.
+            let mut groups: Vec<(u8, String, Vec<usize>)> = Vec::new();
+            let mut by_label: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+            for (idx, entry) in entries.iter().enumerate() {
+                let label = if entry.file_type.is_empty() {
+                    if entry.is_dir { "File folder" } else { "File" }
+                } else {
+                    &entry.file_type
+                };
+                let rank = if entry.is_dir { 0 } else { 1 };
+                if let Some(&gi) = by_label.get(label) {
+                    groups[gi].2.push(idx);
+                } else {
+                    let gi = groups.len();
+                    let owned = label.to_string();
+                    by_label.insert(owned.clone(), gi);
+                    groups.push((rank, owned, vec![idx]));
+                }
+            }
+            groups.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| natural_cmp(&a.1, &b.1)));
+
+            let mut out = Vec::with_capacity(entries.len() + groups.len());
+            for (_, title, indices) in groups {
+                out.push(DisplayItem::GroupHeader { title, count: indices.len() });
+                for idx in indices {
+                    out.push(DisplayItem::Entry(idx));
+                }
+            }
+            out
         }
     }
-    groups.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| natural_cmp(&a.1, &b.1)));
+}
 
-    let mut out = Vec::with_capacity(entries.len() + groups.len());
-    for (_, title, indices) in groups {
-        out.push(DisplayItem::GroupHeader { title, count: indices.len() });
-        for idx in indices {
+fn build_fixed_buckets<F: Fn(&FileEntry) -> usize>(
+    entries: &[FileEntry],
+    labels: &[&str],
+    rank_of: F,
+) -> Vec<DisplayItem> {
+    let mut buckets: Vec<Vec<usize>> = (0..labels.len()).map(|_| Vec::new()).collect();
+    for (idx, entry) in entries.iter().enumerate() {
+        buckets[rank_of(entry)].push(idx);
+    }
+    let non_empty = buckets.iter().filter(|b| !b.is_empty()).count();
+    let mut out = Vec::with_capacity(entries.len() + non_empty);
+    for (bucket, label) in buckets.into_iter().zip(labels.iter()) {
+        if bucket.is_empty() {
+            continue;
+        }
+        out.push(DisplayItem::GroupHeader { title: (*label).to_string(), count: bucket.len() });
+        for idx in bucket {
             out.push(DisplayItem::Entry(idx));
         }
     }
     out
 }
 
-fn group_key(entry: &FileEntry, group_by: GroupBy, now_ft: u64) -> (i32, String) {
-    match group_by {
-        GroupBy::None => (0, String::new()),
-        GroupBy::Name => {
-            let first = entry.name.chars().next().unwrap_or(' ').to_uppercase().next().unwrap_or(' ');
-            if first.is_ascii_digit() {
-                (0, "0 - 9".to_string())
-            } else if ('A'..='H').contains(&first) {
-                (1, "A - H".to_string())
-            } else if ('I'..='P').contains(&first) {
-                (2, "I - P".to_string())
-            } else if ('Q'..='Z').contains(&first) {
-                (3, "Q - Z".to_string())
-            } else {
-                (4, "Other".to_string())
-            }
+fn name_group_rank(entry: &FileEntry) -> usize {
+    let first = entry
+        .name
+        .chars()
+        .next()
+        .map(|c| c.to_uppercase().next().unwrap_or(c))
+        .unwrap_or(' ');
+    if first.is_ascii_digit() {
+        0
+    } else if ('A'..='H').contains(&first) {
+        1
+    } else if ('I'..='P').contains(&first) {
+        2
+    } else if ('Q'..='Z').contains(&first) {
+        3
+    } else {
+        4
+    }
+}
+
+fn date_group_rank(entry: &FileEntry, now_ft: u64) -> usize {
+    const DAY_100NS: u64 = 86_400 * 10_000_000;
+    if entry.modified == 0 || now_ft == 0 {
+        6
+    } else {
+        let age_days = now_ft.saturating_sub(entry.modified) / DAY_100NS;
+        match age_days {
+            0 => 0,
+            1 => 1,
+            2..=7 => 2,
+            8..=30 => 3,
+            31..=365 => 4,
+            _ => 5,
         }
-        GroupBy::DateModified => {
-            const DAY_100NS: u64 = 86_400 * 10_000_000;
-            if entry.modified == 0 || now_ft == 0 {
-                (6, "Unspecified".to_string())
-            } else {
-                let age_days = now_ft.saturating_sub(entry.modified) / DAY_100NS;
-                match age_days {
-                    0 => (0, "Today".to_string()),
-                    1 => (1, "Yesterday".to_string()),
-                    2..=7 => (2, "Earlier this week".to_string()),
-                    8..=30 => (3, "Earlier this month".to_string()),
-                    31..=365 => (4, "Earlier this year".to_string()),
-                    _ => (5, "A long time ago".to_string()),
-                }
-            }
-        }
-        GroupBy::Type => {
-            let t = if entry.file_type.is_empty() {
-                if entry.is_dir { "File folder" } else { "File" }
-            } else {
-                &entry.file_type
-            };
-            (if entry.is_dir { 0 } else { 1 }, t.to_string())
-        }
-        GroupBy::Size => {
-            if entry.is_dir {
-                (0, "Folders".to_string())
-            } else if entry.size == 0 {
-                (1, "Empty (0 KB)".to_string())
-            } else if entry.size < 16 * 1024 {
-                (2, "Tiny (0 - 16 KB)".to_string())
-            } else if entry.size < 1024 * 1024 {
-                (3, "Small (16 KB - 1 MB)".to_string())
-            } else if entry.size < 128 * 1024 * 1024 {
-                (4, "Medium (1 - 128 MB)".to_string())
-            } else if entry.size < 1024 * 1024 * 1024 {
-                (5, "Large (128 MB - 1 GB)".to_string())
-            } else {
-                (6, "Huge (> 1 GB)".to_string())
-            }
-        }
+    }
+}
+
+fn size_group_rank(entry: &FileEntry) -> usize {
+    if entry.is_dir {
+        0
+    } else if entry.size == 0 {
+        1
+    } else if entry.size < 16 * 1024 {
+        2
+    } else if entry.size < 1024 * 1024 {
+        3
+    } else if entry.size < 128 * 1024 * 1024 {
+        4
+    } else if entry.size < 1024 * 1024 * 1024 {
+        5
+    } else {
+        6
     }
 }
 
@@ -274,6 +370,86 @@ mod tests {
         assert_eq!(
             headers,
             vec!["Folders", "Empty (0 KB)", "Small (16 KB - 1 MB)", "Huge (> 1 GB)"]
+        );
+    }
+
+    #[test]
+    fn natural_cmp_digit_runs_and_case_edges() {
+        // Leading-zero tie-break: fewer zeros first; numeric equality across zero padding.
+        assert_eq!(natural_cmp("file2", "file02"), Ordering::Less);
+        assert_eq!(natural_cmp("file02", "file002"), Ordering::Less);
+        assert_eq!(natural_cmp("file0", "file00"), Ordering::Less);
+        assert_eq!(natural_cmp("a0b", "a00b"), Ordering::Less);
+        // Long digit runs beyond u64 still compare by length then lexicographically.
+        assert_eq!(
+            natural_cmp("x123456789012345678901234567890", "x123456789012345678901234567891"),
+            Ordering::Less
+        );
+        assert_eq!(natural_cmp("x100", "x99"), Ordering::Greater);
+        // Unicode case-insensitive and expansion behavior.
+        assert_eq!(natural_cmp("Ä", "ä"), Ordering::Equal);
+        assert_eq!(natural_cmp("straße", "STRASSE"), Ordering::Greater);
+        assert_eq!(natural_cmp("é", "f"), Ordering::Greater);
+        assert_eq!(natural_cmp("", "a"), Ordering::Less);
+    }
+
+    #[test]
+    fn lowercase_starts_with_matches_allocating_reference() {
+        let cases = [
+            ("File10.txt", "file10"),
+            ("Report.PDF", "rep"),
+            ("ឯកសារ 10.txt", "ឯកសារ"),
+            ("文档2.txt", "文档"),
+            ("Straße", "straße"),
+            ("İstanbul", &"İstanbul".to_lowercase()),
+            ("Short", "shorter"),
+            ("", "a"),
+            ("Alpha", ""),
+        ];
+        for (name, needle) in cases {
+            let expected = name.to_lowercase().starts_with(needle);
+            assert_eq!(lowercase_starts_with(name, needle), expected, "name={name:?} needle={needle:?}");
+        }
+    }
+
+    #[test]
+    fn group_by_name_and_type_preserve_headers_and_counts() {
+        let items = vec![
+            make("10.txt", false, 1, 0),
+            make("apple.txt", false, 1, 0),
+            make("Zed.txt", false, 1, 0),
+            make("beta.iso", false, 1, 0),
+            make("folder", true, 0, 0),
+            make("ឯកសារ.txt", false, 1, 0),
+        ];
+        let grouped = build_display_items(&items, GroupBy::Name, 0);
+        let headers: Vec<(String, usize)> = grouped
+            .iter()
+            .filter_map(|d| match d {
+                DisplayItem::GroupHeader { title, count } => Some((title.clone(), *count)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            headers,
+            vec![
+                ("0 - 9".to_string(), 1),
+                ("A - H".to_string(), 3),
+                ("Q - Z".to_string(), 1),
+                ("Other".to_string(), 1),
+            ]
+        );
+        let type_grouped = build_display_items(&items, GroupBy::Type, 0);
+        let type_headers: Vec<(String, usize)> = type_grouped
+            .iter()
+            .filter_map(|d| match d {
+                DisplayItem::GroupHeader { title, count } => Some((title.clone(), *count)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            type_headers,
+            vec![("File folder".to_string(), 1), ("Text Document".to_string(), 5)]
         );
     }
 }

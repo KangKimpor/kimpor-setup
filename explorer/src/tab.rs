@@ -235,6 +235,13 @@ impl Tab {
         let now_ft = current_filetime();
         self.display = build_display_items(&self.entries, self.group_by, now_ft);
 
+        // Fast path: with no selection there are no keys to restore; skip lowercasing every
+        // entry key on every re-sort.
+        if selected_keys.is_empty() && focus_key.is_none() {
+            self.selection.clear();
+            return;
+        }
+
         let mut restored = BTreeSet::new();
         let mut restored_focus = None;
         for (i, e) in self.entries.iter().enumerate() {

@@ -3238,7 +3238,7 @@ impl ExplorerWindow {
                 let pos = (start + off) % order.len();
                 let entry_idx = order[pos];
                 vis.get(entry_idx)
-                    .filter(|e| e.name.to_lowercase().starts_with(&needle))
+                    .filter(|e| crate::sort::lowercase_starts_with(&e.name, &needle))
                     .map(|_| pos)
             })
         };
