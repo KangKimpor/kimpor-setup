@@ -177,8 +177,9 @@ fn after(ms: u64) -> Instant {
 impl App {
     pub fn new() -> Result<Self> {
         let mut cfg = Config::load();
+        let kimpor_shell = kimpor_common::shell_running();
         login::init();
-        if cfg.replace {
+        if taskbar::should_manage_explorer_taskbar(cfg.replace, kimpor_shell, !taskbar::tray().is_invalid()) {
             // Hide Explorer's taskbar at once before GPU/window setup finishes.
             taskbar::hide_now();
         }
@@ -241,7 +242,7 @@ impl App {
     }
 
     fn start(&mut self) -> Result<()> {
-        if self.ctx.cfg.replace {
+        if self.replace_active() {
             self.take_over();
         }
         self.dock.items.push(Item::new(Kind::Launcher, true));
@@ -300,10 +301,17 @@ impl App {
     fn reserve(&mut self) {
         let m = self.ctx.monitor;
         let bar = if self.ctx.cfg.fullscreen { 0 } else { self.bar.win.bottom - self.bar.win.top };
-        self.shell.reserve(self.bar.hwnd, Id::Bar, m, bar);
         let px = self.dock_space();
-        self.shell.reserve(self.dock.input, Id::DockInput, m, px);
+        self.shell.reserve(self.bar.hwnd, bar, self.dock.input, px, m);
         self.space = px;
+    }
+
+    fn replace_active(&self) -> bool {
+        taskbar::effective_replace(self.ctx.cfg.replace, kimpor_common::shell_running())
+    }
+
+    fn manage_explorer_taskbar(&self) -> bool {
+        taskbar::should_manage_explorer_taskbar(self.ctx.cfg.replace, kimpor_common::shell_running(), !taskbar::tray().is_invalid())
     }
 
     /// The desktop's icons stay clear of the bar even where windows do not.
@@ -319,16 +327,18 @@ impl App {
     }
 
     fn take_over(&mut self) {
-        if self.ctx.cfg.taskbar.is_none() {
-            // Remember the user's own setting before touching it, even if we later crash.
-            self.shell.flush(); // it may still be giving the taskbar back from last time
-            self.ctx.cfg.taskbar = Some(taskbar::state());
-            if !self.ctx.cfg.first_run {
-                self.ctx.cfg.save();
+        if self.manage_explorer_taskbar() {
+            if self.ctx.cfg.taskbar.is_none() {
+                // Remember the user's own setting before touching it, even if we later crash.
+                self.shell.flush(); // it may still be giving the taskbar back from last time
+                self.ctx.cfg.taskbar = Some(taskbar::state());
+                if !self.ctx.cfg.first_run {
+                    self.ctx.cfg.save();
+                }
             }
+            taskbar::watch(true);
+            self.shell.hide();
         }
-        taskbar::watch(true);
-        self.shell.hide();
         hooks::start();
         tray::start(bar::tray_icon(self.ctx.scale) as u32);
     }
@@ -339,7 +349,9 @@ impl App {
         tray::stop();
         self.peeking = None;
         if let Some(s) = self.ctx.cfg.taskbar.take() {
-            self.shell.restore(s);
+            if !taskbar::tray().is_invalid() {
+                self.shell.restore(s);
+            }
             self.ctx.cfg.save();
         }
     }
@@ -362,8 +374,7 @@ impl App {
     fn release_space(&self) {
         taskbar::lower_icons(0);
         let m = self.ctx.monitor;
-        self.shell.reserve(self.bar.hwnd, Id::Bar, m, 0);
-        self.shell.reserve(self.dock.input, Id::DockInput, m, 0);
+        self.shell.reserve(self.bar.hwnd, 0, self.dock.input, 0, m);
     }
 
     // ------------------------------------------------------------------ timers
@@ -483,7 +494,7 @@ impl App {
                 Timer::Shortcut => hooks::tap(&std::mem::take(&mut self.shortcut)),
                 Timer::Rebuild => {
                     let _ = self.layout();
-                    if self.ctx.cfg.replace && self.peeking.is_none() {
+                    if self.manage_explorer_taskbar() && self.peeking.is_none() {
                         taskbar::hide_now();
                         self.shell.hide();
                     }
@@ -505,7 +516,7 @@ impl App {
         }
         let list = self.tracker.windows();
         self.set_visible(!self.fullscreen(&list));
-        if self.ctx.cfg.replace {
+        if self.manage_explorer_taskbar() {
             if let Some(t) = self.peeking {
                 if t.elapsed().as_secs() >= 2 && !taskbar::in_use() {
                     self.peeking = None;
@@ -519,7 +530,7 @@ impl App {
         }
         self.check_over(&list);
         self.place_icons();
-        if self.ctx.cfg.replace {
+        if self.replace_active() {
             tray::start(bar::tray_icon(self.ctx.scale) as u32); // unless it runs already
         }
         tray::stay_first();
@@ -904,7 +915,7 @@ impl App {
             // fullscreen one matches the monitor exactly and has none.
             let framed = GetWindowLongPtrW(h, GWL_STYLE) as u32 & WS_THICKFRAME.0 != 0;
             let maximised = IsZoomed(h).as_bool() && (framed || r.left < m.left && r.top < m.top);
-            covers && !maximised && !matches!(taskbar::class(h).as_str(), "Progman" | "WorkerW" | "XamlExplorerHostIslandWindow" | "Windows.UI.Core.CoreWindow" | "ForegroundStaging" | "MultitaskingViewFrame")
+            covers && !maximised && !apps::is_shell_window(h)
         }
     }
 
@@ -923,7 +934,7 @@ impl App {
             let _ = GetMonitorInfoW(MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST), &mut i);
             h
         };
-        let ours = self.dock.visible && self.ctx.cfg.replace && !self.takes_all(front, i.rcMonitor);
+        let ours = self.dock.visible && self.replace_active() && !self.takes_all(front, i.rcMonitor);
         hooks::OURS.store(ours, Relaxed);
         hooks::EXPLORER_WIN_E.store(should_use_explorer_win_e(ours, &apps::current_folder_opener()), Relaxed);
     }
@@ -1735,16 +1746,20 @@ impl App {
             Spot::Tray => {
                 if tray::running() {
                     self.run(Do::Tray);
-                } else if self.ctx.cfg.replace {
+                } else if self.manage_explorer_taskbar() {
                     self.run(Do::Peek);
-                } else {
+                } else if taskbar::has_explorer() {
                     hooks::tap(&[VK_LWIN, VK_B]);
                 }
             }
             Spot::Volume | Spot::Control => self.toggle_panel(),
-            Spot::Wifi => apps::launch("ms-availablenetworks:"),
+            Spot::Wifi => apps::launch(bar_wifi_target(taskbar::has_explorer())),
             Spot::Battery => apps::launch("ms-settings:powersleep"),
-            Spot::Clock => hooks::tap(&[VK_LWIN, VK_N]),
+            Spot::Clock => {
+                if bar_clock_opens_notifications(taskbar::has_explorer()) {
+                    hooks::tap(&[VK_LWIN, VK_N]);
+                }
+            }
         }
     }
 
@@ -1768,7 +1783,7 @@ impl App {
             }
             self.arm(Timer::Sleep, 0);
         } else {
-            if self.ctx.cfg.replace && self.peeking.is_none() {
+            if self.manage_explorer_taskbar() && self.peeking.is_none() {
                 taskbar::hide_now();
                 self.shell.hide();
             }
@@ -1914,7 +1929,13 @@ impl App {
                 self.close_panel();
                 let rows = match self.bar.spot_at(x) {
                     Some(Spot::Icon(key)) => return tray::click(key, true, x as i32, y as i32),
-                    Some(Spot::Tray) if tray::running() => vec![Row::Check("Notification Icons".into(), self.ctx.cfg.tray, Do::Tray), Row::Action("Show Windows Tray".into(), Do::Peek)],
+                    Some(Spot::Tray) if tray::running() => {
+                        let mut rows = vec![Row::Check("Notification Icons".into(), self.ctx.cfg.tray, Do::Tray)];
+                        if tray::has_host() {
+                            rows.push(Row::Action("Show Windows Tray".into(), Do::Peek));
+                        }
+                        rows
+                    }
                     _ => self.settings_rows(),
                 };
                 let x = x + self.ctx.px(120.0);
@@ -2077,7 +2098,7 @@ impl App {
                 }
             }
             Event::DisplayChanged => {
-                if self.ctx.cfg.replace && self.peeking.is_none() {
+                if self.manage_explorer_taskbar() && self.peeking.is_none() {
                     taskbar::hide_now();
                 }
                 self.capture.stop();
@@ -2102,7 +2123,7 @@ impl App {
             }
             Event::PowerChanged => {
                 self.bar.update();
-                if self.ctx.cfg.replace && self.peeking.is_none() {
+                if self.manage_explorer_taskbar() && self.peeking.is_none() {
                     taskbar::hide_now();
                     if !self.unseen() {
                         self.arm_once(Timer::House, 300);
@@ -2121,7 +2142,7 @@ impl App {
             }
             Event::Tray => self.arm_once(Timer::Tray, 60),
             Event::ExplorerRestarted => {
-                if self.ctx.cfg.replace {
+                if self.manage_explorer_taskbar() {
                     taskbar::hide_now();
                     self.shell.hide();
                 }
@@ -2479,6 +2500,14 @@ fn settings_page(t: Tile) -> bool {
 
 fn should_use_explorer_win_e(ours: bool, opener: &apps::FolderOpener) -> bool {
     ours && matches!(opener, apps::FolderOpener::KimporExplorer(_))
+}
+
+fn bar_wifi_target(has_explorer: bool) -> &'static str {
+    if has_explorer { "ms-availablenetworks:" } else { "ms-settings:network-wifi" }
+}
+
+fn bar_clock_opens_notifications(has_explorer: bool) -> bool {
+    has_explorer
 }
 
 /// Access for the offscreen test bench.

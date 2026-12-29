@@ -48,6 +48,7 @@ pub struct Pad {
     mouse: Option<(f32, f32)>,
     pub dirty: bool,
     all: Vec<Entry>,
+    has_explorer: bool,
     show: Vec<Hit>,
     /// How many of them are the ones used most, in a row of their own.
     often: usize,
@@ -84,6 +85,7 @@ impl Pad {
             tall: TALL,
             dirty: false,
             all: vec![],
+            has_explorer: true,
             show: vec![],
             often: 0,
             typed: String::new(),
@@ -124,6 +126,7 @@ impl Pad {
 
     fn reload(&mut self) {
         self.all = catalog::load();
+        self.has_explorer = crate::taskbar::has_explorer();
         self.icons.clear();
         self.asked.clear();
         self.pressed = None;
@@ -200,8 +203,11 @@ impl Pad {
             self.show = top.into_iter().chain(0..self.all.len()).map(Hit::App).collect();
             self.chosen = None;
         } else {
-            self.show = catalog::search(&self.all, &self.typed).into_iter().map(Hit::App)
-                .chain([Hit::Files, Hit::Web]).collect();
+            self.show = catalog::search(&self.all, &self.typed)
+                .into_iter()
+                .map(Hit::App)
+                .chain(search_actions(self.has_explorer).iter().copied())
+                .collect();
             self.chosen = Some(0);
         }
         self.scroll.set(0.0);
@@ -516,5 +522,20 @@ impl Pad {
         ctx.quads = q;
         self.dirty = false;
         r
+    }
+}
+
+fn search_actions(has_explorer: bool) -> &'static [Hit] {
+    if has_explorer { &[Hit::Files, Hit::Web] } else { &[Hit::Web] }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn omits_windows_file_search_without_explorer() {
+        assert_eq!(search_actions(true), &[Hit::Files, Hit::Web]);
+        assert_eq!(search_actions(false), &[Hit::Web]);
     }
 }

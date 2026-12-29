@@ -212,11 +212,14 @@ impl Bar {
             self.spots.push((Spot::App, x, x1));
         }
 
+        let has_explorer = crate::taskbar::has_explorer();
         // Right to left: clock, Control Center, battery, Wi-Fi, volume, tray.
         let mut x = w - 8.0 * s;
         let t = ctx.text_mask(&self.clock, Face::Regular, 13.0, 0.0);
         let x0 = x - t.w as f32 - 18.0 * s;
-        glow(q, Spot::Clock, x0, x, right);
+        if has_explorer {
+            glow(q, Spot::Clock, x0, x, right);
+        }
         q.mask(&t, x0 + 9.0 * s, cy - t.h as f32 * 0.5 - 0.5 * s, right);
         self.spots.push((Spot::Clock, x0, x));
         x = x0 - 2.0 * s;
@@ -249,6 +252,9 @@ impl Bar {
         }
         let icons = [(Spot::Wifi, if st.wifi == Some(false) { '\u{EB5E}' } else { '\u{E701}' }), (Spot::Volume, volume_icon(st.volume, st.muted)), (Spot::Tray, if !tray::running() { '\u{E70E}' } else if ctx.cfg.tray { '\u{E76C}' } else { '\u{E76B}' })];
         for (spot, icon) in icons {
+            if spot == Spot::Tray && !tray::running() && !has_explorer {
+                continue;
+            }
             let x0 = x - 30.0 * s;
             glow(q, spot, x0, x, right);
             let g = ctx.glyph_mask(icon, if spot == Spot::Tray { 10.0 } else { 15.0 });

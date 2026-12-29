@@ -182,10 +182,14 @@ impl Panel {
 
     /// Flows visible tiles into the grid, first fit, and returns them with the row count.
     fn flow(ctx: &Ctx, st: &State, edit: bool) -> (Vec<(Tile, R, bool)>, usize) {
+        let has_explorer = crate::taskbar::has_explorer();
         let mut used = [[false; 4]; 16];
         let mut out = vec![];
         let mut rows = 0;
         for (tile, key, w, h) in CATALOG {
+            if !tile_available(tile, has_explorer) {
+                continue;
+            }
             let on = !ctx.cfg.hidden.iter().any(|x| x == key) && !(tile == Display && st.brightness.is_none() && !edit);
             if !on && !edit {
                 continue;
@@ -745,6 +749,10 @@ impl Hud {
     }
 }
 
+pub fn tile_available(tile: Tile, has_explorer: bool) -> bool {
+    has_explorer || !matches!(tile, Windows | Project | Cast | Screenshot | Record)
+}
+
 pub fn volume_icon(level: f32, muted: bool) -> char {
     match level {
         _ if muted => '\u{E74F}',
@@ -752,5 +760,23 @@ pub fn volume_icon(level: f32, muted: bool) -> char {
         v if v < 0.34 => '\u{E993}',
         v if v < 0.67 => '\u{E994}',
         _ => '\u{E995}',
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hides_explorer_only_tiles_without_explorer() {
+        for (tile, _, _, _) in CATALOG {
+            assert!(tile_available(tile, true));
+        }
+        for hidden in [Windows, Project, Cast, Screenshot, Record] {
+            assert!(!tile_available(hidden, false));
+        }
+        for kept in [Wifi, Bluetooth, Media, Dark, Night, Focus, Display, Sound, Settings, Lock] {
+            assert!(tile_available(kept, false));
+        }
     }
 }

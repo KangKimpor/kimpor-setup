@@ -1,6 +1,6 @@
 //! Standing in for the Windows taskbar, and giving it back exactly as it was.
 
-use crate::wnd::{Id, WM_APPBAR};
+use crate::wnd::WM_APPBAR;
 use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering::Relaxed, Ordering::SeqCst};
 use std::sync::mpsc::{channel, Sender};
@@ -28,12 +28,97 @@ fn data(hwnd: HWND) -> APPBARDATA {
     APPBARDATA { cbSize: size_of::<APPBARDATA>() as u32, hWnd: hwnd, uCallbackMessage: WM_APPBAR, ..Default::default() }
 }
 
-/// Explorer's own, not the one that we put in front of it.
+/// Process id of the running Kimpor shell host, if any.
+pub fn shell_host_pid() -> Option<u32> {
+    unsafe {
+        let hwnd = FindWindowW(kimpor_common::SHELL_WINDOW_CLASS, PCWSTR::null()).ok()?;
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        (pid != 0).then_some(pid)
+    }
+}
+
+fn belongs_to_pid(hwnd: HWND, target: Option<u32>) -> bool {
+    let Some(target) = target else { return false };
+    let mut pid = 0u32;
+    unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+    pid == target
+}
+
+/// True when Explorer is the active desktop/taskbar shell (either Kimpor shell is not running,
+/// or an Explorer `Shell_TrayWnd` is present alongside it).
+pub fn explorer_shell(kimpor_shell: bool, has_explorer_taskbar: bool) -> bool {
+    !kimpor_shell || has_explorer_taskbar
+}
+
+/// Whether Explorer's taskbar/shell environment is present right now.
+pub fn has_explorer() -> bool {
+    explorer_shell(kimpor_common::shell_running(), !tray().is_invalid())
+}
+
+/// Whether the dock should act as the active taskbar/hotkey/tray replacement.
+/// Under Kimpor shell there is no other taskbar, so replacement is always active.
+pub fn effective_replace(cfg_replace: bool, kimpor_shell: bool) -> bool {
+    cfg_replace || kimpor_shell
+}
+
+/// Whether the dock should hide, watch and restore Explorer's taskbar.
+pub fn should_manage_explorer_taskbar(replace: bool, kimpor_shell: bool, has_explorer_taskbar: bool) -> bool {
+    replace && explorer_shell(kimpor_shell, has_explorer_taskbar)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WorkAreaMode {
+    /// Register appbars with Explorer via `SHAppBarMessage`.
+    AppBar,
+    /// Update the monitor work area directly via `SPI_SETWORKAREA`.
+    Direct,
+}
+
+pub fn work_area_mode(kimpor_shell: bool, has_explorer_taskbar: bool) -> WorkAreaMode {
+    if explorer_shell(kimpor_shell, has_explorer_taskbar) {
+        WorkAreaMode::AppBar
+    } else {
+        WorkAreaMode::Direct
+    }
+}
+
+/// Monitor work area after reserving `top_px` at the top and `bottom_px` at the bottom.
+pub fn work_area_rect(monitor: RECT, top_px: i32, bottom_px: i32) -> RECT {
+    let height = (monitor.bottom - monitor.top).max(1);
+    let top = top_px.clamp(0, height - 1);
+    let bottom = bottom_px.clamp(0, height - 1 - top);
+    RECT { left: monitor.left, top: monitor.top + top, right: monitor.right, bottom: monitor.bottom - bottom }
+}
+
+/// Whether `rescue` should restore Explorer's taskbar, and with which saved state.
+pub fn should_rescue_explorer(hidden: bool, saved: Option<u32>, force: bool, has_explorer_taskbar: bool) -> Option<u32> {
+    if !has_explorer_taskbar {
+        return None;
+    }
+    (hidden || saved.is_some() || force).then_some(saved.unwrap_or(0))
+}
+
+/// True while Kimpor shell still owns a `Shell_TrayWnd` (briefly during taskbar hand-off).
+pub fn kimpor_shell_tray_present() -> bool {
+    let Some(spid) = shell_host_pid() else { return false };
+    let mut prev = None;
+    while let Ok(next) = unsafe { FindWindowExW(None, prev, w!("Shell_TrayWnd"), PCWSTR::null()) } {
+        if belongs_to_pid(next, Some(spid)) {
+            return true;
+        }
+        prev = Some(next);
+    }
+    false
+}
+
+/// Explorer's own, never ours and never Kimpor shell's.
 pub fn tray() -> HWND {
+    let shell_pid = shell_host_pid();
     let mut h = HWND::default();
     let mut prev = None;
     while let Ok(next) = unsafe { FindWindowExW(None, prev, w!("Shell_TrayWnd"), PCWSTR::null()) } {
-        if !crate::tray::is_ours(next) {
+        if !crate::tray::is_ours(next) && !belongs_to_pid(next, shell_pid) {
             h = next;
             break;
         }
@@ -47,20 +132,23 @@ pub fn tray() -> HWND {
 
 fn each_taskbar(mut f: impl FnMut(HWND)) {
     unsafe {
+        let shell_pid = shell_host_pid();
         let t = tray();
         if !t.is_invalid() {
             f(t);
         }
         let mut prev = None;
         while let Ok(h) = FindWindowExW(None, prev, w!("Shell_SecondaryTrayWnd"), PCWSTR::null()) {
-            f(h);
+            if !belongs_to_pid(h, shell_pid) {
+                f(h);
+            }
             prev = Some(h);
         }
     }
 }
 
 fn is_taskbar_window(hwnd: HWND) -> bool {
-    if crate::tray::is_ours(hwnd) {
+    if crate::tray::is_ours(hwnd) || belongs_to_pid(hwnd, shell_host_pid()) {
         return false;
     }
     if hwnd.0 as isize == TRAY_HWND.load(Relaxed) && !hwnd.is_invalid() {
@@ -137,17 +225,23 @@ unsafe extern "system" fn on_win_event(_hook: HWINEVENTHOOK, _event: u32, hwnd: 
     }
 }
 
-/// Requests to Explorer. It can take seconds to answer while it rearranges the desktop, so they
-/// run in order on their own thread and the UI never waits.
+/// Requests to Explorer (or direct work-area updates when running without Explorer). They run in
+/// order on their own thread so the UI never waits.
 enum Ask {
     Hide,
     /// Shows the taskbar, then puts the keyboard in its notification area.
     Peek,
     Restore(u32),
-    /// Reserve this many pixels along an edge of a monitor; zero releases it.
-    Reserve { bar: isize, edge: u32, monitor: RECT, px: i32 },
+    /// Reserve `top_px` along the top and `bottom_px` along the bottom of `monitor`; zero releases.
+    Reserve { bar: isize, top_px: i32, dock: isize, bottom_px: i32, monitor: RECT },
     /// Answers once everything before it is done.
     Flush(Sender<()>),
+}
+
+#[derive(Default)]
+struct WorkState {
+    appbars: Vec<isize>,
+    last_direct: Option<RECT>,
 }
 
 pub struct Shell {
@@ -159,8 +253,8 @@ impl Shell {
     pub fn new() -> Self {
         let (asks, rx) = channel();
         let thread = std::thread::Builder::new().name("shell".into()).stack_size(128 << 10).spawn(move || {
-            let mut active = vec![];
-            rx.into_iter().for_each(|a| run(a, &mut active));
+            let mut work = WorkState::default();
+            rx.into_iter().for_each(|a| run(a, &mut work));
         });
         Self { asks: Some(asks), thread: thread.ok() }
     }
@@ -188,9 +282,9 @@ impl Shell {
         self.ask(Ask::Restore(state));
     }
 
-    /// Keeps maximised windows out of `px` pixels along the edge that belongs to `id`.
-    pub fn reserve(&self, bar: HWND, id: Id, monitor: RECT, px: i32) {
-        self.ask(Ask::Reserve { bar: bar.0 as isize, edge: if id == Id::Bar { ABE_TOP } else { ABE_BOTTOM }, monitor, px });
+    /// Keeps maximised windows out of `top_px` along the top and `bottom_px` along the bottom.
+    pub fn reserve(&self, bar: HWND, top_px: i32, dock: HWND, bottom_px: i32, monitor: RECT) {
+        self.ask(Ask::Reserve { bar: bar.0 as isize, top_px, dock: dock.0 as isize, bottom_px, monitor });
     }
 
     /// Waits until Explorer has dealt with everything asked so far.
@@ -216,9 +310,45 @@ impl Drop for Shell {
     }
 }
 
-fn run(a: Ask, active: &mut Vec<isize>) {
+fn reserve_appbar(bar: isize, edge: u32, monitor: RECT, px: i32, active: &mut Vec<isize>) {
+    let mut d = data(HWND(bar as *mut _));
+    let known = active.contains(&bar);
+    unsafe {
+        if px == 0 {
+            if known {
+                SHAppBarMessage(ABM_REMOVE, &mut d);
+                active.retain(|b| *b != bar);
+            }
+            return;
+        }
+        // Fails harmlessly when still registered; needed again after Explorer restarts.
+        SHAppBarMessage(ABM_NEW, &mut d);
+        if !known {
+            active.push(bar);
+        }
+        d.uEdge = edge;
+        d.rc = monitor;
+        // Other bars may push us along the axis; keep the thickness we asked for.
+        if edge == ABE_TOP {
+            d.rc.bottom = d.rc.top + px;
+            SHAppBarMessage(ABM_QUERYPOS, &mut d);
+            d.rc.bottom = d.rc.top + px;
+        } else {
+            d.rc.top = d.rc.bottom - px;
+            SHAppBarMessage(ABM_QUERYPOS, &mut d);
+            d.rc.top = d.rc.bottom - px;
+        }
+        SHAppBarMessage(ABM_SETPOS, &mut d);
+    }
+}
+
+fn run(a: Ask, work: &mut WorkState) {
     match a {
         Ask::Hide => {
+            if !explorer_shell(kimpor_common::shell_running(), !tray().is_invalid()) {
+                HIDDEN.store(false, SeqCst);
+                return;
+            }
             // Auto-hide first, so the taskbar gives up its screen space. Explorer answers that by
             // showing the window again a moment later, so hiding it takes a few tries.
             // If somebody has restored it since we were asked, it stays restored.
@@ -256,41 +386,36 @@ fn run(a: Ask, active: &mut Vec<isize>) {
             }
         }
         Ask::Peek => {
+            if tray().is_invalid() {
+                PEEKING.store(false, SeqCst);
+                return;
+            }
             PEEKING.store(true, SeqCst);
             show_all(true);
             crate::hooks::tap(&[VK_LWIN, VK_B]);
         }
         Ask::Flush(tx) => drop(tx.send(())),
         Ask::Restore(s) => restore(s),
-        Ask::Reserve { bar, edge, monitor, px } => {
-            let mut d = data(HWND(bar as *mut _));
-            let known = active.contains(&bar);
-            unsafe {
-                if px == 0 {
-                    if known {
-                        SHAppBarMessage(ABM_REMOVE, &mut d);
-                        active.retain(|b| *b != bar);
+        Ask::Reserve { bar, top_px, dock, bottom_px, monitor } => {
+            match work_area_mode(kimpor_common::shell_running(), !tray().is_invalid()) {
+                WorkAreaMode::AppBar => {
+                    work.last_direct = None;
+                    reserve_appbar(bar, ABE_TOP, monitor, top_px, &mut work.appbars);
+                    reserve_appbar(dock, ABE_BOTTOM, monitor, bottom_px, &mut work.appbars);
+                }
+                WorkAreaMode::Direct => {
+                    work.appbars.clear();
+                    if cfg!(feature = "snapshot") {
+                        return;
                     }
-                    return;
+                    let mut rc = work_area_rect(monitor, top_px, bottom_px);
+                    if work.last_direct != Some(rc) {
+                        unsafe {
+                            let _ = SystemParametersInfoW(SPI_SETWORKAREA, 0, Some((&mut rc as *mut RECT).cast()), SPIF_SENDCHANGE);
+                        }
+                        work.last_direct = Some(rc);
+                    }
                 }
-                // Fails harmlessly when still registered; needed again after Explorer restarts.
-                SHAppBarMessage(ABM_NEW, &mut d);
-                if !known {
-                    active.push(bar);
-                }
-                d.uEdge = edge;
-                d.rc = monitor;
-                // Other bars may push us along the axis; keep the thickness we asked for.
-                if edge == ABE_TOP {
-                    d.rc.bottom = d.rc.top + px;
-                    SHAppBarMessage(ABM_QUERYPOS, &mut d);
-                    d.rc.bottom = d.rc.top + px;
-                } else {
-                    d.rc.top = d.rc.bottom - px;
-                    SHAppBarMessage(ABM_QUERYPOS, &mut d);
-                    d.rc.top = d.rc.bottom - px;
-                }
-                SHAppBarMessage(ABM_SETPOS, &mut d);
             }
         }
     }
@@ -300,7 +425,7 @@ fn run(a: Ask, active: &mut Vec<isize>) {
 /// from windows. Explorer undoes it whenever the desktop is rearranged, so this is called again and
 /// again; most of the time there is nothing to do.
 pub fn lower_icons(px: i32) {
-    if cfg!(feature = "snapshot") {
+    if cfg!(feature = "snapshot") || !has_explorer() {
         return;
     }
     unsafe {
@@ -356,15 +481,18 @@ pub fn restore(state: u32) {
 /// Used for crashes, failed starts, the end of the session and `--restore`.
 pub fn rescue(force: bool) {
     crate::tray::stop();
-    let mut cfg = crate::config::Config::load();
-    let saved = cfg.taskbar.take();
+    let has_explorer = !tray().is_invalid();
     PEEKING.store(false, SeqCst);
-    lower_icons(0);
-    if HIDDEN.swap(false, SeqCst) || saved.is_some() || force {
-        restore(saved.unwrap_or(0));
+    if has_explorer {
+        lower_icons(0);
     }
-    if saved.is_some() {
-        cfg.save();
+    let mut cfg = crate::config::Config::load();
+    let saved = cfg.taskbar;
+    if let Some(state) = should_rescue_explorer(HIDDEN.swap(false, SeqCst), saved, force, has_explorer) {
+        restore(state);
+        if cfg.taskbar.take().is_some() {
+            cfg.save();
+        }
     }
 }
 
@@ -372,4 +500,51 @@ pub fn class(hwnd: HWND) -> String {
     let mut buf = [0u16; 64];
     let n = unsafe { GetClassNameW(hwnd, &mut buf) };
     String::from_utf16_lossy(&buf[..n.max(0) as usize])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shell_and_work_area_modes() {
+        assert!(explorer_shell(false, true));
+        assert!(explorer_shell(false, false));
+        assert!(!explorer_shell(true, false));
+        assert!(explorer_shell(true, true));
+
+        assert_eq!(work_area_mode(false, true), WorkAreaMode::AppBar);
+        assert_eq!(work_area_mode(false, false), WorkAreaMode::AppBar);
+        assert_eq!(work_area_mode(true, false), WorkAreaMode::Direct);
+        assert_eq!(work_area_mode(true, true), WorkAreaMode::AppBar);
+
+        assert!(effective_replace(false, true));
+        assert!(!effective_replace(false, false));
+        assert!(effective_replace(true, false));
+
+        assert!(should_manage_explorer_taskbar(true, false, true));
+        assert!(should_manage_explorer_taskbar(true, false, false));
+        assert!(!should_manage_explorer_taskbar(true, true, false));
+        assert!(!should_manage_explorer_taskbar(false, false, true));
+    }
+
+    #[test]
+    fn computes_direct_work_area_rect() {
+        let mon = RECT { left: 0, top: 0, right: 1920, bottom: 1200 };
+        assert_eq!(work_area_rect(mon, 0, 0), mon);
+        assert_eq!(work_area_rect(mon, 28, 72), RECT { left: 0, top: 28, right: 1920, bottom: 1128 });
+        let offset = RECT { left: 100, top: 50, right: 1100, bottom: 850 };
+        assert_eq!(work_area_rect(offset, 30, 80), RECT { left: 100, top: 80, right: 1100, bottom: 770 });
+        // Oversized insets stay valid (non-inverted).
+        let clamped = work_area_rect(mon, 2000, 500);
+        assert!(clamped.bottom > clamped.top);
+    }
+
+    #[test]
+    fn rescue_skips_when_no_explorer_taskbar() {
+        assert_eq!(should_rescue_explorer(true, Some(1), true, false), None);
+        assert_eq!(should_rescue_explorer(false, None, false, true), None);
+        assert_eq!(should_rescue_explorer(true, Some(2), false, true), Some(2));
+        assert_eq!(should_rescue_explorer(false, None, true, true), Some(0));
+    }
 }

@@ -85,6 +85,35 @@ unsafe extern "system" fn collect(hwnd: HWND, out: LPARAM) -> BOOL {
     true.into()
 }
 
+/// Whether a window belongs to the desktop shell (Explorer or Kimpor shell) and should never be
+/// treated as an ordinary app window or a fullscreen game.
+pub fn is_shell_desktop_window(is_shell_window: bool, same_pid_as_shell_host: bool, has_caption: bool, class: &str) -> bool {
+    is_shell_window
+        || matches!(
+            class,
+            "Progman"
+                | "WorkerW"
+                | "XamlExplorerHostIslandWindow"
+                | "Windows.UI.Core.CoreWindow"
+                | "ForegroundStaging"
+                | "MultitaskingViewFrame"
+                | "KimporShellHost"
+        )
+        || (same_pid_as_shell_host && !has_caption)
+}
+
+pub fn is_shell_window(hwnd: HWND) -> bool {
+    unsafe {
+        let shell_hwnd = GetShellWindow();
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        let same_pid = crate::taskbar::shell_host_pid().is_some_and(|spid| spid == pid);
+        let has_caption = WINDOW_STYLE(GetWindowLongPtrW(hwnd, GWL_STYLE) as u32).contains(WS_CAPTION);
+        let cls = crate::taskbar::class(hwnd);
+        is_shell_desktop_window(!shell_hwnd.is_invalid() && hwnd == shell_hwnd, same_pid, has_caption, &cls)
+    }
+}
+
 fn is_app_window(hwnd: HWND) -> bool {
     unsafe {
         if !IsWindowVisible(hwnd).as_bool() {
@@ -109,7 +138,7 @@ fn is_app_window(hwnd: HWND) -> bool {
         }
         let mut pid = 0;
         GetWindowThreadProcessId(hwnd, Some(&mut pid));
-        pid != GetCurrentProcessId()
+        pid != GetCurrentProcessId() && !is_shell_window(hwnd)
     }
 }
 
@@ -636,6 +665,16 @@ mod tests {
         assert!(!is_windows_explorer_id(&id("", r"c:\bin\kimpor-explorer.exe")));
         assert_eq!(choose_default_explorer_pin(&kimpor, r"c:\windows\explorer.exe".into()), r"C:\Bin\kimpor-explorer.exe");
         assert_eq!(choose_default_explorer_pin(&FolderOpener::Windows, r"c:\windows\explorer.exe".into()), r"c:\windows\explorer.exe");
+    }
+
+    #[test]
+    fn recognises_shell_desktop_windows() {
+        assert!(is_shell_desktop_window(true, false, false, "CustomDesktop"));
+        assert!(is_shell_desktop_window(false, false, false, "Progman"));
+        assert!(is_shell_desktop_window(false, false, false, "KimporShellHost"));
+        assert!(is_shell_desktop_window(false, true, false, "KimporDesktop"));
+        assert!(!is_shell_desktop_window(false, true, true, "RunDialog"));
+        assert!(!is_shell_desktop_window(false, false, false, "SDL_app"));
     }
 
     #[test]

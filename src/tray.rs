@@ -1,8 +1,9 @@
-//! Notification area icons, without Explorer's notification area.
+//! Notification area icons, with or without Explorer's notification area.
 //!
-//! Apps hand their icons to whatever window is called `Shell_TrayWnd`. Ours lies on top of Explorer's
-//! and hears of them first, then passes everything on unchanged. So Explorer always knows them too:
-//! notifications work as ever, and nothing is lost when we quit.
+//! Apps hand their icons to whatever window is called `Shell_TrayWnd`. When Explorer is running,
+//! ours lies on top of Explorer's and passes everything on unchanged so notifications keep working
+//! and nothing is lost when we quit. When Kimpor's shell is running without Explorer, ours owns
+//! `Shell_TrayWnd` directly and answers icon messages itself.
 
 use crate::apps;
 use crate::icons;
@@ -56,9 +57,55 @@ static SIZE: AtomicU32 = AtomicU32::new(16);
 static PLACE: Mutex<Vec<(u32, RECT)>> = Mutex::new(vec![]);
 /// We are the ones who asked all apps for their icons, as Explorer does when it starts.
 static ASKED: AtomicBool = AtomicBool::new(false);
+/// True while forwarding to Explorer's own `Shell_TrayWnd`.
+static HAS_HOST: AtomicBool = AtomicBool::new(false);
 
 /// The icon whose name is on screen, which has to follow what the app says.
 pub static NAMED: AtomicU32 = AtomicU32::new(0);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mode {
+    /// Wait for Explorer's `Shell_TrayWnd`, sit above it, and forward messages to it.
+    Forward,
+    /// Own `Shell_TrayWnd` directly with no host to forward to (under Kimpor shell).
+    Standalone,
+}
+
+pub fn tray_mode(kimpor_shell: bool, has_explorer_host: bool) -> Mode {
+    if kimpor_shell && !has_explorer_host {
+        Mode::Standalone
+    } else {
+        Mode::Forward
+    }
+}
+
+pub fn should_forward(has_host: bool) -> bool {
+    has_host
+}
+
+/// LRESULT for `WM_COPYDATA` on `Shell_TrayWnd`, both with an Explorer host and standalone.
+pub fn copydata_result(dw_data: usize, known: bool, placed: Option<isize>, has_host: bool, host_reply: Option<isize>) -> isize {
+    if dw_data == 3 {
+        if let Some(r) = placed {
+            return r;
+        }
+        return if has_host { host_reply.unwrap_or(0) } else { 0 };
+    }
+    if has_host {
+        // Explorer may have known it already, which is no failure. Not answering at all is one,
+        // and the app should try again.
+        if known && host_reply.is_some() { 1 } else { host_reply.unwrap_or(0) }
+    } else if dw_data == 1 && known {
+        1
+    } else {
+        0
+    }
+}
+
+/// True when we are forwarding to Explorer's own `Shell_TrayWnd`.
+pub fn has_host() -> bool {
+    HAS_HOST.load(Relaxed)
+}
 
 const RAISE: u32 = WM_APP;
 const ASK: u32 = WM_APP + 1;
@@ -164,34 +211,67 @@ unsafe fn run() {
     let class = WNDCLASSW { lpfnWndProc: Some(proc), hInstance: module.into(), lpszClassName: w!("Shell_TrayWnd"), ..Default::default() };
     RegisterClassW(&class);
     loop {
-        // An Explorer that starts while there is a taskbar already may think it is not needed.
-        // So ours comes after its own, and goes when Explorer does.
         let real = taskbar::tray();
-        let mut pid = 0;
-        GetWindowThreadProcessId(real, Some(&mut pid));
-        let explorer = if real.is_invalid() { Err(windows::core::Error::empty()) } else { OpenProcess(PROCESS_SYNCHRONIZE, false, pid) };
-        let Ok(explorer) = explorer else {
-            if !pump(None, 250) {
-                return;
-            }
-            continue;
-        };
         let ex = WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE;
-        let window = CreateWindowExW(ex, w!("Shell_TrayWnd"), PCWSTR::null(), WS_POPUP, 0, 0, 0, 0, None, None, Some(module.into()), None);
-        let mut go_on = true;
-        if let Ok(h) = window {
-            let _ = ChangeWindowMessageFilterEx(h, WM_COPYDATA, MSGFLT_ALLOW, None); // store apps, too
-            raise(h);
-            ask();
-            go_on = pump(Some(explorer), INFINITE);
-            let _ = DestroyWindow(h);
-        }
-        WINDOW.store(0, Relaxed);
-        let _ = CloseHandle(explorer);
-        ICONS.lock().unwrap_or_else(|e| e.into_inner()).clear();
-        wnd::post(wnd::WM_TRAY, 0);
-        if !go_on || window.is_err() {
-            return;
+        match tray_mode(kimpor_common::shell_running(), !real.is_invalid()) {
+            Mode::Standalone => {
+                // Wait briefly if Kimpor shell is still tearing down its own Shell_TrayWnd.
+                for _ in 0..40 {
+                    if !taskbar::kimpor_shell_tray_present() {
+                        break;
+                    }
+                    if !pump(None, 25) {
+                        return;
+                    }
+                }
+                HAS_HOST.store(false, Relaxed);
+                let window = CreateWindowExW(ex, w!("Shell_TrayWnd"), PCWSTR::null(), WS_POPUP, 0, 0, 0, 0, None, None, Some(module.into()), None);
+                let mut go_on = false;
+                if let Ok(h) = window {
+                    let _ = ChangeWindowMessageFilterEx(h, WM_COPYDATA, MSGFLT_ALLOW, None);
+                    raise(h);
+                    ask();
+                    go_on = pump(None, INFINITE);
+                    let _ = DestroyWindow(h);
+                }
+                WINDOW.store(0, Relaxed);
+                ICONS.lock().unwrap_or_else(|e| e.into_inner()).clear();
+                wnd::post(wnd::WM_TRAY, 0);
+                if !go_on || window.is_err() {
+                    return;
+                }
+            }
+            Mode::Forward => {
+                // An Explorer that starts while there is a taskbar already may think it is not needed.
+                // So ours comes after its own, and goes when Explorer does.
+                let mut pid = 0;
+                GetWindowThreadProcessId(real, Some(&mut pid));
+                let explorer = if real.is_invalid() { Err(windows::core::Error::empty()) } else { OpenProcess(PROCESS_SYNCHRONIZE, false, pid) };
+                let Ok(explorer) = explorer else {
+                    if !pump(None, 250) {
+                        return;
+                    }
+                    continue;
+                };
+                HAS_HOST.store(true, Relaxed);
+                let window = CreateWindowExW(ex, w!("Shell_TrayWnd"), PCWSTR::null(), WS_POPUP, 0, 0, 0, 0, None, None, Some(module.into()), None);
+                let mut go_on = true;
+                if let Ok(h) = window {
+                    let _ = ChangeWindowMessageFilterEx(h, WM_COPYDATA, MSGFLT_ALLOW, None); // store apps, too
+                    raise(h);
+                    ask();
+                    go_on = pump(Some(explorer), INFINITE);
+                    let _ = DestroyWindow(h);
+                }
+                WINDOW.store(0, Relaxed);
+                HAS_HOST.store(false, Relaxed);
+                let _ = CloseHandle(explorer);
+                ICONS.lock().unwrap_or_else(|e| e.into_inner()).clear();
+                wnd::post(wnd::WM_TRAY, 0);
+                if !go_on || window.is_err() {
+                    return;
+                }
+            }
         }
     }
 }
@@ -234,17 +314,16 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
         WM_COPYDATA if lp.0 != 0 => {
             let c = &*(lp.0 as *const COPYDATASTRUCT);
             let data = if c.lpData.is_null() { &[] } else { std::slice::from_raw_parts(c.lpData.cast::<u8>(), c.cbData as usize) };
+            let has_host = HAS_HOST.load(Relaxed);
             if c.dwData == 3 {
-                if let Some(r) = place(data) {
-                    return LRESULT(r);
-                }
+                let placed = place(data);
+                let theirs = if placed.is_none() && should_forward(has_host) { forward(msg, wp, lp) } else { None };
+                return LRESULT(copydata_result(c.dwData, false, placed, has_host, theirs));
             }
             // Before Explorer gets it: by then the app may have destroyed the picture.
             let known = if c.dwData == 1 { note(data) } else { false };
-            let theirs = forward(msg, wp, lp);
-            // Explorer may have known it already, which is no failure. Not answering at all is one,
-            // and the app should try again.
-            LRESULT(if known && theirs.is_some() { 1 } else { theirs.unwrap_or(0) })
+            let theirs = if should_forward(has_host) { forward(msg, wp, lp) } else { None };
+            LRESULT(copydata_result(c.dwData, known, None, has_host, theirs))
         }
         RAISE => {
             raise(h);
@@ -256,7 +335,7 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
         }
         WM_CLOSE => LRESULT(0),
         // Scripts ask the taskbar to minimise everything, for one.
-        WM_COMMAND | WM_USER..RAISE => LRESULT(forward(msg, wp, lp).unwrap_or(0)),
+        WM_COMMAND | WM_USER..RAISE => LRESULT(if should_forward(HAS_HOST.load(Relaxed)) { forward(msg, wp, lp).unwrap_or(0) } else { 0 }),
         _ => DefWindowProcW(h, msg, wp, lp),
     }
 }
@@ -314,6 +393,7 @@ fn note(data: &[u8]) -> bool {
             }
             return at.is_some();
         }
+        NIM_SETFOCUS => return at.is_some(),
         NIM_ADD | NIM_MODIFY => {
             // An app that has not heard of us yet changes an icon it added before.
             let whole = flags.contains(NIF_ICON | NIF_MESSAGE);
@@ -436,6 +516,32 @@ mod tests {
             v[at..at + 4].copy_from_slice(&x.to_le_bytes());
         }
         v
+    }
+
+    #[test]
+    fn forwards_with_host_and_handles_locally_without_one() {
+        assert_eq!(tray_mode(false, true), Mode::Forward);
+        assert_eq!(tray_mode(false, false), Mode::Forward);
+        assert_eq!(tray_mode(true, false), Mode::Standalone);
+        assert_eq!(tray_mode(true, true), Mode::Forward);
+
+        assert!(should_forward(true));
+        assert!(!should_forward(false));
+
+        // With Explorer host: known icon succeeds if host answered, fails if host hung.
+        assert_eq!(copydata_result(1, true, None, true, Some(0)), 1);
+        assert_eq!(copydata_result(1, true, None, true, Some(1)), 1);
+        assert_eq!(copydata_result(1, true, None, true, None), 0);
+        assert_eq!(copydata_result(1, false, None, true, Some(1)), 1);
+        assert_eq!(copydata_result(3, false, Some(42), true, None), 42);
+        assert_eq!(copydata_result(3, false, None, true, Some(99)), 99);
+
+        // Without host (standalone under Kimpor shell): answer directly without forwarding.
+        assert_eq!(copydata_result(1, true, None, false, None), 1);
+        assert_eq!(copydata_result(1, false, None, false, None), 0);
+        assert_eq!(copydata_result(3, false, Some(42), false, None), 42);
+        assert_eq!(copydata_result(3, false, None, false, None), 0);
+        assert_eq!(copydata_result(0, true, None, false, None), 0);
     }
 
     #[test]
