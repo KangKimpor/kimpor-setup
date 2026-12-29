@@ -11,6 +11,7 @@ use crate::model::{
     format_bytes_exact, format_filetime, format_size, DriveKind, FileEntry, Location, NavItem,
     RightPane, SortOrder, ViewMode,
 };
+use crate::pins::Pin;
 use crate::render::{rect, Renderer, TextAlign, TextWeight};
 use crate::sort::DisplayItem;
 use crate::tab::Tab;
@@ -66,7 +67,7 @@ pub struct PaintContext<'a> {
     pub drop_highlight_nav: Option<usize>,
     pub drop_highlight_item: Option<usize>,
     pub drop_highlight_content: bool,
-    pub pinned_folders: &'a [std::path::PathBuf],
+    pub pins: &'a [Pin],
     pub preview_content: Option<&'a PreviewContent>,
     pub preview_scroll: f32,
     pub icon_requests: &'a mut Vec<(IconKey, String, bool)>,
@@ -364,7 +365,7 @@ fn draw_cmd_button(r: &Renderer, btn: &CmdButton, t: Theme, hovered: bool) {
     }
 }
 
-fn paint_nav_pane(r: &mut Renderer, ctx: &PaintContext<'_>) {
+fn paint_nav_pane(r: &mut Renderer, ctx: &mut PaintContext<'_>) {
     let t = ctx.theme;
     let l = ctx.layout;
     let active_loc = &ctx.tabs[ctx.active_tab].location;
@@ -373,7 +374,8 @@ fn paint_nav_pane(r: &mut Renderer, ctx: &PaintContext<'_>) {
     r.push_clip(l.nav_pane);
 
     let mut y = l.nav_pane.top + 8.0 - ctx.nav_scroll;
-    for (idx, item) in ctx.nav_items.iter().enumerate() {
+    let items = ctx.nav_items;
+    for (idx, item) in items.iter().enumerate() {
         if item.is_separator {
             let sy = y + 6.0;
             r.draw_line(l.nav_pane.left + 12.0, sy, l.nav_pane.right - 12.0, sy, t.border, 1.0);
@@ -382,7 +384,7 @@ fn paint_nav_pane(r: &mut Renderer, ctx: &PaintContext<'_>) {
         }
         let row = rect(l.nav_pane.left + 8.0, y, (l.nav_pane.right - l.nav_pane.left - 16.0).max(40.0), NAV_ROW_H - 2.0);
         if row.bottom >= l.nav_pane.top && row.top <= l.nav_pane.bottom {
-            let selected = &item.location == active_loc;
+            let selected = !item.opens_dock_settings && &item.location == active_loc;
             let hovered = *ctx.hover == HoverTarget::NavItem(idx);
             let drop_hl = ctx.drop_highlight_nav == Some(idx);
 
@@ -403,12 +405,23 @@ fn paint_nav_pane(r: &mut Renderer, ctx: &PaintContext<'_>) {
                 r.draw_glyph(chev, rect(indent_x - 2.0, row.top, 14.0, row.bottom - row.top), 8.5, t.text_secondary);
             }
             let icon_x = indent_x + 14.0;
-            r.draw_glyph(
-                item.icon_glyph,
-                rect(icon_x, row.top, 20.0, row.bottom - row.top),
-                14.5,
-                if selected { t.accent } else { t.text_primary },
-            );
+            let drawn = item.icon.as_ref().is_some_and(|name| {
+                let key = IconKey { id: name.clone(), size: 32, thumbnail: false };
+                let top = row.top + (row.bottom - row.top - 16.0) / 2.0;
+                let drawn = r.draw_bitmap(&key, rect(icon_x + 2.0, top, 16.0, 16.0), 1.0);
+                if !drawn {
+                    ctx.icon_requests.push((key, name.clone(), true));
+                }
+                drawn
+            });
+            if !drawn {
+                r.draw_glyph(
+                    item.icon_glyph,
+                    rect(icon_x, row.top, 20.0, row.bottom - row.top),
+                    14.5,
+                    if selected { t.accent } else { t.text_primary },
+                );
+            }
             let pin_w = if item.is_pinned { 18.0 } else { 4.0 };
             r.draw_text(
                 &item.label,
@@ -534,7 +547,7 @@ fn paint_home_view(r: &mut Renderer, ctx: &mut PaintContext<'_>) -> f32 {
     let tab = &ctx.tabs[ctx.active_tab];
     let (pin_rects, recent_hdr_doc_y, recent_rects, total_h) = home_layout_rects(
         vp,
-        ctx.pinned_folders.len(),
+        ctx.pins.len(),
         tab.recent_items.len(),
         tab.scroll_y,
     );
@@ -555,7 +568,7 @@ fn paint_home_view(r: &mut Renderer, ctx: &mut PaintContext<'_>) -> f32 {
     );
 
     // Pinned folder cards
-    for (i, p) in ctx.pinned_folders.iter().enumerate() {
+    for (i, pin) in ctx.pins.iter().enumerate() {
         let Some(&cr) = pin_rects.get(i) else { continue };
         if cr.bottom < vp.top || cr.top > vp.bottom {
             continue;
@@ -564,7 +577,7 @@ fn paint_home_view(r: &mut Renderer, ctx: &mut PaintContext<'_>) -> f32 {
         r.fill_rounded_rect(cr, 6.0, if hovered { t.card_hover_bg } else { t.card_bg });
         r.stroke_rounded_rect(cr, 6.0, t.border_subtle, 1.0);
 
-        let key_str = p.to_string_lossy().into_owned();
+        let key_str = pin.path.clone();
         let icon_box = rect(cr.left + 10.0, cr.top + 10.0, 36.0, 36.0);
         let ik = IconKey { id: key_str.clone(), size: 32, thumbnail: false };
         if !r.draw_bitmap(&ik, icon_box, 1.0) {
@@ -572,12 +585,8 @@ fn paint_home_view(r: &mut Renderer, ctx: &mut PaintContext<'_>) -> f32 {
             r.draw_glyph('\u{E8B7}', icon_box, 22.0, t.accent);
         }
 
-        let name = p
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| key_str.clone());
         r.draw_text(
-            &name,
+            &pin.name,
             rect(cr.left + 54.0, cr.top + 10.0, cr.right - cr.left - 64.0, 19.0),
             13.0,
             TextWeight::SemiBold,
@@ -586,8 +595,10 @@ fn paint_home_view(r: &mut Renderer, ctx: &mut PaintContext<'_>) -> f32 {
             false,
             true,
         );
+        // A virtual folder has no path worth reading.
+        let place = pin.folder().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
         r.draw_text(
-            &key_str,
+            &place,
             rect(cr.left + 54.0, cr.top + 29.0, cr.right - cr.left - 64.0, 17.0),
             11.0,
             TextWeight::Normal,
@@ -1137,7 +1148,7 @@ fn paint_right_pane(r: &mut Renderer, ctx: &mut PaintContext<'_>) {
         let sub = if tab.location == Location::ThisPc {
             format!("{} drives", tab.drives.len())
         } else if tab.location == Location::Home {
-            format!("{} pinned, {} recent", ctx.pinned_folders.len(), tab.recent_items.len())
+            format!("{} pinned, {} recent", ctx.pins.len(), tab.recent_items.len())
         } else {
             format!("{} items", tab.entries.len())
         };
@@ -1307,7 +1318,7 @@ fn paint_status_bar(r: &Renderer, ctx: &PaintContext<'_>) {
     let count = if !tab.searching && tab.location == Location::ThisPc {
         tab.drives.len() + tab.portable_devices.len()
     } else if !tab.searching && tab.location == Location::Home {
-        ctx.pinned_folders.len() + tab.recent_items.len()
+        ctx.pins.len() + tab.recent_items.len()
     } else {
         tab.entries.len()
     };

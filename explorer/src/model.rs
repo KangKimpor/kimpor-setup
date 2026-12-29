@@ -395,6 +395,10 @@ pub struct NavItem {
     pub expanded: bool,
     pub is_separator: bool,
     pub is_pinned: bool,
+    /// Parsing name whose shell icon the row shows; the glyph stands in until it loads.
+    pub icon: Option<String>,
+    /// The one row that is a button, not a place.
+    pub opens_dock_settings: bool,
 }
 
 /// Human-readable file size matching Explorer conventions (KB/MB/GB/TB).

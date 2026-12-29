@@ -1419,11 +1419,15 @@ impl App {
         rows
     }
 
+    fn settings_menu(&mut self, x: f32) {
+        let top = self.dock.plate().top as f32 - self.ctx.px(8.0);
+        let rows = self.settings_rows();
+        self.open_menu(rows, x, top, At::Above);
+    }
+
     fn dock_menu(&mut self, x: f32, y: f32) {
         let Some(i) = self.dock.item_at(x, y) else {
-            let top = self.dock.plate().top as f32 - self.ctx.px(8.0);
-            let rows = self.settings_rows();
-            return self.open_menu(rows, x, top, At::Above);
+            return self.settings_menu(x);
         };
         let it = &self.dock.items[i];
         let rows = match &it.kind {
@@ -2158,6 +2162,10 @@ impl App {
                 if code == ABN_FULLSCREENAPP || code == ABN_POSCHANGED {
                     self.arm_once(Timer::Sync, 60);
                 }
+            }
+            Event::ShowSettings => {
+                let plate = self.dock.plate();
+                self.settings_menu((plate.left + plate.right) as f32 * 0.5);
             }
             Event::Hook(k) => {
                 let key = |s: f32| Cmd::VolumeStep(s);

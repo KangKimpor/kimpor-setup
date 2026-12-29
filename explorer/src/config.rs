@@ -1,7 +1,7 @@
-//! Explorer settings and pinned Quick access folders stored in `kimpor_common::config_dir()`.
+//! Explorer settings stored in `kimpor_common::config_dir()`. Quick access pins are Windows' own.
 
 use crate::model::{RightPane, ViewMode};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 #[derive(Clone, Debug)]
 pub struct ExplorerConfig {
@@ -11,7 +11,6 @@ pub struct ExplorerConfig {
     pub nav_width: f32,
     pub right_pane: RightPane,
     pub right_pane_width: f32,
-    pub pinned_folders: Vec<PathBuf>,
 }
 
 impl Default for ExplorerConfig {
@@ -23,18 +22,8 @@ impl Default for ExplorerConfig {
             nav_width: 224.0,
             right_pane: RightPane::None,
             right_pane_width: 300.0,
-            pinned_folders: default_pins(),
         }
     }
-}
-
-fn default_pins() -> Vec<PathBuf> {
-    let kf = crate::fs_enum::KnownFolders::resolve();
-    [kf.desktop, kf.downloads, kf.documents, kf.pictures]
-        .into_iter()
-        .flatten()
-        .filter(|p| p.is_dir())
-        .collect()
 }
 
 impl ExplorerConfig {
@@ -73,15 +62,6 @@ impl ExplorerConfig {
                 }
             }
         }
-        let pins_path = dir.join("explorer_pins.txt");
-        if let Ok(text) = std::fs::read_to_string(pins_path) {
-            cfg.pinned_folders = text
-                .lines()
-                .map(str::trim)
-                .filter(|l| !l.is_empty())
-                .map(PathBuf::from)
-                .collect();
-        }
         cfg
     }
 
@@ -107,35 +87,7 @@ impl ExplorerConfig {
             self.right_pane_width,
         );
         std::fs::write(dir.join("explorer.ini"), ini)?;
-        let pins: String = self
-            .pinned_folders
-            .iter()
-            .map(|p| format!("{}\n", p.to_string_lossy()))
-            .collect();
-        std::fs::write(dir.join("explorer_pins.txt"), pins)?;
         Ok(())
-    }
-
-    pub fn is_pinned(&self, path: &Path) -> bool {
-        let target = path.to_string_lossy().to_ascii_lowercase();
-        self.pinned_folders
-            .iter()
-            .any(|p| p.to_string_lossy().to_ascii_lowercase() == target)
-    }
-
-    pub fn toggle_pin(&mut self, path: PathBuf) -> bool {
-        let target = path.to_string_lossy().to_ascii_lowercase();
-        if let Some(pos) = self
-            .pinned_folders
-            .iter()
-            .position(|p| p.to_string_lossy().to_ascii_lowercase() == target)
-        {
-            self.pinned_folders.remove(pos);
-            false
-        } else {
-            self.pinned_folders.push(path);
-            true
-        }
     }
 }
 
@@ -144,7 +96,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn config_and_pins_round_trip_in_temp() {
+    fn config_round_trips_in_temp() {
         let dir = std::env::temp_dir().join(format!("kimpor-cfg-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let mut cfg = ExplorerConfig::default();
@@ -153,7 +105,6 @@ mod tests {
         cfg.default_view = ViewMode::LargeIcons;
         cfg.nav_width = 260.0;
         cfg.right_pane = RightPane::Preview;
-        cfg.pinned_folders = vec![PathBuf::from(r"C:\Temp\ឯកសារ")];
         cfg.save_to(&dir).unwrap();
 
         let loaded = ExplorerConfig::load_from(&dir);
@@ -162,7 +113,6 @@ mod tests {
         assert_eq!(loaded.default_view, ViewMode::LargeIcons);
         assert_eq!(loaded.nav_width, 260.0);
         assert_eq!(loaded.right_pane, RightPane::Preview);
-        assert_eq!(loaded.pinned_folders, vec![PathBuf::from(r"C:\Temp\ឯកសារ")]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

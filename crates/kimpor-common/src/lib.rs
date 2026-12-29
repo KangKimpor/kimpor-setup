@@ -10,6 +10,8 @@ use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, RegisterWindowMessage
 
 /// The file manager lives inside the dock's program; this first argument selects it.
 pub const EXPLORER_ARG: &str = "--explorer";
+/// The argument that asks the dock to show its settings menu, starting it if need be.
+pub const SETTINGS_ARG: &str = "--settings";
 pub const SHELL_EXE: &str = "kimpor-shell.exe";
 pub const GUARD_EXE: &str = "kimpor-guard.exe";
 pub const DOCK_EXE: &str = "kimpors-dock.exe";

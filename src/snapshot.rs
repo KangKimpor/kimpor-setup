@@ -268,11 +268,16 @@ pub fn run() -> Result<()> {
             app.frame(DT);
         }
     };
+    // A launch with --settings asks for the menu before the first frame.
+    app.handle(Event::ShowSettings);
     // Icons and system state arrive from other threads.
     for _ in 0..60 {
         app.frame(DT);
         std::thread::sleep(std::time::Duration::from_millis(25));
     }
+    assert!(app.popups().0.is_some(), "the settings menu did not open on request");
+    app.composite(&format!("{dir}/menu-asked.bgra"))?;
+    app.handle(Event::Key(Id::Menu, 0x1b));
     let save = |app: &App, name: &str| app.composite(&format!("{dir}/{name}.bgra"));
     settle(&mut app, 60);
     if var("KIMPOR_BENCH").is_ok() {

@@ -42,6 +42,7 @@ use crate::model::{
 };
 use crate::paint::{paint_window, HoverTarget, PaintContext};
 use crate::render::{pt_in_rect, rect, rects_intersect, Renderer, TextWeight};
+use crate::pins::{self, Pin};
 use crate::sort::DisplayItem;
 use crate::tab::{PendingSelect, Tab};
 use crate::theme::{apply_window_backdrop, Theme};
@@ -69,6 +70,7 @@ use windows::Win32::System::Com::Marshal::CoMarshalInterThreadInterfaceInStream;
 use windows::Win32::System::Com::StructuredStorage::CoGetInterfaceAndReleaseStream;
 use windows::Win32::System::Com::{
     CoInitializeEx, CoTaskMemFree, CoUninitialize, IStream, COINIT_APARTMENTTHREADED,
+    COINIT_DISABLE_OLE1DDE,
 };
 use windows::Win32::System::DataExchange::COPYDATASTRUCT;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -92,7 +94,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetWindowTextW, IsZoomed, LoadCursorW, LoadIconW, MoveWindow, MsgWaitForMultipleObjects,
     PeekMessageW, PostMessageW, PostQuitMessage, RegisterClassExW, SendMessageW, SetCursor,
     SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow,
-    TranslateMessage, CREATESTRUCTW, CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, HICON,
+    TranslateMessage, CREATESTRUCTW, WA_INACTIVE, WM_ACTIVATE, CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, HICON,
     HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT, HTMAXBUTTON, HTRIGHT,
     HTTOP, HTTOPLEFT, HTTOPRIGHT, IDC_ARROW, IDC_SIZEWE, MSG, NCCALCSIZE_PARAMS, PM_REMOVE,
     QS_ALLINPUT, SC_MAXIMIZE, SC_MINIMIZE, SC_RESTORE, SM_CXDRAG, SM_CYDRAG, SWP_FRAMECHANGED,
@@ -157,6 +159,7 @@ const ACT_VIEW_BASE: u32 = 240;
 const ACT_OVERFLOW_NEW: u32 = 260;
 const ACT_OVERFLOW_SORT: u32 = 261;
 const ACT_OVERFLOW_VIEW: u32 = 262;
+const ACT_DOCK_SETTINGS: u32 = 270;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum EditRole {
@@ -392,6 +395,10 @@ enum PendingModal {
 }
 
 enum BgEvent {
+    /// Windows' Quick access list, or nothing when it could not be read.
+    PinsLoaded(Option<Vec<Pin>>),
+    /// A pin or unpin finished, with the reason if Windows refused.
+    PinChanged(Option<String>),
     DirLoaded {
         tab_id: u64,
         gen: u64,
@@ -449,7 +456,6 @@ struct ExplorerWindow {
     persist_config: bool,
     theme: Theme,
     config: ExplorerConfig,
-    known_folders: KnownFolders,
     renderer: Option<Renderer>,
     media: Option<MediaWorker>,
     bg_queue: Arc<Mutex<VecDeque<BgEvent>>>,
@@ -461,6 +467,11 @@ struct ExplorerWindow {
     next_tab_id: u64,
     nav_items: Vec<NavItem>,
     nav_drives: Vec<DriveInfo>,
+    /// The Quick access folders, and whether they are Windows' list yet or a stand-in.
+    pins: Vec<Pin>,
+    pins_loaded: bool,
+    pins_reading: bool,
+    pins_stale: bool,
     this_pc_expanded: bool,
     nav_scroll: f32,
 
@@ -1080,6 +1091,10 @@ unsafe fn dispatch_window_msg(
             let _ = FillRect(hdc, &rc, HBRUSH(GetStockObject(BLACK_BRUSH).0));
             MsgOutcome::Handled(LRESULT(1))
         }
+        WM_ACTIVATE if (wparam.0 & 0xFFFF) as u32 != WA_INACTIVE => {
+            win.refresh_pins();
+            MsgOutcome::PassToDef
+        }
         WM_SIZE => {
             win.on_resize();
             MsgOutcome::Handled(LRESULT(0))
@@ -1354,13 +1369,14 @@ impl ExplorerWindow {
         let edit_font = create_ui_font(dpi);
         let edit_bg_brush = unsafe { CreateSolidBrush(COLORREF(theme.edit_bg_colorref())) };
 
+        let pins = pins::stand_in(&known_folders);
+
         Self {
             hwnd,
             destroyed: false,
             persist_config: true,
             theme,
             config,
-            known_folders,
             renderer: None,
             media: None,
             bg_queue: Arc::new(Mutex::new(VecDeque::new())),
@@ -1371,6 +1387,10 @@ impl ExplorerWindow {
             next_tab_id: 2,
             nav_items: Vec::new(),
             nav_drives: Vec::new(),
+            pins,
+            pins_loaded: false,
+            pins_reading: false,
+            pins_stale: false,
             this_pc_expanded: true,
             nav_scroll: 0.0,
             layout,
@@ -1426,6 +1446,7 @@ impl ExplorerWindow {
         self.update_window_title();
         self.recompute_layout();
         self.refresh_drives_async();
+        self.refresh_pins();
         self.reload_tab(0, false);
     }
 
@@ -1658,80 +1679,85 @@ impl ExplorerWindow {
     }
 
     fn rebuild_nav_items(&mut self) {
-        let mut items = Vec::new();
-        let add = |items: &mut Vec<NavItem>, label: &str, location: Location, glyph: char, indent: u8, expandable: bool, expanded: bool, is_pinned: bool| {
-            items.push(NavItem {
-                label: label.to_string(),
-                location,
-                icon_glyph: glyph,
-                indent,
-                expandable,
-                expanded,
-                is_separator: false,
-                is_pinned,
-            });
-        };
-        let sep = |items: &mut Vec<NavItem>| {
-            items.push(NavItem {
-                label: String::new(),
-                location: Location::Home,
-                icon_glyph: ' ',
-                indent: 0,
-                expandable: false,
-                expanded: false,
-                is_separator: true,
-                is_pinned: false,
-            });
-        };
-
-        add(&mut items, "Home", Location::Home, '\u{E80F}', 0, false, false, false);
-        sep(&mut items);
-
-        let kf = self.known_folders.clone();
-        let mut known_seen = HashSet::new();
-        for (name, opt, glyph) in [
-            ("Desktop", kf.desktop, '\u{E8FC}'),
-            ("Downloads", kf.downloads, '\u{E896}'),
-            ("Documents", kf.documents, '\u{E8A5}'),
-            ("Pictures", kf.pictures, '\u{EB9F}'),
-            ("Music", kf.music, '\u{EC4F}'),
-            ("Videos", kf.videos, '\u{E714}'),
-        ] {
-            if let Some(p) = opt {
-                known_seen.insert(p.to_string_lossy().to_ascii_lowercase());
-                let pinned = self.config.is_pinned(&p);
-                add(&mut items, name, Location::Path(p), glyph, 0, false, false, pinned);
-            }
-        }
-
-        for pin in &self.config.pinned_folders {
-            let lc = pin.to_string_lossy().to_ascii_lowercase();
-            if !known_seen.contains(&lc) {
-                let name = pin
-                    .file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| pin.to_string_lossy().into_owned());
-                add(&mut items, &name, Location::Path(pin.clone()), '\u{E8B7}', 0, false, false, true);
-            }
-        }
-
-        sep(&mut items);
-        add(&mut items, "This PC", Location::ThisPc, '\u{E7F4}', 0, true, self.this_pc_expanded, false);
-        if self.this_pc_expanded {
-            for d in &self.nav_drives {
+        let drives: Vec<(String, PathBuf, char)> = self
+            .nav_drives
+            .iter()
+            .map(|d| {
                 let glyph = match d.drive_type {
                     DriveKind::Network => '\u{E8CE}',
                     DriveKind::Removable => '\u{E88E}',
                     DriveKind::CdRom => '\u{E958}',
                     _ => '\u{EDA2}',
                 };
-                add(&mut items, &d.display_name, Location::Path(d.root.clone()), glyph, 1, false, false, false);
+                (d.display_name.clone(), d.root.clone(), glyph)
+            })
+            .collect();
+        self.nav_items = pins::nav_items(&self.pins, self.pins_loaded, &drives, self.this_pc_expanded);
+    }
+
+    /// Reads Quick access off the UI thread: a pinned network or cloud drive can be slow.
+    fn refresh_pins(&mut self) {
+        if self.pins_reading {
+            self.pins_stale = true;
+            return;
+        }
+        self.pins_reading = true;
+        self.run_in_background("explorer-pins", || BgEvent::PinsLoaded(pins::read().ok()));
+    }
+
+    fn change_pin(&mut self, parsing_name: String, pinned: bool) {
+        self.run_in_background("explorer-pin", move || {
+            BgEvent::PinChanged(pins::set(&parsing_name, pinned).err().map(|e| e.message()))
+        });
+    }
+
+    /// Pins the folder at `loc` if it is not in Quick access, and unpins it if it is.
+    fn toggle_pin(&mut self, loc: &Location) {
+        match pins::find(&self.pins, loc) {
+            Some(pin) => self.change_pin(pin.path.clone(), false),
+            None => {
+                if let Some(name) = pins::parsing_name(loc) {
+                    self.change_pin(name, true);
+                }
             }
         }
-        add(&mut items, "Network", Location::Network, '\u{E968}', 0, false, false, false);
-        add(&mut items, "Recycle Bin", Location::RecycleBin, '\u{E74D}', 0, false, false, false);
+    }
 
-        self.nav_items = items;
+    fn pin_label(&self, loc: &Location) -> &'static str {
+        if pins::find(&self.pins, loc).is_some() {
+            "Unpin from Quick access"
+        } else {
+            "Pin to Quick access"
+        }
+    }
+
+    fn run_in_background(&self, name: &str, work: impl FnOnce() -> BgEvent + Send + 'static) {
+        let q = self.bg_queue.clone();
+        let hwnd_raw = self.hwnd.0 as usize;
+        let _ = thread::Builder::new().name(name.into()).spawn(move || {
+            unsafe {
+                let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+            }
+            let event = work();
+            unsafe {
+                CoUninitialize();
+            }
+            if let Ok(mut lock) = q.lock() {
+                lock.push_back(event);
+            }
+            unsafe {
+                let _ = PostMessageW(Some(HWND(hwnd_raw as *mut _)), WM_APP_BG_EVENT, WPARAM(0), LPARAM(0));
+            }
+        });
+    }
+
+    fn open_dock_settings(&mut self) {
+        let opened = std::env::current_exe()
+            .and_then(|exe| std::process::Command::new(exe).arg(kimpor_common::SETTINGS_ARG).spawn());
+        if opened.is_err() {
+            self.tabs[self.active_tab].status_hint = Some("Could not open the dock's settings".into());
+            self.invalidate();
+        }
     }
 
     fn refresh_drives_async(&self) {
@@ -2054,6 +2080,26 @@ impl ExplorerWindow {
                         need_repaint = true;
                     }
                 }
+                BgEvent::PinsLoaded(pins) => {
+                    self.pins_reading = false;
+                    if let Some(pins) = pins {
+                        self.pins = pins;
+                        self.pins_loaded = true;
+                        self.rebuild_nav_items();
+                        self.recompute_layout();
+                        need_repaint = true;
+                    }
+                    if std::mem::take(&mut self.pins_stale) {
+                        self.refresh_pins();
+                    }
+                }
+                BgEvent::PinChanged(error) => {
+                    if let Some(error) = error {
+                        self.tabs[self.active_tab].status_hint = Some(format!("Quick access: {error}"));
+                        need_repaint = true;
+                    }
+                    self.refresh_pins();
+                }
                 BgEvent::DrivesLoaded { tab_id, gen, drives, portable } => {
                     self.nav_drives = drives.clone();
                     self.rebuild_nav_items();
@@ -2263,7 +2309,7 @@ impl ExplorerWindow {
                 drop_highlight_nav: self.drop_highlight_nav,
                 drop_highlight_item: self.drop_highlight_item,
                 drop_highlight_content: self.drop_highlight_content,
-                pinned_folders: &self.config.pinned_folders,
+                pins: &self.pins,
                 preview_content: self.preview_content.as_ref(),
                 preview_scroll: self.preview_scroll,
                 icon_requests: &mut icon_requests,
@@ -2435,7 +2481,7 @@ impl ExplorerWindow {
             if !tab.searching && tab.location == Location::Home {
                 let (pin_rects, _, recent_rects, _) = home_layout_rects(
                     l.content_viewport,
-                    self.config.pinned_folders.len(),
+                    self.pins.len(),
                     tab.recent_items.len(),
                     tab.scroll_y,
                 );
@@ -2696,7 +2742,9 @@ impl ExplorerWindow {
             HoverTarget::StatusLarge => self.set_view_mode(ViewMode::LargeIcons),
             HoverTarget::NavItem(i) => {
                 if let Some(item) = self.nav_items.get(i).cloned() {
-                    if item.expandable && x < self.layout.nav_pane.left + 26.0 {
+                    if item.opens_dock_settings {
+                        self.open_dock_settings();
+                    } else if item.expandable && x < self.layout.nav_pane.left + 26.0 {
                         self.this_pc_expanded = !self.this_pc_expanded;
                         self.rebuild_nav_items();
                         self.invalidate();
@@ -2719,8 +2767,8 @@ impl ExplorerWindow {
                 }
             }
             HoverTarget::HomePin(i) => {
-                if let Some(p) = self.config.pinned_folders.get(i).cloned() {
-                    self.navigate_active(Location::Path(p), true);
+                if let Some(loc) = self.pins.get(i).map(Pin::location) {
+                    self.navigate_active(loc, true);
                 }
             }
             HoverTarget::HomeRecent(i) => {
@@ -2857,13 +2905,13 @@ impl ExplorerWindow {
         match self.hit_test(x, y) {
             HoverTarget::Tab(i) | HoverTarget::TabClose(i) => self.close_tab(i),
             HoverTarget::NavItem(i) => {
-                if let Some(item) = self.nav_items.get(i).cloned() {
+                if let Some(item) = self.nav_items.get(i).filter(|n| !n.opens_dock_settings).cloned() {
                     self.add_tab(item.location, true);
                 }
             }
             HoverTarget::HomePin(i) => {
-                if let Some(p) = self.config.pinned_folders.get(i).cloned() {
-                    self.add_tab(Location::Path(p), true);
+                if let Some(loc) = self.pins.get(i).map(Pin::location) {
+                    self.add_tab(loc, true);
                 }
             }
             HoverTarget::DriveTile(i) => {
@@ -2908,13 +2956,13 @@ impl ExplorerWindow {
                 }
             }
             HoverTarget::NavItem(i) => {
-                if let Some(item) = self.nav_items.get(i).cloned() {
+                if let Some(item) = self.nav_items.get(i).filter(|n| !n.opens_dock_settings).cloned() {
                     self.queue_location_context_menu(item.location, spt.x, spt.y);
                 }
             }
             HoverTarget::HomePin(i) => {
-                if let Some(p) = self.config.pinned_folders.get(i).cloned() {
-                    self.queue_location_context_menu(Location::Path(p), spt.x, spt.y);
+                if let Some(loc) = self.pins.get(i).map(Pin::location) {
+                    self.queue_location_context_menu(loc, spt.x, spt.y);
                 }
             }
             HoverTarget::DriveTile(i) => {
@@ -2969,7 +3017,7 @@ impl ExplorerWindow {
         let tab = &self.tabs[self.active_tab];
         let vp = self.layout.content_viewport;
         if !tab.searching && tab.location == Location::Home {
-            home_layout_rects(vp, self.config.pinned_folders.len(), tab.recent_items.len(), tab.scroll_y).3
+            home_layout_rects(vp, self.pins.len(), tab.recent_items.len(), tab.scroll_y).3
         } else if !tab.searching && tab.location == Location::ThisPc {
             this_pc_drive_rects(vp, tab.drives.len(), tab.scroll_y).1
         } else {
@@ -3716,6 +3764,8 @@ impl ExplorerWindow {
                     MenuEntry::Item { id: ACT_COPY_PATH, glyph: Some('\u{E71B}'), label: "Copy as path".into(), shortcut: "Ctrl+Shift+C", checked: false, enabled: has_sel },
                     MenuEntry::Separator,
                     MenuEntry::Item { id: ACT_PROPERTIES, glyph: Some('\u{E946}'), label: "Properties".into(), shortcut: "Alt+Enter", checked: false, enabled: true },
+                    MenuEntry::Separator,
+                    MenuEntry::Item { id: ACT_DOCK_SETTINGS, glyph: Some('\u{E713}'), label: "Dock settings".into(), shortcut: "", checked: false, enabled: true },
                 ]);
                 let spec = PopupMenuSpec { top_icons: vec![], entries };
                 self.pending_modal = Some(PendingModal::Win11Menu {
@@ -3849,14 +3899,13 @@ impl ExplorerWindow {
             entries.push(MenuEntry::Item { id: ACT_OPEN_WITH, glyph: Some('\u{E7AC}'), label: "Open with...".into(), shortcut: "", checked: false, enabled: true });
         }
         if single && first.is_dir && !first.path.as_os_str().is_empty() {
-            let pinned = self.config.is_pinned(&first.path);
             entries.push(MenuEntry::Item {
                 id: ACT_PIN_TOGGLE,
                 glyph: Some('\u{E718}'),
-                label: if pinned { "Unpin from Quick access" } else { "Pin to Quick access" }.into(),
+                label: self.pin_label(&Location::Path(first.path.clone())).into(),
                 shortcut: "",
                 checked: false,
-                enabled: true,
+                enabled: self.pins_loaded,
             });
         }
         entries.push(MenuEntry::Separator);
@@ -3944,16 +3993,17 @@ impl ExplorerWindow {
         let mut entries = vec![
             MenuEntry::Item { id: 900, glyph: Some('\u{E710}'), label: "Open in new tab".into(), shortcut: "", checked: false, enabled: true },
         ];
-        if let Location::Path(ref p) = loc {
-            let pinned = self.config.is_pinned(p);
+        if pins::parsing_name(&loc).is_some() || pins::find(&self.pins, &loc).is_some() {
             entries.push(MenuEntry::Item {
                 id: 901,
                 glyph: Some('\u{E718}'),
-                label: if pinned { "Unpin from Quick access" } else { "Pin to Quick access" }.into(),
+                label: self.pin_label(&loc).into(),
                 shortcut: "",
                 checked: false,
-                enabled: true,
+                enabled: self.pins_loaded,
             });
+        }
+        if let Location::Path(_) = loc {
             entries.push(MenuEntry::Item { id: 902, glyph: Some('\u{E946}'), label: "Properties".into(), shortcut: "", checked: false, enabled: true });
         } else if loc == Location::RecycleBin {
             entries.push(MenuEntry::Item { id: 903, glyph: Some('\u{E74D}'), label: "Empty Recycle Bin".into(), shortcut: "", checked: false, enabled: true });
@@ -3969,14 +4019,7 @@ impl ExplorerWindow {
     fn dispatch_location_menu_action(&mut self, loc: &Location, id: u32) {
         match id {
             900 => self.add_tab(loc.clone(), true),
-            901 => {
-                if let Location::Path(p) = loc {
-                    self.config.toggle_pin(p.clone());
-                    self.config.save();
-                    self.rebuild_nav_items();
-                    self.invalidate();
-                }
-            }
+            901 => self.toggle_pin(loc),
             902 => {
                 if let Location::Path(p) = loc {
                     self.pending_modal = Some(PendingModal::Properties {
@@ -4170,10 +4213,7 @@ impl ExplorerWindow {
             ACT_PIN_TOGGLE => {
                 if let Some(first) = snap.entries.first() {
                     if !first.path.as_os_str().is_empty() {
-                        self.config.toggle_pin(first.path.clone());
-                        self.config.save();
-                        self.rebuild_nav_items();
-                        self.invalidate();
+                        self.toggle_pin(&Location::Path(first.path.clone()));
                     }
                 }
             }
@@ -4316,14 +4356,9 @@ impl ExplorerWindow {
             ACT_DELETE_PERM => self.action_delete(true),
             ACT_COPY_PATH => self.action_copy_as_path(),
             ACT_PIN_TOGGLE => {
-                if let Some(entry) = self.tabs[self.active_tab].selected_entries().first() {
-                    if !entry.path.as_os_str().is_empty() {
-                        let p = entry.path.clone();
-                        self.config.toggle_pin(p);
-                        self.config.save();
-                        self.rebuild_nav_items();
-                        self.invalidate();
-                    }
+                let folder = self.tabs[self.active_tab].selected_entries().first().map(|e| e.path.clone());
+                if let Some(folder) = folder.filter(|p| !p.as_os_str().is_empty()) {
+                    self.toggle_pin(&Location::Path(folder));
                 }
             }
             ACT_PROPERTIES => self.action_properties(),
@@ -4355,6 +4390,7 @@ impl ExplorerWindow {
                 let idx = self.active_tab;
                 self.reload_tab(idx, true);
             }
+            ACT_DOCK_SETTINGS => self.open_dock_settings(),
             ACT_SELECT_ALL => {
                 let total = self.tabs[self.active_tab].visible_entries().len();
                 self.tabs[self.active_tab].selection.select_all(total);
@@ -4995,7 +5031,7 @@ impl ExplorerWindow {
                     self.tabs[self.active_tab].location.as_path().map(PathBuf::from)
                 }
             }
-            HoverTarget::HomePin(i) => self.config.pinned_folders.get(i).cloned(),
+            HoverTarget::HomePin(i) => self.pins.get(i).and_then(Pin::folder),
             HoverTarget::DriveTile(i) => self.tabs[self.active_tab].drives.get(i).map(|d| d.root.clone()),
             _ if pt_in_rect(x, y, self.layout.content_viewport) => {
                 self.tabs[self.active_tab].location.as_path().map(PathBuf::from)

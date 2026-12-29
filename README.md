@@ -81,6 +81,15 @@ taskbar's menu. It starts off.
 - Switch it off before deleting the folder `kimpors-dock.exe` is in, or folders will have nothing to
   open them. (If you only move it, starting the dock from its new place repairs the switch.)
 
+## Inside Kimpor's Explorer
+
+- **Quick access is Windows' own list.** The pinned folders in the sidebar and on Home are the ones
+  File Explorer shows, in the same order. Pin or unpin in either one and both change.
+- **Dock settings**, at the bottom of the sidebar and in the `...` menu, opens the dock's settings
+  menu (and starts the dock if it is not running).
+- Not there: Gallery, expanding folders inside the sidebar's drives, and dragging pins to reorder
+  them.
+
 ## Good to know
 
 - **Screenshots.** Glass that bends moving windows has to read the screen without reading itself, so

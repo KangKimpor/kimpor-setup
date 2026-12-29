@@ -51,6 +51,15 @@ unsafe extern "system" fn on_crash(_: *const EXCEPTION_POINTERS) -> i32 {
 
 const EXCEPTION_CONTINUE_SEARCH: i32 = 0;
 
+/// What a launch says to the dock that is already running.
+fn message_for(arg: &str) -> u32 {
+    match arg {
+        "--quit" => WM_CLOSE,
+        kimpor_common::SETTINGS_ARG => wnd::WM_SHOW_SETTINGS,
+        _ => wnd::WM_TOGGLE,
+    }
+}
+
 fn is_self_test(arg: &str) -> bool {
     arg == "--self-test"
 }
@@ -91,13 +100,21 @@ fn main() {
         if arg == "--autostart" {
             return;
         }
-        let msg = if arg == "--quit" { WM_CLOSE } else { wnd::WM_TOGGLE };
         unsafe {
-            let _ = PostMessageW(Some(h), msg, WPARAM(0), LPARAM(0));
+            // Whoever launched us has the foreground; hand it on so the menu can take the keyboard.
+            let mut dock = 0;
+            GetWindowThreadProcessId(h, Some(&mut dock));
+            let _ = AllowSetForegroundWindow(dock);
+            let _ = PostMessageW(Some(h), message_for(&arg), WPARAM(0), LPARAM(0));
         }
         return;
     }
     if arg == "--quit" {
+        return;
+    }
+    let settings = arg == kimpor_common::SETTINGS_ARG;
+    // Kimpor's shell has its own taskbar; asking for settings must not start a dock over it.
+    if settings && kimpor_common::shell_running() {
         return;
     }
     let autostart = arg == "--autostart";
@@ -119,7 +136,7 @@ fn main() {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
     }
-    if let Err(e) = run(autostart) {
+    if let Err(e) = run(autostart, settings) {
         taskbar::rescue(false);
         let text = windows::core::HSTRING::from(format!("Kimpor's Dock could not start.\n\n{e}"));
         unsafe { MessageBoxW(None, &text, windows::core::w!("Kimpor's Dock"), MB_ICONERROR) };
@@ -149,20 +166,23 @@ fn next_refresh() {
     }
 }
 
-fn run(autostart: bool) -> windows::core::Result<()> {
+fn run(autostart: bool, settings: bool) -> windows::core::Result<()> {
     wnd::register()?;
     #[cfg(feature = "snapshot")]
     {
-        let _ = autostart;
+        let _ = (autostart, settings);
         return snapshot::run();
     }
     #[cfg(not(feature = "snapshot"))]
-    main_loop(autostart)
+    main_loop(autostart, settings)
 }
 
 #[cfg_attr(feature = "snapshot", allow(dead_code))]
-fn main_loop(autostart: bool) -> windows::core::Result<()> {
+fn main_loop(autostart: bool, settings: bool) -> windows::core::Result<()> {
     let mut app = app::App::new(autostart)?;
+    if settings {
+        app.handle(wnd::Event::ShowSettings);
+    }
     let mut last = Instant::now();
     let mut animating = false;
     while app.running {
@@ -202,6 +222,13 @@ fn main_loop(autostart: bool) -> windows::core::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_second_launch_tells_the_running_dock_what_was_asked() {
+        assert_eq!(message_for("--quit"), WM_CLOSE);
+        assert_eq!(message_for(kimpor_common::SETTINGS_ARG), wnd::WM_SHOW_SETTINGS);
+        assert_eq!(message_for(""), wnd::WM_TOGGLE);
+    }
 
     #[test]
     fn self_test_flag_matches_exactly() {

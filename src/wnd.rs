@@ -68,6 +68,7 @@ pub enum Event {
     Shell(u32, isize),
     AppBar(Id, u32, isize),
     Hook(HookKey),
+    ShowSettings,
     DisplayChanged,
     WallpaperChanged,
     WorkAreaChanged,
@@ -110,6 +111,8 @@ pub const WM_HOOK: u32 = WM_APP + 1;
 pub const WM_APPBAR: u32 = WM_APP + 2;
 pub const WM_TRAY: u32 = WM_APP + 9;
 pub const WM_TOGGLE: u32 = WM_APP + 3;
+/// Another launch asked for the settings menu.
+pub const WM_SHOW_SETTINGS: u32 = WM_APP + 10;
 const WM_TRASH: u32 = WM_APP + 4;
 
 static MAIN: AtomicIsize = AtomicIsize::new(0);
@@ -410,6 +413,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             push(Event::TrashChanged);
         }
         WM_TOGGLE => push(Event::Hook(HookKey::ControlCenter)),
+        WM_SHOW_SETTINGS => push(Event::ShowSettings),
         WM_DISPLAYCHANGE | WM_DPICHANGED if id == Id::Main => push(Event::DisplayChanged),
         WM_SETTINGCHANGE if id == Id::Main => push(match wp.0 as u32 {
             x if x == SPI_SETDESKWALLPAPER.0 => Event::WallpaperChanged,
@@ -447,7 +451,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
         _ => return DefWindowProcW(hwnd, msg, wp, lp),
     }
     match msg {
-        WM_MOUSEMOVE | WM_LBUTTONDOWN | WM_LBUTTONUP | WM_RBUTTONUP | WM_KEYDOWN | WM_APPBAR | WM_TRAY | WM_HOOK | WM_TOGGLE | WM_TRASH => LRESULT(0),
+        WM_MOUSEMOVE | WM_LBUTTONDOWN | WM_LBUTTONUP | WM_RBUTTONUP | WM_KEYDOWN | WM_APPBAR | WM_TRAY | WM_HOOK | WM_TOGGLE | WM_SHOW_SETTINGS | WM_TRASH => LRESULT(0),
         _ => DefWindowProcW(hwnd, msg, wp, lp),
     }
 }

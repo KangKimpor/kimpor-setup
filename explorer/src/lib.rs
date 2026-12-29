@@ -13,6 +13,7 @@ mod icons;
 mod layout;
 mod model;
 mod paint;
+mod pins;
 mod render;
 mod selection;
 mod sort;
