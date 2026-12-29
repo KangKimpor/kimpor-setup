@@ -15,7 +15,9 @@ version = "0.1.0"
 dependencies = [
  "kimpor-common",
  "windows",
+ "windows-collections",
  "windows-core",
+ "windows-numerics",
 ]
 
 [[package]]
