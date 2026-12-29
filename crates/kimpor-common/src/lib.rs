@@ -4,7 +4,7 @@
 use std::path::{Path, PathBuf};
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{LPARAM, WPARAM};
-use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, PostMessageW, RegisterWindowMessageW};
+use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, RegisterWindowMessageW, SendMessageTimeoutW, SMTO_ABORTIFHUNG};
 
 pub const EXPLORER_EXE: &str = "kimpor-explorer.exe";
 pub const SHELL_EXE: &str = "kimpor-shell.exe";
@@ -79,12 +79,17 @@ pub fn shell_running() -> bool {
     unsafe { FindWindowW(SHELL_WINDOW_CLASS, PCWSTR::null()) }.is_ok()
 }
 
-/// Tells a running shell that the settings changed. False when no shell is running.
+/// Tells a running shell that the settings changed and waits for it to act. True only when the
+/// shell answers 1, which it does once the chosen taskbar is up. False when no shell is running,
+/// it hangs, or it could not switch: the caller keeps what it has on screen.
 pub fn notify_shell() -> bool {
     unsafe {
         let Ok(window) = FindWindowW(SHELL_WINDOW_CLASS, PCWSTR::null()) else { return false };
         let message = RegisterWindowMessageW(SETTINGS_CHANGED);
-        PostMessageW(Some(window), message, WPARAM(0), LPARAM(0)).is_ok()
+        let mut answer = 0usize;
+        // Not SMTO_BLOCK: the shell may send to the caller's windows while it switches.
+        SendMessageTimeoutW(window, message, WPARAM(0), LPARAM(0), SMTO_ABORTIFHUNG, 5000, Some(&mut answer)).0 != 0
+            && answer == 1
     }
 }
 
