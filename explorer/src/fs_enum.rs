@@ -1,0 +1,703 @@
+//! Off-UI-thread filesystem enumeration, Shell COM virtual folder enumeration (Zip, MTP,
+//! Recycle Bin, Network), This PC drive enumeration, Known Folders, Recent items, and recursive search.
+
+use crate::model::{strip_verbatim_prefix, to_long_path, DriveInfo, DriveKind, FileEntry, Location};
+use std::collections::HashMap;
+use std::ffi::OsStr;
+use std::os::windows::ffi::OsStrExt;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use windows::core::{Interface, HSTRING, PCWSTR};
+use windows::Win32::Foundation::{FILETIME, MAX_PATH, PROPERTYKEY};
+use windows::Win32::Storage::FileSystem::{
+    FindClose, FindExInfoBasic, FindExSearchNameMatch, FindFirstFileExW, FindNextFileW,
+    GetDiskFreeSpaceExW, GetDriveTypeW, GetLogicalDriveStringsW, GetVolumeInformationW,
+    FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_READONLY,
+    FILE_ATTRIBUTE_SYSTEM, FIND_FIRST_EX_LARGE_FETCH, WIN32_FIND_DATAW,
+};
+use windows::Win32::System::Com::{
+    CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, IPersistFile,
+    CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, STGM_READ,
+};
+use windows::Win32::System::SystemServices::{
+    SFGAO_FILESYSTEM, SFGAO_FOLDER, SFGAO_HIDDEN, SFGAO_READONLY, SFGAO_STREAM, SFGAO_SYSTEM,
+};
+use windows::Win32::UI::Shell::{
+    BHID_EnumItems, FOLDERID_Desktop, FOLDERID_Documents, FOLDERID_Downloads, FOLDERID_Music,
+    FOLDERID_NetworkFolder, FOLDERID_Pictures, FOLDERID_Recent, FOLDERID_RecycleBinFolder,
+    FOLDERID_Videos, IEnumShellItems, IShellItem, IShellItem2, IShellLinkW,
+    SHCreateItemFromParsingName, SHGetKnownFolderItem, SHGetKnownFolderPath, ShellLink,
+    KF_FLAG_DEFAULT, SIGDN_DESKTOPABSOLUTEPARSING, SIGDN_FILESYSPATH, SIGDN_NORMALDISPLAY,
+};
+
+const DRIVE_REMOVABLE: u32 = 2;
+const DRIVE_FIXED: u32 = 3;
+const DRIVE_REMOTE: u32 = 4;
+const DRIVE_CDROM: u32 = 5;
+const DRIVE_RAMDISK: u32 = 6;
+
+#[derive(Clone, Debug, Default)]
+pub struct KnownFolders {
+    pub desktop: Option<PathBuf>,
+    pub downloads: Option<PathBuf>,
+    pub documents: Option<PathBuf>,
+    pub pictures: Option<PathBuf>,
+    pub music: Option<PathBuf>,
+    pub videos: Option<PathBuf>,
+    pub recent: Option<PathBuf>,
+}
+
+impl KnownFolders {
+    pub fn resolve() -> Self {
+        let get = |id: &windows::core::GUID| -> Option<PathBuf> {
+            unsafe {
+                let raw = SHGetKnownFolderPath(id, KF_FLAG_DEFAULT, None).ok()?;
+                let s = raw.to_string().ok();
+                CoTaskMemFree(Some(raw.0.cast()));
+                s.map(PathBuf::from)
+            }
+        };
+        Self {
+            desktop: get(&FOLDERID_Desktop),
+            downloads: get(&FOLDERID_Downloads),
+            documents: get(&FOLDERID_Documents),
+            pictures: get(&FOLDERID_Pictures),
+            music: get(&FOLDERID_Music),
+            videos: get(&FOLDERID_Videos),
+            recent: get(&FOLDERID_Recent),
+        }
+    }
+}
+
+fn ft_to_u64(ft: FILETIME) -> u64 {
+    ((ft.dwHighDateTime as u64) << 32) | (ft.dwLowDateTime as u64)
+}
+
+/// Fast extension-to-type lookup so enumerating 100,000 files never calls `SHGetFileInfoW` per file.
+pub fn fast_file_type(ext: &str, is_dir: bool) -> String {
+    if is_dir {
+        return "File folder".to_string();
+    }
+    if ext.is_empty() {
+        return "File".to_string();
+    }
+    match ext.to_ascii_lowercase().as_str() {
+        "txt" => "Text Document".into(),
+        "md" => "Markdown File".into(),
+        "pdf" => "PDF Document".into(),
+        "doc" | "docx" => "Word Document".into(),
+        "xls" | "xlsx" => "Excel Worksheet".into(),
+        "ppt" | "pptx" => "PowerPoint Presentation".into(),
+        "png" => "PNG image".into(),
+        "jpg" | "jpeg" => "JPEG image".into(),
+        "gif" => "GIF image".into(),
+        "webp" => "WebP image".into(),
+        "bmp" => "Bitmap image".into(),
+        "svg" => "SVG Document".into(),
+        "ico" => "Icon".into(),
+        "mp3" => "MP3 Audio".into(),
+        "wav" => "WAV Audio".into(),
+        "flac" => "FLAC Audio".into(),
+        "mp4" => "MP4 Video".into(),
+        "mkv" => "MKV Video".into(),
+        "mov" => "MOV Video".into(),
+        "zip" => "Compressed (zipped) Folder".into(),
+        "7z" => "7Z Archive".into(),
+        "rar" => "RAR Archive".into(),
+        "exe" => "Application".into(),
+        "msi" => "Windows Installer Package".into(),
+        "dll" => "Application extension".into(),
+        "lnk" => "Shortcut".into(),
+        "rs" => "Rust Source File".into(),
+        "toml" => "TOML File".into(),
+        "json" => "JSON File".into(),
+        "xml" => "XML Document".into(),
+        "html" | "htm" => "HTML Document".into(),
+        "css" => "Cascading Style Sheet".into(),
+        "js" => "JavaScript File".into(),
+        "ts" => "TypeScript File".into(),
+        "py" => "Python File".into(),
+        "ps1" => "PowerShell Script".into(),
+        "bat" | "cmd" => "Windows Batch File".into(),
+        "ini" | "cfg" => "Configuration settings".into(),
+        "log" => "Text Document".into(),
+        "csv" => "CSV File".into(),
+        other => format!("{} File", other.to_ascii_uppercase()),
+    }
+}
+
+/// Enumerates a filesystem directory via `FindFirstFileExW` with `\\?\` long-path support.
+pub fn enumerate_directory(
+    dir: &Path,
+    show_hidden: bool,
+    cancel: &AtomicBool,
+) -> std::io::Result<Vec<FileEntry>> {
+    let long_dir = to_long_path(dir);
+    let mut pattern = long_dir.clone();
+    pattern.push("*");
+    let wide: Vec<u16> = OsStr::new(&pattern).encode_wide().chain([0]).collect();
+
+    let mut out = Vec::new();
+    let mut data = WIN32_FIND_DATAW::default();
+
+    unsafe {
+        let handle = FindFirstFileExW(
+            PCWSTR(wide.as_ptr()),
+            FindExInfoBasic,
+            (&mut data as *mut WIN32_FIND_DATAW).cast(),
+            FindExSearchNameMatch,
+            None,
+            FIND_FIRST_EX_LARGE_FETCH,
+        )
+        .map_err(|e| std::io::Error::from_raw_os_error(e.code().0))?;
+
+        let display_dir = PathBuf::from(strip_verbatim_prefix(dir));
+        let mut type_cache: HashMap<String, String> = HashMap::new();
+
+        loop {
+            if cancel.load(Ordering::Relaxed) {
+                break;
+            }
+            let len = data.cFileName.iter().position(|&c| c == 0).unwrap_or(data.cFileName.len());
+            let name = String::from_utf16_lossy(&data.cFileName[..len]);
+            if name != "." && name != ".." {
+                let attrs = data.dwFileAttributes;
+                let is_dir = (attrs & FILE_ATTRIBUTE_DIRECTORY.0) != 0;
+                let is_hidden = (attrs & FILE_ATTRIBUTE_HIDDEN.0) != 0;
+                let is_system = (attrs & FILE_ATTRIBUTE_SYSTEM.0) != 0;
+                let is_readonly = (attrs & FILE_ATTRIBUTE_READONLY.0) != 0;
+
+                if show_hidden || (!is_hidden && !is_system) {
+                    let full_path = display_dir.join(&name);
+                    let ext = if is_dir {
+                        String::new()
+                    } else {
+                        Path::new(&name)
+                            .extension()
+                            .and_then(|e| e.to_str())
+                            .unwrap_or("")
+                            .to_string()
+                    };
+                    let file_type = if is_dir {
+                        "File folder".to_string()
+                    } else {
+                        type_cache
+                            .entry(ext.to_ascii_lowercase())
+                            .or_insert_with(|| fast_file_type(&ext, false))
+                            .clone()
+                    };
+                    let size = if is_dir {
+                        0
+                    } else {
+                        ((data.nFileSizeHigh as u64) << 32) | (data.nFileSizeLow as u64)
+                    };
+                    let is_zip = !is_dir && ext.eq_ignore_ascii_case("zip");
+                    let key = full_path.to_string_lossy().into_owned();
+                    out.push(FileEntry {
+                        name,
+                        path: full_path,
+                        parsing_name: key.clone(),
+                        key,
+                        is_dir,
+                        is_container: is_dir || is_zip,
+                        is_hidden,
+                        is_system,
+                        is_readonly,
+                        size,
+                        modified: ft_to_u64(data.ftLastWriteTime),
+                        created: ft_to_u64(data.ftCreationTime),
+                        file_type,
+                        extension: ext,
+                        original_location: String::new(),
+                        date_deleted: 0,
+                        is_virtual: false,
+                    });
+                }
+            }
+            if FindNextFileW(handle, &mut data).is_err() {
+                break;
+            }
+        }
+        let _ = FindClose(handle);
+    }
+
+    Ok(out)
+}
+
+/// Enumerates drives for This PC and the navigation pane. Runs off the UI thread.
+pub fn enumerate_drives() -> Vec<DriveInfo> {
+    let mut buf = vec![0u16; 512];
+    let len = unsafe { GetLogicalDriveStringsW(Some(&mut buf)) } as usize;
+    if len == 0 {
+        return Vec::new();
+    }
+    let slice = &buf[..len.min(buf.len())];
+    let mut drives = Vec::new();
+
+    for part in slice.split(|&c| c == 0) {
+        if part.is_empty() {
+            continue;
+        }
+        let root_str = String::from_utf16_lossy(part);
+        let root_wide: Vec<u16> = part.iter().copied().chain([0]).collect();
+        let kind = match unsafe { GetDriveTypeW(PCWSTR(root_wide.as_ptr())) } {
+            DRIVE_FIXED => DriveKind::Fixed,
+            DRIVE_REMOVABLE => DriveKind::Removable,
+            DRIVE_REMOTE => DriveKind::Network,
+            DRIVE_CDROM => DriveKind::CdRom,
+            DRIVE_RAMDISK => DriveKind::RamDisk,
+            _ => DriveKind::Unknown,
+        };
+
+        let mut vol_name = [0u16; MAX_PATH as usize];
+        let mut fs_name = [0u16; 64];
+        let got_vol = unsafe {
+            GetVolumeInformationW(
+                PCWSTR(root_wide.as_ptr()),
+                Some(&mut vol_name),
+                None,
+                None,
+                None,
+                Some(&mut fs_name),
+            )
+            .is_ok()
+        };
+        let label = if got_vol {
+            let n = vol_name.iter().position(|&c| c == 0).unwrap_or(0);
+            String::from_utf16_lossy(&vol_name[..n])
+        } else {
+            String::new()
+        };
+
+        let (mut total, mut free) = (0u64, 0u64);
+        unsafe {
+            let _ = GetDiskFreeSpaceExW(
+                PCWSTR(root_wide.as_ptr()),
+                None,
+                Some(&mut total),
+                Some(&mut free),
+            );
+        }
+
+        let letter = root_str.trim_end_matches('\\');
+        let fallback_label = match kind {
+            DriveKind::Fixed => "Local Disk",
+            DriveKind::Removable => "USB Drive",
+            DriveKind::Network => "Network Drive",
+            DriveKind::CdRom => "DVD Drive",
+            DriveKind::RamDisk => "RAM Disk",
+            DriveKind::Unknown => "Drive",
+        };
+        let display_name = if label.is_empty() {
+            format!("{fallback_label} ({letter})")
+        } else {
+            format!("{label} ({letter})")
+        };
+
+        drives.push(DriveInfo {
+            root: PathBuf::from(&root_str),
+            display_name,
+            drive_type: kind,
+            total_bytes: total,
+            free_bytes: free,
+        });
+    }
+    drives
+}
+
+/// Also enumerates non-drive devices under This PC (MTP phones, cameras, portable media) via Shell COM.
+pub fn enumerate_portable_devices(cancel: &AtomicBool) -> Vec<FileEntry> {
+    let mut out = Vec::new();
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let result = (|| -> windows::core::Result<()> {
+            let computer: IShellItem =
+                SHCreateItemFromParsingName(&HSTRING::from("::{20D04FE0-3AEA-1069-A2D8-08002B30309D}"), None)?;
+            let enum_items: IEnumShellItems = computer.BindToHandler(None, &BHID_EnumItems)?;
+            let mut batch: [Option<IShellItem>; 1] = [None];
+            let mut fetched = 0u32;
+            while enum_items.Next(&mut batch, Some(&mut fetched)).is_ok() && fetched > 0 {
+                if cancel.load(Ordering::Relaxed) {
+                    break;
+                }
+                if let Some(item) = batch[0].take() {
+                    let attrs = item.GetAttributes(SFGAO_FILESYSTEM | SFGAO_FOLDER).unwrap_or_default();
+                    let is_fs = (attrs.0 & SFGAO_FILESYSTEM.0) != 0;
+                    // Skip normal drive letters (already listed with space bars).
+                    if !is_fs {
+                        if let Some(entry) = shell_item_to_entry(&item, false) {
+                            out.push(entry);
+                        }
+                    }
+                }
+            }
+            Ok(())
+        })();
+        let _ = result;
+        CoUninitialize();
+    }
+    out
+}
+
+/// Enumerates a Shell COM folder: Recycle Bin, Network, `.zip` archive, MTP phone, `shell:...`, `::{CLSID}`.
+pub fn enumerate_shell_location(
+    loc: &Location,
+    show_hidden: bool,
+    cancel: &AtomicBool,
+) -> Result<Vec<FileEntry>, String> {
+    let mut out = Vec::new();
+    let is_recycle = matches!(loc, Location::RecycleBin);
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let res = (|| -> windows::core::Result<()> {
+            let folder: IShellItem = match loc {
+                Location::RecycleBin => SHGetKnownFolderItem(
+                    &FOLDERID_RecycleBinFolder,
+                    KF_FLAG_DEFAULT,
+                    None,
+                )?,
+                Location::Network => SHGetKnownFolderItem(
+                    &FOLDERID_NetworkFolder,
+                    KF_FLAG_DEFAULT,
+                    None,
+                )?,
+                Location::Shell { parsing_name, .. } => {
+                    SHCreateItemFromParsingName(&HSTRING::from(parsing_name.as_str()), None)?
+                }
+                Location::Path(p) => {
+                    SHCreateItemFromParsingName(&HSTRING::from(p.as_os_str()), None)?
+                }
+                _ => return Ok(()),
+            };
+
+            let enum_items: IEnumShellItems = folder.BindToHandler(None, &BHID_EnumItems)?;
+            let mut batch: [Option<IShellItem>; 1] = [None];
+            let mut fetched = 0u32;
+            while enum_items.Next(&mut batch, Some(&mut fetched)).is_ok() && fetched > 0 {
+                if cancel.load(Ordering::Relaxed) {
+                    break;
+                }
+                if let Some(item) = batch[0].take() {
+                    if let Some(entry) = shell_item_to_entry(&item, is_recycle) {
+                        if show_hidden || (!entry.is_hidden && !entry.is_system) {
+                            out.push(entry);
+                        }
+                    }
+                }
+            }
+            Ok(())
+        })();
+        CoUninitialize();
+        res.map_err(|e| format!("{e}"))?;
+    }
+    Ok(out)
+}
+
+const PKEY_SIZE: PROPERTYKEY = PROPERTYKEY {
+    fmtid: windows::core::GUID::from_u128(0xb725f130_47ef_101a_a5f1_02608c9eebac),
+    pid: 12,
+};
+const PKEY_DATE_MODIFIED: PROPERTYKEY = PROPERTYKEY {
+    fmtid: windows::core::GUID::from_u128(0xb725f130_47ef_101a_a5f1_02608c9eebac),
+    pid: 14,
+};
+const PKEY_ITEM_TYPE_TEXT: PROPERTYKEY = PROPERTYKEY {
+    fmtid: windows::core::GUID::from_u128(0xb725f130_47ef_101a_a5f1_02608c9eebac),
+    pid: 4,
+};
+const PKEY_RECYCLE_DELETED_FROM: PROPERTYKEY = PROPERTYKEY {
+    fmtid: windows::core::GUID::from_u128(0x9b174b33_40ff_11d2_a27e_00c04fc30871),
+    pid: 2,
+};
+const PKEY_RECYCLE_DATE_DELETED: PROPERTYKEY = PROPERTYKEY {
+    fmtid: windows::core::GUID::from_u128(0x9b174b33_40ff_11d2_a27e_00c04fc30871),
+    pid: 3,
+};
+
+unsafe fn shell_item_to_entry(item: &IShellItem, is_recycle: bool) -> Option<FileEntry> {
+    let display_pw = item.GetDisplayName(SIGDN_NORMALDISPLAY).ok()?;
+    let name = display_pw.to_string().ok().unwrap_or_default();
+    CoTaskMemFree(Some(display_pw.0.cast()));
+    if name.is_empty() {
+        return None;
+    }
+
+    let parsing_name = item
+        .GetDisplayName(SIGDN_DESKTOPABSOLUTEPARSING)
+        .ok()
+        .map(|pw| {
+            let s = pw.to_string().unwrap_or_default();
+            CoTaskMemFree(Some(pw.0.cast()));
+            s
+        })
+        .unwrap_or_default();
+
+    let fs_path = item
+        .GetDisplayName(SIGDN_FILESYSPATH)
+        .ok()
+        .map(|pw| {
+            let s = pw.to_string().unwrap_or_default();
+            CoTaskMemFree(Some(pw.0.cast()));
+            PathBuf::from(s)
+        })
+        .unwrap_or_default();
+
+    let attrs = item
+        .GetAttributes(
+            SFGAO_FOLDER | SFGAO_STREAM | SFGAO_HIDDEN | SFGAO_SYSTEM | SFGAO_READONLY | SFGAO_FILESYSTEM,
+        )
+        .unwrap_or_default();
+    let is_folder = (attrs.0 & SFGAO_FOLDER.0) != 0;
+    let is_stream = (attrs.0 & SFGAO_STREAM.0) != 0;
+    let is_dir = is_folder && !is_stream;
+    let is_container = is_folder;
+    let is_hidden = (attrs.0 & SFGAO_HIDDEN.0) != 0;
+    let is_system = (attrs.0 & SFGAO_SYSTEM.0) != 0;
+    let is_readonly = (attrs.0 & SFGAO_READONLY.0) != 0;
+
+    let mut size = 0u64;
+    let mut modified = 0u64;
+    let mut file_type = String::new();
+    let mut original_location = String::new();
+    let mut date_deleted = 0u64;
+
+    if let Ok(item2) = item.cast::<IShellItem2>() {
+        if let Ok(sz) = item2.GetUInt64(&PKEY_SIZE) {
+            size = sz;
+        }
+        if let Ok(ft) = item2.GetFileTime(&PKEY_DATE_MODIFIED) {
+            modified = ft_to_u64(ft);
+        }
+        if let Ok(pw) = item2.GetString(&PKEY_ITEM_TYPE_TEXT) {
+            file_type = pw.to_string().unwrap_or_default();
+            CoTaskMemFree(Some(pw.0.cast()));
+        }
+        if is_recycle {
+            if let Ok(pw) = item2.GetString(&PKEY_RECYCLE_DELETED_FROM) {
+                original_location = pw.to_string().unwrap_or_default();
+                CoTaskMemFree(Some(pw.0.cast()));
+            }
+            if let Ok(ft) = item2.GetFileTime(&PKEY_RECYCLE_DATE_DELETED) {
+                date_deleted = ft_to_u64(ft);
+            }
+        }
+    }
+
+    let ext = if is_dir {
+        String::new()
+    } else {
+        Path::new(&name)
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("")
+            .to_string()
+    };
+    if file_type.is_empty() {
+        file_type = fast_file_type(&ext, is_dir);
+    }
+
+    let key = if !parsing_name.is_empty() {
+        parsing_name.clone()
+    } else if !fs_path.as_os_str().is_empty() {
+        fs_path.to_string_lossy().into_owned()
+    } else {
+        name.clone()
+    };
+
+    Some(FileEntry {
+        name,
+        path: fs_path,
+        parsing_name,
+        key,
+        is_dir,
+        is_container,
+        is_hidden,
+        is_system,
+        is_readonly,
+        size,
+        modified: if date_deleted != 0 && modified == 0 {
+            date_deleted
+        } else {
+            modified
+        },
+        created: 0,
+        file_type,
+        extension: ext,
+        original_location,
+        date_deleted,
+        is_virtual: true,
+    })
+}
+
+/// Resolves Windows Recent items from `FOLDERID_Recent` `.lnk` files off the UI thread.
+pub fn enumerate_recent(limit: usize, cancel: &AtomicBool) -> Vec<FileEntry> {
+    let Some(recent_dir) = KnownFolders::resolve().recent else {
+        return Vec::new();
+    };
+    let Ok(mut lnks) = enumerate_directory(&recent_dir, false, cancel) else {
+        return Vec::new();
+    };
+    lnks.sort_by(|a, b| b.modified.cmp(&a.modified));
+
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        for lnk in lnks {
+            if cancel.load(Ordering::Relaxed) || out.len() >= limit {
+                break;
+            }
+            if !lnk.extension.eq_ignore_ascii_case("lnk") {
+                continue;
+            }
+            let Some(target) = resolve_lnk(&lnk.path) else {
+                continue;
+            };
+            let key_lc = target.to_string_lossy().to_ascii_lowercase();
+            if !seen.insert(key_lc) {
+                continue;
+            }
+            let Ok(meta) = std::fs::metadata(to_long_path(&target)) else {
+                continue;
+            };
+            let is_dir = meta.is_dir();
+            let name = target
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| target.to_string_lossy().into_owned());
+            let ext = if is_dir {
+                String::new()
+            } else {
+                target
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .unwrap_or("")
+                    .to_string()
+            };
+            let parent_loc = target
+                .parent()
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let key = target.to_string_lossy().into_owned();
+            out.push(FileEntry {
+                name,
+                path: target,
+                parsing_name: key.clone(),
+                key,
+                is_dir,
+                is_container: is_dir || ext.eq_ignore_ascii_case("zip"),
+                is_hidden: false,
+                is_system: false,
+                is_readonly: meta.permissions().readonly(),
+                size: if is_dir { 0 } else { meta.len() },
+                modified: lnk.modified,
+                created: 0,
+                file_type: fast_file_type(&ext, is_dir),
+                extension: ext,
+                original_location: parent_loc,
+                date_deleted: 0,
+                is_virtual: false,
+            });
+        }
+        CoUninitialize();
+    }
+    out
+}
+
+unsafe fn resolve_lnk(path: &Path) -> Option<PathBuf> {
+    let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).ok()?;
+    let persist: IPersistFile = link.cast().ok()?;
+    persist.Load(&HSTRING::from(path.as_os_str()), STGM_READ).ok()?;
+    let mut buf = [0u16; MAX_PATH as usize * 2];
+    link.GetPath(&mut buf, std::ptr::null_mut(), 0).ok()?;
+    let len = buf.iter().position(|&c| c == 0).unwrap_or(0);
+    if len == 0 {
+        return None;
+    }
+    Some(PathBuf::from(String::from_utf16_lossy(&buf[..len])))
+}
+
+/// Cancellable recursive search streaming batches of matches off the UI thread.
+pub fn search_recursive<F>(
+    root: &Path,
+    query: &str,
+    show_hidden: bool,
+    cancel: &AtomicBool,
+    mut on_batch: F,
+) where
+    F: FnMut(Vec<FileEntry>),
+{
+    let needle = query.trim().to_lowercase();
+    if needle.is_empty() {
+        return;
+    }
+
+    let mut stack = vec![root.to_path_buf()];
+    let mut batch = Vec::with_capacity(64);
+
+    while let Some(dir) = stack.pop() {
+        if cancel.load(Ordering::Relaxed) {
+            return;
+        }
+        let Ok(entries) = enumerate_directory(&dir, show_hidden, cancel) else {
+            continue;
+        };
+        for mut e in entries {
+            if cancel.load(Ordering::Relaxed) {
+                return;
+            }
+            if e.is_dir {
+                stack.push(e.path.clone());
+            }
+            if e.name.to_lowercase().contains(&needle) {
+                e.original_location = dir.to_string_lossy().into_owned();
+                batch.push(e);
+                if batch.len() >= 64 {
+                    on_batch(std::mem::take(&mut batch));
+                }
+            }
+        }
+    }
+
+    if !batch.is_empty() && !cancel.load(Ordering::Relaxed) {
+        on_batch(batch);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+    use std::time::Instant;
+
+    #[test]
+    fn enumerates_10000_files_off_ui_thread() {
+        let dir = std::env::temp_dir().join(format!("kimpor-enum-10k-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        for i in 0..10_000 {
+            let p = dir.join(format!("item_{i:05}.txt"));
+            std::fs::File::create(&p).unwrap();
+        }
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_bg = cancel.clone();
+        let dir_bg = dir.clone();
+        let main_id = std::thread::current().id();
+
+        let handle = std::thread::spawn(move || {
+            assert_ne!(std::thread::current().id(), main_id);
+            let start = Instant::now();
+            let list = enumerate_directory(&dir_bg, false, &cancel_bg).unwrap();
+            (list.len(), start.elapsed())
+        });
+
+        let (count, elapsed) = handle.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert_eq!(count, 10_000);
+        // Should finish quickly off-thread.
+        assert!(elapsed.as_secs() < 10, "enumeration took {elapsed:?}");
+    }
+}
