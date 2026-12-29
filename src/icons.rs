@@ -202,33 +202,76 @@ fn bounds(p: &Pixels) -> (f32, f32, f32) {
 
 /// Resamples a square region to `n`x`n` premultiplied floats (box filter down, bilinear up).
 fn resample(p: &Pixels, (x0, y0, side): (f32, f32, f32), n: usize) -> Vec<[f32; 4]> {
+    let (pw, ph) = (p.w as i32, p.h as i32);
+    let px = &p.px;
+    let step = side / n as f32;
+    let taps = (step.ceil() as usize).clamp(2, 8); // each tap already blends four pixels
+    let inv_taps = 1.0 / taps as f32;
+    let norm = 1.0 / ((taps * taps) as f32 * 255.0);
+    // Precompute horizontal tap coordinates and bilinear weights once.
+    let mut x_taps = Vec::with_capacity(n * taps);
+    for x in 0..n {
+        let bx = x0 + x as f32 * step - 0.5;
+        for i in 0..taps {
+            let sx = bx + (i as f32 + 0.5) * inv_taps * step;
+            let fx = sx.floor();
+            x_taps.push((fx as i32, sx - fx));
+        }
+    }
     let at = |x: i32, y: i32| -> [f32; 4] {
-        if x < 0 || y < 0 || x >= p.w as i32 || y >= p.h as i32 {
+        if x < 0 || y < 0 || x >= pw || y >= ph {
             return [0.0; 4];
         }
         let i = (y as usize * p.w + x as usize) * 4;
-        [p.px[i] as f32, p.px[i + 1] as f32, p.px[i + 2] as f32, p.px[i + 3] as f32]
+        [px[i] as f32, px[i + 1] as f32, px[i + 2] as f32, px[i + 3] as f32]
     };
-    let step = side / n as f32;
-    let taps = (step.ceil() as usize).clamp(2, 8); // each tap already blends four pixels
-    let mut out = Vec::with_capacity(n * n);
+    let mut out = vec![[0f32; 4]; n * n];
+    let mut y_taps = [(0i32, 0.0f32); 8];
     for y in 0..n {
+        let by = y0 + y as f32 * step - 0.5;
+        for j in 0..taps {
+            let sy = by + (j as f32 + 0.5) * inv_taps * step;
+            let fy = sy.floor();
+            y_taps[j] = (fy as i32, sy - fy);
+        }
+        let row_out = &mut out[y * n..(y + 1) * n];
         for x in 0..n {
+            let xt = &x_taps[x * taps..(x + 1) * taps];
             let mut acc = [0f32; 4];
-            for j in 0..taps {
-                for i in 0..taps {
-                    let sx = x0 + (x as f32 + (i as f32 + 0.5) / taps as f32) * step - 0.5;
-                    let sy = y0 + (y as f32 + (j as f32 + 0.5) / taps as f32) * step - 0.5;
-                    let (fx, fy) = (sx.floor(), sy.floor());
-                    let (ax, ay) = (sx - fx, sy - fy);
-                    let (ix, iy) = (fx as i32, fy as i32);
-                    let (a, b, c, d) = (at(ix, iy), at(ix + 1, iy), at(ix, iy + 1), at(ix + 1, iy + 1));
-                    for k in 0..4 {
-                        acc[k] += (a[k] * (1.0 - ax) + b[k] * ax) * (1.0 - ay) + (c[k] * (1.0 - ax) + d[k] * ax) * ay;
+            for &(iy, ay) in &y_taps[..taps] {
+                let wy0 = 1.0 - ay;
+                let y_in = iy >= 0 && iy + 1 < ph;
+                if y_in {
+                    let r0 = iy as usize * p.w * 4;
+                    let r1 = r0 + p.w * 4;
+                    for &(ix, ax) in xt {
+                        let wx0 = 1.0 - ax;
+                        if ix >= 0 && ix + 1 < pw {
+                            let o0 = r0 + ix as usize * 4;
+                            let o1 = r1 + ix as usize * 4;
+                            for k in 0..4 {
+                                let top = px[o0 + k] as f32 * wx0 + px[o0 + 4 + k] as f32 * ax;
+                                let bot = px[o1 + k] as f32 * wx0 + px[o1 + 4 + k] as f32 * ax;
+                                acc[k] += top * wy0 + bot * ay;
+                            }
+                        } else {
+                            let (a, b, c, d) = (at(ix, iy), at(ix + 1, iy), at(ix, iy + 1), at(ix + 1, iy + 1));
+                            for k in 0..4 {
+                                acc[k] += (a[k] * wx0 + b[k] * ax) * wy0 + (c[k] * wx0 + d[k] * ax) * ay;
+                            }
+                        }
+                    }
+                } else {
+                    for &(ix, ax) in xt {
+                        let wx0 = 1.0 - ax;
+                        let (a, b, c, d) = (at(ix, iy), at(ix + 1, iy), at(ix, iy + 1), at(ix + 1, iy + 1));
+                        for k in 0..4 {
+                            acc[k] += (a[k] * wx0 + b[k] * ax) * wy0 + (c[k] * wx0 + d[k] * ax) * ay;
+                        }
                     }
                 }
             }
-            out.push(acc.map(|v| v / ((taps * taps) as f32 * 255.0)));
+            row_out[x] = [acc[0] * norm, acc[1] * norm, acc[2] * norm, acc[3] * norm];
         }
     }
     out
@@ -255,7 +298,14 @@ fn bare(p: &Pixels, clear: bool) -> Vec<u8> {
 }
 
 fn pack(v: &[[f32; 4]]) -> Vec<u8> {
-    v.iter().flat_map(|c| c.map(|x| (x * 255.0 + 0.5).clamp(0.0, 255.0) as u8)).collect()
+    let mut out = vec![0u8; v.len() * 4];
+    for (dst, c) in out.as_chunks_mut::<4>().0.iter_mut().zip(v) {
+        dst[0] = (c[0] * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+        dst[1] = (c[1] * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+        dst[2] = (c[2] * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+        dst[3] = (c[3] * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+    }
+    out
 }
 
 fn luma(c: &[f32; 4]) -> f32 {
@@ -315,10 +365,11 @@ fn shape() -> &'static [(f32, f32)] {
 fn study(full: &[[f32; 4]]) -> Art {
     let n = SIZE;
     let h = n as f32 * 0.5;
+    let sh = shape();
     let (mut band, mut band_solid, mut ring, mut ring_solid, mut outside, mut outside_solid) = (0f32, 0f32, 0f32, 0f32, 0f32, 0f32);
     let (mut lum, mut mass) = (0f32, 0f32);
     let at = |i: usize| (((i % n) as f32 + 0.5), ((i / n) as f32 + 0.5));
-    let in_band = |i: usize| (-9.0..-3.0).contains(&shape()[i].0);
+    let in_band = |i: usize| (-9.0..-3.0).contains(&sh[i].0);
     let radius = |i: usize| (at(i).0 - h).hypot(at(i).1 - h) / h;
     for (i, c) in full.iter().enumerate() {
         let solid = (c[3] > 0.9) as u32 as f32;
@@ -379,18 +430,47 @@ fn differs(c: &[f32; 4], to: &[f32; 3]) -> f32 {
 
 /// Blurred, slightly lowered coverage: the shadow a layer casts on the one below.
 fn shade(art: &[[f32; 4]]) -> Vec<f32> {
-    const R: i32 = 4;
-    let n = SIZE as i32;
-    let pass = |src: &[f32], dx: i32, dy: i32| -> Vec<f32> {
-        (0..n * n)
-            .map(|i| {
-                let (x, y) = (i % n, i / n);
-                (-R..=R).map(|o| (x + o * dx, y + o * dy)).filter(|(x, y)| (0..n).contains(x) && (0..n).contains(y)).map(|(x, y)| src[(y * n + x) as usize]).sum::<f32>() / (2 * R + 1) as f32
-            })
-            .collect()
-    };
-    let a: Vec<f32> = (0..n * n).map(|i| if i >= 3 * n { art[(i - 3 * n) as usize][3] } else { 0.0 }).collect();
-    pass(&pass(&a, 1, 0), 0, 1)
+    const R: usize = 4;
+    const INV: f32 = 1.0 / (2 * R + 1) as f32;
+    let n = SIZE;
+    let mut a = vec![0f32; n * n];
+    for i in 3 * n..n * n {
+        a[i] = art[i - 3 * n][3];
+    }
+    // Horizontal sliding-window box blur.
+    let mut h = vec![0f32; n * n];
+    for y in 0..n {
+        let src = &a[y * n..(y + 1) * n];
+        let dst = &mut h[y * n..(y + 1) * n];
+        let mut acc: f32 = src[..=R.min(n - 1)].iter().sum();
+        for x in 0..n {
+            dst[x] = acc * INV;
+            if x + R + 1 < n {
+                acc += src[x + R + 1];
+            }
+            if x >= R {
+                acc -= src[x - R];
+            }
+        }
+    }
+    // Vertical sliding-window box blur.
+    let mut out = vec![0f32; n * n];
+    for x in 0..n {
+        let mut acc = 0f32;
+        for y in 0..=R.min(n - 1) {
+            acc += h[y * n + x];
+        }
+        for y in 0..n {
+            out[y * n + x] = acc * INV;
+            if y + R + 1 < n {
+                acc += h[(y + R + 1) * n + x];
+            }
+            if y >= R {
+                acc -= h[(y - R) * n + x];
+            }
+        }
+    }
+    out
 }
 
 /// Builds the glass tile: a plate, the art as a layer above it, and light along the rim.
@@ -428,11 +508,12 @@ fn tile(p: &Pixels, clear: bool) -> Vec<u8> {
     // BGR plates, top to bottom.
     let (top, bottom) = if info.luma > 0.80 { ([0.27, 0.23, 0.22], [0.13, 0.11, 0.11]) } else { ([1.0, 1.0, 1.0], [0.91, 0.87, 0.86]) };
 
+    let sh = shape();
     let mut out = Vec::with_capacity(n * n);
     for y in 0..n {
         for x in 0..n {
             let i = y * n + x;
-            let (d, rim) = shape()[i];
+            let (d, rim) = sh[i];
             let cover = (0.5 - d).clamp(0.0, 1.0);
             if cover == 0.0 {
                 out.push([0.0; 4]);
