@@ -224,6 +224,22 @@ fn build_fixed_buckets<F: Fn(&FileEntry) -> usize>(
 }
 
 fn name_group_rank(entry: &FileEntry) -> usize {
+    if let Some(&b) = entry.name.as_bytes().first() {
+        if b.is_ascii() {
+            let c = if b.is_ascii_lowercase() { b - 32 } else { b };
+            return if c.is_ascii_digit() {
+                0
+            } else if (b'A'..=b'H').contains(&c) {
+                1
+            } else if (b'I'..=b'P').contains(&c) {
+                2
+            } else if (b'Q'..=b'Z').contains(&c) {
+                3
+            } else {
+                4
+            };
+        }
+    }
     let first = entry
         .name
         .chars()
