@@ -959,7 +959,6 @@ impl App {
         };
         let ours = self.dock.visible && self.replace_active() && !self.takes_all(front, i.rcMonitor);
         hooks::OURS.store(ours, Relaxed);
-        hooks::EXPLORER_WIN_E.store(should_use_explorer_win_e(ours, &apps::current_folder_opener()), Relaxed);
     }
 
     fn set_visible(&mut self, on: bool) {
@@ -1859,7 +1858,7 @@ impl App {
         if let Event::Move(_, x, y) = e {
             *POINTER.lock().unwrap() = (x, y);
         }
-        if self.unseen() && matches!(e, Event::Down(..) | Event::RightUp(..) | Event::Wheel(..) | Event::Key(..) | Event::Hook(HookKey::ControlCenter | HookKey::Launcher | HookKey::Switch(_) | HookKey::Explorer)) {
+        if self.unseen() && matches!(e, Event::Down(..) | Event::RightUp(..) | Event::Wheel(..) | Event::Key(..) | Event::Hook(HookKey::ControlCenter | HookKey::Launcher | HookKey::Switch(_))) {
             // Somebody is there after all; do not depend on hearing about every unlock.
             (self.dark, self.locked) = (false, false);
             self.seen_changed();
@@ -2130,13 +2129,6 @@ impl App {
                 match k {
                     HookKey::ControlCenter => self.toggle_panel(),
                     HookKey::Launcher => self.toggle_pad(),
-                    HookKey::Explorer => {
-                        self.close_panel();
-                        self.menu.close();
-                        self.preview.close();
-                        self.pad.close();
-                        apps::open_explorer_home();
-                    }
                     HookKey::Switch(back) => self.switch_step(back),
                     HookKey::SwitchTo => self.switch_to(),
                     HookKey::SwitchOff => self.switch.close(),
@@ -2553,10 +2545,6 @@ fn settings_page(t: Tile) -> bool {
     true
 }
 
-fn should_use_explorer_win_e(ours: bool, opener: &apps::FolderOpener) -> bool {
-    ours && matches!(opener, apps::FolderOpener::KimporExplorer(_))
-}
-
 fn bar_wifi_target(has_explorer: bool) -> &'static str {
     if has_explorer { "ms-availablenetworks:" } else { "ms-settings:network-wifi" }
 }
@@ -2635,7 +2623,6 @@ fn notify_error(msg: String) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::PathBuf;
 
     #[test]
     fn autostart_under_kimpor_shell_writes_nothing_on_start() {
@@ -2670,16 +2657,11 @@ mod tests {
     }
 
     #[test]
-    fn bar_and_win_e_decisions_match_shell_mode() {
+    fn bar_decisions_match_shell_mode() {
         assert_eq!(bar_wifi_target(true), "ms-availablenetworks:");
         assert_eq!(bar_wifi_target(false), "ms-settings:network-wifi");
         assert!(bar_clock_opens_notifications(true));
         assert!(!bar_clock_opens_notifications(false));
-
-        let kimpor = apps::FolderOpener::KimporExplorer(PathBuf::from(r"C:\Bin\kimpor-explorer.exe"));
-        assert!(should_use_explorer_win_e(true, &kimpor));
-        assert!(!should_use_explorer_win_e(false, &kimpor));
-        assert!(!should_use_explorer_win_e(true, &apps::FolderOpener::Windows));
     }
 
     #[test]

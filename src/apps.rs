@@ -511,15 +511,6 @@ pub fn open_folder(target: &str) {
     });
 }
 
-/// Open `kimpor-explorer.exe` at Home (used for Win+E when Kimpor's shell is running).
-pub fn open_explorer_home() {
-    let _ = std::thread::Builder::new().stack_size(256 << 10).spawn(|| {
-        if let Some((exe, args)) = folder_command(&current_folder_opener(), FolderTarget::Home, false) {
-            let _ = std::process::Command::new(exe).args(args).spawn();
-        }
-    });
-}
-
 /// Open an app or folder from the dock or launcher, routing folders and File Explorer to
 /// `kimpor-explorer.exe` when it is beside the dock and the shell is running.
 pub fn open_app(path: &str, id: Option<Identity>) {

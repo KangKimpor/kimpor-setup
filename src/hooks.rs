@@ -1,10 +1,11 @@
 //! The Windows key, Alt+Tab, Win+A and the volume keys.
 //!
-//! Explorer already owns these, so they need a low-level hook. It lives on its own tiny thread:
-//! typing latency must never depend on what the UI is doing.
+//! Explorer (or Kimpor Shell) owns global shortcuts, so these need a low-level hook on its own
+//! tiny thread. Under Kimpor Shell, Win+E/D/R/I belong to the shell and pass through untouched;
+//! Ctrl+Shift+Esc is never touched; every swallowed key-down is paired with its key-up.
 
 use crate::wnd::{self, WM_HOOK};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::Mutex;
 use windows::Win32::Foundation::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -14,37 +15,193 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 
 /// The turn, which goes up with every start and stop, and the thread whose turn it is (0 = none).
 static STATE: Mutex<(u32, u32)> = Mutex::new((0, 0));
-static A_SWALLOWED: AtomicBool = AtomicBool::new(false);
-static E_SWALLOWED: AtomicBool = AtomicBool::new(false);
+/// Pure hook state machine guarded by a fast uncontended mutex (touched on key events / stop).
+static KEYS: Mutex<KeyState> = Mutex::new(KeyState::new());
 
-/// The Windows key: up, down by itself so far, or down as part of a shortcut.
-static WIN: AtomicU8 = AtomicU8::new(UP);
 const UP: u8 = 0;
 const ALONE: u8 = 1;
 const USED: u8 = 2;
 
 /// Whether the Windows key and Alt+Tab are ours; not while a game has the screen, for one.
 pub static OURS: AtomicBool = AtomicBool::new(false);
-/// Whether Win+E should open Kimpor's Explorer directly (when Kimpor's shell is running and
-/// `kimpor-explorer.exe` sits beside the dock).
-pub static EXPLORER_WIN_E: AtomicBool = AtomicBool::new(false);
-/// Alt is down and the switcher is up.
-static SWITCHING: AtomicBool = AtomicBool::new(false);
 
 /// The choice was made some other way.
 pub fn done_switching() {
-    SWITCHING.store(false, Relaxed);
+    KEYS.lock().unwrap_or_else(|e| e.into_inner()).switching = false;
 }
 
 /// Marks input we generate ourselves.
 const TAG: usize = 0x4b44_4f43;
+
+#[derive(Clone, Copy, Default)]
+struct Modifiers {
+    ctrl: bool,
+    shift: bool,
+    alt: bool,
+    win: bool,
+    mouse: bool,
+    key_held: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Inject {
+    DummyTap,
+    DummyThenWinUp(VIRTUAL_KEY),
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Decision {
+    swallow: bool,
+    cancel_ready: bool,
+    post: Option<usize>,
+    inject: Option<Inject>,
+}
+
+struct KeyState {
+    win: u8,
+    switching: bool,
+    a_active: bool,
+    /// Keys whose press no app has seen, so that it does not see them released either.
+    eaten: [u64; 4],
+}
+
+impl KeyState {
+    const fn new() -> Self {
+        Self { win: UP, switching: false, a_active: false, eaten: [0; 4] }
+    }
+
+    fn reset(&mut self) {
+        self.win = UP;
+        self.switching = false;
+        self.a_active = false;
+        self.eaten = [0; 4];
+    }
+
+    fn eat(&mut self, key: VIRTUAL_KEY) {
+        self.eaten[key.0 as usize / 64 % 4] |= 1u64 << (key.0 % 64);
+    }
+
+    fn take_eaten(&mut self, key: VIRTUAL_KEY) -> bool {
+        let slot = &mut self.eaten[key.0 as usize / 64 % 4];
+        let bit = 1u64 << (key.0 % 64);
+        let was = *slot & bit != 0;
+        *slot &= !bit;
+        was
+    }
+
+    fn step(&mut self, key: VIRTUAL_KEY, down: bool, ours: bool, m: Modifiers) -> Decision {
+        let mut cancel_ready = false;
+        if down && !matches!(key, VK_LWIN | VK_RWIN) && self.win == ALONE {
+            self.win = USED;
+            cancel_ready = true;
+        }
+        // Never touch Ctrl+Shift+Esc (Task Manager safeguard).
+        if key == VK_ESCAPE && m.ctrl && m.shift {
+            return Decision { cancel_ready, ..Default::default() };
+        }
+        if !down && key == VK_A {
+            self.a_active = false;
+        }
+        // Every press starts anew: a release may have gone past us.
+        let ate = self.take_eaten(key);
+        if ate && !down {
+            return Decision { swallow: true, cancel_ready, ..Default::default() };
+        }
+        if self.switching {
+            if let Some(d) = self.step_switching(key, down, m) {
+                return Decision { cancel_ready, ..d };
+            }
+        }
+        let mut d = match key {
+            VK_TAB if down && ours && m.alt && !m.ctrl && !m.win => {
+                self.eat(VK_TAB);
+                self.switching = true;
+                // Without another key press the app would open its menu when Alt is released.
+                Decision { swallow: true, cancel_ready: false, post: Some(6 + m.shift as usize), inject: Some(Inject::DummyTap) }
+            }
+            VK_LWIN | VK_RWIN if down => {
+                // Held keys repeat; only the first press counts.
+                if !m.key_held {
+                    let alone = ours && !m.ctrl && !m.shift && !m.alt && !m.mouse && !m.win;
+                    self.win = if alone { ALONE } else { USED };
+                    if alone {
+                        return Decision { swallow: false, cancel_ready, post: Some(5), inject: None };
+                    }
+                }
+                Decision::default()
+            }
+            VK_LWIN | VK_RWIN => {
+                let was = std::mem::replace(&mut self.win, UP);
+                let tapped = was == ALONE && !m.mouse;
+                if tapped {
+                    // Released again right after a key that means nothing, it does not open Start.
+                    // The synthetic release keeps key-down/key-up paired for the rest of the system.
+                    Decision { swallow: true, cancel_ready: false, post: Some(4), inject: Some(Inject::DummyThenWinUp(key)) }
+                } else {
+                    Decision::default()
+                }
+            }
+            VK_A if down && m.win && !m.ctrl && !m.shift && !m.alt => {
+                self.eat(VK_A);
+                if !std::mem::replace(&mut self.a_active, true) {
+                    // Without another key press Windows would open Start when Win is released.
+                    Decision { swallow: true, cancel_ready: false, post: Some(0), inject: Some(Inject::DummyTap) }
+                } else {
+                    Decision { swallow: true, ..Default::default() }
+                }
+            }
+            VK_A => {
+                // This press reaches the app, so its release has to as well.
+                self.a_active = false;
+                Decision::default()
+            }
+            VK_VOLUME_UP | VK_VOLUME_DOWN | VK_VOLUME_MUTE if down => {
+                self.eat(key);
+                let code = match key {
+                    VK_VOLUME_UP => 1,
+                    VK_VOLUME_DOWN => 2,
+                    _ => 3,
+                };
+                Decision { swallow: true, cancel_ready: false, post: Some(code), inject: None }
+            }
+            _ => Decision::default(),
+        };
+        d.cancel_ready |= cancel_ready;
+        d
+    }
+
+    /// Keys while the switcher is up: whether to swallow them, or `None` if they are not for it.
+    fn step_switching(&mut self, key: VIRTUAL_KEY, down: bool, m: Modifiers) -> Option<Decision> {
+        let alt = matches!(key, VK_MENU | VK_LMENU | VK_RMENU);
+        if alt && !down || !m.alt {
+            self.switching = false;
+            // Released where we could not see it, such as on the lock screen, it chooses nothing.
+            return Some(Decision { swallow: false, cancel_ready: false, post: Some(if alt { 8 } else { 9 }), inject: None });
+        }
+        let what = match key {
+            VK_TAB => 6 + m.shift as usize,
+            VK_RIGHT | VK_DOWN => 6,
+            VK_LEFT | VK_UP => 7,
+            VK_RETURN | VK_SPACE => 8,
+            VK_ESCAPE => 9,
+            _ => return None,
+        };
+        if down {
+            self.switching = what < 8;
+            self.eat(key);
+            Some(Decision { swallow: true, cancel_ready: false, post: Some(what), inject: None })
+        } else {
+            None
+        }
+    }
+}
 
 pub fn start() {
     let turn = next();
     let _ = std::thread::Builder::new().name("keys".into()).stack_size(64 << 10).spawn(move || unsafe {
         let mut m = MSG::default();
         // Creates this thread's message queue, so that a quit message cannot get lost.
-        let _ = PeekMessageW(&mut m, None, 0, 0, PM_NOREMOVE);
+        let _ = PeekMessageW(&mut m, None, WM_USER, WM_USER, PM_NOREMOVE);
         {
             let mut s = STATE.lock().unwrap();
             if s.0 != turn {
@@ -72,10 +229,7 @@ pub fn stop() {
 fn next() -> u32 {
     let mut s = STATE.lock().unwrap();
     s.0 += 1;
-    SWITCHING.store(false, Relaxed);
-    A_SWALLOWED.store(false, Relaxed);
-    E_SWALLOWED.store(false, Relaxed);
-    WIN.store(UP, Relaxed);
+    KEYS.lock().unwrap_or_else(|e| e.into_inner()).reset();
     let old = std::mem::take(&mut s.1);
     if old != 0 {
         unsafe {
@@ -98,127 +252,31 @@ unsafe extern "system" fn on_key(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
 
 /// Returns true to swallow the key.
 fn handle(key: VIRTUAL_KEY, down: bool) -> bool {
-    if down && !matches!(key, VK_LWIN | VK_RWIN) {
-        // A shortcut then, so nothing has to be kept ready.
-        if WIN.swap(USED, Relaxed) == ALONE {
-            wnd::post(WM_HOOK, 10);
-        }
-    }
-    // Every press starts anew: a release may have gone past us.
-    let ate = eaten(key);
-    if ate && !down {
-        return true;
-    }
-    if SWITCHING.load(Relaxed) {
-        if let Some(swallow) = switching(key, down) {
-            return swallow;
-        }
-    }
-    match key {
-        VK_TAB if down && OURS.load(Relaxed) && held(VK_MENU) && ![VK_CONTROL, VK_LWIN, VK_RWIN].into_iter().any(held) => {
-            eat(VK_TAB);
-            SWITCHING.store(true, Relaxed);
-            // Without another key press the app would open its menu when Alt is released.
-            tap(&[VIRTUAL_KEY(0xE8)]);
-            wnd::post(WM_HOOK, 6 + held(VK_SHIFT) as usize);
-            true
-        }
-        VK_LWIN | VK_RWIN if down => {
-            // Held keys repeat; only the first press counts.
-            if !held(key) {
-                let alone = OURS.load(Relaxed) && ![VK_CONTROL, VK_SHIFT, VK_MENU, VK_LBUTTON, VK_RBUTTON, VK_LWIN, VK_RWIN].into_iter().any(held);
-                WIN.store(if alone { ALONE } else { USED }, Relaxed);
-                if alone {
-                    wnd::post(WM_HOOK, 5);
-                }
-            }
-            false
-        }
-        VK_LWIN | VK_RWIN => {
-            let tapped = WIN.swap(UP, Relaxed) == ALONE && ![VK_LBUTTON, VK_RBUTTON].into_iter().any(held);
-            // Released again right after a key that means nothing, it does not open Start. Should
-            // Windows not take that from us, the real release has to get through.
-            let sent = tapped && send(&[(VIRTUAL_KEY(0xE8), false), (VIRTUAL_KEY(0xE8), true), (key, true)]);
-            if sent {
-                wnd::post(WM_HOOK, 4);
-            }
-            sent
-        }
-        VK_A if down && (held(VK_LWIN) || held(VK_RWIN)) && ![VK_CONTROL, VK_SHIFT, VK_MENU].into_iter().any(held) => {
-            if !A_SWALLOWED.swap(true, Relaxed) {
-                // Without another key press Windows would open Start when Win is released.
-                tap(&[VIRTUAL_KEY(0xE8)]);
-                wnd::post(WM_HOOK, 0);
-            }
-            true
-        }
-        VK_A if !down => A_SWALLOWED.swap(false, Relaxed),
-        VK_A => {
-            // This press reaches the app, so its release has to as well.
-            A_SWALLOWED.store(false, Relaxed);
-            false
-        }
-        VK_E if down && (E_SWALLOWED.load(Relaxed) || (EXPLORER_WIN_E.load(Relaxed) && (held(VK_LWIN) || held(VK_RWIN)) && ![VK_CONTROL, VK_SHIFT, VK_MENU].into_iter().any(held))) => {
-            if !E_SWALLOWED.swap(true, Relaxed) {
-                if send(&[(VIRTUAL_KEY(0xE8), false), (VIRTUAL_KEY(0xE8), true)]) {
-                    wnd::post(WM_HOOK, 11);
-                } else {
-                    E_SWALLOWED.store(false, Relaxed);
-                    return false;
-                }
-            }
-            true
-        }
-        VK_E if !down => E_SWALLOWED.swap(false, Relaxed),
-        VK_E => {
-            E_SWALLOWED.store(false, Relaxed);
-            false
-        }
-        VK_VOLUME_UP | VK_VOLUME_DOWN | VK_VOLUME_MUTE => {
-            if down {
-                wnd::post(WM_HOOK, match key { VK_VOLUME_UP => 1, VK_VOLUME_DOWN => 2, _ => 3 });
-            }
-            true
-        }
-        _ => false,
-    }
-}
-
-/// Keys while the switcher is up: whether to swallow them, or `None` if they are not for it.
-fn switching(key: VIRTUAL_KEY, down: bool) -> Option<bool> {
-    let alt = matches!(key, VK_MENU | VK_LMENU | VK_RMENU);
-    if alt && !down || !held(VK_MENU) {
-        SWITCHING.store(false, Relaxed);
-        // Released where we could not see it, such as on the lock screen, it chooses nothing.
-        wnd::post(WM_HOOK, if alt { 8 } else { 9 });
-        return None;
-    }
-    let what = match key {
-        VK_TAB => 6 + held(VK_SHIFT) as usize,
-        VK_RIGHT | VK_DOWN => 6,
-        VK_LEFT | VK_UP => 7,
-        VK_RETURN | VK_SPACE => 8,
-        VK_ESCAPE => 9,
-        _ => return None,
+    let m = Modifiers {
+        ctrl: held(VK_CONTROL),
+        shift: held(VK_SHIFT),
+        alt: held(VK_MENU),
+        win: held(VK_LWIN) || held(VK_RWIN),
+        mouse: held(VK_LBUTTON) || held(VK_RBUTTON),
+        key_held: held(key),
     };
-    if down {
-        SWITCHING.store(what < 8, Relaxed);
-        eat(key);
-        wnd::post(WM_HOOK, what);
+    let d = KEYS.lock().unwrap_or_else(|e| e.into_inner()).step(key, down, OURS.load(Relaxed), m);
+    if d.cancel_ready {
+        wnd::post(WM_HOOK, 10);
     }
-    down.then_some(true)
-}
-
-/// Keys whose press no app has seen, so that it does not see them released either.
-static EATEN: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
-
-fn eat(key: VIRTUAL_KEY) {
-    EATEN[key.0 as usize / 64 % 4].fetch_or(1 << (key.0 % 64), Relaxed);
-}
-
-fn eaten(key: VIRTUAL_KEY) -> bool {
-    let bit = 1u64 << (key.0 % 64);
-    EATEN[key.0 as usize / 64 % 4].fetch_and(!bit, Relaxed) & bit != 0
+    match d.inject {
+        Some(Inject::DummyTap) => tap(&[VIRTUAL_KEY(0xE8)]),
+        Some(Inject::DummyThenWinUp(win_key)) => {
+            if !send(&[(VIRTUAL_KEY(0xE8), false), (VIRTUAL_KEY(0xE8), true), (win_key, true)]) {
+                return false;
+            }
+        }
+        None => {}
+    }
+    if let Some(code) = d.post {
+        wnd::post(WM_HOOK, code);
+    }
+    d.swallow
 }
 
 /// Asks Windows instead of tracking key-ups, which go missing when the PC is locked with Win+L.
@@ -244,4 +302,77 @@ fn send(keys: &[(VIRTUAL_KEY, bool)]) -> bool {
     };
     let all: Vec<INPUT> = keys.iter().map(input).collect();
     unsafe { SendInput(&all, size_of::<INPUT>() as i32) as usize == all.len() }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shell_win_shortcuts_pass_through_in_pairs() {
+        for chord in [VK_E, VK_D, VK_R, VK_I] {
+            let mut st = KeyState::new();
+            let d1 = st.step(VK_LWIN, true, true, Modifiers::default());
+            assert!(!d1.swallow && d1.post == Some(5));
+            let win_held = Modifiers { win: true, ..Default::default() };
+            let d2 = st.step(chord, true, true, win_held);
+            assert!(!d2.swallow && d2.cancel_ready && d2.post.is_none(), "key {chord:?} down must pass to shell");
+            let d3 = st.step(chord, false, true, win_held);
+            assert!(!d3.swallow && d3.post.is_none(), "key {chord:?} up must pass to shell");
+            let d4 = st.step(VK_LWIN, false, true, Modifiers::default());
+            assert!(!d4.swallow && d4.post.is_none(), "Win up after chord must pass to shell");
+        }
+    }
+
+    #[test]
+    fn solo_win_tap_win_a_alt_tab_and_volume_keep_down_up_paired() {
+        let mut st = KeyState::new();
+        // Solo Win tap: down passes through, up injects DummyThenWinUp so Win stays paired.
+        let d = st.step(VK_LWIN, true, true, Modifiers::default());
+        assert!(!d.swallow && d.post == Some(5));
+        let d = st.step(VK_LWIN, false, true, Modifiers::default());
+        assert!(d.swallow && d.post == Some(4) && d.inject == Some(Inject::DummyThenWinUp(VK_LWIN)));
+
+        // Win+A: both down (including repeat) and up are swallowed, even if Win releases first.
+        let win_held = Modifiers { win: true, ..Default::default() };
+        assert!(!st.step(VK_LWIN, true, true, Modifiers::default()).swallow);
+        let d = st.step(VK_A, true, true, win_held);
+        assert!(d.swallow && d.post == Some(0) && d.inject == Some(Inject::DummyTap));
+        let rep = st.step(VK_A, true, true, win_held);
+        assert!(rep.swallow && rep.post.is_none());
+        assert!(!st.step(VK_LWIN, false, true, Modifiers::default()).swallow);
+        assert!(st.step(VK_A, false, true, Modifiers::default()).swallow);
+        // Subsequent plain A passes through in a pair.
+        assert!(!st.step(VK_A, true, true, Modifiers::default()).swallow);
+        assert!(!st.step(VK_A, false, true, Modifiers::default()).swallow);
+
+        // Alt+Tab: Tab down/up swallowed, Alt down/up pass through.
+        let alt_held = Modifiers { alt: true, ..Default::default() };
+        let d = st.step(VK_TAB, true, true, alt_held);
+        assert!(d.swallow && d.post == Some(6) && d.inject == Some(Inject::DummyTap));
+        assert!(st.step(VK_TAB, false, true, alt_held).swallow);
+        let d = st.step(VK_MENU, false, true, Modifiers::default());
+        assert!(!d.swallow && d.post == Some(8));
+
+        // Volume keys: down/up swallowed in pairs; unpaired up passes through.
+        assert!(!st.step(VK_VOLUME_UP, false, true, Modifiers::default()).swallow);
+        let d = st.step(VK_VOLUME_UP, true, true, Modifiers::default());
+        assert!(d.swallow && d.post == Some(1));
+        assert!(st.step(VK_VOLUME_UP, false, true, Modifiers::default()).swallow);
+    }
+
+    #[test]
+    fn never_touches_ctrl_shift_esc() {
+        let mut st = KeyState::new();
+        let cse = Modifiers { ctrl: true, shift: true, ..Default::default() };
+        assert!(!st.step(VK_ESCAPE, true, true, cse).swallow);
+        assert!(!st.step(VK_ESCAPE, false, true, cse).swallow);
+
+        // Even while Alt+Tab switcher is active, Ctrl+Shift+Esc passes straight through.
+        let alt = Modifiers { alt: true, ..Default::default() };
+        assert!(st.step(VK_TAB, true, true, alt).swallow);
+        let alt_cse = Modifiers { ctrl: true, shift: true, alt: true, ..Default::default() };
+        assert!(!st.step(VK_ESCAPE, true, true, alt_cse).swallow);
+        assert!(!st.step(VK_ESCAPE, false, true, alt_cse).swallow);
+    }
 }

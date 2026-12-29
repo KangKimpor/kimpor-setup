@@ -88,11 +88,13 @@ programs work and are installed.
 From the Dock's side:
 
 - When `kimpor-shell` is running (`KimporShellHost`) and `kimpor-explorer.exe` sits next to
-  `kimpors-dock.exe`, folders opened from the dock (including the Recycle Bin), the launcher and
-  `Win+E` launch `kimpor-explorer.exe`; otherwise Windows handles them as before.
-- Choosing **Windows 11 Taskbar** in the dock's settings menu writes `taskbar=windows11` to
-  `shell.ini`, releases the dock's tray host, hooks and work area, notifies `KimporShellHost` and
-  quits the dock.
+  `kimpors-dock.exe`, folders opened from the dock (including the Recycle Bin) and the launcher
+  open in `kimpor-explorer.exe`; `Win+E/D/R/I` stay with `kimpor-shell`, and Windows handles folders
+  as before when Explorer is the shell.
+- Choosing **Windows 11 Taskbar** or **Quit** in the dock's settings menu under `kimpor-shell`
+  writes `taskbar=windows11` to `shell.ini` and notifies `KimporShellHost` before quitting (staying
+  running with an error if either fails). Starting `kimpors-dock.exe` by hand while the stored
+  choice is `windows11` switches `shell.ini` to `kimpor` and notifies the shell.
 
 ## Building
 
