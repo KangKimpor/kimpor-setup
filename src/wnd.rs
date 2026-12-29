@@ -261,6 +261,9 @@ pub fn raise_topmost(hwnd: HWND) {
 }
 
 pub fn show(hwnd: HWND, on: bool) {
+    if cfg!(feature = "snapshot") {
+        return;
+    }
     unsafe {
         let _ = ShowWindow(hwnd, if on { SW_SHOWNA } else { SW_HIDE });
         if !on {
@@ -303,6 +306,9 @@ pub fn pasted() -> String {
 /// where it was a key that asked and not a click on us, we send some. (Borrowing the input queue of
 /// the app in front would work too, but if that app hangs, so do we.)
 pub fn focus(hwnd: HWND) {
+    if cfg!(feature = "snapshot") {
+        return;
+    }
     use windows::Win32::UI::Input::KeyboardAndMouse::VIRTUAL_KEY;
     for _ in 0..3 {
         unsafe {
