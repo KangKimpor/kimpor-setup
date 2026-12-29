@@ -1,5 +1,9 @@
 //! Address bar text parsing and breadcrumb segment construction.
+//! Fixes #27: `shell:Desktop`, `shell:Documents`, `shell:Pictures`, etc. resolve via
+//! `SHGetKnownFolderPath` (`KnownFolders::resolve()`) so redirected folders (e.g. `D:\Pictures`
+//! or OneDrive) work accurately.
 
+use crate::fs_enum::KnownFolders;
 use crate::model::{strip_verbatim_prefix, Location};
 use std::path::{Path, PathBuf};
 
@@ -91,28 +95,22 @@ fn is_zip_container_path(s: &str) -> bool {
     lower.ends_with(".zip") || lower.contains(".zip\\")
 }
 
+/// Resolves `shell:...` aliases using the OS Known Folders (`SHGetKnownFolderPath`), honoring
+/// redirected Desktop / Downloads / Documents / Pictures / Music / Videos folders (fixes #27).
 fn resolve_known_shell_alias(lower: &str) -> Option<Location> {
-    let key = match lower {
-        "shell:desktop" => "DESKTOP",
-        "shell:downloads" => "DOWNLOADS",
-        "shell:personal" | "shell:documents" => "DOCUMENTS",
-        "shell:my pictures" | "shell:pictures" => "PICTURES",
-        "shell:my music" | "shell:music" => "MUSIC",
-        "shell:my video" | "shell:videos" => "VIDEOS",
-        "shell:profile" => "PROFILE",
-        _ => return None,
-    };
-    let profile = std::env::var_os("USERPROFILE").map(PathBuf::from)?;
-    let path = match key {
-        "PROFILE" => profile,
-        "DESKTOP" => profile.join("Desktop"),
-        "DOWNLOADS" => profile.join("Downloads"),
-        "DOCUMENTS" => profile.join("Documents"),
-        "PICTURES" => profile.join("Pictures"),
-        "MUSIC" => profile.join("Music"),
-        "VIDEOS" => profile.join("Videos"),
-        _ => return None,
-    };
+    let kf = KnownFolders::resolve();
+    let profile = std::env::var_os("USERPROFILE").map(PathBuf::from);
+    let path = match lower {
+        "shell:desktop" => kf.desktop.or_else(|| profile.map(|p| p.join("Desktop"))),
+        "shell:downloads" => kf.downloads.or_else(|| profile.map(|p| p.join("Downloads"))),
+        "shell:personal" | "shell:documents" => kf.documents.or_else(|| profile.map(|p| p.join("Documents"))),
+        "shell:my pictures" | "shell:pictures" => kf.pictures.or_else(|| profile.map(|p| p.join("Pictures"))),
+        "shell:my music" | "shell:music" => kf.music.or_else(|| profile.map(|p| p.join("Music"))),
+        "shell:my video" | "shell:videos" => kf.videos.or_else(|| profile.map(|p| p.join("Videos"))),
+        "shell:recent" => kf.recent,
+        "shell:profile" => profile,
+        _ => None,
+    }?;
     Some(Location::Path(path))
 }
 
@@ -183,7 +181,6 @@ pub fn build_breadcrumbs(loc: &Location) -> Vec<Breadcrumb> {
             let clean = strip_verbatim_prefix(p);
             let mut crumbs = Vec::new();
             if clean.starts_with(r"\\") {
-                // UNC path: \\server\share\sub
                 crumbs.push(Breadcrumb {
                     label: "Network".to_string(),
                     location: Location::Network,
@@ -237,7 +234,6 @@ pub fn build_breadcrumbs(loc: &Location) -> Vec<Breadcrumb> {
             crumbs
         }
         Location::Shell { display_name, parsing_name } => {
-            // If it's a path-like shell container (e.g. C:\foo\archive.zip\inner), build hierarchical crumbs.
             if parsing_name.len() >= 3
                 && parsing_name.as_bytes()[0].is_ascii_alphabetic()
                 && parsing_name.as_bytes()[1] == b':'
@@ -314,6 +310,20 @@ mod tests {
         );
         assert_eq!(parse_address("shell:MyComputerFolder", None), Location::ThisPc);
         assert_eq!(parse_address("Network", None), Location::Network);
+    }
+
+    #[test]
+    fn regression_27_shell_aliases_match_os_known_folders() {
+        let kf = KnownFolders::resolve();
+        if let Some(pics) = kf.pictures {
+            assert_eq!(parse_address("shell:Pictures", None), Location::Path(pics));
+        }
+        if let Some(docs) = kf.documents {
+            assert_eq!(parse_address("shell:Documents", None), Location::Path(docs));
+        }
+        if let Some(desk) = kf.desktop {
+            assert_eq!(parse_address("shell:Desktop", None), Location::Path(desk));
+        }
     }
 
     #[test]

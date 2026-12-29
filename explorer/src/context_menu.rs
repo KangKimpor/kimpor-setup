@@ -18,17 +18,17 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::Shell::Common::ITEMIDLIST;
 use windows::Win32::UI::Shell::{
-    BHID_SFUIObject, IContextMenu, IContextMenu2, IContextMenu3, IShellItem,
-    SHCreateItemFromParsingName, SHCreateShellItemArrayFromIDLists, SHParseDisplayName,
+    BHID_SFObject, BHID_SFUIObject, IContextMenu, IContextMenu2, IContextMenu3, IShellFolder,
+    IShellItem, SHCreateItemFromParsingName, SHCreateShellItemArrayFromIDLists, SHParseDisplayName,
     CMF_EXPLORE, CMF_NORMAL, CMIC_MASK_PTINVOKE, CMINVOKECOMMANDINFOEX, SEE_MASK_UNICODE,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow, DispatchMessageW,
-    GetMessageW, GetWindowLongPtrW, RegisterClassExW, SetForegroundWindow, SetWindowLongPtrW,
-    ShowWindow, TrackPopupMenuEx, TranslateMessage, CS_DROPSHADOW, CS_HREDRAW, CS_VREDRAW,
-    GWLP_USERDATA, MSG, SW_SHOWNOACTIVATE, SW_SHOWNORMAL, TPM_LEFTALIGN, TPM_RETURNCMD,
+    GetMessageW, GetWindowLongPtrW, PostQuitMessage, RegisterClassExW, SetForegroundWindow,
+    SetWindowLongPtrW, ShowWindow, TrackPopupMenuEx, TranslateMessage, CS_DROPSHADOW, CS_HREDRAW,
+    CS_VREDRAW, GWLP_USERDATA, MSG, SW_SHOWNOACTIVATE, SW_SHOWNORMAL, TPM_LEFTALIGN, TPM_RETURNCMD,
     TPM_RIGHTBUTTON, WM_ACTIVATE, WM_CREATE, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_KILLFOCUS,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MEASUREITEM, WM_MENUCHAR, WM_MOUSEMOVE, WM_PAINT,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MEASUREITEM, WM_MENUCHAR, WM_MOUSEMOVE, WM_PAINT, WM_QUIT,
     WM_RBUTTONUP, WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
@@ -199,17 +199,25 @@ pub fn show_win11_menu(
         let _ = SetForegroundWindow(hwnd);
         let _ = windows::Win32::Graphics::Gdi::InvalidateRect(Some(hwnd), None, false);
 
-        // Modal popup loop that exits cleanly on click, Escape, or focus loss.
+        // Modal popup loop that exits cleanly on click, Escape, focus loss, or WM_QUIT.
+        // Never swallows WM_QUIT (fixes #20).
         let mut msg = MSG::default();
         while !(*state_ptr).closed {
             let ret = GetMessageW(&mut msg, None, 0, 0);
-            if ret.0 <= 0 {
+            if ret.0 == 0 {
+                PostQuitMessage(msg.wParam.0 as i32);
+                break;
+            }
+            if ret.0 < 0 {
+                break;
+            }
+            if msg.message == WM_QUIT {
+                PostQuitMessage(msg.wParam.0 as i32);
                 break;
             }
             if msg.message == WM_LBUTTONDOWN || msg.message == WM_RBUTTONUP {
                 if msg.hwnd != hwnd {
                     (*state_ptr).closed = true;
-                    // Re-post click if it was outside? Simply dismiss cleanly.
                     break;
                 }
             }
@@ -531,47 +539,115 @@ pub fn show_system_context_menu(hwnd: HWND, parsing_names: &[String], screen_x: 
             m
         };
 
-        let Ok(hmenu) = CreatePopupMenu() else { return };
-        const FIRST_ID: u32 = 1;
-        const LAST_ID: u32 = 0x7FFF;
-        if cm
-            .QueryContextMenu(hmenu, 0, FIRST_ID, LAST_ID, CMF_NORMAL | CMF_EXPLORE)
-            .is_err()
-        {
-            let _ = DestroyMenu(hmenu);
-            return;
-        }
+        track_and_invoke_icontextmenu(hwnd, &cm, screen_x, screen_y);
+    }
+}
 
-        ACTIVE_ICM2.with(|c| *c.borrow_mut() = cm.cast::<IContextMenu2>().ok());
-        ACTIVE_ICM3.with(|c| *c.borrow_mut() = cm.cast::<IContextMenu3>().ok());
-
-        let cmd = TrackPopupMenuEx(
-            hmenu,
-            (TPM_RETURNCMD | TPM_LEFTALIGN | TPM_RIGHTBUTTON).0,
-            screen_x,
-            screen_y,
-            hwnd,
+/// Hosts the real Windows folder BACKGROUND `IContextMenu` ("Show more options" on empty folder
+/// area) via `IShellFolder::CreateViewObject::<IContextMenu>(hwnd)` so users get View/Sort/New/
+/// Open in Terminal/Properties rather than the folder object's own Cut/Delete menu (fixes #35).
+pub fn show_background_system_context_menu(
+    hwnd: HWND,
+    folder_parsing_name: &str,
+    screen_x: i32,
+    screen_y: i32,
+) {
+    unsafe {
+        let Ok(item) = SHCreateItemFromParsingName::<_, _, IShellItem>(
+            &HSTRING::from(folder_parsing_name),
             None,
-        );
+        ) else {
+            return;
+        };
+        let Ok(folder) = item.BindToHandler::<_, IShellFolder>(None, &BHID_SFObject) else {
+            return;
+        };
+        let Ok(cm) = folder.CreateViewObject::<IContextMenu>(hwnd) else {
+            return;
+        };
+        track_and_invoke_icontextmenu(hwnd, &cm, screen_x, screen_y);
+    }
+}
 
-        ACTIVE_ICM2.with(|c| *c.borrow_mut() = None);
-        ACTIVE_ICM3.with(|c| *c.borrow_mut() = None);
-
-        if cmd.0 > 0 {
-            let offset = (cmd.0 as u32).saturating_sub(FIRST_ID);
-            let ici = CMINVOKECOMMANDINFOEX {
-                cbSize: size_of::<CMINVOKECOMMANDINFOEX>() as u32,
-                fMask: SEE_MASK_UNICODE | CMIC_MASK_PTINVOKE,
-                hwnd,
-                lpVerb: PCSTR(offset as usize as *const u8),
-                lpVerbW: PCWSTR(offset as usize as *const u16),
-                nShow: SW_SHOWNORMAL.0,
-                ptInvoke: POINT { x: screen_x, y: screen_y },
-                ..Default::default()
-            };
-            let _ = cm.InvokeCommand((&ici as *const CMINVOKECOMMANDINFOEX).cast());
-        }
-
+unsafe fn track_and_invoke_icontextmenu(
+    hwnd: HWND,
+    cm: &IContextMenu,
+    screen_x: i32,
+    screen_y: i32,
+) {
+    let Ok(hmenu) = CreatePopupMenu() else { return };
+    const FIRST_ID: u32 = 1;
+    const LAST_ID: u32 = 0x7FFF;
+    if cm
+        .QueryContextMenu(hmenu, 0, FIRST_ID, LAST_ID, CMF_NORMAL | CMF_EXPLORE)
+        .is_err()
+    {
         let _ = DestroyMenu(hmenu);
+        return;
+    }
+
+    ACTIVE_ICM2.with(|c| *c.borrow_mut() = cm.cast::<IContextMenu2>().ok());
+    ACTIVE_ICM3.with(|c| *c.borrow_mut() = cm.cast::<IContextMenu3>().ok());
+
+    let cmd = TrackPopupMenuEx(
+        hmenu,
+        (TPM_RETURNCMD | TPM_LEFTALIGN | TPM_RIGHTBUTTON).0,
+        screen_x,
+        screen_y,
+        hwnd,
+        None,
+    );
+
+    ACTIVE_ICM2.with(|c| *c.borrow_mut() = None);
+    ACTIVE_ICM3.with(|c| *c.borrow_mut() = None);
+
+    if cmd.0 > 0 {
+        let offset = (cmd.0 as u32).saturating_sub(FIRST_ID);
+        let ici = CMINVOKECOMMANDINFOEX {
+            cbSize: size_of::<CMINVOKECOMMANDINFOEX>() as u32,
+            fMask: SEE_MASK_UNICODE | CMIC_MASK_PTINVOKE,
+            hwnd,
+            lpVerb: PCSTR(offset as usize as *const u8),
+            lpVerbW: PCWSTR(offset as usize as *const u16),
+            nShow: SW_SHOWNORMAL.0,
+            ptInvoke: POINT { x: screen_x, y: screen_y },
+            ..Default::default()
+        };
+        let _ = cm.InvokeCommand((&ici as *const CMINVOKECOMMANDINFOEX).cast());
+    }
+
+    let _ = DestroyMenu(hmenu);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Regression test for #35: folder background IContextMenu uses IShellFolder::CreateViewObject
+    /// and populates real folder-background commands without crashing.
+    #[test]
+    fn regression_35_background_shell_context_menu_queries_folder_view_object() {
+        let dir = std::env::temp_dir().join(format!("kimpor-reg35-bg-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        unsafe {
+            let _ = windows::Win32::System::Com::CoInitializeEx(
+                None,
+                windows::Win32::System::Com::COINIT_APARTMENTTHREADED,
+            );
+            let item: IShellItem =
+                SHCreateItemFromParsingName(&HSTRING::from(dir.as_os_str()), None).unwrap();
+            let folder: IShellFolder = item.BindToHandler(None, &BHID_SFObject).unwrap();
+            let cm: IContextMenu = folder.CreateViewObject(HWND::default()).unwrap();
+            let hmenu = CreatePopupMenu().unwrap();
+            let res = cm.QueryContextMenu(hmenu, 0, 1, 0x7FFF, CMF_NORMAL | CMF_EXPLORE);
+            assert!(res.is_ok(), "QueryContextMenu on folder background failed: {res:?}");
+            let count = windows::Win32::UI::WindowsAndMessaging::GetMenuItemCount(Some(hmenu));
+            assert!(count > 0, "expected background menu items, got {count}");
+            let _ = DestroyMenu(hmenu);
+            windows::Win32::System::Com::CoUninitialize();
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

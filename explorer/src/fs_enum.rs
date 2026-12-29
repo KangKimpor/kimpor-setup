@@ -13,7 +13,8 @@ use windows::Win32::Storage::FileSystem::{
     FindClose, FindExInfoBasic, FindExSearchNameMatch, FindFirstFileExW, FindNextFileW,
     GetDiskFreeSpaceExW, GetDriveTypeW, GetLogicalDriveStringsW, GetVolumeInformationW,
     FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_READONLY,
-    FILE_ATTRIBUTE_SYSTEM, FIND_FIRST_EX_LARGE_FETCH, WIN32_FIND_DATAW,
+    FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_SYSTEM, FIND_FIRST_EX_LARGE_FETCH,
+    WIN32_FIND_DATAW,
 };
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, IPersistFile,
@@ -166,6 +167,7 @@ pub fn enumerate_directory(
                 let is_hidden = (attrs & FILE_ATTRIBUTE_HIDDEN.0) != 0;
                 let is_system = (attrs & FILE_ATTRIBUTE_SYSTEM.0) != 0;
                 let is_readonly = (attrs & FILE_ATTRIBUTE_READONLY.0) != 0;
+                let is_reparse_point = (attrs & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0;
 
                 if show_hidden || (!is_hidden && !is_system) {
                     let full_path = display_dir.join(&name);
@@ -203,6 +205,7 @@ pub fn enumerate_directory(
                         is_hidden,
                         is_system,
                         is_readonly,
+                        is_reparse_point,
                         size,
                         modified: ft_to_u64(data.ftLastWriteTime),
                         created: ft_to_u64(data.ftCreationTime),
@@ -514,6 +517,7 @@ unsafe fn shell_item_to_entry(item: &IShellItem, is_recycle: bool) -> Option<Fil
         is_hidden,
         is_system,
         is_readonly,
+        is_reparse_point: false,
         size,
         modified: if date_deleted != 0 && modified == 0 {
             date_deleted
@@ -589,6 +593,7 @@ pub fn enumerate_recent(limit: usize, cancel: &AtomicBool) -> Vec<FileEntry> {
                 is_hidden: false,
                 is_system: false,
                 is_readonly: meta.permissions().readonly(),
+                is_reparse_point: false,
                 size: if is_dir { 0 } else { meta.len() },
                 modified: lnk.modified,
                 created: 0,
@@ -617,7 +622,8 @@ unsafe fn resolve_lnk(path: &Path) -> Option<PathBuf> {
     Some(PathBuf::from(String::from_utf16_lossy(&buf[..len])))
 }
 
-/// Cancellable recursive search streaming batches of matches off the UI thread.
+/// Cancellable recursive filesystem search streaming batches off the UI thread.
+/// Never traverses directory junctions or symlinks (`is_reparse_point`, fixes #22).
 pub fn search_recursive<F>(
     root: &Path,
     query: &str,
@@ -646,11 +652,61 @@ pub fn search_recursive<F>(
             if cancel.load(Ordering::Relaxed) {
                 return;
             }
-            if e.is_dir {
+            if e.is_dir && !e.is_reparse_point {
                 stack.push(e.path.clone());
             }
             if e.name.to_lowercase().contains(&needle) {
                 e.original_location = dir.to_string_lossy().into_owned();
+                batch.push(e);
+                if batch.len() >= 64 {
+                    on_batch(std::mem::take(&mut batch));
+                }
+            }
+        }
+    }
+
+    if !batch.is_empty() && !cancel.load(Ordering::Relaxed) {
+        on_batch(batch);
+    }
+}
+
+/// Searches strictly inside a virtual shell container (Recycle Bin, Network, `.zip`, MTP)
+/// without ever falling back to `%USERPROFILE%` (fixes #22).
+pub fn search_shell_location<F>(
+    loc: &Location,
+    query: &str,
+    show_hidden: bool,
+    cancel: &AtomicBool,
+    mut on_batch: F,
+) where
+    F: FnMut(Vec<FileEntry>),
+{
+    let needle = query.trim().to_lowercase();
+    if needle.is_empty() {
+        return;
+    }
+    let recurse_children = matches!(loc, Location::Shell { .. });
+    let mut stack = vec![loc.clone()];
+    let mut batch = Vec::with_capacity(64);
+
+    while let Some(cur) = stack.pop() {
+        if cancel.load(Ordering::Relaxed) {
+            return;
+        }
+        let Ok(entries) = enumerate_shell_location(&cur, show_hidden, cancel) else {
+            continue;
+        };
+        for e in entries {
+            if cancel.load(Ordering::Relaxed) {
+                return;
+            }
+            if recurse_children && e.is_dir && !e.parsing_name.is_empty() {
+                stack.push(Location::Shell {
+                    display_name: e.name.clone(),
+                    parsing_name: e.parsing_name.clone(),
+                });
+            }
+            if e.name.to_lowercase().contains(&needle) {
                 batch.push(e);
                 if batch.len() >= 64 {
                     on_batch(std::mem::take(&mut batch));
@@ -697,7 +753,43 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
 
         assert_eq!(count, 10_000);
-        // Should finish quickly off-thread.
         assert!(elapsed.as_secs() < 10, "enumeration took {elapsed:?}");
+    }
+
+    /// Regression test for #22: search must not follow directory junctions (prevents loops).
+    #[test]
+    fn regression_22_search_does_not_follow_junction() {
+        let root = std::env::temp_dir().join(format!("kimpor-junc-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let sub = root.join("real_sub");
+        let outside = std::env::temp_dir().join(format!("kimpor-junc-out-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&outside);
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(sub.join("target_in_sub.txt"), "ok").unwrap();
+        std::fs::write(outside.join("target_in_junction.txt"), "must not visit").unwrap();
+
+        // Create an NTFS junction inside `root` pointing to `outside` (and a loop junction to `root`).
+        let junc = root.join("link_to_out");
+        let loop_junc = sub.join("loop_to_root");
+        let _ = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J", &junc.to_string_lossy(), &outside.to_string_lossy()])
+            .output();
+        let _ = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J", &loop_junc.to_string_lossy(), &root.to_string_lossy()])
+            .output();
+
+        let cancel = AtomicBool::new(false);
+        let mut found = Vec::new();
+        search_recursive(&root, "target_", false, &cancel, |b| found.extend(b));
+
+        // Remove junctions safely before cleanup
+        let _ = std::fs::remove_dir(&junc);
+        let _ = std::fs::remove_dir(&loop_junc);
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&outside);
+
+        let names: Vec<&str> = found.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, vec!["target_in_sub.txt"]);
     }
 }
