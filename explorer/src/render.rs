@@ -129,6 +129,95 @@ struct CachedFormat {
     ellipsis: Option<IDWriteInlineObject>,
 }
 
+/// Process-wide (per UI thread) GPU resources. Creating a hardware D3D11 device costs
+/// 100+ ms, so every window shares one device, DXGI factory, D2D device, and D2D factory.
+#[derive(Clone)]
+struct GpuParts {
+    factory: ID2D1Factory1,
+    d3d: ID3D11Device,
+    dxgi_dev: IDXGIDevice,
+    dxgi_factory: IDXGIFactory2,
+    d2d_device: ID2D1Device,
+}
+
+enum SharedGpu {
+    Uninit,
+    Failed,
+    Ready(GpuParts),
+}
+
+thread_local! {
+    static SHARED_GPU: RefCell<SharedGpu> = const { RefCell::new(SharedGpu::Uninit) };
+}
+
+impl GpuParts {
+    unsafe fn create() -> Result<Self> {
+        let factory: ID2D1Factory1 = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
+        let flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT;
+        let mut d3d = None;
+        let hr = D3D11CreateDevice(
+            None,
+            D3D_DRIVER_TYPE_HARDWARE,
+            Default::default(),
+            flags,
+            None,
+            D3D11_SDK_VERSION,
+            Some(&mut d3d),
+            None,
+            None,
+        );
+        if hr.is_err() {
+            D3D11CreateDevice(
+                None,
+                D3D_DRIVER_TYPE_WARP,
+                Default::default(),
+                flags,
+                None,
+                D3D11_SDK_VERSION,
+                Some(&mut d3d),
+                None,
+                None,
+            )?;
+        }
+        let d3d = d3d.unwrap();
+        let dxgi_dev: IDXGIDevice = d3d.cast()?;
+        let adapter = dxgi_dev.GetAdapter()?;
+        let dxgi_factory: IDXGIFactory2 = adapter.GetParent()?;
+        let d2d_device = factory.CreateDevice(&dxgi_dev)?;
+        Ok(Self {
+            factory,
+            d3d,
+            dxgi_dev,
+            dxgi_factory,
+            d2d_device,
+        })
+    }
+}
+
+fn shared_gpu() -> Option<GpuParts> {
+    SHARED_GPU.with(|cell| {
+        let mut state = cell.borrow_mut();
+        match &*state {
+            SharedGpu::Ready(gpu) => Some(gpu.clone()),
+            SharedGpu::Failed => None,
+            SharedGpu::Uninit => {
+                let created = unsafe { GpuParts::create() };
+                match created {
+                    Ok(gpu) => {
+                        let parts = gpu.clone();
+                        *state = SharedGpu::Ready(gpu);
+                        Some(parts)
+                    }
+                    Err(_) => {
+                        *state = SharedGpu::Failed;
+                        None
+                    }
+                }
+            }
+        }
+    })
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 struct LayoutShape {
     fmt: FormatKey,
@@ -174,12 +263,19 @@ impl Renderer {
         let w = width_px.max(1);
         let h = height_px.max(1);
         unsafe {
-            let factory: ID2D1Factory1 = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
             let dwrite: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
+            let gpu = shared_gpu();
+            let factory: ID2D1Factory1 = match &gpu {
+                Some(g) => g.factory.clone(),
+                None => D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?,
+            };
 
-            let (backend, transparent_backdrop) = match Self::create_dcomp(&factory, hwnd, w, h, dpi) {
-                Ok(b) => (b, mica_ok),
-                Err(_) => (Self::create_hwnd_rt(&factory, hwnd, w, h, dpi)?, false),
+            let (backend, transparent_backdrop) = match &gpu {
+                Some(g) => match Self::create_dcomp(g, hwnd, w, h, dpi) {
+                    Ok(b) => (b, mica_ok),
+                    Err(_) => (Self::create_hwnd_rt(&factory, hwnd, w, h, dpi)?, false),
+                },
+                None => (Self::create_hwnd_rt(&factory, hwnd, w, h, dpi)?, false),
             };
             let rt_cache = backend.render_target()?;
 
@@ -211,43 +307,12 @@ impl Renderer {
     }
 
     unsafe fn create_dcomp(
-        factory: &ID2D1Factory1,
+        gpu: &GpuParts,
         hwnd: HWND,
         w: u32,
         h: u32,
         dpi: f32,
     ) -> Result<Backend> {
-        let flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT;
-        let mut d3d = None;
-        let hr = D3D11CreateDevice(
-            None,
-            D3D_DRIVER_TYPE_HARDWARE,
-            Default::default(),
-            flags,
-            None,
-            D3D11_SDK_VERSION,
-            Some(&mut d3d),
-            None,
-            None,
-        );
-        if hr.is_err() {
-            D3D11CreateDevice(
-                None,
-                D3D_DRIVER_TYPE_WARP,
-                Default::default(),
-                flags,
-                None,
-                D3D11_SDK_VERSION,
-                Some(&mut d3d),
-                None,
-                None,
-            )?;
-        }
-        let d3d = d3d.unwrap();
-        let dxgi_dev: IDXGIDevice = d3d.cast()?;
-        let adapter = dxgi_dev.GetAdapter()?;
-        let dxgi_factory: IDXGIFactory2 = adapter.GetParent()?;
-
         let desc = DXGI_SWAP_CHAIN_DESC1 {
             Width: w,
             Height: h,
@@ -261,14 +326,15 @@ impl Renderer {
             AlphaMode: DXGI_ALPHA_MODE_PREMULTIPLIED,
             Flags: 0,
         };
-        let swap_chain = dxgi_factory.CreateSwapChainForComposition(&dxgi_dev, &desc, None)?;
+        let swap_chain =
+            gpu.dxgi_factory
+                .CreateSwapChainForComposition(&gpu.dxgi_dev, &desc, None)?;
 
-        let d2d_device = factory.CreateDevice(&dxgi_dev)?;
-        let dc = d2d_device.CreateDeviceContext(Default::default())?;
+        let dc = gpu.d2d_device.CreateDeviceContext(Default::default())?;
         dc.SetDpi(dpi, dpi);
         dc.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
 
-        let dcomp: IDCompositionDevice = DCompositionCreateDevice(&dxgi_dev)?;
+        let dcomp: IDCompositionDevice = DCompositionCreateDevice(&gpu.dxgi_dev)?;
         // `topmost = false` keeps our Direct2D surface BEHIND native WS_CHILD EDIT windows!
         let target = dcomp.CreateTargetForHwnd(hwnd, false)?;
         let visual = dcomp.CreateVisual()?;
@@ -278,8 +344,8 @@ impl Renderer {
 
         let back_bmp = Self::bind_back_buffer(&dc, &swap_chain, dpi)?;
         Ok(Backend::DComp {
-            _d3d: d3d,
-            _d2d_device: d2d_device,
+            _d3d: gpu.d3d.clone(),
+            _d2d_device: gpu.d2d_device.clone(),
             dc,
             swap_chain,
             dcomp,
@@ -394,7 +460,8 @@ impl Renderer {
         let w = self.width_px.max(1);
         let h = self.height_px.max(1);
         unsafe {
-            if let Ok(b) = Self::create_dcomp(&self.factory, self.hwnd, w, h, self.dpi) {
+            let dcomp = shared_gpu().and_then(|g| Self::create_dcomp(&g, self.hwnd, w, h, self.dpi).ok());
+            if let Some(b) = dcomp {
                 if let Ok(rt) = b.render_target() {
                     self.backend = b;
                     self.rt_cache = rt;
