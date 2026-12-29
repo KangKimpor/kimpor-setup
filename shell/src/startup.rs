@@ -214,6 +214,12 @@ pub fn execute_startup_items(store: &mut impl StartupStore) -> Vec<StartupItem> 
 }
 
 /// Returns true and records `luid` if startup has not yet run for this Windows logon session.
+///
+/// Deliberately stored under `config_dir` (`startup-luid.txt`, keyed by logon session LUID) rather
+/// than Windows' `Explorer\SessionInfo\<sid>\RunStuffHasBeenRun` / `StartupHasBeenRun` keys:
+/// `kimpor-guard.exe` pre-creates those Explorer keys before starting `ShellAppRuntime.exe` so
+/// `ShellAppRuntime` skips startup apps, while `kimpor-shell.exe` still runs them exactly once
+/// per sign-in (honouring `StartupApproved`).
 pub fn claim_startup_for_session(config_dir: &Path, luid: u64) -> bool {
     let marker = config_dir.join("startup-luid.txt");
     let tag = format!("{luid:016x}");

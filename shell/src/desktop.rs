@@ -282,11 +282,16 @@ impl DesktopWindow {
     pub fn reload_wallpaper(&self) {
         let tx = self.tx.clone();
         let hwnd_raw = self.hwnd.0 as isize;
+        let cfg_dir = self.config_dir.clone();
         let _ = std::thread::Builder::new()
             .name("desktop-wallpaper".into())
             .stack_size(256 << 10)
             .spawn(move || {
                 let data = load_wallpaper_async();
+                if let Some((r, g, b)) = average_wallpaper_rgb(&data.bgra) {
+                    let _ = std::fs::create_dir_all(&cfg_dir);
+                    let _ = std::fs::write(cfg_dir.join("desktop-colour.txt"), format!("{r} {g} {b}\n"));
+                }
                 let _ = tx.send(WorkerMsg::Wallpaper(data));
                 unsafe {
                     let _ = PostMessageW(
@@ -1157,6 +1162,25 @@ fn draw_wallpaper(
             }
         }
     }
+}
+
+fn average_wallpaper_rgb(bgra: &[u8]) -> Option<(u8, u8, u8)> {
+    let pixels = bgra.len() / 4;
+    if pixels == 0 {
+        return None;
+    }
+    let step = (pixels / 4096).max(1);
+    let (mut sr, mut sg, mut sb, mut n) = (0u64, 0u64, 0u64, 0u64);
+    let mut i = 0usize;
+    while i < pixels {
+        let off = i * 4;
+        sb += bgra[off] as u64;
+        sg += bgra[off + 1] as u64;
+        sr += bgra[off + 2] as u64;
+        n += 1;
+        i += step;
+    }
+    (n > 0).then(|| ((sr / n) as u8, (sg / n) as u8, (sb / n) as u8))
 }
 
 fn load_wallpaper_async() -> WallpaperData {
