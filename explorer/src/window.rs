@@ -2110,9 +2110,7 @@ impl ExplorerWindow {
                     if clear_cut && error.is_none() && !aborted {
                         self.cut_paths.clear();
                     }
-                    if let Some(u) = undo {
-                        self.undo.push(u);
-                    }
+                    self.undo.restore_if_aborted(undo);
                     if let Some(idx) = self.tabs.iter().position(|t| t.id == tab_id) {
                         let same_dir = op_dir
                             .as_ref()

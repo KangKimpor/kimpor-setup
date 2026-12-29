@@ -145,6 +145,7 @@ impl MediaWorker {
         q.icon_jobs.retain(|r| r.generation == 0 || r.generation == gen);
     }
 
+    #[cfg(test)]
     pub fn current_generation(&self) -> u64 {
         let (lock, _) = &*self.state;
         lock.lock().unwrap().current_icon_gen
