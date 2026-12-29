@@ -57,6 +57,7 @@ Run `kimpors-dock.exe`. The first start copies the apps pinned to your taskbar.
 | `kimpors-dock.exe --autostart` | Start at login (does nothing if already running; under `kimpor-shell`, writes nothing new at sign-in) |
 | `kimpors-dock.exe --quit` | Quit and restore the taskbar |
 | `kimpors-dock.exe --restore` | Only restore the taskbar, for example after ending the process in Task Manager |
+| `kimpors-dock.exe --self-test` | Exit 0 at once without touching the desktop, registry or config (used by the installer) |
 
 Settings are in `%APPDATA%\KimporsDock\config.ini`. The shell taskbar choice (`taskbar=windows11|kimpor`)
 lives in `%APPDATA%\KimporsDock\shell.ini`.
