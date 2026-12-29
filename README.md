@@ -97,6 +97,31 @@ From the Dock's side:
   running with an error if either fails). Starting `kimpors-dock.exe` by hand while the stored
   choice is `windows11` switches `shell.ini` to `kimpor` and notifies the shell.
 
+### Trying it
+
+The replacement has **not been tested at a real Windows sign-in**. Test it first in a virtual
+machine with a snapshot you can roll back to.
+
+```powershell
+./build-bundle.ps1
+# Install and add Start menu shortcuts. Explorer stays your shell.
+powershell -ExecutionPolicy Bypass -File .\dist\install.ps1
+# Replace Explorer for this account, then sign out and back in.
+powershell -ExecutionPolicy Bypass -File .\dist\install.ps1 -ReplaceShell
+# Put Explorer back, then sign out and back in.
+powershell -ExecutionPolicy Bypass -File .\dist\install.ps1 -Restore
+```
+
+If the screen is unusable: hold Shift while signing in, or press `Ctrl+Shift+Esc`, choose
+**Run new task**, open `cmd`, and run
+
+```
+reg delete "HKCU\Software\Microsoft\Windows NT\CurrentVersion\Winlogon" /v Shell /f
+explorer.exe
+```
+
+Then run `install.ps1 -Restore` to also put folder opening back to Explorer.
+
 ## Building
 
 Needs [Rust](https://rustup.rs) and the *Desktop development with C++* workload of the Visual Studio
