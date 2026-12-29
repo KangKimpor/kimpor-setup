@@ -70,6 +70,7 @@ pub enum Event {
     Hook(HookKey),
     DisplayChanged,
     WallpaperChanged,
+    WorkAreaChanged,
     SettingsChanged,
     PowerChanged,
     /// The display was switched on or off.
@@ -392,7 +393,11 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
         }
         WM_TOGGLE => push(Event::Hook(HookKey::ControlCenter)),
         WM_DISPLAYCHANGE | WM_DPICHANGED if id == Id::Main => push(Event::DisplayChanged),
-        WM_SETTINGCHANGE if id == Id::Main => push(if wp.0 as u32 == SPI_SETDESKWALLPAPER.0 { Event::WallpaperChanged } else { Event::SettingsChanged }),
+        WM_SETTINGCHANGE if id == Id::Main => push(match wp.0 as u32 {
+            x if x == SPI_SETDESKWALLPAPER.0 => Event::WallpaperChanged,
+            x if x == SPI_SETWORKAREA.0 => Event::WorkAreaChanged,
+            _ => Event::SettingsChanged,
+        }),
         // Every window hears about power, one is enough.
         WM_POWERBROADCAST if id == Id::Main && wp.0 as u32 == PBT_POWERSETTINGCHANGE => {
             let s = lp.0 as *const POWERBROADCAST_SETTING;

@@ -8,6 +8,7 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::*;
+use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromRect, MONITORINFO, MONITOR_DEFAULTTONEAREST};
 use windows::Win32::UI::Accessibility::*;
 use windows::Win32::UI::Input::KeyboardAndMouse::{VK_B, VK_LWIN};
 use windows::Win32::UI::Shell::*;
@@ -83,12 +84,55 @@ pub fn work_area_mode(kimpor_shell: bool, has_explorer_taskbar: bool) -> WorkAre
     }
 }
 
-/// Monitor work area after reserving `top_px` at the top and `bottom_px` at the bottom.
-pub fn work_area_rect(monitor: RECT, top_px: i32, bottom_px: i32) -> RECT {
+/// Adjusts the monitor's live work area (`current_work`) from our previous reservation
+/// (`prev_top`, `prev_bottom`) to (`new_top`, `new_bottom`), preserving left/right edges and any
+/// other reservations along top/bottom, and recovering cleanly if a shell restart reset
+/// `current_work` back to `monitor`.
+///
+/// Returns `(next_work, applied_top, applied_bottom)`.
+pub fn adjust_work_area(
+    monitor: RECT,
+    current_work: RECT,
+    prev_top: i32,
+    prev_bottom: i32,
+    new_top: i32,
+    new_bottom: i32,
+) -> (RECT, i32, i32) {
     let height = (monitor.bottom - monitor.top).max(1);
-    let top = top_px.clamp(0, height - 1);
-    let bottom = bottom_px.clamp(0, height - 1 - top);
-    RECT { left: monitor.left, top: monitor.top + top, right: monitor.right, bottom: monitor.bottom - bottom }
+    let existing_top = (current_work.top - monitor.top).clamp(0, height - 1);
+    let existing_bottom = (monitor.bottom - current_work.bottom).clamp(0, height - 1);
+    let base_top = (existing_top - prev_top.max(0)).max(0);
+    let base_bottom = (existing_bottom - prev_bottom.max(0)).max(0);
+
+    let max_add_top = (height - 1 - base_top).max(0);
+    let applied_top = new_top.clamp(0, max_add_top);
+    let total_top = (base_top + applied_top).min(height - 1);
+
+    let remaining = (height - 1 - total_top).max(0);
+    let base_bottom = base_bottom.min(remaining);
+    let max_add_bottom = (remaining - base_bottom).max(0);
+    let applied_bottom = new_bottom.clamp(0, max_add_bottom);
+    let total_bottom = (base_bottom + applied_bottom).min(remaining);
+
+    let next = RECT {
+        left: current_work.left,
+        top: monitor.top + total_top,
+        right: current_work.right,
+        bottom: monitor.bottom - total_bottom,
+    };
+    (next, applied_top, applied_bottom)
+}
+
+fn live_monitor_work_area(fallback: RECT) -> (RECT, RECT) {
+    unsafe {
+        let m = MonitorFromRect(&fallback, MONITOR_DEFAULTTONEAREST);
+        let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+        if GetMonitorInfoW(m, &mut info).as_bool() {
+            (info.rcMonitor, info.rcWork)
+        } else {
+            (fallback, fallback)
+        }
+    }
 }
 
 /// Whether `rescue` should restore Explorer's taskbar, and with which saved state.
@@ -241,7 +285,8 @@ enum Ask {
 #[derive(Default)]
 struct WorkState {
     appbars: Vec<isize>,
-    last_direct: Option<RECT>,
+    applied_top: i32,
+    applied_bottom: i32,
 }
 
 pub struct Shell {
@@ -399,7 +444,8 @@ fn run(a: Ask, work: &mut WorkState) {
         Ask::Reserve { bar, top_px, dock, bottom_px, monitor } => {
             match work_area_mode(kimpor_common::shell_running(), !tray().is_invalid()) {
                 WorkAreaMode::AppBar => {
-                    work.last_direct = None;
+                    work.applied_top = 0;
+                    work.applied_bottom = 0;
                     reserve_appbar(bar, ABE_TOP, monitor, top_px, &mut work.appbars);
                     reserve_appbar(dock, ABE_BOTTOM, monitor, bottom_px, &mut work.appbars);
                 }
@@ -408,12 +454,15 @@ fn run(a: Ask, work: &mut WorkState) {
                     if cfg!(feature = "snapshot") {
                         return;
                     }
-                    let mut rc = work_area_rect(monitor, top_px, bottom_px);
-                    if work.last_direct != Some(rc) {
+                    let (live_mon, live_work) = live_monitor_work_area(monitor);
+                    let (mut next, applied_top, applied_bottom) =
+                        adjust_work_area(live_mon, live_work, work.applied_top, work.applied_bottom, top_px, bottom_px);
+                    work.applied_top = applied_top;
+                    work.applied_bottom = applied_bottom;
+                    if next != live_work {
                         unsafe {
-                            let _ = SystemParametersInfoW(SPI_SETWORKAREA, 0, Some((&mut rc as *mut RECT).cast()), SPIF_SENDCHANGE);
+                            let _ = SystemParametersInfoW(SPI_SETWORKAREA, 0, Some((&mut next as *mut RECT).cast()), SPIF_SENDCHANGE);
                         }
-                        work.last_direct = Some(rc);
                     }
                 }
             }
@@ -529,14 +578,35 @@ mod tests {
     }
 
     #[test]
-    fn computes_direct_work_area_rect() {
+    fn preserves_existing_work_area_and_recovers_after_shell_restart() {
         let mon = RECT { left: 0, top: 0, right: 1920, bottom: 1200 };
-        assert_eq!(work_area_rect(mon, 0, 0), mon);
-        assert_eq!(work_area_rect(mon, 28, 72), RECT { left: 0, top: 28, right: 1920, bottom: 1128 });
+        // Existing sidebar / top bar from another app: left=80, top=20, right=1800, bottom=1180.
+        let other = RECT { left: 80, top: 20, right: 1800, bottom: 1180 };
+
+        // Fullscreen mode (0, 0) with nothing previously applied leaves existing work area untouched.
+        assert_eq!(adjust_work_area(mon, other, 0, 0, 0, 0), (other, 0, 0));
+
+        // Reserving top=28, bottom=72 adds onto other reservations without touching left/right.
+        let (work, at, ab) = adjust_work_area(mon, other, 0, 0, 28, 72);
+        assert_eq!((work, at, ab), (RECT { left: 80, top: 48, right: 1800, bottom: 1108 }, 28, 72));
+
+        // Re-applying the same reservation is a fixed point (no redundant SPI_SETWORKAREA).
+        assert_eq!(adjust_work_area(mon, work, at, ab, 28, 72), (work, 28, 72));
+
+        // Resizing dock from 72 -> 90 only shifts our share; other reservations stay intact.
+        let (work2, at, ab) = adjust_work_area(mon, work, at, ab, 28, 90);
+        assert_eq!((work2, at, ab), (RECT { left: 80, top: 48, right: 1800, bottom: 1090 }, 28, 90));
+
+        // Releasing (0, 0) restores the other reservations exactly.
+        assert_eq!(adjust_work_area(mon, work2, at, ab, 0, 0), (other, 0, 0));
+
+        // Shell restart wipes rcWork back to full monitor while we remember (28, 90): re-applies cleanly!
+        let (recovered, at, ab) = adjust_work_area(mon, mon, 28, 90, 28, 90);
+        assert_eq!((recovered, at, ab), (RECT { left: 0, top: 28, right: 1920, bottom: 1110 }, 28, 90));
+
+        // Non-zero origin monitor + oversized insets stay valid (non-inverted).
         let offset = RECT { left: 100, top: 50, right: 1100, bottom: 850 };
-        assert_eq!(work_area_rect(offset, 30, 80), RECT { left: 100, top: 80, right: 1100, bottom: 770 });
-        // Oversized insets stay valid (non-inverted).
-        let clamped = work_area_rect(mon, 2000, 500);
+        let (clamped, _, _) = adjust_work_area(offset, offset, 0, 0, 2000, 500);
         assert!(clamped.bottom > clamped.top);
     }
 

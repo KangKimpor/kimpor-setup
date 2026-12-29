@@ -2160,6 +2160,11 @@ impl App {
                 self.reset_gpu();
                 self.arm(Timer::Rebuild, 300);
             }
+            Event::WorkAreaChanged => {
+                if !taskbar::has_explorer() && !self.switched_taskbar {
+                    self.reserve();
+                }
+            }
             Event::WallpaperChanged | Event::SettingsChanged => {
                 self.st.dark = crate::sys::theme::is_dark();
                 self.bar.dirty |= self.bar.solid;
