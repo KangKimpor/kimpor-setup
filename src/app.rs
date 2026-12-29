@@ -507,7 +507,10 @@ impl App {
                 Timer::Retry => {} // waking up for it is enough
                 Timer::Save => {
                     self.ctx.cfg.save();
-                    self.reserve(); // a new size changes what maximised windows may use
+                    // In case the menu closed without the slider being let go.
+                    if self.space != self.dock_space() {
+                        self.reserve();
+                    }
                 }
                 Timer::Shortcut => hooks::tap(&std::mem::take(&mut self.shortcut)),
                 Timer::Rebuild => {

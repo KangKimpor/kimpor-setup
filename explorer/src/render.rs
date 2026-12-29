@@ -460,7 +460,11 @@ impl Renderer {
         self.preview_bmp = None;
         let w = self.width_px.max(1);
         let h = self.height_px.max(1);
-        // A window can only have one composition target: the old one has to go first.
+        // A window can only have one composition target: the old one has to go first,
+        // and the context must let go of its buffers.
+        if let Some(Backend::DComp { dc, .. }) = &self.backend {
+            unsafe { dc.SetTarget(None) };
+        }
         self.backend = None;
         unsafe {
             let dcomp = shared_gpu().and_then(|g| Self::create_dcomp(&g, self.hwnd, w, h, self.dpi).ok());
@@ -483,6 +487,9 @@ impl Renderer {
     }
 
     pub fn begin_draw(&mut self) {
+        if self.backend.is_none() {
+            self.recreate(); // the last attempt failed, and nothing else would try again
+        }
         self.frame_tick = self.frame_tick.wrapping_add(1);
         self.ensure_brush();
         unsafe {
@@ -1065,6 +1072,11 @@ mod recovery_tests {
             r.recreate();
             assert!(composed(&r));
         }
+        // As if making a new surface had just failed: the next frame tries again.
+        r.backend = None;
+        r.begin_draw();
+        r.end_draw();
+        assert!(r.backend.is_some());
         drop(r);
         let _ = unsafe { DestroyWindow(hwnd) };
     }
