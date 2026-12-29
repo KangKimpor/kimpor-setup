@@ -216,26 +216,63 @@ fn aside(app: &mut App) {
     assert_eq!(app.in_view(), (true, true), "not back on the desktop");
 }
 
+/// Process memory snapshot from `K32GetProcessMemoryInfo` (no extra Cargo feature needed).
+#[repr(C)]
+#[derive(Default)]
+struct ProcessMemoryCountersEx {
+    cb: u32,
+    page_fault_count: u32,
+    peak_working_set_size: usize,
+    working_set_size: usize,
+    quota_peak_paged_pool_usage: usize,
+    quota_paged_pool_usage: usize,
+    quota_peak_non_paged_pool_usage: usize,
+    quota_non_paged_pool_usage: usize,
+    pagefile_usage: usize,
+    peak_pagefile_usage: usize,
+    private_usage: usize,
+}
+
+#[link(name = "kernel32")]
+extern "system" {
+    fn K32GetProcessMemoryInfo(process: windows::Win32::Foundation::HANDLE, counters: *mut ProcessMemoryCountersEx, cb: u32) -> i32;
+}
+
+fn memory_mb() -> (f64, f64, f64) {
+    use windows::Win32::System::Threading::GetCurrentProcess;
+    let mut c = ProcessMemoryCountersEx { cb: std::mem::size_of::<ProcessMemoryCountersEx>() as u32, ..Default::default() };
+    let ok = unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut c, c.cb) != 0 };
+    if ok {
+        let mb = 1024.0 * 1024.0;
+        (c.working_set_size as f64 / mb, c.private_usage as f64 / mb, c.peak_working_set_size as f64 / mb)
+    } else {
+        (0.0, 0.0, 0.0)
+    }
+}
+
+fn proc_cycles() -> u64 {
+    use windows::Win32::System::Threading::GetCurrentProcess;
+    use windows::Win32::System::WindowsProgramming::QueryProcessCycleTime;
+    let mut c = 0;
+    unsafe { QueryProcessCycleTime(GetCurrentProcess(), &mut c).unwrap() };
+    c
+}
+
 /// Speed test (`KIMPOR_BENCH=1`): the same scripted input for every version, in CPU cycles.
 fn bench(app: &mut App) {
     use std::time::Instant;
-    use windows::Win32::System::Threading::GetCurrentProcess;
-    use windows::Win32::System::WindowsProgramming::QueryProcessCycleTime;
-    let cycles = || {
-        let mut c = 0;
-        unsafe { QueryProcessCycleTime(GetCurrentProcess(), &mut c).unwrap() };
-        c
-    };
     let (w, h) = app.size();
     let run = |app: &mut App, name: &str, n: usize, step: &mut dyn FnMut(&mut App, usize)| {
-        let (c, t) = (cycles(), Instant::now());
+        let (c, t) = (proc_cycles(), Instant::now());
         for i in 0..n {
             step(app, i);
         }
-        println!("{name:28} {:8.0} kcycles  {:7.3} ms each", (cycles() - c) as f64 / n as f64 / 1e3, t.elapsed().as_secs_f64() * 1e3 / n as f64);
+        println!("{name:28} {:8.0} kcycles  {:7.3} ms each", (proc_cycles() - c) as f64 / n as f64 / 1e3, t.elapsed().as_secs_f64() * 1e3 / n as f64);
     };
     let wait = crate::next_refresh;
     run(app, "warm up", 60, &mut |a, _| { wait(); a.frame(1.0 / 165.0); });
+    let (ws, priv_, peak) = memory_mb();
+    println!("{:28} {:6.2} MB ws  {:6.2} MB priv  {:6.2} MB peak", "memory (after warm up)", ws, priv_, peak);
     run(app, "sweeping the dock", 500, &mut |a, i| {
         wait();
         a.handle(Event::Move(Id::DockInput, w * (0.5 + 0.17 * (i as f32 * 0.03).sin()), h - 40.0));
@@ -249,6 +286,31 @@ fn bench(app: &mut App) {
             for _ in 0..60 { wait(); a.frame(1.0 / 165.0); }
         }
     });
+    let (ws, priv_, peak) = memory_mb();
+    println!("{:28} {:6.2} MB ws  {:6.2} MB priv  {:6.2} MB peak", "memory (after CC)", ws, priv_, peak);
+    a_rest(app);
+    run(app, "open + close menu", 6, &mut |a, _| {
+        a.handle(Event::RightUp(Id::DockInput, w * 0.40, h - 40.0));
+        for _ in 0..30 { wait(); a.frame(1.0 / 165.0); }
+        a.handle(Event::Key(Id::Menu, 0x1b));
+        for _ in 0..30 { wait(); a.frame(1.0 / 165.0); }
+    });
+    a_rest(app);
+    run(app, "open + close launcher", 6, &mut |a, _| {
+        for _ in 0..2 {
+            a.handle(Event::Hook(HookKey::Launcher));
+            for _ in 0..60 { wait(); a.frame(1.0 / 165.0); }
+        }
+    });
+    a_rest(app);
+    run(app, "open + close switcher", 6, &mut |a, _| {
+        a.handle(Event::Hook(HookKey::Switch(false)));
+        for _ in 0..60 { wait(); a.frame(1.0 / 165.0); }
+        a.handle(Event::Hook(HookKey::SwitchOff));
+        for _ in 0..60 { wait(); a.frame(1.0 / 165.0); }
+    });
+    let (ws, priv_, peak) = memory_mb();
+    println!("{:28} {:6.2} MB ws  {:6.2} MB priv  {:6.2} MB peak", "memory (end)", ws, priv_, peak);
 }
 
 fn a_rest(app: &mut App) {
@@ -258,11 +320,23 @@ fn a_rest(app: &mut App) {
     }
 }
 
-pub fn run() -> Result<()> {
+pub fn run(started: std::time::Instant) -> Result<()> {
     let dir = var("KIMPOR_SHOT_OUT").unwrap_or_else(|_| ".".into());
     // Without settings of its own it would take over the desktop of whoever runs it.
     assert!(var("KIMPOR_CONFIG_DIR").is_ok(), "KIMPOR_CONFIG_DIR is not set");
+    let (c0, t0) = (proc_cycles(), std::time::Instant::now());
     let mut app = App::new(false)?;
+    let (c_new, t_new) = (proc_cycles(), t0.elapsed().as_secs_f64() * 1e3);
+    if benching() {
+        let t_proc_new = started.elapsed().as_secs_f64() * 1e3;
+        let _ = app.frame(DT);
+        let (c_first, t_first) = (proc_cycles(), started.elapsed().as_secs_f64() * 1e3);
+        let (ws, priv_, peak) = memory_mb();
+        println!("{:28} {:8.0} kcycles  {:7.3} ms", "startup (App::new)", (c_new - c0) as f64 / 1e3, t_new);
+        println!("{:28} {:8.0} kcycles  {:7.3} ms", "startup (proc->App::new)", c_new as f64 / 1e3, t_proc_new);
+        println!("{:28} {:8.0} kcycles  {:7.3} ms", "startup (proc->first frame)", c_first as f64 / 1e3, t_first);
+        println!("{:28} {:6.2} MB ws  {:6.2} MB priv  {:6.2} MB peak", "memory (startup)", ws, priv_, peak);
+    }
     let settle = |app: &mut App, frames: usize| {
         for _ in 0..frames {
             app.frame(DT);
