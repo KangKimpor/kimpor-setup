@@ -640,7 +640,7 @@ impl App {
                 self.capture.stop();
                 self.set_excluded(false);
             }
-        } else if self.ctx.g.awake() && !self.capture.active() && self.last_poll.elapsed().as_millis() > 500 {
+        } else if self.ctx.g.awake() && !self.capture.active() && self.last_poll.elapsed().as_millis() > (500u128 << self.misses.min(3)) {
             // Lost to a mode switch, UAC prompt or fullscreen game: try again now and then.
             self.last_poll = Instant::now();
             self.look();
