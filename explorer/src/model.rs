@@ -154,6 +154,7 @@ pub struct FileEntry {
     pub is_hidden: bool,
     pub is_system: bool,
     pub is_readonly: bool,
+    pub is_reparse_point: bool,
     pub size: u64,
     /// Windows FILETIME (100-ns intervals since 1601-01-01 UTC).
     pub modified: u64,

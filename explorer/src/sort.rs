@@ -198,6 +198,7 @@ mod tests {
             is_hidden: false,
             is_system: false,
             is_readonly: false,
+            is_reparse_point: false,
             size,
             modified,
             created: 0,

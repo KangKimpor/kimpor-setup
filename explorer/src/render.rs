@@ -91,6 +91,8 @@ pub struct Renderer {
     bitmaps: HashMap<IconKey, CachedBitmap>,
     preview_bmp: Option<(ID2D1Bitmap, u32, u32)>,
     frame_tick: u64,
+    /// Incremented whenever bitmaps are evicted or cleared so callers reload visible icons (fixes #25).
+    pub eviction_epoch: u64,
     pub dpi: f32,
     pub width_px: u32,
     pub height_px: u32,
@@ -119,6 +121,7 @@ impl Renderer {
                 bitmaps: HashMap::new(),
                 preview_bmp: None,
                 frame_tick: 0,
+                eviction_epoch: 0,
                 dpi,
                 width_px: w,
                 height_px: h,
@@ -311,6 +314,7 @@ impl Renderer {
     pub fn recreate(&mut self) {
         self.brush = None;
         self.bitmaps.clear();
+        self.eviction_epoch = self.eviction_epoch.wrapping_add(1);
         self.preview_bmp = None;
         let w = self.width_px.max(1);
         let h = self.height_px.max(1);
@@ -607,6 +611,7 @@ impl Renderer {
             if self.bitmaps.len() >= 550 {
                 self.bitmaps.clear();
             }
+            self.eviction_epoch = self.eviction_epoch.wrapping_add(1);
         }
         let props = D2D1_BITMAP_PROPERTIES {
             pixelFormat: D2D1_PIXEL_FORMAT {

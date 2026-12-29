@@ -1,4 +1,5 @@
-//! File list selection state machine: click, Ctrl, Shift range, rubber band, keyboard, type-ahead.
+//! File list selection state machine: click, Ctrl, Shift range (respecting visual grouped order!),
+//! rubber band, keyboard navigation, and type-ahead.
 
 use std::collections::BTreeSet;
 
@@ -38,7 +39,7 @@ impl Selection {
         self.selected.iter().next().copied()
     }
 
-    /// Plain click, Ctrl+click, or Shift+click on `idx`.
+    /// Plain click, Ctrl+click, or Shift+click on `idx` in ungrouped `0..total` order.
     pub fn click(&mut self, idx: usize, ctrl: bool, shift: bool, total: usize) {
         if idx >= total {
             return;
@@ -55,6 +56,39 @@ impl Selection {
             self.focus = Some(idx);
             if self.anchor.is_none() {
                 self.anchor = Some(anchor);
+            }
+        } else if ctrl {
+            if !self.selected.remove(&idx) {
+                self.selected.insert(idx);
+            }
+            self.anchor = Some(idx);
+            self.focus = Some(idx);
+        } else {
+            self.selected.clear();
+            self.selected.insert(idx);
+            self.anchor = Some(idx);
+            self.focus = Some(idx);
+        }
+    }
+
+    /// Click using an explicit visual display order (fixes #24 for grouped views!).
+    pub fn click_in_order(&mut self, idx: usize, order: &[usize], ctrl: bool, shift: bool) {
+        let Some(pos) = order.iter().position(|&e| e == idx) else {
+            return;
+        };
+        if shift {
+            let anchor_idx = self.anchor.unwrap_or(idx);
+            let anchor_pos = order.iter().position(|&e| e == anchor_idx).unwrap_or(pos);
+            if !ctrl {
+                self.selected.clear();
+            }
+            let (lo, hi) = if anchor_pos <= pos { (anchor_pos, pos) } else { (pos, anchor_pos) };
+            for &entry_idx in &order[lo..=hi] {
+                self.selected.insert(entry_idx);
+            }
+            self.focus = Some(idx);
+            if self.anchor.is_none() {
+                self.anchor = Some(order[anchor_pos]);
             }
         } else if ctrl {
             if !self.selected.remove(&idx) {
@@ -105,20 +139,22 @@ impl Selection {
         self.selected = next;
     }
 
-    /// Keyboard focus movement (`delta` steps, or jump to `target`).
-    pub fn move_to(&mut self, target: usize, total: usize, ctrl: bool, shift: bool) {
-        if total == 0 {
+    /// Keyboard focus movement in visual `order` (`target_pos` is a position in `order`, fixes #24).
+    pub fn move_in_order(&mut self, target_pos: usize, order: &[usize], ctrl: bool, shift: bool) {
+        if order.is_empty() {
             self.clear();
             return;
         }
-        let idx = target.min(total - 1);
+        let pos = target_pos.min(order.len() - 1);
+        let idx = order[pos];
         if shift {
-            let anchor = self.anchor.or(self.focus).unwrap_or(0).min(total - 1);
-            self.anchor = Some(anchor);
+            let anchor_idx = self.anchor.or(self.focus).unwrap_or(order[0]);
+            let anchor_pos = order.iter().position(|&e| e == anchor_idx).unwrap_or(0);
+            self.anchor = Some(order[anchor_pos]);
             self.selected.clear();
-            let (lo, hi) = if anchor <= idx { (anchor, idx) } else { (idx, anchor) };
-            for i in lo..=hi {
-                self.selected.insert(i);
+            let (lo, hi) = if anchor_pos <= pos { (anchor_pos, pos) } else { (pos, anchor_pos) };
+            for &entry_idx in &order[lo..=hi] {
+                self.selected.insert(entry_idx);
             }
             self.focus = Some(idx);
         } else if ctrl {
@@ -130,6 +166,13 @@ impl Selection {
             self.anchor = Some(idx);
             self.focus = Some(idx);
         }
+    }
+
+    /// Restores selection directly from a set of validated indices (used by identity-based refresh).
+    pub fn restore_exact(&mut self, selected: BTreeSet<usize>, focus: Option<usize>) {
+        self.selected = selected;
+        self.focus = focus;
+        self.anchor = focus.or_else(|| self.selected.iter().next().copied());
     }
 
     pub fn toggle_focus(&mut self, total: usize) {
@@ -169,8 +212,7 @@ impl Selection {
         }
     }
 
-    /// Finds the next item whose name starts with `prefix` (case-insensitive),
-    /// starting after `focus` when typing a single repeated character, or from `focus` otherwise.
+    /// Finds the next item whose name starts with `prefix` (case-insensitive) in visual order.
     pub fn find_type_ahead<F>(&self, prefix: &str, total: usize, name_at: F) -> Option<usize>
     where
         F: Fn(usize) -> String,
@@ -213,7 +255,6 @@ mod tests {
         s.click(8, true, false, 10);
         assert_eq!(s.indices().collect::<Vec<_>>(), vec![2, 4, 5, 8]);
 
-        // Shift-click backwards from anchor 8 to 6
         s.click(6, false, true, 10);
         assert_eq!(s.indices().collect::<Vec<_>>(), vec![6, 7, 8]);
     }
@@ -230,5 +271,25 @@ mod tests {
         s.click(0, false, false, names.len());
         let hit = s.find_type_ahead("ga", names.len(), |i| names[i].to_string());
         assert_eq!(hit, Some(2));
+    }
+
+    /// Regression test for #24: grouped Shift-select and arrow keys follow display order, not model order.
+    #[test]
+    fn regression_24_grouped_selection_and_arrows_follow_visual_order() {
+        // Model indices 0..5 displayed in grouped order: [3, 0, 4, 1, 2]
+        let visual_order = [3, 0, 4, 1, 2];
+        let mut s = Selection::default();
+        s.click_in_order(3, &visual_order, false, false);
+        assert_eq!(s.indices().collect::<Vec<_>>(), vec![3]);
+
+        // Shift-click entry 4 (visual pos 2): should select visual [3, 0, 4], NOT model [3, 4]
+        s.click_in_order(4, &visual_order, false, true);
+        let got: Vec<usize> = s.indices().collect();
+        assert_eq!(got, vec![0, 3, 4]);
+
+        // Move down from visual pos 2 (entry 4) to visual pos 3 (entry 1)
+        s.move_in_order(3, &visual_order, false, false);
+        assert_eq!(s.focus, Some(1));
+        assert_eq!(s.indices().collect::<Vec<_>>(), vec![1]);
     }
 }

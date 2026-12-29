@@ -59,7 +59,7 @@ pub struct PaintContext<'a> {
     pub address_editing: bool,
     pub search_editing: bool,
     pub search_text: &'a str,
-    pub renaming_index: Option<usize>,
+    pub renaming_key: Option<&'a str>,
     pub show_extensions: bool,
     pub cut_paths: &'a HashSet<String>,
     pub rubber_band: Option<D2D_RECT_F>,
@@ -895,7 +895,7 @@ fn paint_file_list(r: &mut Renderer, ctx: &mut PaintContext<'_>) -> f32 {
 
                 let is_cut = ctx.cut_paths.contains(&entry.key.to_ascii_lowercase());
                 let opacity = if is_cut || entry.is_hidden { 0.52 } else { 1.0 };
-                let hiding_name = ctx.renaming_index == Some(idx);
+                let hiding_name = ctx.renaming_key == Some(entry.key.as_str());
 
                 paint_entry_cell(
                     r,
