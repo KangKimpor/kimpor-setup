@@ -456,3 +456,20 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
         _ => DefWindowProcW(hwnd, msg, wp, lp),
     }
 }
+
+/// The test bench drives the real app, and whoever runs it must not see any of it.
+#[cfg(all(test, feature = "snapshot"))]
+mod offscreen_tests {
+    use super::*;
+    use windows::Win32::UI::WindowsAndMessaging::{DestroyWindow, IsWindowVisible};
+
+    #[test]
+    fn the_test_bench_never_puts_a_window_on_screen() {
+        register().unwrap();
+        let hwnd = create(Id::Menu).unwrap();
+        show(hwnd, true);
+        let visible = unsafe { IsWindowVisible(hwnd) }.as_bool();
+        let _ = unsafe { DestroyWindow(hwnd) };
+        assert!(!visible);
+    }
+}
