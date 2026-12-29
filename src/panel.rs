@@ -577,11 +577,11 @@ fn content(ctx: &mut Ctx, q: &mut Quads, slot: &Slot, r: R, k: f32, ink: Color, 
     match slot.tile {
         Wifi | Bluetooth | Focus => {
             let on = slot.fill.x.clamp(0.0, 1.0);
-            let (icon, hue, title, status): (char, Color, &str, String) = match slot.tile {
-                Wifi if st.wifi == Some(true) && !st.network.is_empty() => ('\u{E701}', BLUE, "Wi-Fi", st.network.clone()),
-                Wifi => ('\u{E701}', BLUE, "Wi-Fi", state(st.wifi).into()),
-                Bluetooth => ('\u{E702}', BLUE, "Bluetooth", state(st.bluetooth).into()),
-                _ => ('\u{E708}', INDIGO, "Focus", if st.focus == Some(true) { "On".into() } else { String::new() }),
+            let (icon, hue, title, status): (char, Color, &str, &str) = match slot.tile {
+                Wifi if st.wifi == Some(true) && !st.network.is_empty() => ('\u{E701}', BLUE, "Wi-Fi", &st.network),
+                Wifi => ('\u{E701}', BLUE, "Wi-Fi", state(st.wifi)),
+                Bluetooth => ('\u{E702}', BLUE, "Bluetooth", state(st.bluetooth)),
+                _ => ('\u{E708}', INDIGO, "Focus", if st.focus == Some(true) { "On" } else { "" }),
             };
             let (dx, rad) = (r.x + 32.0 * s * k, 20.0 * s * k);
             // Lit: a white disc with a coloured symbol, or the reverse on light glass.

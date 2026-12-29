@@ -57,6 +57,9 @@ pub struct Pad {
     pressed: Option<usize>,
     icons: HashMap<usize, Rc<Icon>>,
     asked: HashSet<String>,
+    /// Apps already checked on disk whose tile was missing or had no icon (until `tile_ready`).
+    missing: HashSet<usize>,
+    near_buf: Vec<usize>,
     vis: Spring,
     scroll: Spring,
 }
@@ -93,6 +96,8 @@ impl Pad {
             pressed: None,
             icons: HashMap::new(),
             asked: HashSet::new(),
+            missing: HashSet::new(),
+            near_buf: Vec::new(),
             since: Instant::now(),
             tries: 0,
             from: HWND::default(),
@@ -130,6 +135,7 @@ impl Pad {
         self.has_explorer = crate::taskbar::has_explorer();
         self.icons.clear();
         self.asked.clear();
+        self.missing.clear();
         self.pressed = None;
         self.find();
     }
@@ -178,6 +184,8 @@ impl Pad {
         self.vis.set(0.0);
         self.icons = HashMap::new();
         self.asked = HashSet::new();
+        self.missing = HashSet::new();
+        self.near_buf = Vec::new();
         self.all = vec![];
         self.show = vec![];
         wnd::show(self.hwnd, false);
@@ -245,10 +253,42 @@ impl Pad {
         (end + PAD + FADE * 0.5 - self.view()).max(0.0)
     }
 
+    /// Range of indices in `self.show` that fall within the current or target scroll view.
+    fn near_ranges(&self) -> (std::ops::Range<usize>, std::ops::Range<usize>) {
+        let (a, b) = (self.scroll.x.min(self.scroll.to), self.scroll.x.max(self.scroll.to) + self.view());
+        let len = self.show.len();
+        if len == 0 {
+            return (0..0, 0..0);
+        }
+        let first = if self.often > 0 && 10.0 + CELL.1 > a && 10.0 < b { 0..self.often } else { 0..0 };
+        let gap = if self.often > 0 { GAP } else { 0.0 };
+        let row_offset = if self.often > 0 { 1usize } else { 0 };
+        let rest_len = len - self.often;
+        if rest_len == 0 {
+            return (first, 0..0);
+        }
+        let max_row = (rest_len - 1) / COLS;
+        let lo_f = ((a - gap - 10.0 - CELL.1) / CELL.1).floor() as isize;
+        let hi_f = ((b - gap - 10.0) / CELL.1).ceil() as isize;
+        let r0 = (lo_f + 1).max(row_offset as isize) as usize - row_offset;
+        let r1 = (hi_f - 1).max(-1) + 1;
+        if r1 <= row_offset as isize || r0 > max_row {
+            return (first, 0..0);
+        }
+        let r1 = ((r1 as usize) - row_offset).min(max_row + 1);
+        if r0 >= r1 {
+            return (first, 0..0);
+        }
+        let start = self.often + r0 * COLS;
+        let end = (self.often + r1 * COLS).min(len);
+        (first, start..end)
+    }
+
     /// Places that can be seen now, or will be a moment from now.
     fn near(&self) -> impl Iterator<Item = usize> + '_ {
         let (a, b) = (self.scroll.x.min(self.scroll.to), self.scroll.x.max(self.scroll.to) + self.view());
-        (0..self.show.len()).filter(move |i| {
+        let (r0, r1) = self.near_ranges();
+        r0.chain(r1).filter(move |i| {
             let y = self.at(*i).2 + 10.0;
             y + CELL.1 > a && y < b
         })
@@ -401,18 +441,31 @@ impl Pad {
     /// Finds pictures for what is in view. Returns the paths of those that have to be made first.
     pub fn load(&mut self, ctx: &Ctx) -> Vec<(String, Option<isize>)> {
         let clear = ctx.cfg.clear_icons;
-        let near: HashSet<usize> = self.near().filter_map(|i| if let Hit::App(a) = self.show[i] { Some(a) } else { None }).collect();
+        self.near_buf.clear();
+        let (a, b) = (self.scroll.x.min(self.scroll.to), self.scroll.x.max(self.scroll.to) + self.view());
+        let (r0, r1) = self.near_ranges();
+        for i in r0.chain(r1) {
+            let y = self.at(i).2 + 10.0;
+            if y + CELL.1 > a && y < b {
+                if let Hit::App(e) = self.show[i] {
+                    self.near_buf.push(e);
+                }
+            }
+        }
+        let near = &self.near_buf;
         // Every one of them takes up room on the graphics device.
-        self.icons.retain(|a, _| near.contains(a));
+        self.icons.retain(|e, _| near.contains(e));
         let mut want = vec![];
-        for a in near {
-            if self.icons.contains_key(&a) {
+        for &e in near {
+            if self.icons.contains_key(&e) || self.missing.contains(&e) {
                 continue;
             }
-            let path = &self.all[a].path;
+            let path = &self.all[e].path;
             let seen = tiles::find(path, clear);
             if seen.as_ref().is_some_and(|s| s.icon) {
-                self.icons.insert(a, ctx.g.icon(Source::Tile(path.clone(), clear)));
+                self.icons.insert(e, ctx.g.icon(Source::Tile(path.clone(), clear)));
+            } else {
+                self.missing.insert(e);
             }
             if seen.is_none_or(|s| s.stale) && self.asked.insert(path.clone()) {
                 want.push((path.clone(), None));
@@ -425,6 +478,7 @@ impl Pad {
     pub fn tile_ready(&mut self, path: &str) {
         if let Some(a) = self.all.iter().position(|e| e.path == path) {
             self.icons.remove(&a);
+            self.missing.remove(&a);
             self.dirty = true;
         }
     }

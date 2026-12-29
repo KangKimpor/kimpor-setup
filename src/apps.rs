@@ -85,33 +85,50 @@ unsafe extern "system" fn collect(hwnd: HWND, out: LPARAM) -> BOOL {
     true.into()
 }
 
+const SHELL_CLASSES: [&str; 7] = [
+    "Progman",
+    "WorkerW",
+    "XamlExplorerHostIslandWindow",
+    "Windows.UI.Core.CoreWindow",
+    "ForegroundStaging",
+    "MultitaskingViewFrame",
+    "KimporShellHost",
+];
+
 /// Whether a window belongs to the desktop shell (Explorer or Kimpor shell) and should never be
 /// treated as an ordinary app window or a fullscreen game.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn is_shell_desktop_window(is_shell_window: bool, same_pid_as_shell_host: bool, has_caption: bool, class: &str) -> bool {
-    is_shell_window
-        || matches!(
-            class,
-            "Progman"
-                | "WorkerW"
-                | "XamlExplorerHostIslandWindow"
-                | "Windows.UI.Core.CoreWindow"
-                | "ForegroundStaging"
-                | "MultitaskingViewFrame"
-                | "KimporShellHost"
-        )
-        || (same_pid_as_shell_host && !has_caption)
+    is_shell_window || SHELL_CLASSES.contains(&class) || (same_pid_as_shell_host && !has_caption)
 }
 
 pub fn is_shell_window(hwnd: HWND) -> bool {
+    let mut pid = 0u32;
+    unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+    is_shell_window_pid(hwnd, pid)
+}
+
+fn is_shell_window_pid(hwnd: HWND, pid: u32) -> bool {
     unsafe {
         let shell_hwnd = GetShellWindow();
-        let mut pid = 0u32;
-        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if !shell_hwnd.is_invalid() && hwnd == shell_hwnd {
+            return true;
+        }
         let same_pid = crate::taskbar::shell_host_pid().is_some_and(|spid| spid == pid);
-        let has_caption = WINDOW_STYLE(GetWindowLongPtrW(hwnd, GWL_STYLE) as u32).contains(WS_CAPTION);
-        let cls = crate::taskbar::class(hwnd);
-        is_shell_desktop_window(!shell_hwnd.is_invalid() && hwnd == shell_hwnd, same_pid, has_caption, &cls)
+        if same_pid && !WINDOW_STYLE(GetWindowLongPtrW(hwnd, GWL_STYLE) as u32).contains(WS_CAPTION) {
+            return true;
+        }
+        let mut buf = [0u16; 64];
+        let n = GetClassNameW(hwnd, &mut buf) as usize;
+        if n == 0 || n >= buf.len() {
+            return false;
+        }
+        is_shell_class_u16(&buf[..n])
     }
+}
+
+fn is_shell_class_u16(cls: &[u16]) -> bool {
+    SHELL_CLASSES.iter().any(|name| name.len() == cls.len() && name.bytes().zip(cls).all(|(a, &b)| a as u16 == b))
 }
 
 fn is_app_window(hwnd: HWND) -> bool {
@@ -127,6 +144,11 @@ fn is_app_window(hwnd: HWND) -> bool {
         if !app && GetWindow(hwnd, GW_OWNER).is_ok_and(|o| !o.is_invalid()) {
             return false;
         }
+        let mut pid = 0;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if pid == GetCurrentProcessId() {
+            return false;
+        }
         if GetWindowTextLengthW(hwnd) == 0 {
             return false;
         }
@@ -136,9 +158,7 @@ fn is_app_window(hwnd: HWND) -> bool {
         if cloaked != 0 {
             return false;
         }
-        let mut pid = 0;
-        GetWindowThreadProcessId(hwnd, Some(&mut pid));
-        pid != GetCurrentProcessId() && !is_shell_window(hwnd)
+        !is_shell_window_pid(hwnd, pid)
     }
 }
 

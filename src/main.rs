@@ -66,6 +66,8 @@ fn is_self_test(arg: &str) -> bool {
 }
 
 fn main() {
+    #[cfg(feature = "snapshot")]
+    let started = Instant::now();
     let arg = std::env::args().nth(1).unwrap_or_default();
     if is_self_test(&arg) {
         // Staged-binary health check for the installer: exit 0 before any window, registry,
@@ -141,7 +143,7 @@ fn main() {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
     }
-    if let Err(e) = run(autostart, settings) {
+    if let Err(e) = run(autostart, settings, #[cfg(feature = "snapshot")] started) {
         #[cfg(feature = "snapshot")]
         {
             eprintln!("Offscreen benchmark failed: {e}");
@@ -179,12 +181,12 @@ fn next_refresh() {
     }
 }
 
-fn run(autostart: bool, settings: bool) -> windows::core::Result<()> {
+fn run(autostart: bool, settings: bool, #[cfg(feature = "snapshot")] started: Instant) -> windows::core::Result<()> {
     wnd::register()?;
     #[cfg(feature = "snapshot")]
     {
         let _ = (autostart, settings);
-        return snapshot::run();
+        return snapshot::run(started);
     }
     #[cfg(not(feature = "snapshot"))]
     main_loop(autostart, settings)

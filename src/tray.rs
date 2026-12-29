@@ -315,9 +315,9 @@ unsafe fn run() {
 
 /// Handles messages until the process ends or the time is up. False when it is time to stop.
 unsafe fn pump(until: Option<HANDLE>, ms: u32) -> bool {
-    let on = until.map(|h| vec![h]);
+    let on = until.as_ref().map(std::slice::from_ref);
     loop {
-        let r = MsgWaitForMultipleObjectsEx(on.as_deref(), ms, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+        let r = MsgWaitForMultipleObjectsEx(on, ms, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
         if r == WAIT_TIMEOUT || r == WAIT_FAILED || on.is_some() && r == WAIT_OBJECT_0 {
             return true;
         }
@@ -395,8 +395,17 @@ impl Word<'_> {
 
     /// At most `n` characters, up to the first zero.
     fn text(&self, at: usize, n: usize) -> String {
-        let all = self.0.get(at..).unwrap_or_default().as_chunks::<2>().0.iter().take(n).map(|b| u16::from_le_bytes(*b)).take_while(|c| *c != 0);
-        String::from_utf16_lossy(&all.collect::<Vec<_>>())
+        let mut buf = [0u16; 128];
+        let mut len = 0usize;
+        for b in self.0.get(at..).unwrap_or_default().as_chunks::<2>().0.iter().take(n.min(buf.len())) {
+            let c = u16::from_le_bytes(*b);
+            if c == 0 {
+                break;
+            }
+            buf[len] = c;
+            len += 1;
+        }
+        String::from_utf16_lossy(&buf[..len])
     }
 
     fn guid(&self, at: usize) -> u128 {
