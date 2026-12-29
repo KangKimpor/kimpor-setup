@@ -42,6 +42,8 @@ pub enum Do {
     /// Runs `shutdown` with this.
     Leave(&'static str),
     Nothing,
+    /// Switch Kimpor shell back to its Windows 11 taskbar and quit the dock.
+    Windows11Taskbar,
     Quit,
 }
 

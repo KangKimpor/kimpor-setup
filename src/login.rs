@@ -13,13 +13,20 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 static ENABLED: AtomicBool = AtomicBool::new(false);
 
+/// Whether `init` should check HKCU Run and Task Scheduler at startup.
+/// Under Kimpor shell, the shell itself owns login startup based on `shell.ini`.
+pub fn should_probe_at_start(snapshot: bool, kimpor_shell: bool) -> bool {
+    !snapshot && !kimpor_shell
+}
+
 /// Populates the cached login state without blocking startup.
-pub fn init() {
-    let run = reg::exists(RUN_KEY, NAME);
-    ENABLED.store(run, Relaxed);
-    if cfg!(feature = "snapshot") {
+pub fn init(kimpor_shell: bool) {
+    if !should_probe_at_start(cfg!(feature = "snapshot"), kimpor_shell) {
+        ENABLED.store(false, Relaxed);
         return;
     }
+    let run = reg::exists(RUN_KEY, NAME);
+    ENABLED.store(run, Relaxed);
     let _ = std::thread::Builder::new().name("login".into()).stack_size(128 << 10).spawn(|| {
         if task_enabled() {
             ENABLED.store(true, Relaxed);
@@ -188,6 +195,14 @@ fn task_xml(exe: &Path, user: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn skips_login_probe_under_kimpor_shell_or_snapshot() {
+        assert!(should_probe_at_start(false, false));
+        assert!(!should_probe_at_start(true, false));
+        assert!(!should_probe_at_start(false, true));
+        assert!(!should_probe_at_start(true, true));
+    }
 
     #[test]
     fn escapes_xml_in_task() {

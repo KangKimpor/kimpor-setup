@@ -88,7 +88,8 @@ fn main() {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
     }
-    if let Err(e) = run() {
+    let autostart = arg == "--autostart";
+    if let Err(e) = run(autostart) {
         taskbar::rescue(false);
         let text = windows::core::HSTRING::from(format!("Kimpor's Dock could not start.\n\n{e}"));
         unsafe { MessageBoxW(None, &text, windows::core::w!("Kimpor's Dock"), MB_ICONERROR) };
@@ -109,17 +110,20 @@ fn next_refresh() {
     }
 }
 
-fn run() -> windows::core::Result<()> {
+fn run(autostart: bool) -> windows::core::Result<()> {
     wnd::register()?;
     #[cfg(feature = "snapshot")]
-    return snapshot::run();
+    {
+        let _ = autostart;
+        return snapshot::run();
+    }
     #[cfg(not(feature = "snapshot"))]
-    main_loop()
+    main_loop(autostart)
 }
 
 #[cfg_attr(feature = "snapshot", allow(dead_code))]
-fn main_loop() -> windows::core::Result<()> {
-    let mut app = app::App::new()?;
+fn main_loop(autostart: bool) -> windows::core::Result<()> {
+    let mut app = app::App::new(autostart)?;
     let mut last = Instant::now();
     let mut animating = false;
     while app.running {

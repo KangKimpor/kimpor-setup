@@ -262,7 +262,7 @@ pub fn run() -> Result<()> {
     let dir = var("KIMPOR_SHOT_OUT").unwrap_or_else(|_| ".".into());
     // Without settings of its own it would take over the desktop of whoever runs it.
     assert!(var("KIMPOR_CONFIG_DIR").is_ok(), "KIMPOR_CONFIG_DIR is not set");
-    let mut app = App::new()?;
+    let mut app = App::new(false)?;
     let settle = |app: &mut App, frames: usize| {
         for _ in 0..frames {
             app.frame(DT);

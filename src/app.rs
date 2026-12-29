@@ -164,6 +164,7 @@ pub struct App {
     /// Work area currently reserved for the dock, px.
     space: i32,
     ending_session: bool,
+    switched_taskbar: bool,
     pub running: bool,
 }
 
@@ -175,10 +176,10 @@ fn after(ms: u64) -> Instant {
 }
 
 impl App {
-    pub fn new() -> Result<Self> {
+    pub fn new(autostart: bool) -> Result<Self> {
         let mut cfg = Config::load();
         let kimpor_shell = kimpor_common::shell_running();
-        login::init();
+        login::init(kimpor_shell);
         if taskbar::should_manage_explorer_taskbar(cfg.replace, kimpor_shell, !taskbar::tray().is_invalid()) {
             // Hide Explorer's taskbar at once before GPU/window setup finishes.
             taskbar::hide_now();
@@ -233,15 +234,16 @@ impl App {
             active: None,
             space: 0,
             ending_session: false,
+            switched_taskbar: false,
             running: true,
             ctx: Ctx { text: Text::new(), g, cfg, worker: Worker::new(out.clone()), scale, monitor, quads: Quads::default(), shapes: vec![] },
             out,
         };
-        app.start()?;
+        app.start(autostart)?;
         Ok(app)
     }
 
-    fn start(&mut self) -> Result<()> {
+    fn start(&mut self, autostart: bool) -> Result<()> {
         if self.replace_active() {
             self.take_over();
         }
@@ -260,7 +262,9 @@ impl App {
         self.check_trash();
         if self.ctx.cfg.first_run {
             self.ctx.cfg.first_run = false;
-            self.ctx.cfg.save();
+            if should_save_on_start(true, autostart, kimpor_common::shell_running()) {
+                self.ctx.cfg.save();
+            }
         }
         self.bar.update();
         self.st.dark = crate::sys::theme::is_dark();
@@ -360,7 +364,9 @@ impl App {
         if self.timers.iter().any(|t| t.0 == Timer::Save) {
             self.ctx.cfg.save();
         }
-        self.release_space();
+        if !self.switched_taskbar {
+            self.release_space();
+        }
         if self.ending_session && login::enabled() {
             taskbar::watch(false);
             hooks::stop();
@@ -1360,19 +1366,28 @@ impl App {
 
     fn settings_rows(&self) -> Vec<Row> {
         let c = &self.ctx.cfg;
-        vec![
+        let opts = settings_menu_options(kimpor_common::shell_running(), taskbar::has_explorer());
+        let mut rows = vec![
             Row::Slider("Size", (c.icon - 32.0) / 40.0, Do::Size),
             Row::Slider("Magnification", c.magnify - 1.0, Do::Magnify),
             Row::Line,
             Row::Check("Full Screen Apps".into(), c.fullscreen, Do::FullScreen),
             Row::Check("Automatically Hide Dock".into(), c.autohide, Do::AutoHide),
             Row::Check("Clear Glass Icons".into(), c.clear_icons, Do::ClearIcons),
-            Row::Check("Replace Windows Taskbar".into(), c.replace, Do::Replace),
-            Row::Check("Show in Screenshots".into(), c.in_captures, Do::InCaptures),
-            Row::Check("Open at Login".into(), login::enabled(), Do::AtLogin),
-            Row::Line,
-            Row::Action("Quit Kimpor's Dock".into(), Do::Quit),
-        ]
+        ];
+        if opts.replace_taskbar {
+            rows.push(Row::Check("Replace Windows Taskbar".into(), c.replace, Do::Replace));
+        }
+        rows.push(Row::Check("Show in Screenshots".into(), c.in_captures, Do::InCaptures));
+        if opts.open_at_login {
+            rows.push(Row::Check("Open at Login".into(), login::enabled(), Do::AtLogin));
+        }
+        rows.push(Row::Line);
+        if opts.windows11_taskbar {
+            rows.push(Row::Action("Windows 11 Taskbar".into(), Do::Windows11Taskbar));
+        }
+        rows.push(Row::Action("Quit Kimpor's Dock".into(), Do::Quit));
+        rows
     }
 
     fn dock_menu(&mut self, x: f32, y: f32) {
@@ -1583,9 +1598,22 @@ impl App {
                 }
             }
             Do::SetOutput(id) => self.ctx.worker.send(Cmd::Output(id)),
+            Do::Windows11Taskbar => self.switch_to_windows11_taskbar(),
             Do::Quit => self.running = false,
             Do::Size | Do::Magnify => {}
         }
+    }
+
+    fn switch_to_windows11_taskbar(&mut self) {
+        let _ = write_windows11_taskbar(&kimpor_common::config_dir());
+        taskbar::watch(false);
+        hooks::stop();
+        tray::stop();
+        self.release_space();
+        self.shell.flush();
+        self.switched_taskbar = true;
+        let _ = kimpor_common::notify_shell();
+        self.running = false;
     }
 
     fn slide(&mut self, d: Do, v: f32) {
@@ -2508,6 +2536,83 @@ fn bar_wifi_target(has_explorer: bool) -> &'static str {
 
 fn bar_clock_opens_notifications(has_explorer: bool) -> bool {
     has_explorer
+}
+
+/// Whether first-run startup should write `config.ini`.
+/// Under Kimpor shell with `--autostart`, sign-in writes nothing new.
+fn should_save_on_start(first_run: bool, autostart: bool, kimpor_shell: bool) -> bool {
+    first_run && !(autostart && kimpor_shell)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SettingsMenuOptions {
+    replace_taskbar: bool,
+    open_at_login: bool,
+    windows11_taskbar: bool,
+}
+
+fn settings_menu_options(kimpor_shell: bool, has_explorer: bool) -> SettingsMenuOptions {
+    SettingsMenuOptions {
+        replace_taskbar: has_explorer && !kimpor_shell,
+        open_at_login: !kimpor_shell,
+        windows11_taskbar: kimpor_shell,
+    }
+}
+
+fn write_windows11_taskbar(dir: &std::path::Path) -> std::io::Result<()> {
+    kimpor_common::write_taskbar(dir, kimpor_common::Taskbar::Windows11)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    #[test]
+    fn autostart_under_kimpor_shell_writes_nothing_on_start() {
+        assert!(!should_save_on_start(true, true, true));
+        assert!(!should_save_on_start(false, true, true));
+        assert!(should_save_on_start(true, false, true));
+        assert!(should_save_on_start(true, true, false));
+        assert!(should_save_on_start(true, false, false));
+        assert!(!should_save_on_start(false, false, false));
+    }
+
+    #[test]
+    fn settings_menu_adapts_to_shell() {
+        assert_eq!(
+            settings_menu_options(false, true),
+            SettingsMenuOptions { replace_taskbar: true, open_at_login: true, windows11_taskbar: false }
+        );
+        assert_eq!(
+            settings_menu_options(true, false),
+            SettingsMenuOptions { replace_taskbar: false, open_at_login: false, windows11_taskbar: true }
+        );
+    }
+
+    #[test]
+    fn bar_and_win_e_decisions_match_shell_mode() {
+        assert_eq!(bar_wifi_target(true), "ms-availablenetworks:");
+        assert_eq!(bar_wifi_target(false), "ms-settings:network-wifi");
+        assert!(bar_clock_opens_notifications(true));
+        assert!(!bar_clock_opens_notifications(false));
+
+        let kimpor = apps::FolderOpener::KimporExplorer(PathBuf::from(r"C:\Bin\kimpor-explorer.exe"));
+        assert!(should_use_explorer_win_e(true, &kimpor));
+        assert!(!should_use_explorer_win_e(false, &kimpor));
+        assert!(!should_use_explorer_win_e(true, &apps::FolderOpener::Windows));
+    }
+
+    #[test]
+    fn switching_to_windows11_taskbar_writes_shell_ini() {
+        let dir = std::env::temp_dir().join(format!("kimpors-dock-switch-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        kimpor_common::write_taskbar(&dir, kimpor_common::Taskbar::Kimpor).unwrap();
+        assert_eq!(kimpor_common::read_taskbar(&dir), kimpor_common::Taskbar::Kimpor);
+        write_windows11_taskbar(&dir).unwrap();
+        assert_eq!(kimpor_common::read_taskbar(&dir), kimpor_common::Taskbar::Windows11);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 /// Access for the offscreen test bench.
