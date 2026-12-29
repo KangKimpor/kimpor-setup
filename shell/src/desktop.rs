@@ -82,6 +82,7 @@ pub const WM_DESKTOP_PAINTED_OK: u32 = WM_APP + 32;
 const WM_DESKTOP_OP_ERROR: u32 = WM_APP + 33;
 const WM_DESKTOP_COMMIT_RENAME: u32 = WM_APP + 34;
 const WM_DESKTOP_CANCEL_RENAME: u32 = WM_APP + 35;
+pub const WM_DESKTOP_RENDER_FAILED: u32 = WM_APP + 36;
 
 // Active system IContextMenu2/IContextMenu3 while "Show more options" is open.
 thread_local! {
@@ -99,6 +100,91 @@ pub fn path_identity(path: &Path) -> String {
 pub fn retain_existing_selection(selected: &mut HashSet<String>, current_ids: &[String]) {
     let alive: HashSet<&str> = current_ids.iter().map(|s| s.as_str()).collect();
     selected.retain(|k| alive.contains(k.as_str()));
+}
+
+/// Collapses a multi-selection to the clicked item on plain left mouse-up when no drag occurred.
+pub fn apply_desktop_click_collapse(
+    selected: &mut HashSet<String>,
+    pending_collapse_id: Option<String>,
+    drag_moved: bool,
+) {
+    if !drag_moved {
+        if let Some(id) = pending_collapse_id {
+            if selected.contains(&id) && selected.len() > 1 {
+                selected.clear();
+                selected.insert(id);
+            }
+        }
+    }
+}
+
+/// Pure OLE drop-effect selector strictly respecting the drag source's `allowed` mask (S4).
+pub fn choose_drop_effect(
+    allowed: DROPEFFECT,
+    ctrl: bool,
+    shift: bool,
+    same_drive: bool,
+) -> DROPEFFECT {
+    let can_copy = (allowed.0 & DROPEFFECT_COPY.0) != 0;
+    let can_move = (allowed.0 & DROPEFFECT_MOVE.0) != 0;
+    if ctrl {
+        return if can_copy { DROPEFFECT_COPY } else { DROPEFFECT_NONE };
+    }
+    if shift {
+        return if can_move { DROPEFFECT_MOVE } else { DROPEFFECT_NONE };
+    }
+    if same_drive {
+        if can_move {
+            DROPEFFECT_MOVE
+        } else if can_copy {
+            DROPEFFECT_COPY
+        } else {
+            DROPEFFECT_NONE
+        }
+    } else if can_copy {
+        DROPEFFECT_COPY
+    } else if can_move {
+        DROPEFFECT_MOVE
+    } else {
+        DROPEFFECT_NONE
+    }
+}
+
+/// Atomically creates a unique "New folder" or "New Text Document.txt" inside `dir` using
+/// `create_new(true)` / `create_dir`, retrying on `AlreadyExists` so an existing file is NEVER
+/// truncated (S5).
+pub fn create_unique_desktop_entry(dir: &Path, is_folder: bool) -> Result<PathBuf, String> {
+    let (base, ext) = if is_folder {
+        ("New folder", "")
+    } else {
+        ("New Text Document", ".txt")
+    };
+    for n in 0..10_000 {
+        let name = if n == 0 {
+            format!("{base}{ext}")
+        } else {
+            format!("{base} ({n}){ext}")
+        };
+        let p = dir.join(name);
+        let res = if is_folder {
+            std::fs::create_dir(&p)
+        } else {
+            std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&p)
+                .map(|_| ())
+        };
+        match res {
+            Ok(()) => return Ok(p),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("Could not create '{}': {e}", p.display())),
+        }
+    }
+    Err(format!(
+        "Could not allocate unique name for '{base}{ext}' in '{}'",
+        dir.display()
+    ))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -185,6 +271,7 @@ pub struct DesktopWindow {
     factory: ID2D1Factory1,
     rt: Option<ID2D1HwndRenderTarget>,
     painted_once: bool,
+    consecutive_paint_errors: u32,
     label_font: Option<IDWriteTextFormat>,
     width: u32,
     height: u32,
@@ -205,6 +292,7 @@ pub struct DesktopWindow {
 
     // Drag / rubber-band state
     dragging_id: Option<String>,
+    pending_collapse_id: Option<String>,
     drag_start: (f32, f32),
     drag_cur: (f32, f32),
     drag_moved: bool,
@@ -243,6 +331,7 @@ impl DesktopWindow {
             factory: d2d.factory.clone(),
             rt: None,
             painted_once: false,
+            consecutive_paint_errors: 0,
             label_font: d2d.ui_font_multiline(12.0, true).ok(),
             width: (bounds.right - bounds.left).max(1) as u32,
             height: (bounds.bottom - bounds.top).max(1) as u32,
@@ -258,6 +347,7 @@ impl DesktopWindow {
             hover_id: None,
             anchor_id: None,
             dragging_id: None,
+            pending_collapse_id: None,
             drag_start: (0.0, 0.0),
             drag_cur: (0.0, 0.0),
             drag_moved: false,
@@ -560,12 +650,32 @@ impl DesktopWindow {
         self.items = built;
     }
 
+    /// Returns currently selected paths after revalidating both item identity and filesystem existence.
     fn selected_paths(&self) -> Vec<PathBuf> {
         self.items
             .iter()
-            .filter(|i| self.selected.contains(&i.data.id))
+            .filter(|i| {
+                self.selected.contains(&i.data.id)
+                    && path_identity(&i.data.path) == i.data.id
+                    && i.data.path.exists()
+            })
             .map(|i| i.data.path.clone())
             .collect()
+    }
+
+    fn revalidate_selection(&mut self) {
+        let valid_ids: Vec<String> = self
+            .items
+            .iter()
+            .filter(|i| path_identity(&i.data.path) == i.data.id && i.data.path.exists())
+            .map(|i| i.data.id.clone())
+            .collect();
+        retain_existing_selection(&mut self.selected, &valid_ids);
+        if let Some(a) = &self.anchor_id {
+            if !valid_ids.iter().any(|x| x == a) {
+                self.anchor_id = None;
+            }
+        }
     }
 
     fn find_by_id(&self, id: &str) -> Option<usize> {
@@ -657,6 +767,17 @@ impl DesktopWindow {
             }
         }
         let Some(rt) = self.rt.clone() else {
+            self.consecutive_paint_errors = self.consecutive_paint_errors.saturating_add(1);
+            if self.consecutive_paint_errors >= 5 && !self.preview {
+                unsafe {
+                    let _ = PostMessageW(
+                        Some(self.host_hwnd),
+                        WM_DESKTOP_RENDER_FAILED,
+                        WPARAM(0),
+                        LPARAM(0),
+                    );
+                }
+            }
             return;
         };
         let dpi = self.dpi.max(96) as f32;
@@ -747,6 +868,7 @@ impl DesktopWindow {
 
             match rt.EndDraw(None, None) {
                 Ok(()) => {
+                    self.consecutive_paint_errors = 0;
                     if !self.painted_once {
                         self.painted_once = true;
                         let _ = PostMessageW(
@@ -763,13 +885,35 @@ impl DesktopWindow {
                     for item in &mut self.items {
                         item.bitmap = None;
                     }
+                    self.consecutive_paint_errors = self.consecutive_paint_errors.saturating_add(1);
+                    if self.consecutive_paint_errors >= 5 && !self.preview {
+                        let _ = PostMessageW(
+                            Some(self.host_hwnd),
+                            WM_DESKTOP_RENDER_FAILED,
+                            WPARAM(0),
+                            LPARAM(0),
+                        );
+                    }
                 }
-                Err(_) => {}
+                Err(_) => {
+                    self.consecutive_paint_errors = self.consecutive_paint_errors.saturating_add(1);
+                    if self.consecutive_paint_errors >= 5 && !self.preview {
+                        let _ = PostMessageW(
+                            Some(self.host_hwnd),
+                            WM_DESKTOP_RENDER_FAILED,
+                            WPARAM(0),
+                            LPARAM(0),
+                        );
+                    }
+                }
             }
         }
     }
 
     fn open_path(&self, path: &Path, is_dir: bool) {
+        if self.preview {
+            return;
+        }
         let path_str = path.to_string_lossy().into_owned();
         if is_dir {
             open_folder(Some(&path_str), false);
@@ -937,10 +1081,12 @@ impl DesktopWindow {
         }
     }
 
-    fn copy_or_cut_selected(&self, is_cut: bool) {
-        if self.preview && is_cut {
+    fn copy_or_cut_selected(&mut self, is_cut: bool) {
+        // Never replace the user's real clipboard in --preview!
+        if self.preview {
             return;
         }
+        self.revalidate_selection();
         let paths = self.selected_paths();
         if !paths.is_empty() {
             let _ = set_clipboard_files(self.hwnd, &paths, is_cut);
@@ -1076,16 +1222,21 @@ fn run_desktop_menu_modal(snap: &DesktopMenuSnapshot) -> usize {
             return 0;
         };
         if let Some((_, is_dir)) = &snap.hit_path {
-            let _ = AppendMenuW(menu, MF_STRING, DM_OPEN, w!("Open"));
+            let act_flags = if snap.preview {
+                MF_STRING | MF_GRAYED
+            } else {
+                MF_STRING
+            };
+            let _ = AppendMenuW(menu, act_flags, DM_OPEN, w!("Open"));
             if *is_dir {
-                let _ = AppendMenuW(menu, MF_STRING, DM_OPEN_KIMPOR, w!("Open in Kimpor Explorer"));
+                let _ = AppendMenuW(menu, act_flags, DM_OPEN_KIMPOR, w!("Open in Kimpor Explorer"));
             }
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
             if !snap.preview {
                 let _ = AppendMenuW(menu, MF_STRING, DM_CUT, w!("Cut\tCtrl+X"));
             }
-            let _ = AppendMenuW(menu, MF_STRING, DM_COPY, w!("Copy\tCtrl+C"));
-            let _ = AppendMenuW(menu, MF_STRING, DM_COPY_PATH, w!("Copy as path"));
+            let _ = AppendMenuW(menu, act_flags, DM_COPY, w!("Copy\tCtrl+C"));
+            let _ = AppendMenuW(menu, act_flags, DM_COPY_PATH, w!("Copy as path"));
             if !snap.preview {
                 if snap.selected_paths.len() == 1 {
                     let _ = AppendMenuW(menu, MF_STRING, DM_RENAME, w!("Rename\tF2"));
@@ -1093,7 +1244,7 @@ fn run_desktop_menu_modal(snap: &DesktopMenuSnapshot) -> usize {
                 let _ = AppendMenuW(menu, MF_STRING, DM_DELETE, w!("Delete (Recycle Bin)\tDel"));
             }
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-            let _ = AppendMenuW(menu, MF_STRING, DM_PROPS, w!("Properties"));
+            let _ = AppendMenuW(menu, act_flags, DM_PROPS, w!("Properties"));
             if !snap.preview {
                 let _ = AppendMenuW(menu, MF_STRING, DM_MORE_OPTIONS, w!("Show more options"));
             }
@@ -1126,9 +1277,14 @@ fn run_desktop_menu_modal(snap: &DesktopMenuSnapshot) -> usize {
                 let _ = AppendMenuW(menu, MF_STRING, DM_NEW_TEXT, w!("New text document"));
             }
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-            let _ = AppendMenuW(menu, MF_STRING, DM_TERMINAL, w!("Open in Terminal"));
-            let _ = AppendMenuW(menu, MF_STRING, DM_DISPLAY, w!("Display settings"));
-            let _ = AppendMenuW(menu, MF_STRING, DM_PERSONALIZE, w!("Personalize"));
+            let launch_flags = if snap.preview {
+                MF_STRING | MF_GRAYED
+            } else {
+                MF_STRING
+            };
+            let _ = AppendMenuW(menu, launch_flags, DM_TERMINAL, w!("Open in Terminal"));
+            let _ = AppendMenuW(menu, launch_flags, DM_DISPLAY, w!("Display settings"));
+            let _ = AppendMenuW(menu, launch_flags, DM_PERSONALIZE, w!("Personalize"));
         }
 
         let _ = SetForegroundWindow(snap.hwnd);
@@ -1311,6 +1467,47 @@ fn rename_file_via_shell(path: &Path, new_name: &str) -> Result<(), String> {
     }
 }
 
+fn transfer_files_via_shell_sync(
+    paths: &[PathBuf],
+    dest_dir: &Path,
+    is_move: bool,
+) -> Result<usize, String> {
+    unsafe {
+        let op: IFileOperation = CoCreateInstance(&FileOperation, None, CLSCTX_ALL)
+            .map_err(|e| format!("CoCreateInstance: {e}"))?;
+        op.SetOperationFlags(FOF_ALLOWUNDO)
+            .map_err(|e| format!("SetOperationFlags: {e}"))?;
+        let dest: IShellItem =
+            SHCreateItemFromParsingName(&HSTRING::from(dest_dir.as_os_str()), None)
+                .map_err(|e| format!("dest '{}': {e}", dest_dir.display()))?;
+        let mut queued = 0usize;
+        for src in paths {
+            if is_move && src.parent().is_some_and(|p| p == dest_dir) {
+                continue;
+            }
+            let item: IShellItem =
+                SHCreateItemFromParsingName(&HSTRING::from(src.as_os_str()), None)
+                    .map_err(|e| format!("source '{}': {e}", src.display()))?;
+            if is_move {
+                op.MoveItem(&item, &dest, PCWSTR::null(), None)
+                    .map_err(|e| format!("MoveItem: {e}"))?;
+            } else {
+                op.CopyItem(&item, &dest, PCWSTR::null(), None)
+                    .map_err(|e| format!("CopyItem: {e}"))?;
+            }
+            queued += 1;
+        }
+        if queued > 0 {
+            op.PerformOperations()
+                .map_err(|e| format!("PerformOperations: {e}"))?;
+            if op.GetAnyOperationsAborted().is_ok_and(|ab| ab.as_bool()) {
+                return Err("file transfer was cancelled or partially aborted".into());
+            }
+        }
+        Ok(queued)
+    }
+}
+
 fn spawn_file_transfer(
     tx: Sender<WorkerMsg>,
     hwnd_raw: isize,
@@ -1323,40 +1520,7 @@ fn spawn_file_transfer(
         .stack_size(256 << 10)
         .spawn(move || unsafe {
             let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
-            let res = (|| -> Result<(), String> {
-                let op: IFileOperation = CoCreateInstance(&FileOperation, None, CLSCTX_ALL)
-                    .map_err(|e| format!("CoCreateInstance: {e}"))?;
-                op.SetOperationFlags(FOF_ALLOWUNDO)
-                    .map_err(|e| format!("SetOperationFlags: {e}"))?;
-                let dest: IShellItem =
-                    SHCreateItemFromParsingName(&HSTRING::from(dest_dir.as_os_str()), None)
-                        .map_err(|e| format!("dest '{}': {e}", dest_dir.display()))?;
-                let mut queued = 0usize;
-                for src in &paths {
-                    if is_move && src.parent().is_some_and(|p| p == dest_dir) {
-                        continue;
-                    }
-                    let item: IShellItem =
-                        SHCreateItemFromParsingName(&HSTRING::from(src.as_os_str()), None)
-                            .map_err(|e| format!("source '{}': {e}", src.display()))?;
-                    if is_move {
-                        op.MoveItem(&item, &dest, PCWSTR::null(), None)
-                            .map_err(|e| format!("MoveItem: {e}"))?;
-                    } else {
-                        op.CopyItem(&item, &dest, PCWSTR::null(), None)
-                            .map_err(|e| format!("CopyItem: {e}"))?;
-                    }
-                    queued += 1;
-                }
-                if queued > 0 {
-                    op.PerformOperations()
-                        .map_err(|e| format!("PerformOperations: {e}"))?;
-                    if op.GetAnyOperationsAborted().is_ok_and(|ab| ab.as_bool()) {
-                        return Err("file transfer was cancelled or partially aborted".into());
-                    }
-                }
-                Ok(())
-            })();
+            let res = transfer_files_via_shell_sync(&paths, &dest_dir, is_move);
             CoUninitialize();
             if let Err(e) = res {
                 send_op_error(&tx, hwnd_raw, format!("File operation failed: {e}"));
@@ -1446,24 +1610,23 @@ struct DesktopDropTarget {
 }
 
 impl DesktopDropTarget {
-    fn compute_effect(&self, key_state: MODIFIERKEYS_FLAGS, dest: &Path) -> DROPEFFECT {
+    fn compute_effect(
+        &self,
+        allowed: DROPEFFECT,
+        key_state: MODIFIERKEYS_FLAGS,
+        dest: &Path,
+        paths: &[PathBuf],
+    ) -> DROPEFFECT {
         let ctrl = (key_state.0 & MK_CONTROL.0) != 0;
         let shift = (key_state.0 & MK_SHIFT.0) != 0;
-        if ctrl {
-            return DROPEFFECT_COPY;
-        }
-        if shift {
-            return DROPEFFECT_MOVE;
-        }
-        let paths = self.cached_paths.borrow();
-        if let Some(first) = paths.first() {
-            let s_drv: String = first.to_string_lossy().chars().take(2).collect();
-            let d_drv: String = dest.to_string_lossy().chars().take(2).collect();
-            if s_drv.eq_ignore_ascii_case(&d_drv) && s_drv.ends_with(':') {
-                return DROPEFFECT_MOVE;
-            }
-        }
-        DROPEFFECT_COPY
+        let d_drv: String = dest.to_string_lossy().chars().take(2).collect();
+        let same_drive = !paths.is_empty()
+            && d_drv.ends_with(':')
+            && paths.iter().all(|p| {
+                let s_drv: String = p.to_string_lossy().chars().take(2).collect();
+                s_drv.eq_ignore_ascii_case(&d_drv)
+            });
+        choose_drop_effect(allowed, ctrl, shift, same_drive)
     }
 }
 
@@ -1476,16 +1639,20 @@ impl IDropTarget_Impl for DesktopDropTarget_Impl {
         _pt: &POINTL,
         pdw_effect: *mut DROPEFFECT,
     ) -> WinResult<()> {
+        let allowed = if pdw_effect.is_null() {
+            DROPEFFECT_NONE
+        } else {
+            unsafe { *pdw_effect }
+        };
         let paths = data_obj.as_ref().map(extract_hdrop_paths).unwrap_or_default();
-        let has = !paths.is_empty();
-        *self.cached_paths.borrow_mut() = paths;
-        let eff = if has {
+        let eff = if !paths.is_empty() {
             user_desktop_dir()
-                .map(|d| self.compute_effect(grf_key_state, &d))
+                .map(|d| self.compute_effect(allowed, grf_key_state, &d, &paths))
                 .unwrap_or(DROPEFFECT_NONE)
         } else {
             DROPEFFECT_NONE
         };
+        *self.cached_paths.borrow_mut() = paths;
         unsafe {
             if !pdw_effect.is_null() {
                 *pdw_effect = eff;
@@ -1500,10 +1667,15 @@ impl IDropTarget_Impl for DesktopDropTarget_Impl {
         _pt: &POINTL,
         pdw_effect: *mut DROPEFFECT,
     ) -> WinResult<()> {
-        let has = !self.cached_paths.borrow().is_empty();
-        let eff = if has {
+        let allowed = if pdw_effect.is_null() {
+            DROPEFFECT_NONE
+        } else {
+            unsafe { *pdw_effect }
+        };
+        let paths = self.cached_paths.borrow();
+        let eff = if !paths.is_empty() {
             user_desktop_dir()
-                .map(|d| self.compute_effect(grf_key_state, &d))
+                .map(|d| self.compute_effect(allowed, grf_key_state, &d, &paths))
                 .unwrap_or(DROPEFFECT_NONE)
         } else {
             DROPEFFECT_NONE
@@ -1529,29 +1701,44 @@ impl IDropTarget_Impl for DesktopDropTarget_Impl {
         pdw_effect: *mut DROPEFFECT,
     ) -> WinResult<()> {
         let _ = pt;
+        let allowed = if pdw_effect.is_null() {
+            DROPEFFECT_NONE
+        } else {
+            unsafe { *pdw_effect }
+        };
         let paths = data_obj
             .as_ref()
             .map(extract_hdrop_paths)
             .filter(|v| !v.is_empty())
             .unwrap_or_else(|| self.cached_paths.borrow().clone());
         self.cached_paths.borrow_mut().clear();
-        let mut eff = DROPEFFECT_NONE;
+
+        // Perform the move/copy synchronously and ONLY report a non-NONE effect AFTER the
+        // transfer actually succeeds, so a drag source NEVER deletes files on failure (S4).
+        let mut completed_effect = DROPEFFECT_NONE;
         if !paths.is_empty() {
             if let Some(dest) = user_desktop_dir() {
-                eff = self.compute_effect(grf_key_state, &dest);
-                let is_move = eff == DROPEFFECT_MOVE;
-                spawn_file_transfer(
-                    self.tx.clone(),
-                    self.desktop_hwnd.0 as isize,
-                    paths,
-                    dest,
-                    is_move,
-                );
+                let desired = self.compute_effect(allowed, grf_key_state, &dest, &paths);
+                if desired != DROPEFFECT_NONE {
+                    let is_move = desired == DROPEFFECT_MOVE;
+                    match transfer_files_via_shell_sync(&paths, &dest, is_move) {
+                        Ok(n) if n > 0 => completed_effect = desired,
+                        Ok(_) => completed_effect = DROPEFFECT_NONE,
+                        Err(e) => {
+                            completed_effect = DROPEFFECT_NONE;
+                            send_op_error(
+                                &self.tx,
+                                self.desktop_hwnd.0 as isize,
+                                format!("File drop failed: {e}"),
+                            );
+                        }
+                    }
+                }
             }
         }
         unsafe {
             if !pdw_effect.is_null() {
-                *pdw_effect = eff;
+                *pdw_effect = completed_effect;
             }
         }
         Ok(())
@@ -1678,6 +1865,7 @@ unsafe extern "system" fn desktop_wnd_proc(
             if state.preview {
                 None
             } else {
+                state.revalidate_selection();
                 let paths = state.selected_paths();
                 let shift = GetKeyState(VK_SHIFT.0 as i32) < 0;
                 (!paths.is_empty()).then_some((state.tx.clone(), paths, shift))
@@ -1745,12 +1933,12 @@ unsafe extern "system" fn desktop_wnd_proc(
             if !fresh.is_null() {
                 let state = &mut *fresh;
                 match cmd {
-                    DM_OPEN => {
+                    DM_OPEN if !snap.preview => {
                         if let Some((p, is_dir)) = &snap.hit_path {
                             state.open_path(p, *is_dir);
                         }
                     }
-                    DM_OPEN_KIMPOR => {
+                    DM_OPEN_KIMPOR if !snap.preview => {
                         if let Some((p, _)) = &snap.hit_path {
                             open_folder(Some(&p.to_string_lossy()), true);
                         }
@@ -1758,10 +1946,10 @@ unsafe extern "system" fn desktop_wnd_proc(
                     DM_CUT if !snap.preview => {
                         let _ = set_clipboard_files(hwnd, &snap.selected_paths, true);
                     }
-                    DM_COPY => {
+                    DM_COPY if !snap.preview => {
                         let _ = set_clipboard_files(hwnd, &snap.selected_paths, false);
                     }
-                    DM_COPY_PATH => {
+                    DM_COPY_PATH if !snap.preview => {
                         let joined = snap
                             .selected_paths
                             .iter()
@@ -1773,7 +1961,7 @@ unsafe extern "system" fn desktop_wnd_proc(
                         }
                     }
                     DM_RENAME if !snap.preview => state.begin_inline_rename(),
-                    DM_PROPS => {
+                    DM_PROPS if !snap.preview => {
                         if let Some((p, _)) = &snap.hit_path {
                             let s = p.to_string_lossy().into_owned();
                             let _ = std::thread::spawn(move || {
@@ -1807,9 +1995,9 @@ unsafe extern "system" fn desktop_wnd_proc(
                     DM_NEW_TEXT if !snap.preview => {
                         create_desktop_entry(false, state.tx.clone(), hwnd.0 as isize);
                     }
-                    DM_TERMINAL => launch_async("wt.exe".into(), None, None),
-                    DM_DISPLAY => launch_async("ms-settings:display".into(), None, None),
-                    DM_PERSONALIZE => launch_async("ms-settings:personalization".into(), None, None),
+                    DM_TERMINAL if !snap.preview => launch_async("wt.exe".into(), None, None),
+                    DM_DISPLAY if !snap.preview => launch_async("ms-settings:display".into(), None, None),
+                    DM_PERSONALIZE if !snap.preview => launch_async("ms-settings:personalization".into(), None, None),
                     _ => {}
                 }
             }
@@ -1940,6 +2128,7 @@ unsafe extern "system" fn desktop_wnd_proc(
             let shift = GetKeyState(VK_SHIFT.0 as i32) < 0;
 
             if let Some(hit_id) = state.hit_test_id(x, y) {
+                state.pending_collapse_id = None;
                 if ctrl {
                     if !state.selected.remove(&hit_id) {
                         state.selected.insert(hit_id.clone());
@@ -1959,6 +2148,9 @@ unsafe extern "system" fn desktop_wnd_proc(
                 } else if !state.selected.contains(&hit_id) {
                     state.selected.clear();
                     state.selected.insert(hit_id.clone());
+                } else if state.selected.len() > 1 {
+                    // Defer collapsing multi-selection until mouse-up without drag so multi-drag works.
+                    state.pending_collapse_id = Some(hit_id.clone());
                 }
                 state.anchor_id = Some(hit_id.clone());
                 state.dragging_id = Some(hit_id);
@@ -1967,6 +2159,7 @@ unsafe extern "system" fn desktop_wnd_proc(
                 state.drag_moved = false;
                 let _ = SetCapture(hwnd);
             } else {
+                state.pending_collapse_id = None;
                 if !ctrl {
                     state.selected.clear();
                 }
@@ -1978,6 +2171,7 @@ unsafe extern "system" fn desktop_wnd_proc(
         }
         WM_LBUTTONUP => {
             let _ = ReleaseCapture();
+            let pending = state.pending_collapse_id.take();
             if let Some(drag_id) = state.dragging_id.take() {
                 if state.drag_moved {
                     let target = state.pixel_to_cell(state.drag_cur.0, state.drag_cur.1);
@@ -1994,6 +2188,8 @@ unsafe extern "system" fn desktop_wnd_proc(
                             }
                         }
                     }
+                } else {
+                    apply_desktop_click_collapse(&mut state.selected, pending, false);
                 }
                 state.drag_moved = false;
                 state.invalidate();
@@ -2427,29 +2623,8 @@ fn create_desktop_entry(is_folder: bool, tx: Sender<WorkerMsg>, hwnd_raw: isize)
         .name("desktop-new".into())
         .stack_size(128 << 10)
         .spawn(move || {
-            let (base, ext) = if is_folder {
-                ("New folder", "")
-            } else {
-                ("New Text Document", ".txt")
-            };
-            for n in 0..1000 {
-                let name = if n == 0 {
-                    format!("{base}{ext}")
-                } else {
-                    format!("{base} ({n}){ext}")
-                };
-                let p = dir.join(name);
-                if !p.exists() {
-                    let res = if is_folder {
-                        std::fs::create_dir(&p)
-                    } else {
-                        std::fs::write(&p, b"")
-                    };
-                    if let Err(e) = res {
-                        send_op_error(&tx, hwnd_raw, format!("Could not create '{}': {e}", p.display()));
-                    }
-                    break;
-                }
+            if let Err(e) = create_unique_desktop_entry(&dir, is_folder) {
+                send_op_error(&tx, hwnd_raw, e);
             }
         });
 }
@@ -2527,5 +2702,67 @@ mod tests {
         // If B itself is deleted externally, selection becomes empty (never shifts to C!).
         retain_existing_selection(&mut selected, &[new_first, c]);
         assert!(selected.is_empty());
+    }
+
+    #[test]
+    fn plain_click_collapses_multi_selection_only_when_not_dragged() {
+        let a = path_identity(Path::new(r"C:\Desktop\A.txt"));
+        let b = path_identity(Path::new(r"C:\Desktop\B.txt"));
+        let mut selected: HashSet<String> = [a.clone(), b.clone()].into_iter().collect();
+
+        // Dragging preserves multi-selection.
+        apply_desktop_click_collapse(&mut selected, Some(a.clone()), true);
+        assert_eq!(selected.len(), 2);
+
+        // Plain click without drag collapses to just the clicked item.
+        apply_desktop_click_collapse(&mut selected, Some(a.clone()), false);
+        assert_eq!(selected.len(), 1);
+        assert!(selected.contains(&a));
+        assert!(!selected.contains(&b));
+    }
+
+    #[test]
+    fn drop_effect_respects_allowed_mask_and_modifiers() {
+        let copy_and_move = DROPEFFECT_COPY | DROPEFFECT_MOVE;
+        // Same-drive defaults to MOVE when allowed.
+        assert_eq!(choose_drop_effect(copy_and_move, false, false, true), DROPEFFECT_MOVE);
+        // Same-drive MUST fall back to COPY when source only allows COPY (S4)!
+        assert_eq!(choose_drop_effect(DROPEFFECT_COPY, false, false, true), DROPEFFECT_COPY);
+        // Cross-drive defaults to COPY when allowed, or MOVE if only MOVE allowed.
+        assert_eq!(choose_drop_effect(copy_and_move, false, false, false), DROPEFFECT_COPY);
+        assert_eq!(choose_drop_effect(DROPEFFECT_MOVE, false, false, false), DROPEFFECT_MOVE);
+        // Ctrl forces COPY (NONE if COPY disallowed); Shift forces MOVE (NONE if MOVE disallowed).
+        assert_eq!(choose_drop_effect(copy_and_move, true, false, true), DROPEFFECT_COPY);
+        assert_eq!(choose_drop_effect(DROPEFFECT_MOVE, true, false, true), DROPEFFECT_NONE);
+        assert_eq!(choose_drop_effect(copy_and_move, false, true, false), DROPEFFECT_MOVE);
+        assert_eq!(choose_drop_effect(DROPEFFECT_COPY, false, true, false), DROPEFFECT_NONE);
+        // Nothing allowed -> NONE.
+        assert_eq!(choose_drop_effect(DROPEFFECT_NONE, false, false, true), DROPEFFECT_NONE);
+    }
+
+    #[test]
+    fn new_text_document_uses_create_new_and_never_truncates_existing_files() {
+        let dir = std::env::temp_dir().join(format!("kimpor-s5-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let existing = dir.join("New Text Document.txt");
+        std::fs::write(&existing, b"precious user notes").unwrap();
+
+        let created = create_unique_desktop_entry(&dir, false).expect("must create unique file");
+        assert_eq!(created, dir.join("New Text Document (1).txt"));
+        assert_eq!(
+            std::fs::read(&existing).unwrap(),
+            b"precious user notes",
+            "existing file MUST NOT be truncated (S5)"
+        );
+        assert!(created.is_file());
+
+        let folder1 = create_unique_desktop_entry(&dir, true).unwrap();
+        let folder2 = create_unique_desktop_entry(&dir, true).unwrap();
+        assert_eq!(folder1, dir.join("New folder"));
+        assert_eq!(folder2, dir.join("New folder (1)"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
