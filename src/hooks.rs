@@ -1,11 +1,15 @@
-//! The Windows key, Alt+Tab, Win+A and the volume keys.
+//! The Windows key, Alt+Tab, Win+A, the volume keys and Win+E.
 //!
 //! Explorer (or Kimpor Shell) owns global shortcuts, so these need a low-level hook on its own
 //! tiny thread. Under Kimpor Shell, Win+E/D/R/I belong to the shell and pass through untouched;
 //! Ctrl+Shift+Esc is never touched; every swallowed key-down is paired with its key-up.
+//!
+//! The hook runs for as long as the dock does. While the dock is not replacing the taskbar it takes
+//! only Win+E, and that only while Kimpor's Explorer is switched on: Windows builds that window
+//! itself, without asking the registered folder handlers.
 
 use crate::wnd::{self, WM_HOOK};
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, Ordering::{Relaxed, SeqCst}};
 use std::sync::Mutex;
 use windows::Win32::Foundation::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -25,6 +29,9 @@ const USED: u8 = 2;
 /// Whether the Windows key and Alt+Tab are ours; not while a game has the screen, for one.
 pub static OURS: AtomicBool = AtomicBool::new(false);
 
+/// Whether we stand in for the taskbar, and so its keys are wanted at all.
+static REPLACING: AtomicBool = AtomicBool::new(false);
+
 /// The choice was made some other way.
 pub fn done_switching() {
     KEYS.lock().unwrap_or_else(|e| e.into_inner()).switching = false;
@@ -41,6 +48,10 @@ struct Modifiers {
     win: bool,
     mouse: bool,
     key_held: bool,
+    /// Win+E is ours: Kimpor's Explorer is switched on and no Kimpor shell has the key.
+    files: bool,
+    /// We are not replacing the taskbar: every other key is left alone.
+    only_files: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -61,19 +72,21 @@ struct KeyState {
     win: u8,
     switching: bool,
     a_active: bool,
+    e_active: bool,
     /// Keys whose press no app has seen, so that it does not see them released either.
     eaten: [u64; 4],
 }
 
 impl KeyState {
     const fn new() -> Self {
-        Self { win: UP, switching: false, a_active: false, eaten: [0; 4] }
+        Self { win: UP, switching: false, a_active: false, e_active: false, eaten: [0; 4] }
     }
 
     fn reset(&mut self) {
         self.win = UP;
         self.switching = false;
         self.a_active = false;
+        self.e_active = false;
         self.eaten = [0; 4];
     }
 
@@ -102,10 +115,25 @@ impl KeyState {
         if !down && key == VK_A {
             self.a_active = false;
         }
+        if !down && key == VK_E {
+            self.e_active = false;
+        }
         // Every press starts anew: a release may have gone past us.
         let ate = self.take_eaten(key);
         if ate && !down {
             return Decision { swallow: true, cancel_ready, ..Default::default() };
+        }
+        if key == VK_E && down && m.files && m.win && !m.ctrl && !m.shift && !m.alt {
+            self.eat(VK_E);
+            return if std::mem::replace(&mut self.e_active, true) {
+                Decision { swallow: true, cancel_ready, ..Default::default() }
+            } else {
+                // Without another key press Windows would open Start when Win is released.
+                Decision { swallow: true, cancel_ready, post: Some(11), inject: Some(Inject::DummyTap) }
+            };
+        }
+        if m.only_files {
+            return Decision { cancel_ready, ..Default::default() };
         }
         if self.switching {
             if let Some(d) = self.step_switching(key, down, m) {
@@ -196,7 +224,25 @@ impl KeyState {
     }
 }
 
+/// Listens for Win+E only, until `start` asks for the other keys too.
+pub fn listen() {
+    install();
+}
+
+/// The dock takes the taskbar's place: its keys are ours too.
 pub fn start() {
+    REPLACING.store(true, SeqCst);
+    install();
+}
+
+/// Gives the taskbar's keys back.
+pub fn stop() {
+    REPLACING.store(false, SeqCst);
+    install();
+}
+
+/// (Re)installs the hook, putting it in front of those installed since.
+fn install() {
     let turn = next();
     let _ = std::thread::Builder::new().name("keys".into()).stack_size(64 << 10).spawn(move || unsafe {
         let mut m = MSG::default();
@@ -219,10 +265,6 @@ pub fn start() {
             s.1 = 0;
         }
     });
-}
-
-pub fn stop() {
-    next();
 }
 
 /// Ends the current thread's turn and returns the number of the new one.
@@ -252,11 +294,16 @@ unsafe extern "system" fn on_key(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
 
 /// Returns true to swallow the key.
 fn handle(key: VIRTUAL_KEY, down: bool) -> bool {
+    let win = held(VK_LWIN) || held(VK_RWIN);
+    // Asked only for the press that needs it: the switch can be flipped from outside the dock.
+    let files = key == VK_E && down && win && kimpor_common::file_manager::is_on() && !kimpor_common::shell_running();
     let m = Modifiers {
+        files,
+        only_files: !REPLACING.load(SeqCst),
         ctrl: held(VK_CONTROL),
         shift: held(VK_SHIFT),
         alt: held(VK_MENU),
-        win: held(VK_LWIN) || held(VK_RWIN),
+        win,
         mouse: held(VK_LBUTTON) || held(VK_RBUTTON),
         key_held: held(key),
     };
@@ -359,6 +406,22 @@ mod tests {
         let d = st.step(VK_VOLUME_UP, true, true, Modifiers::default());
         assert!(d.swallow && d.post == Some(1));
         assert!(st.step(VK_VOLUME_UP, false, true, Modifiers::default()).swallow);
+    }
+
+    #[test]
+    fn win_e_opens_the_file_manager_once_while_switched_on() {
+        let mut st = KeyState::new();
+        let on = Modifiers { win: true, files: true, only_files: true, ..Default::default() };
+        let d = st.step(VK_E, true, false, on);
+        assert!(d.swallow && d.post == Some(11) && d.inject == Some(Inject::DummyTap));
+        let repeat = st.step(VK_E, true, false, on);
+        assert!(repeat.swallow && repeat.post.is_none());
+        assert!(st.step(VK_E, false, false, Modifiers::default()).swallow);
+        // Switched off, the press is Windows'. Not replacing the taskbar, so are the other keys.
+        let off = Modifiers { win: true, only_files: true, ..Default::default() };
+        for key in [VK_E, VK_A, VK_VOLUME_UP, VK_LWIN] {
+            assert_eq!(st.step(key, true, false, off), Decision::default(), "{key:?}");
+        }
     }
 
     #[test]

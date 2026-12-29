@@ -101,6 +101,8 @@ pub enum HookKey {
     /// Alt was released.
     SwitchTo,
     SwitchOff,
+    /// Win+E, while Kimpor's Explorer is switched on.
+    Files,
 }
 
 pub const WM_WAKE: u32 = WM_APP;
@@ -396,6 +398,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             7 => HookKey::Switch(true),
             8 => HookKey::SwitchTo,
             10 => HookKey::NeverMind,
+            11 => HookKey::Files,
             _ => HookKey::SwitchOff,
         })),
         WM_TRASH => {

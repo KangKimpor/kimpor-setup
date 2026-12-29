@@ -45,7 +45,7 @@ Run `kimpors-dock.exe`. The first start copies the apps pinned to your taskbar.
   the shell and quits the dock.
 - **`Windows` key**: the launcher. Type to search, arrows and Enter to choose, Esc to leave. Initials
   work ("vsc"), and so do left-out letters ("phtshp"). Right-click an app to keep it in the dock. The
-  search actions include Windows file search and web search. Shortcuts such as `Win+E` work as before.
+  search actions include Windows file search and web search. Shortcuts such as `Win+E` still work (see *Choosing the file manager*).
 - **`Alt+Tab`**: hold Alt and press Tab, `Shift+Tab`, the arrows or use the mouse; Esc stays where you
   are. While a game has the screen, both keys are left to Windows.
 - **Control Center**: `Win+A` or the switches in the top bar. *Edit Controls* adds and removes tiles.
@@ -73,6 +73,9 @@ taskbar's menu. It starts off.
 - **On:** folders, drives, This PC, the Recycle Bin and `Win+E` open in Kimpor's Explorer, for your
   account only. Control Panel, printers and devices still open in Windows.
 - **Off:** Windows File Explorer again, with whatever handled folders before put back.
+- **`Win+E` needs the dock running** (or `kimpor-shell`). Windows opens that window without asking
+  the registered handler, so the dock catches the key. With the dock closed, or while a program
+  running as administrator is in front, `Win+E` opens File Explorer.
 - *Show in folder* in browsers and other programs still opens File Explorer while Explorer is your
   shell.
 - Switch it off before deleting the folder `kimpors-dock.exe` is in, or folders will have nothing to

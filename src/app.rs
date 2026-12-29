@@ -281,6 +281,9 @@ impl App {
                 return Err(windows::core::Error::new(E_FAIL, msg));
             }
         }
+        if !cfg!(feature = "snapshot") {
+            hooks::listen();
+        }
         if self.replace_active() {
             self.take_over();
         }
@@ -2174,6 +2177,12 @@ impl App {
                     HookKey::VolumeUp => self.ctx.worker.send(key(0.02)),
                     HookKey::VolumeDown => self.ctx.worker.send(key(-0.02)),
                     HookKey::Mute => self.ctx.worker.send(key(0.0)),
+                    HookKey::Files => {
+                        // A new window each time, as the key has always given.
+                        if let Ok(program) = std::env::current_exe() {
+                            apps::new_window(&program.to_string_lossy(), None);
+                        }
+                    }
                 }
             }
             Event::DisplayChanged => {

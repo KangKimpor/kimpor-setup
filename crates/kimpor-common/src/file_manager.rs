@@ -1,7 +1,9 @@
 //! The switch between Kimpor's Explorer and Windows File Explorer. It is the per-user folder
 //! handlers themselves, so the dock, the shell, the guard and the installer cannot disagree.
 //!
-//! On, folders, drives, folder windows like This PC and Win+E start `kimpors-dock.exe --explorer`.
+//! On, folders, drives and folder windows like This PC start `kimpors-dock.exe --explorer`, and so
+//! does the "open new window" verb. Win+E does not follow that verb on every build of Windows, so
+//! the running dock catches the key itself.
 //! Off, those values are gone (or what they replaced is back) and Windows opens its own.
 
 use std::io::{Error, ErrorKind, Result};
