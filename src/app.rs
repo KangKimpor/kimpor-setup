@@ -190,9 +190,6 @@ impl App {
         if cfg.first_run {
             cfg.pins = apps::default_pins();
         }
-        if apps::files().is_some_and(|p| cfg.pair_files(p)) && !cfg.first_run {
-            cfg.save();
-        }
         let mut g = Gpu::new()?;
         g.wake()?; // no point in starting without one
         let mut app = Self {
@@ -928,7 +925,7 @@ impl App {
         };
         let ours = self.dock.visible && self.ctx.cfg.replace && !self.takes_all(front, i.rcMonitor);
         hooks::OURS.store(ours, Relaxed);
-        hooks::FILES_WIN_E.store(ours && apps::files().is_some() && apps::files_is_default(), Relaxed);
+        hooks::EXPLORER_WIN_E.store(should_use_explorer_win_e(ours, &apps::current_folder_opener()), Relaxed);
     }
 
     fn set_visible(&mut self, on: bool) {
@@ -1267,10 +1264,9 @@ impl App {
         let Some(out) = out else { return };
         match out {
             pad::Out::Launch(p) => {
-                apps::launch(&p);
+                apps::open_app(&p, None);
                 catalog::count(&p);
             }
-            pad::Out::Home(t) => apps::search_files(&t),
             pad::Out::Files(t) => apps::launch(&format!("search-ms:query={}", apps::escape(&t))),
             pad::Out::Web(t) => apps::launch(&format!("https://www.google.com/search?q={}", apps::escape(&t))),
             pad::Out::Close => {}
@@ -1385,10 +1381,6 @@ impl App {
                     rows.push(Row::Line);
                 }
                 rows.push(Row::Action(if it.windows.is_empty() { "Open" } else { "New Window" }.into(), Do::NewWindow(app())));
-                if apps::is_files(&a.path) {
-                    rows.push(Row::Action("This PC".into(), Do::Files("shell:MyComputerFolder")));
-                    rows.push(Row::Action("Recycle Bin".into(), Do::Files(TRASH)));
-                }
                 rows.push(if it.pinned { Row::Action("Remove from Dock".into(), Do::Unpin(app())) } else { Row::Action("Keep in Dock".into(), Do::Pin(app())) });
                 match it.windows.len() {
                     0 => {}
@@ -1462,9 +1454,9 @@ impl App {
         let it = &self.dock.items[i];
         match &it.kind {
             Kind::Launcher => self.toggle_pad(),
-            Kind::Trash => apps::launch(TRASH),
+            Kind::Trash => apps::open_folder(TRASH),
             Kind::App(a) if it.windows.is_empty() => {
-                apps::launch(&a.path);
+                apps::open_app(&a.path, Some(a.id.clone()));
                 self.dock.items[i].start_bounce(5);
             }
             Kind::App(a) => {
@@ -1487,9 +1479,9 @@ impl App {
     fn run(&mut self, d: Do) {
         match d {
             Do::Raise(h) => apps::activate(HWND(h as *mut _)),
-            Do::Files(uri) => apps::open_files(uri.into()),
             Do::NewWindow(p) => {
-                apps::new_window(&p);
+                let id = self.item_of(&p).and_then(|i| self.dock.items[i].app().map(|a| a.id.clone()));
+                apps::new_window(&p, id);
                 if let Some(i) = self.item_of(&p) {
                     self.dock.items[i].start_bounce(3);
                 }
@@ -1503,7 +1495,8 @@ impl App {
                 self.save_pins();
             }
             Do::Open(p) => {
-                apps::launch(&p);
+                let id = self.item_of(&p).and_then(|i| self.dock.items[i].app().map(|a| a.id.clone()));
+                apps::open_app(&p, id);
                 if self.pad.open {
                     catalog::count(&p);
                     self.pad.close();
@@ -1538,7 +1531,7 @@ impl App {
                 }
             }
             Do::CloseAll(p) => self.item_of(&p).into_iter().flat_map(|i| &self.dock.items[i].windows).for_each(|h| apps::close(*h)),
-            Do::OpenTrash => apps::launch(TRASH),
+            Do::OpenTrash => apps::open_folder(TRASH),
             Do::EmptyTrash => apps::empty_trash(),
             Do::AutoHide => {
                 self.ctx.cfg.autohide ^= true;
@@ -1796,7 +1789,7 @@ impl App {
         if let Event::Move(_, x, y) = e {
             *POINTER.lock().unwrap() = (x, y);
         }
-        if self.unseen() && matches!(e, Event::Down(..) | Event::RightUp(..) | Event::Wheel(..) | Event::Key(..) | Event::Hook(HookKey::ControlCenter | HookKey::Launcher | HookKey::Switch(_) | HookKey::Files)) {
+        if self.unseen() && matches!(e, Event::Down(..) | Event::RightUp(..) | Event::Wheel(..) | Event::Key(..) | Event::Hook(HookKey::ControlCenter | HookKey::Launcher | HookKey::Switch(_) | HookKey::Explorer)) {
             // Somebody is there after all; do not depend on hearing about every unlock.
             (self.dark, self.locked) = (false, false);
             self.seen_changed();
@@ -2061,14 +2054,12 @@ impl App {
                 match k {
                     HookKey::ControlCenter => self.toggle_panel(),
                     HookKey::Launcher => self.toggle_pad(),
-                    HookKey::Files => {
+                    HookKey::Explorer => {
                         self.close_panel();
                         self.menu.close();
                         self.preview.close();
                         self.pad.close();
-                        if let Some(p) = apps::files() {
-                            apps::new_window(&p);
-                        }
+                        apps::open_explorer_home();
                     }
                     HookKey::Switch(back) => self.switch_step(back),
                     HookKey::SwitchTo => self.switch_to(),
@@ -2484,6 +2475,10 @@ fn settings_page(t: Tile) -> bool {
         _ => "ms-settings:",
     });
     true
+}
+
+fn should_use_explorer_win_e(ours: bool, opener: &apps::FolderOpener) -> bool {
+    ours && matches!(opener, apps::FolderOpener::KimporExplorer(_))
 }
 
 /// Access for the offscreen test bench.

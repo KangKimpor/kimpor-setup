@@ -48,10 +48,7 @@ fn now() -> u64 {
 /// Every app in alphabetical order.
 pub fn load() -> Vec<Entry> {
     let used = fs::read_to_string(file("used.txt")).unwrap_or_default();
-    let mut list = fs::read_to_string(file("apps.txt")).unwrap_or_default();
-    if let Some(path) = apps::files() {
-        list.push_str(&format!("\n{path}\tKimpor's Files\n"));
-    }
+    let list = fs::read_to_string(file("apps.txt")).unwrap_or_default();
     parse(&list, &used, now())
 }
 

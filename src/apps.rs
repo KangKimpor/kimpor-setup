@@ -2,7 +2,7 @@
 
 use crate::tiles::{self, Seen};
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use windows::core::{Interface, Result, BOOL, HSTRING, PCWSTR, PWSTR};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Dwm::*;
@@ -278,6 +278,7 @@ pub fn explorer() -> String {
 
 /// First-run pins: File Explorer plus whatever is pinned to the Windows taskbar.
 pub fn default_pins() -> Vec<String> {
+    let opener = current_folder_opener();
     let mut out = vec![];
     if let Ok(appdata) = std::env::var("APPDATA") {
         let dir = Path::new(&appdata).join("Microsoft\\Internet Explorer\\Quick Launch\\User Pinned\\TaskBar");
@@ -285,8 +286,11 @@ pub fn default_pins() -> Vec<String> {
         files.sort_by_key(|p| !p.to_string_lossy().contains("Explorer"));
         out.extend(files.iter().map(|p| p.to_string_lossy().into_owned()));
     }
+    if matches!(opener, FolderOpener::KimporExplorer(_)) {
+        out.retain(|p| !p.contains("Explorer"));
+    }
     if !out.iter().any(|p| p.contains("Explorer")) {
-        out.insert(0, explorer());
+        out.insert(0, choose_default_explorer_pin(&opener, explorer()));
     }
     out.push("shell:AppsFolder\\windows.immersivecontrolpanel_cw5n1h2txyewy!microsoft.windows.immersivecontrolpanel".into());
     out
@@ -369,72 +373,172 @@ pub fn close(hwnd: HWND) {
     }
 }
 
-const FILES_EXE: &str = "kimpors-files.exe";
-
-pub fn is_files(path: &str) -> bool {
-    Path::new(path).file_name().is_some_and(|n| n.eq_ignore_ascii_case(FILES_EXE))
+/// How a folder (or File Explorer itself) is opened.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FolderOpener {
+    /// Launch `kimpor-explorer.exe` next to the dock.
+    KimporExplorer(PathBuf),
+    /// Hand the target to Windows (`ShellExecuteExW`).
+    Windows,
 }
 
-fn command_program(cmd: &str) -> Option<&str> {
-    let s = cmd.trim();
-    if let Some(rest) = s.strip_prefix('"') {
-        rest.split('"').next().filter(|p| !p.is_empty())
-    } else {
-        s.split_whitespace().next()
+/// Chooses the program that opens a folder: `kimpor-explorer.exe` only when it sits beside the dock
+/// and the Kimpor shell is running, and Windows otherwise.
+pub fn folder_opener(shell_running: bool, companion: Option<PathBuf>) -> FolderOpener {
+    if shell_running {
+        if let Some(exe) = companion {
+            return FolderOpener::KimporExplorer(exe);
+        }
+    }
+    FolderOpener::Windows
+}
+
+pub fn current_folder_opener() -> FolderOpener {
+    folder_opener(kimpor_common::shell_running(), kimpor_common::sibling(kimpor_common::EXPLORER_EXE))
+}
+
+/// Whether `path` names `kimpor-explorer.exe`.
+pub fn is_kimpor_explorer(path: &str) -> bool {
+    Path::new(path).file_name().is_some_and(|n| n.eq_ignore_ascii_case(kimpor_common::EXPLORER_EXE))
+}
+
+/// Whether `id` identifies Microsoft's File Explorer.
+pub fn is_windows_explorer_id(id: &Identity) -> bool {
+    id.aumid.eq_ignore_ascii_case("Microsoft.Windows.Explorer")
+        || Path::new(&id.exe).file_name().is_some_and(|n| n.eq_ignore_ascii_case("explorer.exe"))
+}
+
+/// What kind of folder/Explorer target a launch path represents.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FolderTarget<'a> {
+    NotFolder,
+    Home,
+    Location(&'a str),
+}
+
+pub fn classify_folder_target(path: &str, is_dir: bool) -> FolderTarget<'_> {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return FolderTarget::NotFolder;
+    }
+    if let Some(aumid) = trimmed.strip_prefix(APPS) {
+        return if aumid.eq_ignore_ascii_case("Microsoft.Windows.Explorer") {
+            FolderTarget::Home
+        } else {
+            FolderTarget::NotFolder
+        };
+    }
+    if trimmed.len() >= 6 && trimmed[..6].eq_ignore_ascii_case("shell:") {
+        return FolderTarget::Location(trimmed);
+    }
+    if trimmed.starts_with("::{") {
+        return FolderTarget::Location(trimmed);
+    }
+    if Path::new(trimmed).file_name().is_some_and(|n| n.eq_ignore_ascii_case("explorer.exe")) {
+        return FolderTarget::Home;
+    }
+    if is_dir {
+        return FolderTarget::Location(trimmed);
+    }
+    FolderTarget::NotFolder
+}
+
+/// Builds the command line to open `target` in `kimpor-explorer.exe`, or `None` to let Windows
+/// handle it.
+pub fn folder_command(opener: &FolderOpener, target: FolderTarget<'_>, new_window: bool) -> Option<(PathBuf, Vec<String>)> {
+    let FolderOpener::KimporExplorer(exe) = opener else { return None };
+    let mut args = Vec::new();
+    if new_window {
+        args.push("--new-window".into());
+    }
+    match target {
+        FolderTarget::NotFolder => return None,
+        FolderTarget::Home => {}
+        FolderTarget::Location(loc) => args.push(loc.into()),
+    }
+    Some((exe.clone(), args))
+}
+
+pub fn choose_default_explorer_pin(opener: &FolderOpener, windows_explorer: String) -> String {
+    match opener {
+        FolderOpener::KimporExplorer(exe) => exe.to_string_lossy().into_owned(),
+        FolderOpener::Windows => windows_explorer,
     }
 }
 
-/// True when the user's HKCU Folder open verb points at this Dock's adjacent Kimpor's Files binary.
-pub fn files_is_default() -> bool {
-    let Some(ours) = files() else { return false };
-    crate::reg::string(r"Software\Classes\Folder\shell\open\command", "")
-        .as_deref()
-        .and_then(command_program)
-        .is_some_and(|p| p.eq_ignore_ascii_case(&ours))
+/// Open a folder (`shell:` name, `::{CLSID}`, or path) in `kimpor-explorer.exe` when active,
+/// falling back to Windows otherwise.
+pub fn open_folder(target: &str) {
+    let target = target.to_owned();
+    let _ = std::thread::Builder::new().stack_size(256 << 10).spawn(move || {
+        let opener = current_folder_opener();
+        let kind = classify_folder_target(&target, true);
+        if let Some((exe, args)) = folder_command(&opener, kind, false) {
+            if std::process::Command::new(exe).args(args).spawn().is_ok() {
+                return;
+            }
+        }
+        launch_sync(&target);
+    });
 }
 
-/// Only the companion next to this Dock, never a program on PATH.
-pub fn files() -> Option<String> {
-    let exe = std::env::current_exe().ok()?.with_file_name(FILES_EXE);
-    if !exe.is_file() {
-        return None;
-    }
-    exe.into_os_string().into_string().ok()
-}
-
-/// Open a folder or a scoped search in the companion. Windows handles the same URI if it is gone.
-pub fn open_files(uri: String) {
-    let _ = std::thread::Builder::new().spawn(move || {
-        if files().is_none_or(|exe| std::process::Command::new(exe).arg(&uri).spawn().is_err()) {
-            launch(&uri);
+/// Open `kimpor-explorer.exe` at Home (used for Win+E when Kimpor's shell is running).
+pub fn open_explorer_home() {
+    let _ = std::thread::Builder::new().stack_size(256 << 10).spawn(|| {
+        if let Some((exe, args)) = folder_command(&current_folder_opener(), FolderTarget::Home, false) {
+            let _ = std::process::Command::new(exe).args(args).spawn();
         }
     });
 }
 
-pub fn search_files(query: &str) {
-    let uri = format!("search-ms:query={}", escape(query));
-    match std::env::var("USERPROFILE") {
-        Ok(home) if Path::new(&home).is_absolute() => open_files(format!("{uri}&crumb=location:{}", escape(&home))),
-        _ => launch(&uri),
-    }
+/// Open an app or folder from the dock or launcher, routing folders and File Explorer to
+/// `kimpor-explorer.exe` when it is beside the dock and the shell is running.
+pub fn open_app(path: &str, id: Option<Identity>) {
+    open_with_mode(path, id, false);
 }
 
-pub fn new_window(path: &str) {
-    if !is_files(path) {
-        return launch(path);
-    }
+pub fn new_window(path: &str, id: Option<Identity>) {
+    open_with_mode(path, id, true);
+}
+
+fn open_with_mode(path: &str, id: Option<Identity>, new_window: bool) {
     let path = path.to_owned();
-    let _ = std::thread::Builder::new().spawn(move || {
-        if std::process::Command::new(&path).arg("--new-window").spawn().is_err() {
-            launch(&path);
+    let _ = std::thread::Builder::new().stack_size(256 << 10).spawn(move || {
+        if new_window && is_kimpor_explorer(&path) {
+            if std::process::Command::new(&path).arg("--new-window").spawn().is_ok() {
+                return;
+            }
+            launch_sync(&path);
+            return;
         }
+        let opener = current_folder_opener();
+        if matches!(opener, FolderOpener::KimporExplorer(_)) {
+            let explorer_shortcut = || {
+                path.to_lowercase().ends_with(".lnk") && unsafe {
+                    let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+                    let yes = shortcut(&path).is_ok_and(|s| is_windows_explorer_id(&s));
+                    CoUninitialize();
+                    yes
+                }
+            };
+            let target = if id.as_ref().is_some_and(is_windows_explorer_id) || explorer_shortcut() {
+                FolderTarget::Home
+            } else {
+                classify_folder_target(&path, Path::new(&path).is_dir())
+            };
+            if let Some((exe, args)) = folder_command(&opener, target, new_window) {
+                if std::process::Command::new(exe).args(args).spawn().is_ok() {
+                    return;
+                }
+            }
+        }
+        launch_sync(&path);
     });
 }
 
-/// Starts something through the shell on a throwaway thread, because the shell may block.
-pub fn launch(path: &str) {
+fn launch_sync(path: &str) {
     let path = HSTRING::from(path);
-    let _ = std::thread::Builder::new().stack_size(256 << 10).spawn(move || unsafe {
+    unsafe {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
         let mut info = SHELLEXECUTEINFOW {
             cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
@@ -445,7 +549,13 @@ pub fn launch(path: &str) {
         };
         let _ = ShellExecuteExW(&mut info);
         CoUninitialize();
-    });
+    }
+}
+
+/// Starts something through the shell on a throwaway thread, because the shell may block.
+pub fn launch(path: &str) {
+    let path = path.to_owned();
+    let _ = std::thread::Builder::new().stack_size(256 << 10).spawn(move || launch_sync(&path));
 }
 
 /// Where Windows keeps a program of its own. By name alone, one next to ours would come first.
@@ -494,13 +604,38 @@ mod tests {
     }
 
     #[test]
-    fn only_the_companion_is_files() {
-        assert!(is_files(r"C:\Kimpor's Dock\KIMPORS-FILES.EXE"));
-        assert!(!is_files(r"C:\kimpors-files.exe\other.exe"));
-        assert!(!is_files(r"C:\not-kimpors-files.exe"));
-        assert_eq!(command_program(r#""C:\App\kimpors-files.exe" "%1""#), Some(r"C:\App\kimpors-files.exe"));
-        assert_eq!(command_program(r"C:\App\kimpors-files.exe %1"), Some(r"C:\App\kimpors-files.exe"));
-        assert_eq!(command_program(""), None);
+    fn chooses_program_that_opens_a_folder() {
+        let companion = PathBuf::from(r"C:\Bin\kimpor-explorer.exe");
+        assert_eq!(folder_opener(true, Some(companion.clone())), FolderOpener::KimporExplorer(companion.clone()));
+        assert_eq!(folder_opener(false, Some(companion.clone())), FolderOpener::Windows);
+        assert_eq!(folder_opener(true, None), FolderOpener::Windows);
+        assert_eq!(folder_opener(false, None), FolderOpener::Windows);
+
+        assert_eq!(classify_folder_target("shell:RecycleBinFolder", false), FolderTarget::Location("shell:RecycleBinFolder"));
+        assert_eq!(classify_folder_target("SHELL:Downloads", false), FolderTarget::Location("SHELL:Downloads"));
+        assert_eq!(classify_folder_target("::{20D04FE0-3AEA-1069-A2D8-08002B30309D}", false), FolderTarget::Location("::{20D04FE0-3AEA-1069-A2D8-08002B30309D}"));
+        assert_eq!(classify_folder_target(r"C:\Windows\explorer.exe", false), FolderTarget::Home);
+        assert_eq!(classify_folder_target("shell:AppsFolder\\Microsoft.Windows.Explorer", false), FolderTarget::Home);
+        assert_eq!(classify_folder_target("shell:AppsFolder\\Microsoft.Paint!App", false), FolderTarget::NotFolder);
+        assert_eq!(classify_folder_target(r"C:\Users\Kim\Docs", true), FolderTarget::Location(r"C:\Users\Kim\Docs"));
+        assert_eq!(classify_folder_target(r"C:\Apps\code.exe", false), FolderTarget::NotFolder);
+        assert_eq!(classify_folder_target("https://example.com", false), FolderTarget::NotFolder);
+
+        let kimpor = FolderOpener::KimporExplorer(companion.clone());
+        assert_eq!(folder_command(&kimpor, FolderTarget::Home, false), Some((companion.clone(), vec![])));
+        assert_eq!(folder_command(&kimpor, FolderTarget::Home, true), Some((companion.clone(), vec!["--new-window".into()])));
+        assert_eq!(folder_command(&kimpor, FolderTarget::Location("shell:RecycleBinFolder"), false), Some((companion.clone(), vec!["shell:RecycleBinFolder".into()])));
+        assert_eq!(folder_command(&kimpor, FolderTarget::Location(r"C:\Docs"), true), Some((companion.clone(), vec!["--new-window".into(), r"C:\Docs".into()])));
+        assert_eq!(folder_command(&kimpor, FolderTarget::NotFolder, false), None);
+        assert_eq!(folder_command(&FolderOpener::Windows, FolderTarget::Location(r"C:\Docs"), false), None);
+
+        assert!(is_kimpor_explorer(r"C:\Bin\KIMPOR-EXPLORER.EXE"));
+        assert!(!is_kimpor_explorer(r"C:\Windows\explorer.exe"));
+        assert!(is_windows_explorer_id(&id("Microsoft.Windows.Explorer", "")));
+        assert!(is_windows_explorer_id(&id("", r"c:\windows\explorer.exe")));
+        assert!(!is_windows_explorer_id(&id("", r"c:\bin\kimpor-explorer.exe")));
+        assert_eq!(choose_default_explorer_pin(&kimpor, r"c:\windows\explorer.exe".into()), r"C:\Bin\kimpor-explorer.exe");
+        assert_eq!(choose_default_explorer_pin(&FolderOpener::Windows, r"c:\windows\explorer.exe".into()), r"c:\windows\explorer.exe");
     }
 
     #[test]

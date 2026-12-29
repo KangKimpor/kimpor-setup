@@ -25,8 +25,9 @@ const USED: u8 = 2;
 
 /// Whether the Windows key and Alt+Tab are ours; not while a game has the screen, for one.
 pub static OURS: AtomicBool = AtomicBool::new(false);
-/// Whether Win+E should open Kimpor's Files directly (when Files is registered as default file manager).
-pub static FILES_WIN_E: AtomicBool = AtomicBool::new(false);
+/// Whether Win+E should open Kimpor's Explorer directly (when Kimpor's shell is running and
+/// `kimpor-explorer.exe` sits beside the dock).
+pub static EXPLORER_WIN_E: AtomicBool = AtomicBool::new(false);
 /// Alt is down and the switcher is up.
 static SWITCHING: AtomicBool = AtomicBool::new(false);
 
@@ -157,7 +158,7 @@ fn handle(key: VIRTUAL_KEY, down: bool) -> bool {
             A_SWALLOWED.store(false, Relaxed);
             false
         }
-        VK_E if down && (E_SWALLOWED.load(Relaxed) || (FILES_WIN_E.load(Relaxed) && (held(VK_LWIN) || held(VK_RWIN)) && ![VK_CONTROL, VK_SHIFT, VK_MENU].into_iter().any(held))) => {
+        VK_E if down && (E_SWALLOWED.load(Relaxed) || (EXPLORER_WIN_E.load(Relaxed) && (held(VK_LWIN) || held(VK_RWIN)) && ![VK_CONTROL, VK_SHIFT, VK_MENU].into_iter().any(held))) => {
             if !E_SWALLOWED.swap(true, Relaxed) {
                 if send(&[(VIRTUAL_KEY(0xE8), false), (VIRTUAL_KEY(0xE8), true)]) {
                     wnd::post(WM_HOOK, 11);

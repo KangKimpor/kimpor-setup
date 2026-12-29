@@ -18,7 +18,6 @@ use windows::Win32::UI::Input::KeyboardAndMouse::*;
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Hit {
     App(usize),
-    Home,
     /// Look for what was typed among files, or on the web.
     Files,
     Web,
@@ -27,7 +26,6 @@ enum Hit {
 pub enum Out {
     /// An app, by path.
     Launch(String),
-    Home(String),
     Files(String),
     Web(String),
     /// Right click on an app: path and where.
@@ -50,7 +48,6 @@ pub struct Pad {
     mouse: Option<(f32, f32)>,
     pub dirty: bool,
     all: Vec<Entry>,
-    paired: bool,
     show: Vec<Hit>,
     /// How many of them are the ones used most, in a row of their own.
     often: usize,
@@ -87,7 +84,6 @@ impl Pad {
             tall: TALL,
             dirty: false,
             all: vec![],
-            paired: false,
             show: vec![],
             often: 0,
             typed: String::new(),
@@ -128,7 +124,6 @@ impl Pad {
 
     fn reload(&mut self) {
         self.all = catalog::load();
-        self.paired = self.all.iter().any(|e| crate::apps::is_files(&e.path));
         self.icons.clear();
         self.asked.clear();
         self.pressed = None;
@@ -206,7 +201,7 @@ impl Pad {
             self.chosen = None;
         } else {
             self.show = catalog::search(&self.all, &self.typed).into_iter().map(Hit::App)
-                .chain(self.paired.then_some(Hit::Home)).chain([Hit::Files, Hit::Web]).collect();
+                .chain([Hit::Files, Hit::Web]).collect();
             self.chosen = Some(0);
         }
         self.scroll.set(0.0);
@@ -389,7 +384,6 @@ impl Pad {
     fn go(&mut self, i: usize) -> Option<Out> {
         Some(match self.show.get(i)? {
             Hit::App(a) => Out::Launch(self.all[*a].path.clone()),
-            Hit::Home => Out::Home(self.typed.trim().into()),
             Hit::Files => Out::Files(self.typed.trim().into()),
             Hit::Web => Out::Web(self.typed.trim().into()),
         })
@@ -503,7 +497,6 @@ impl Pad {
                 }
                 other => {
                     let (glyph, name) = match other {
-                        Hit::Home => ('\u{E80F}', "Search Home"),
                         Hit::Files => ('\u{E838}', "Search Files"),
                         _ => ('\u{E774}', "Search the Web"),
                     };

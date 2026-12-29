@@ -20,8 +20,6 @@ pub struct Config {
     /// Show notification icons in the bar.
     pub tray: bool,
     pub pins: Vec<String>,
-    /// Remember the paired copy even after unpinning or moving the bundle.
-    files: Option<String>,
     /// Control Center tiles the user removed.
     pub hidden: Vec<String>,
     /// Taskbar state to put back on exit; present only while we have it hidden.
@@ -41,7 +39,6 @@ impl Default for Config {
             in_captures: false,
             tray: true,
             pins: vec![],
-            files: None,
             hidden: vec!["cast".into(), "settings".into(), "lock".into()],
             taskbar: None,
             first_run: true,
@@ -50,28 +47,10 @@ impl Default for Config {
 }
 
 fn path() -> PathBuf {
-    let base = std::env::var_os("KIMPOR_CONFIG_DIR").or_else(|| std::env::var_os("APPDATA").map(|a| PathBuf::from(a).join("KimporsDock").into()));
-    PathBuf::from(base.unwrap_or_default()).join("config.ini")
+    kimpor_common::config_dir().join("config.ini")
 }
 
 impl Config {
-    pub fn pair_files(&mut self, path: String) -> bool {
-        if self.files.as_ref() == Some(&path) {
-            return false;
-        }
-        let already = self.pins.iter().any(|p| p.eq_ignore_ascii_case(&path));
-        match self.files.replace(path.clone()) {
-            None if !already => self.pins.insert(0, path),
-            Some(old) if !already => {
-                if let Some(pin) = self.pins.iter_mut().find(|p| p.eq_ignore_ascii_case(&old)) {
-                    *pin = path;
-                }
-            }
-            _ => {}
-        }
-        true
-    }
-
     pub fn load() -> Self {
         std::fs::read_to_string(path()).map(|s| Self::parse(&s)).unwrap_or_default()
     }
@@ -102,7 +81,6 @@ impl Config {
                 "in_captures" => c.in_captures = on,
                 "tray" => c.tray = on,
                 "pin" => c.pins.push(v.into()),
-                "files" => c.files = Some(v.into()),
                 "hidden" => c.hidden.push(v.into()),
                 "taskbar" => c.taskbar = v.parse().ok(),
                 _ => {}
@@ -120,9 +98,6 @@ impl Config {
         if let Some(t) = self.taskbar {
             s += &format!("taskbar={t}\n");
         }
-        if let Some(files) = &self.files {
-            s += &format!("files={files}\n");
-        }
         for h in &self.hidden {
             s += &format!("hidden={h}\n");
         }
@@ -136,21 +111,6 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn pair_once_and_respect_removal() {
-        let mut c = Config::parse("pin=existing.exe\n");
-        assert!(c.pair_files("a.exe".into()));
-        assert!(!c.pair_files("a.exe".into()));
-        assert_eq!(c.pins, ["a.exe", "existing.exe"]);
-        c.pins.swap(0, 1);
-        c.pair_files("b.exe".into());
-        assert_eq!(c.pins, ["existing.exe", "b.exe"]);
-        c.pins.pop();
-        let mut c = Config::parse(&c.format());
-        c.pair_files("c.exe".into());
-        assert_eq!(c.pins, ["existing.exe"]);
-    }
 
     #[test]
     fn round_trips() {
