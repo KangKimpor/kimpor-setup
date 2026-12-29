@@ -940,4 +940,29 @@ mod tests {
             r"Software\Microsoft\Windows\CurrentVersion\Explorer\SessionInfo\2\StartupHasBeenRun"
         );
     }
+
+    #[test]
+    fn pure_machine_window_pruning_boundary() {
+        let mut m = GuardMachine::new(Duration::from_secs(60), 3);
+        assert_eq!(
+            m.on_shell_exit(ShellExit::Exited(1), Duration::from_secs(0)),
+            Action::RestartShell { attempt: 1, last_code: 1 }
+        );
+        assert_eq!(
+            m.on_shell_exit(ShellExit::Exited(1), Duration::from_secs(60)),
+            Action::RestartShell { attempt: 2, last_code: 1 }
+        );
+        assert_eq!(m.crashes_in_window(), 2);
+        assert_eq!(
+            m.on_shell_exit(ShellExit::Exited(1), Duration::from_secs(61)),
+            Action::RestartShell { attempt: 2, last_code: 1 }
+        );
+        assert_eq!(
+            m.on_shell_exit(ShellExit::Exited(9), Duration::from_secs(62)),
+            Action::FallbackToExplorer(FallbackReason::CrashLoop {
+                crashes: 3,
+                last_code: 9,
+            })
+        );
+    }
 }
