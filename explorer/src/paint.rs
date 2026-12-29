@@ -1022,7 +1022,7 @@ fn paint_entry_cell(
             }
             // Type (or Original location in Recycle Bin)
             if let Some(c2) = columns.get(2) {
-                let txt = if is_recycle && !entry.original_location.is_empty() {
+                let txt: &str = if is_recycle && !entry.original_location.is_empty() {
                     &entry.original_location
                 } else {
                     &entry.file_type

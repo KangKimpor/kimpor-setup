@@ -1974,7 +1974,7 @@ impl ExplorerWindow {
                         modified: 0,
                         created: 0,
                         file_type: "Drive".into(),
-                        extension: String::new(),
+                        extension: String::new().into(),
                         original_location: "This PC".into(),
                         date_deleted: 0,
                         is_virtual: false,
@@ -5006,7 +5006,7 @@ impl ExplorerWindow {
             let text = match col_idx {
                 0 => e.display_name(self.config.show_extensions).to_string(),
                 1 => crate::model::format_filetime(e.modified),
-                2 => e.file_type.clone(),
+                2 => e.file_type.to_string(),
                 3 => if e.is_dir { String::new() } else { crate::model::format_size(e.size) },
                 _ => String::new(),
             };

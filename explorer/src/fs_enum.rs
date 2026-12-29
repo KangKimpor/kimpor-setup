@@ -7,6 +7,7 @@ use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use windows::core::{Interface, HSTRING, PCWSTR};
 use windows::Win32::Foundation::{FILETIME, MAX_PATH, PROPERTYKEY};
 use windows::Win32::Storage::FileSystem::{
@@ -75,14 +76,22 @@ fn ft_to_u64(ft: FILETIME) -> u64 {
 }
 
 /// Fast extension-to-type lookup so enumerating 100,000 files never calls `SHGetFileInfoW` per file.
-pub fn fast_file_type(ext: &str, is_dir: bool) -> String {
+pub fn fast_file_type(ext: &str, is_dir: bool) -> Arc<str> {
     if is_dir {
-        return "File folder".to_string();
+        return "File folder".into();
     }
     if ext.is_empty() {
-        return "File".to_string();
+        return "File".into();
     }
-    match ext.to_ascii_lowercase().as_str() {
+    // Lowercase only when actually needed; common all-lowercase extensions avoid an allocation.
+    let owned;
+    let ext_l = if ext.bytes().any(|b| b.is_ascii_uppercase()) {
+        owned = ext.to_ascii_lowercase();
+        owned.as_str()
+    } else {
+        ext
+    };
+    match ext_l {
         "txt" => "Text Document".into(),
         "md" => "Markdown File".into(),
         "pdf" => "PDF Document".into(),
@@ -123,7 +132,7 @@ pub fn fast_file_type(ext: &str, is_dir: bool) -> String {
         "ini" | "cfg" => "Configuration settings".into(),
         "log" => "Text Document".into(),
         "csv" => "CSV File".into(),
-        other => format!("{} File", other.to_ascii_uppercase()),
+        other => format!("{} File", other.to_ascii_uppercase()).into(),
     }
 }
 
@@ -138,7 +147,7 @@ pub fn enumerate_directory(
     pattern.push("*");
     let wide: Vec<u16> = OsStr::new(&pattern).encode_wide().chain([0]).collect();
 
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(256);
     let mut data = WIN32_FIND_DATAW::default();
 
     unsafe {
@@ -152,8 +161,10 @@ pub fn enumerate_directory(
         )
         .map_err(|e| std::io::Error::from_raw_os_error(e.code().0))?;
 
-        let display_dir = PathBuf::from(strip_verbatim_prefix(dir));
-        let mut type_cache: HashMap<String, String> = HashMap::new();
+        let display_dir = strip_verbatim_prefix(dir);
+        let dir_has_sep = display_dir.ends_with('\\') || display_dir.ends_with('/');
+        // Maps lowercased extension (or "\0dir" for folders) to shared (extension, type) labels.
+        let mut type_cache: HashMap<String, (Arc<str>, Arc<str>)> = HashMap::new();
 
         loop {
             if cancel.load(Ordering::Relaxed) {
@@ -170,31 +181,49 @@ pub fn enumerate_directory(
                 let is_reparse_point = (attrs & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0;
 
                 if show_hidden || (!is_hidden && !is_system) {
-                    let full_path = display_dir.join(&name);
-                    let ext = if is_dir {
-                        String::new()
+                    let mut key = String::with_capacity(display_dir.len() + 1 + name.len());
+                    key.push_str(&display_dir);
+                    if !display_dir.is_empty() && !dir_has_sep {
+                        key.push('\\');
+                    }
+                    key.push_str(&name);
+                    let full_path = Path::new(&key).to_path_buf();
+                    // Extract extension directly from the filename (no Path parsing/allocation).
+                    let ext_slice = if is_dir {
+                        ""
                     } else {
-                        Path::new(&name)
-                            .extension()
-                            .and_then(|e| e.to_str())
-                            .unwrap_or("")
-                            .to_string()
+                        match name.rfind('.') {
+                            Some(dot) if dot > 0 => &name[dot + 1..],
+                            _ => "",
+                        }
                     };
-                    let file_type = if is_dir {
-                        "File folder".to_string()
+                    let ext_key_owned;
+                    let ext_key: &str = if ext_slice.bytes().any(|b| b.is_ascii_uppercase()) {
+                        ext_key_owned = ext_slice.to_ascii_lowercase();
+                        &ext_key_owned
                     } else {
-                        type_cache
-                            .entry(ext.to_ascii_lowercase())
-                            .or_insert_with(|| fast_file_type(&ext, false))
-                            .clone()
+                        ext_slice
+                    };
+                    let cache_key = if is_dir { "\0dir" } else { ext_key };
+                    let (ext, file_type) = if let Some((cached_ext, cached_type)) = type_cache.get(cache_key) {
+                        let ext: Arc<str> = if cached_ext.as_ref() == ext_slice {
+                            cached_ext.clone()
+                        } else {
+                            Arc::from(ext_slice)
+                        };
+                        (ext, cached_type.clone())
+                    } else {
+                        let ext: Arc<str> = Arc::from(ext_slice);
+                        let ty = fast_file_type(ext_slice, is_dir);
+                        type_cache.insert(cache_key.to_string(), (ext.clone(), ty.clone()));
+                        (ext, ty)
                     };
                     let size = if is_dir {
                         0
                     } else {
                         ((data.nFileSizeHigh as u64) << 32) | (data.nFileSizeLow as u64)
                     };
-                    let is_zip = !is_dir && ext.eq_ignore_ascii_case("zip");
-                    let key = full_path.to_string_lossy().into_owned();
+                    let is_zip = !is_dir && ext_key == "zip";
                     out.push(FileEntry {
                         name,
                         path: full_path,
@@ -460,7 +489,7 @@ unsafe fn shell_item_to_entry(item: &IShellItem, is_recycle: bool) -> Option<Fil
 
     let mut size = 0u64;
     let mut modified = 0u64;
-    let mut file_type = String::new();
+    let mut file_type_text = String::new();
     let mut original_location = String::new();
     let mut date_deleted = 0u64;
 
@@ -472,7 +501,7 @@ unsafe fn shell_item_to_entry(item: &IShellItem, is_recycle: bool) -> Option<Fil
             modified = ft_to_u64(ft);
         }
         if let Ok(pw) = item2.GetString(&PKEY_ITEM_TYPE_TEXT) {
-            file_type = pw.to_string().unwrap_or_default();
+            file_type_text = pw.to_string().unwrap_or_default();
             CoTaskMemFree(Some(pw.0.cast()));
         }
         if is_recycle {
@@ -495,9 +524,11 @@ unsafe fn shell_item_to_entry(item: &IShellItem, is_recycle: bool) -> Option<Fil
             .unwrap_or("")
             .to_string()
     };
-    if file_type.is_empty() {
-        file_type = fast_file_type(&ext, is_dir);
-    }
+    let file_type: Arc<str> = if file_type_text.is_empty() {
+        fast_file_type(&ext, is_dir)
+    } else {
+        Arc::from(file_type_text)
+    };
 
     let key = if !parsing_name.is_empty() {
         parsing_name.clone()
@@ -526,7 +557,7 @@ unsafe fn shell_item_to_entry(item: &IShellItem, is_recycle: bool) -> Option<Fil
         },
         created: 0,
         file_type,
-        extension: ext,
+        extension: Arc::from(ext),
         original_location,
         date_deleted,
         is_virtual: true,
@@ -598,7 +629,7 @@ pub fn enumerate_recent(limit: usize, cancel: &AtomicBool) -> Vec<FileEntry> {
                 modified: lnk.modified,
                 created: 0,
                 file_type: fast_file_type(&ext, is_dir),
-                extension: ext,
+                extension: Arc::from(ext),
                 original_location: parent_loc,
                 date_deleted: 0,
                 is_virtual: false,
@@ -775,6 +806,32 @@ mod tests {
 
         assert_eq!(count, 10_000);
         assert!(elapsed.as_secs() < 10, "enumeration took {elapsed:?}");
+    }
+
+    #[test]
+    fn enumerate_directory_preserves_extension_and_type_labels() {
+        let dir = std::env::temp_dir().join(format!("kimpor-enum-ext-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("subdir")).unwrap();
+        for name in ["A.TXT", "archive.tar.GZ", ".hidden", "noext", "b.ZIP"] {
+            std::fs::File::create(dir.join(name)).unwrap();
+        }
+        let cancel = AtomicBool::new(false);
+        let entries = enumerate_directory(&dir, false, &cancel).unwrap();
+        let get = |name: &str| entries.iter().find(|e| e.name == name).unwrap();
+        let by_ext = |name: &str, ext: &str, ty: &str, container: bool| {
+            let e = get(name);
+            assert_eq!(e.extension.as_ref(), ext, "extension for {name}");
+            assert_eq!(e.file_type.as_ref(), ty, "type for {name}");
+            assert_eq!(e.is_container, container, "container for {name}");
+        };
+        by_ext("A.TXT", "TXT", "Text Document", false);
+        by_ext("archive.tar.GZ", "GZ", "GZ File", false);
+        by_ext(".hidden", "", "File", false);
+        by_ext("noext", "", "File", false);
+        by_ext("b.ZIP", "ZIP", "Compressed (zipped) Folder", true);
+        by_ext("subdir", "", "File folder", true);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Regression test for #22: search must not follow directory junctions (prevents loops).
