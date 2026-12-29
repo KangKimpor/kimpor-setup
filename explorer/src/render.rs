@@ -140,19 +140,16 @@ struct GpuParts {
     d2d_device: ID2D1Device,
 }
 
-enum SharedGpu {
-    Uninit,
-    Failed,
-    Ready(GpuParts),
-}
-
 thread_local! {
-    static SHARED_GPU: RefCell<SharedGpu> = const { RefCell::new(SharedGpu::Uninit) };
+    static SHARED_GPU: RefCell<Option<GpuParts>> = const { RefCell::new(None) };
 }
 
 impl GpuParts {
-    unsafe fn create() -> Result<Self> {
-        let factory: ID2D1Factory1 = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
+    unsafe fn create(factory: Option<ID2D1Factory1>) -> Result<Self> {
+        let factory: ID2D1Factory1 = match factory {
+            Some(f) => f,
+            None => D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?,
+        };
         let flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT;
         let mut d3d = None;
         let hr = D3D11CreateDevice(
@@ -194,27 +191,24 @@ impl GpuParts {
     }
 }
 
+/// What is in `slot` while it is still `alive`, and otherwise a new one from `make`.
+fn kept<T: Clone>(slot: &mut Option<T>, alive: impl Fn(&T) -> bool, make: impl FnOnce(Option<T>) -> Option<T>) -> Option<T> {
+    if !slot.as_ref().is_some_and(&alive) {
+        let old = slot.take();
+        *slot = make(old);
+    }
+    slot.clone()
+}
+
 fn shared_gpu() -> Option<GpuParts> {
     SHARED_GPU.with(|cell| {
-        let mut state = cell.borrow_mut();
-        match &*state {
-            SharedGpu::Ready(gpu) => Some(gpu.clone()),
-            SharedGpu::Failed => None,
-            SharedGpu::Uninit => {
-                let created = unsafe { GpuParts::create() };
-                match created {
-                    Ok(gpu) => {
-                        let parts = gpu.clone();
-                        *state = SharedGpu::Ready(gpu);
-                        Some(parts)
-                    }
-                    Err(_) => {
-                        *state = SharedGpu::Failed;
-                        None
-                    }
-                }
-            }
-        }
+        kept(
+            &mut cell.borrow_mut(),
+            // A driver reset or update kills the device and everything made from it.
+            |gpu| unsafe { gpu.d3d.GetDeviceRemovedReason() }.is_ok(),
+            // The factory does not belong to a device, and open windows still draw with theirs.
+            |old| unsafe { GpuParts::create(old.map(|gpu| gpu.factory)) }.ok(),
+        )
     })
 }
 
@@ -1027,4 +1021,21 @@ pub fn pt_in_rect(x: f32, y: f32, r: D2D_RECT_F) -> bool {
 
 pub fn rects_intersect(a: D2D_RECT_F, b: D2D_RECT_F) -> bool {
     a.left < b.right && a.right > b.left && a.top < b.bottom && a.bottom > b.top
+}
+
+#[cfg(test)]
+mod device_tests {
+    use super::kept;
+
+    #[test]
+    fn a_dead_or_failed_graphics_device_is_made_again() {
+        let mut slot = None;
+        // A failure is not remembered.
+        assert_eq!(kept(&mut slot, |_| true, |_| None::<i32>), None);
+        assert_eq!(kept(&mut slot, |_| true, |_| Some(1)), Some(1));
+        // A live one is handed out again.
+        assert_eq!(kept(&mut slot, |_| true, |_| unreachable!()), Some(1));
+        // A dead one is replaced, and what outlives it can be carried over.
+        assert_eq!(kept(&mut slot, |_| false, |old| old.map(|n| n + 1)), Some(2));
+    }
 }
