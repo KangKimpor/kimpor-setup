@@ -4,7 +4,7 @@
 //! All registry/filesystem reads and process execution go through traits so unit tests never
 //! touch the live system.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use windows::core::{w, HSTRING, PCWSTR};
 use windows::Win32::Foundation::ERROR_SUCCESS;
@@ -454,6 +454,7 @@ fn shell_execute_path(file: &str, params: Option<&str>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashMap;
 
     #[derive(Default)]
     struct FakeStore {
