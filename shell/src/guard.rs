@@ -1,15 +1,21 @@
 //! `kimpor-guard.exe` — tiny, dependency-light shell supervisor launched by Winlogon.
 //!
-//! Prepares Windows 11's `ShellAppRuntime.exe` (for Store/UWP apps and `ms-settings:`) with
-//! volatile startup markers so it leaves Run/Startup execution to `kimpor-shell.exe`, hides its
-//! solid-colour desktop window, launches and supervises `kimpor-shell.exe`, and guarantees
-//! `ShellAppRuntime.exe` is ended and `HKCU\...\Winlogon\Shell` is deleted BEFORE launching
-//! `explorer.exe` on every fallback or `--restore` path.
+//! Responsibilities:
+//! - Prepares Windows 11's `ShellAppRuntime.exe` (for Store/UWP apps and `ms-settings:`) with
+//!   volatile startup markers (`RunStuffHasBeenRun`, `StartupHasBeenRun`), hides its solid-colour
+//!   desktop window, and darkens the bare session background.
+//! - Spawns `kimpor-shell.exe` with `KIMPOR_SHELL_READY_EVENT`, enforces a bounded startup
+//!   readiness timeout (15s), and continuously monitors responsiveness with bounded waits (2s).
+//! - Exposes a named restore IPC event (`Local\KimporGuardRestore`) so `kimpor-guard.exe --restore`
+//!   stops the shell & dock cleanly through the running guard without racing restarts.
+//! - On ANY fallback or `--restore`, deletes `HKCU\...\Winlogon\Shell`, undoes Kimpor-owned HKCU
+//!   folder handlers, ends `ShellAppRuntime.exe`, launches `%SystemRoot%\explorer.exe`, and
+//!   VERIFIES all three (with bounded retries); shows a visible recovery window if verification
+//!   still fails.
 //!
 //! CLI:
 //!   kimpor-guard.exe              Run as Winlogon shell supervisor
-//!   kimpor-guard.exe --restore    Delete HKCU Winlogon\Shell, end ShellAppRuntime if owning the
-//!                                 shell window, and start explorer.exe if Explorer isn't active
+//!   kimpor-guard.exe --restore    Restore Windows Explorer (exits non-zero on failure)
 //!   kimpor-guard.exe --status     Print current Winlogon\Shell and Kimpor shell status
 
 #![windows_subsystem = "windows"]
@@ -18,7 +24,7 @@ mod guard_core;
 
 use guard_core::{
     run_guard, run_restore, startup_marker_path, GuardHost, ShellExit, ShellOwner, StatusSnapshot,
-    STARTUP_MARKERS,
+    READY_EVENT_ENV, RESTORE_DONE_EVENT, RESTORE_IPC_EVENT, STARTUP_MARKERS,
 };
 use std::fs::OpenOptions;
 use std::io::Write;
@@ -42,6 +48,10 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 const WINLOGON_SUBKEY: PCWSTR = w!(r"Software\Microsoft\Windows NT\CurrentVersion\Winlogon");
 const SHELL_VALUE: PCWSTR = w!("Shell");
 const RUNTIME_WAIT_MS: u64 = 5_000;
+const SHELL_READY_TIMEOUT_MS: u64 = 15_000;
+const HEALTH_POLL_MS: u32 = 2_000;
+const EXPLORER_VERIFY_MS: u64 = 5_000;
+const HUNG_STRIKES_LIMIT: u32 = 3;
 
 static SESSION_ENDING: AtomicBool = AtomicBool::new(false);
 
@@ -56,38 +66,38 @@ fn main() {
         }
         "--restore" => {
             attach_parent_console();
-            let mut host = Win32GuardHost::new();
+            let mut host = Win32GuardHost::new(false);
             let report = run_restore(&mut host);
             let msg = format!(
-                "Kimpor Shell Restore:\n\
-                 - HKCU Winlogon\\Shell deleted: {}{}\n\
-                 - ShellAppRuntime ended: {}\n\
-                 - Explorer launched: {}{}\n",
-                report.value_deleted,
-                report
-                    .delete_error
-                    .as_deref()
-                    .map(|e| format!(" (error: {e})"))
-                    .unwrap_or_default(),
-                report.shell_app_runtime_ended,
-                report.explorer_launched,
-                report
-                    .launch_error
-                    .as_deref()
-                    .map(|e| format!(" (error: {e})"))
-                    .unwrap_or_default(),
+                "Kimpor Shell Restore ({}):\n\
+                 - Via running guard  : {}\n\
+                 - Winlogon\\Shell ok  : {}\n\
+                 - Folder handlers ok : {}\n\
+                 - Runtime ended      : {}\n\
+                 - Explorer verified  : {}\n\
+                 - Details            : {}\n",
+                if report.ok { "OK" } else { "FAILED" },
+                report.via_running_guard,
+                report.registry_verified,
+                report.folder_handlers_restored,
+                report.runtime_verified_gone,
+                report.explorer_verified,
+                report.message,
             );
             print!("{msg}");
             if !has_attached_console() {
                 let text = HSTRING::from(msg);
+                let flags = if report.ok {
+                    MB_OK | MB_ICONINFORMATION
+                } else {
+                    MB_OK | MB_ICONERROR
+                };
                 unsafe {
-                    MessageBoxW(
-                        None,
-                        &text,
-                        w!("Kimpor Shell Guard"),
-                        MB_OK | MB_ICONINFORMATION,
-                    );
+                    MessageBoxW(None, &text, w!("Kimpor Shell Guard"), flags);
                 }
+            }
+            if !report.ok {
+                std::process::exit(1);
             }
             return;
         }
@@ -97,7 +107,7 @@ fn main() {
                 "kimpor-guard.exe [--restore | --status]\n\
                  \n\
                  (no args)   Run as Winlogon shell supervisor for kimpor-shell.exe\n\
-                 --restore   Remove HKCU Winlogon\\Shell, end ShellAppRuntime, and start explorer.exe\n\
+                 --restore   Restore Windows Explorer cleanly (exits non-zero on failure)\n\
                  --status    Show current Winlogon Shell and running shell status"
             );
             return;
@@ -108,20 +118,30 @@ fn main() {
     // Never allow a Rust panic inside the guard to leave the user with a black screen.
     let prev_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
-        let mut emergency = Win32GuardHost::new();
+        let mut emergency = Win32GuardHost::new(false);
         emergency.log(&format!(
-            "PANIC in kimpor-guard: {info}; forcing Explorer fallback"
+            "PANIC in kimpor-guard: {info}; forcing verified Explorer fallback"
         ));
+        emergency.stop_shell_and_dock();
         emergency.signal_winlogon_ready();
         let _ = emergency.delete_user_shell_value();
+        let _ = emergency.restore_folder_handlers();
         let _ = emergency.end_shell_app_runtime();
-        let _ = emergency.launch_explorer();
+        let ok = emergency.launch_and_verify_explorer().unwrap_or(false);
+        if !ok {
+            emergency.show_recovery_window(&format!(
+                "Kimpor Shell Guard panicked ({info}) and could not verify Explorer.\n\n\
+                 Press Ctrl+Shift+Esc -> File -> Run new task -> cmd, then run:\n\
+                 reg delete \"HKCU\\Software\\Microsoft\\Windows NT\\CurrentVersion\\Winlogon\" /v Shell /f\n\
+                 explorer.exe"
+            ));
+        }
         prev_hook(info);
     }));
 
     spawn_session_watcher();
 
-    let mut host = Win32GuardHost::new();
+    let mut host = Win32GuardHost::new(true);
     let _ = run_guard(&mut host);
 }
 
@@ -200,17 +220,49 @@ struct Win32GuardHost {
     config_dir: PathBuf,
     log_path: PathBuf,
     spawned_runtime_pid: Option<u32>,
+    restore_event: Option<HANDLE>,
+    restore_done_event: Option<HANDLE>,
 }
 
 impl Win32GuardHost {
-    fn new() -> Self {
+    fn new(create_ipc: bool) -> Self {
         let dir = kimpor_common::config_dir();
         let _ = std::fs::create_dir_all(&dir);
+        let (restore_event, restore_done_event) = if create_ipc {
+            unsafe {
+                let r = CreateEventW(None, true, false, &HSTRING::from(RESTORE_IPC_EVENT)).ok();
+                let d = CreateEventW(None, true, false, &HSTRING::from(RESTORE_DONE_EVENT)).ok();
+                if let Some(ev) = r {
+                    let _ = ResetEvent(ev);
+                }
+                if let Some(ev) = d {
+                    let _ = ResetEvent(ev);
+                }
+                (r, d)
+            }
+        } else {
+            (None, None)
+        };
         Self {
             started: Instant::now(),
             log_path: dir.join("guard.log"),
             config_dir: dir,
             spawned_runtime_pid: None,
+            restore_event,
+            restore_done_event,
+        }
+    }
+}
+
+impl Drop for Win32GuardHost {
+    fn drop(&mut self) {
+        unsafe {
+            if let Some(h) = self.restore_event.take() {
+                let _ = CloseHandle(h);
+            }
+            if let Some(h) = self.restore_done_event.take() {
+                let _ = CloseHandle(h);
+            }
         }
     }
 }
@@ -290,54 +342,195 @@ impl GuardHost for Win32GuardHost {
         ended
     }
 
-    fn spawn_and_wait_shell(&mut self) -> ShellExit {
+    fn stop_shell_and_dock(&mut self) {
+        // Ask running Kimpor's Dock to quit cleanly.
+        if let Some(dock) = kimpor_common::sibling(kimpor_common::DOCK_EXE) {
+            let _ = std::process::Command::new(dock).arg("--quit").spawn();
+        }
+        unsafe {
+            if let Ok(dock_hwnd) = FindWindowW(w!("KimporsDock"), w!("KimporsDockMain")) {
+                let _ = PostMessageW(Some(dock_hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+            }
+            if let Ok(shell_hwnd) = FindWindowW(kimpor_common::SHELL_WINDOW_CLASS, PCWSTR::null()) {
+                let mut pid = 0u32;
+                GetWindowThreadProcessId(shell_hwnd, Some(&mut pid));
+                let _ = PostMessageW(Some(shell_hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+                if pid != 0 && pid != std::process::id() {
+                    if let Ok(h) = OpenProcess(PROCESS_SYNCHRONIZE | PROCESS_TERMINATE, false, pid)
+                    {
+                        if WaitForSingleObject(h, 2_000) != WAIT_OBJECT_0 {
+                            let _ = TerminateProcess(h, 1);
+                            let _ = WaitForSingleObject(h, 1_500);
+                        }
+                        let _ = CloseHandle(h);
+                    }
+                }
+            }
+        }
+    }
+
+    fn spawn_and_supervise_shell(&mut self) -> ShellExit {
         let Some(shell_path) = kimpor_common::sibling(kimpor_common::SHELL_EXE) else {
             return ShellExit::SpawnFailed;
         };
-        let app = HSTRING::from(shell_path.as_os_str());
-        let mut cmdline: Vec<u16> = format!("\"{}\"", shell_path.display())
-            .encode_utf16()
-            .chain(std::iter::once(0))
-            .collect();
-        let si = STARTUPINFOW {
-            cb: std::mem::size_of::<STARTUPINFOW>() as u32,
-            ..Default::default()
+
+        let ready_name = format!("Local\\KimporShellReady-{}", std::process::id());
+        let ready_event = unsafe {
+            let Ok(h) = CreateEventW(None, true, false, &HSTRING::from(&ready_name)) else {
+                return ShellExit::WaitFailed;
+            };
+            let _ = ResetEvent(h);
+            h
         };
-        let mut pi = PROCESS_INFORMATION::default();
-        let created = unsafe {
-            CreateProcessW(
-                PCWSTR(app.as_ptr()),
-                Some(PWSTR(cmdline.as_mut_ptr())),
-                None,
-                None,
-                false,
-                PROCESS_CREATION_FLAGS(0),
-                None,
-                None,
-                &si,
-                &mut pi,
-            )
+
+        // Pass ready event name via child process environment.
+        let mut child = match std::process::Command::new(&shell_path)
+            .env(READY_EVENT_ENV, &ready_name)
+            .spawn()
+        {
+            Ok(c) => c,
+            Err(_) => {
+                unsafe {
+                    let _ = CloseHandle(ready_event);
+                }
+                return ShellExit::SpawnFailed;
+            }
         };
-        if created.is_err() {
-            return ShellExit::SpawnFailed;
-        }
-        unsafe {
-            let _ = CloseHandle(pi.hThread);
-            let wait = WaitForSingleObject(pi.hProcess, INFINITE);
-            let result = if SESSION_ENDING.load(Ordering::Relaxed) {
-                ShellExit::SessionEnding
-            } else if wait == WAIT_OBJECT_0 {
-                let mut code = 0u32;
-                if GetExitCodeProcess(pi.hProcess, &mut code).is_ok() {
-                    ShellExit::Exited(code)
+
+        let child_pid = child.id();
+        let proc_handle = unsafe {
+            let Ok(h) = OpenProcess(PROCESS_SYNCHRONIZE | PROCESS_TERMINATE, false, child_pid)
+            else {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = CloseHandle(ready_event);
+                return ShellExit::WaitFailed;
+            };
+            h
+        };
+
+        // Phase 1: bounded startup readiness wait (max 15s).
+        let ready_deadline = Instant::now() + Duration::from_millis(SHELL_READY_TIMEOUT_MS);
+        let mut is_ready = false;
+        while !is_ready {
+            if SESSION_ENDING.load(Ordering::Relaxed) {
+                unsafe {
+                    let _ = CloseHandle(proc_handle);
+                    let _ = CloseHandle(ready_event);
+                }
+                return ShellExit::SessionEnding;
+            }
+            let rem = ready_deadline
+                .saturating_duration_since(Instant::now())
+                .as_millis()
+                .min(500) as u32;
+            if rem == 0 {
+                // Startup timed out: kill hung/blank shell and count as crash!
+                let _ = child.kill();
+                let _ = child.wait();
+                unsafe {
+                    let _ = CloseHandle(proc_handle);
+                    let _ = CloseHandle(ready_event);
+                }
+                return ShellExit::StartupTimeout;
+            }
+
+            let mut handles = vec![proc_handle, ready_event];
+            let restore_idx = self.restore_event.map(|h| {
+                handles.push(h);
+                handles.len() - 1
+            });
+            let w = unsafe { WaitForMultipleObjects(&handles, false, rem) };
+            if w == WAIT_OBJECT_0 {
+                let code = child.wait().ok().and_then(|s| s.code()).unwrap_or(1) as u32;
+                unsafe {
+                    let _ = CloseHandle(proc_handle);
+                    let _ = CloseHandle(ready_event);
+                }
+                return if SESSION_ENDING.load(Ordering::Relaxed) {
+                    ShellExit::SessionEnding
                 } else {
-                    ShellExit::WaitFailed
+                    ShellExit::Exited(code)
+                };
+            } else if w == WAIT_EVENT(WAIT_OBJECT_0.0 + 1) {
+                is_ready = true;
+            } else if restore_idx.is_some_and(|i| w == WAIT_EVENT(WAIT_OBJECT_0.0 + i as u32)) {
+                let _ = child.kill();
+                let _ = child.wait();
+                unsafe {
+                    let _ = CloseHandle(proc_handle);
+                    let _ = CloseHandle(ready_event);
+                }
+                return ShellExit::RestoreRequested;
+            } else if w == WAIT_FAILED {
+                let _ = child.kill();
+                let _ = child.wait();
+                unsafe {
+                    let _ = CloseHandle(proc_handle);
+                    let _ = CloseHandle(ready_event);
+                }
+                return ShellExit::WaitFailed;
+            }
+        }
+
+        unsafe {
+            let _ = CloseHandle(ready_event);
+        }
+
+        // Phase 2: bounded health/responsiveness loop watching process exit, restore IPC, and hangs.
+        let mut hung_strikes = 0u32;
+        loop {
+            if SESSION_ENDING.load(Ordering::Relaxed) {
+                unsafe {
+                    let _ = CloseHandle(proc_handle);
+                }
+                return ShellExit::SessionEnding;
+            }
+            let mut handles = vec![proc_handle];
+            let restore_idx = self.restore_event.map(|h| {
+                handles.push(h);
+                handles.len() - 1
+            });
+            let w = unsafe { WaitForMultipleObjects(&handles, false, HEALTH_POLL_MS) };
+            if w == WAIT_OBJECT_0 {
+                let code = child.wait().ok().and_then(|s| s.code()).unwrap_or(1) as u32;
+                unsafe {
+                    let _ = CloseHandle(proc_handle);
+                }
+                return if SESSION_ENDING.load(Ordering::Relaxed) {
+                    ShellExit::SessionEnding
+                } else {
+                    ShellExit::Exited(code)
+                };
+            } else if restore_idx.is_some_and(|i| w == WAIT_EVENT(WAIT_OBJECT_0.0 + i as u32)) {
+                let _ = child.kill();
+                let _ = child.wait();
+                unsafe {
+                    let _ = CloseHandle(proc_handle);
+                }
+                return ShellExit::RestoreRequested;
+            } else if w == WAIT_TIMEOUT {
+                if !is_shell_responsive(child_pid) {
+                    hung_strikes += 1;
+                    if hung_strikes >= HUNG_STRIKES_LIMIT {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        unsafe {
+                            let _ = CloseHandle(proc_handle);
+                        }
+                        return ShellExit::Hung;
+                    }
+                } else {
+                    hung_strikes = 0;
                 }
             } else {
-                ShellExit::WaitFailed
-            };
-            let _ = CloseHandle(pi.hProcess);
-            result
+                let _ = child.kill();
+                let _ = child.wait();
+                unsafe {
+                    let _ = CloseHandle(proc_handle);
+                }
+                return ShellExit::WaitFailed;
+            }
         }
     }
 
@@ -346,12 +539,90 @@ impl GuardHost for Win32GuardHost {
     }
 
     fn delete_user_shell_value(&mut self) -> Result<bool, String> {
-        delete_hkcu_shell_value()
+        delete_hkcu_shell_value_if_kimpor()
     }
 
-    fn launch_explorer(&mut self) -> Result<(), String> {
+    fn user_shell_value_points_to_kimpor(&self) -> bool {
+        read_reg_shell(HKEY_CURRENT_USER)
+            .is_some_and(|v| v.to_lowercase().contains("kimpor-guard.exe"))
+    }
+
+    fn restore_folder_handlers(&mut self) -> Result<(), String> {
+        restore_kimpor_folder_handlers()
+    }
+
+    fn launch_and_verify_explorer(&mut self) -> Result<bool, String> {
+        if query_shell_window_owner() == ShellOwner::Explorer {
+            return Ok(true);
+        }
         let _ = spawn_detached_process(&explorer_exe_path())?;
-        Ok(())
+        let deadline = Instant::now() + Duration::from_millis(EXPLORER_VERIFY_MS);
+        while Instant::now() < deadline {
+            if query_shell_window_owner() == ShellOwner::Explorer {
+                return Ok(true);
+            }
+            std::thread::sleep(Duration::from_millis(150));
+        }
+        Ok(query_shell_window_owner() == ShellOwner::Explorer)
+    }
+
+    fn signal_restore_done(&mut self) {
+        if let Some(ev) = self.restore_done_event {
+            unsafe {
+                let _ = SetEvent(ev);
+            }
+        }
+    }
+
+    fn request_running_guard_restore(&mut self) -> Result<bool, String> {
+        unsafe {
+            let Ok(req) = OpenEventW(
+                EVENT_MODIFY_STATE,
+                false,
+                &HSTRING::from(RESTORE_IPC_EVENT),
+            ) else {
+                return Ok(false);
+            };
+            let done = OpenEventW(
+                SYNCHRONIZATION_SYNCHRONIZE | EVENT_MODIFY_STATE,
+                false,
+                &HSTRING::from(RESTORE_DONE_EVENT),
+            )
+            .ok();
+            if let Some(d) = done {
+                let _ = ResetEvent(d);
+            }
+            let set_res = SetEvent(req);
+            let _ = CloseHandle(req);
+            if set_res.is_err() {
+                if let Some(d) = done {
+                    let _ = CloseHandle(d);
+                }
+                return Err("failed to signal running guard restore event".into());
+            }
+            if let Some(d) = done {
+                let waited = WaitForSingleObject(d, 15_000);
+                let _ = CloseHandle(d);
+                if waited == WAIT_OBJECT_0 {
+                    return Ok(true);
+                }
+                return Err("timed out waiting for running guard to complete restore".into());
+            }
+            std::thread::sleep(Duration::from_secs(2));
+            Ok(true)
+        }
+    }
+
+    fn show_recovery_window(&mut self, details: &str) {
+        let text = HSTRING::from(details);
+        unsafe {
+            MessageBoxW(
+                None,
+                &text,
+                w!("Kimpor Shell Recovery"),
+                MB_OK | MB_ICONERROR | MB_SYSTEMMODAL,
+            );
+        }
     }
 
     fn sleep(&mut self, duration: Duration) {
@@ -367,6 +638,35 @@ impl GuardHost for Win32GuardHost {
             let secs = self.started.elapsed().as_secs_f64();
             let _ = writeln!(f, "[+{secs:8.3}s] {msg}");
         }
+    }
+}
+
+/// Checks whether the running shell's `KimporShellHost` window responds to `WM_NULL` within 1.5s
+/// and is not flagged hung by DWM/User32.
+fn is_shell_responsive(shell_pid: u32) -> bool {
+    unsafe {
+        let Ok(hwnd) = FindWindowW(kimpor_common::SHELL_WINDOW_CLASS, PCWSTR::null()) else {
+            return false;
+        };
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if pid != shell_pid {
+            return false;
+        }
+        if IsHungAppWindow(hwnd).as_bool() {
+            return false;
+        }
+        let mut res = 0usize;
+        SendMessageTimeoutW(
+            hwnd,
+            WM_NULL,
+            WPARAM(0),
+            LPARAM(0),
+            SMTO_ABORTIFHUNG | SMTO_BLOCK,
+            1_500,
+            Some(&mut res),
+        )
+        .0 != 0
     }
 }
 
@@ -407,9 +707,6 @@ fn query_shell_window_owner() -> ShellOwner {
     }
 }
 
-/// Sets this session's bare desktop colour (in memory only, no registry writes) to the saved
-/// wallpaper average colour (`desktop-colour.txt`) or black, preventing bright flashes before
-/// `kimpor-shell`'s desktop window appears.
 fn set_session_desktop_colour(config_dir: &Path) -> bool {
     let saved = std::fs::read_to_string(config_dir.join("desktop-colour.txt"))
         .ok()
@@ -425,8 +722,6 @@ fn set_session_desktop_colour(config_dir: &Path) -> bool {
     unsafe { SetSysColors(1, elem.as_ptr(), col.as_ptr()).is_ok() }
 }
 
-/// Creates volatile `Explorer\SessionInfo\<session>\RunStuffHasBeenRun` and `StartupHasBeenRun`
-/// keys so `ShellAppRuntime.exe` leaves startup entries to `kimpor-shell.exe`.
 fn write_volatile_startup_markers() -> bool {
     let mut session_id = 0u32;
     unsafe {
@@ -458,7 +753,6 @@ fn write_volatile_startup_markers() -> bool {
     }
 }
 
-/// Hides the visible shell desktop window ONLY if it belongs to `ShellAppRuntime.exe` (never Explorer).
 fn hide_runtime_shell_window() -> bool {
     unsafe {
         let hwnd = GetShellWindow();
@@ -476,7 +770,6 @@ fn hide_runtime_shell_window() -> bool {
     }
 }
 
-/// Terminates `ShellAppRuntime.exe` if it owns `GetShellWindow()` and waits up to 2s for exit.
 fn terminate_shell_app_runtime_owner() -> bool {
     unsafe {
         let hwnd = GetShellWindow();
@@ -526,7 +819,15 @@ fn signal_winlogon_events() {
     }
 }
 
-fn delete_hkcu_shell_value() -> Result<bool, String> {
+/// Deletes `HKCU\...\Winlogon\Shell` ONLY if it still points to `kimpor-guard.exe` (never deletes
+/// a third-party shell the user switched to later).
+fn delete_hkcu_shell_value_if_kimpor() -> Result<bool, String> {
+    let Some(cur) = read_reg_shell(HKEY_CURRENT_USER) else {
+        return Ok(false);
+    };
+    if !cur.to_lowercase().contains("kimpor-guard.exe") {
+        return Ok(false);
+    }
     unsafe {
         let mut key = HKEY::default();
         let open_err = RegOpenKeyExW(
@@ -550,6 +851,124 @@ fn delete_hkcu_shell_value() -> Result<bool, String> {
             Ok(false)
         } else {
             Err(format!("RegDeleteValueW failed: {}", del_err.0))
+        }
+    }
+}
+
+/// Removes Kimpor-owned HKCU folder/directory/drive open command & DelegateExecute overrides
+/// during automatic fallback or `--restore`, touching ONLY keys currently pointing to
+/// `kimpor-explorer.exe`.
+fn restore_kimpor_folder_handlers() -> Result<(), String> {
+    for (verb_key, cmd_key) in [
+        (None, r"Software\Classes\Folder\shell\open\command"),
+        (
+            Some(r"Software\Classes\Directory\shell"),
+            r"Software\Classes\Directory\shell\open\command",
+        ),
+        (
+            Some(r"Software\Classes\Drive\shell"),
+            r"Software\Classes\Drive\shell\open\command",
+        ),
+    ] {
+        let cmd_val = read_hkcu_string(cmd_key, "");
+        if cmd_val
+            .as_deref()
+            .is_some_and(|v| v.to_lowercase().contains("kimpor-explorer.exe"))
+        {
+            delete_hkcu_value(cmd_key, "")?;
+            // Only remove DelegateExecute if it is the empty string override we wrote.
+            if read_hkcu_string(cmd_key, "DelegateExecute").as_deref() == Some("") {
+                delete_hkcu_value(cmd_key, "DelegateExecute")?;
+            }
+            if let Some(vk) = verb_key {
+                if read_hkcu_string(vk, "").as_deref() == Some("open") {
+                    delete_hkcu_value(vk, "")?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn read_hkcu_string(subkey: &str, value: &str) -> Option<String> {
+    unsafe {
+        let mut key = HKEY::default();
+        if RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            &HSTRING::from(subkey),
+            Some(0),
+            KEY_QUERY_VALUE,
+            &mut key,
+        ) != ERROR_SUCCESS
+        {
+            return None;
+        }
+        let val_h = HSTRING::from(value);
+        let val_ptr = if value.is_empty() {
+            PCWSTR::null()
+        } else {
+            PCWSTR(val_h.as_ptr())
+        };
+        let mut kind = REG_VALUE_TYPE::default();
+        let mut bytes = 0u32;
+        let ok = RegQueryValueExW(key, val_ptr, None, Some(&mut kind), None, Some(&mut bytes))
+            == ERROR_SUCCESS
+            && (kind == REG_SZ || kind == REG_EXPAND_SZ);
+        if !ok {
+            let _ = RegCloseKey(key);
+            return None;
+        }
+        if bytes < 2 {
+            let _ = RegCloseKey(key);
+            return Some(String::new());
+        }
+        let mut buf = vec![0u16; (bytes as usize + 1) / 2];
+        let mut size = (buf.len() * 2) as u32;
+        let res = RegQueryValueExW(
+            key,
+            val_ptr,
+            None,
+            None,
+            Some(buf.as_mut_ptr().cast()),
+            Some(&mut size),
+        );
+        let _ = RegCloseKey(key);
+        if res != ERROR_SUCCESS {
+            return None;
+        }
+        let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+        Some(String::from_utf16_lossy(&buf[..len]))
+    }
+}
+
+fn delete_hkcu_value(subkey: &str, value: &str) -> Result<(), String> {
+    unsafe {
+        let mut key = HKEY::default();
+        let err = RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            &HSTRING::from(subkey),
+            Some(0),
+            KEY_SET_VALUE,
+            &mut key,
+        );
+        if err == ERROR_FILE_NOT_FOUND {
+            return Ok(());
+        }
+        if err != ERROR_SUCCESS {
+            return Err(format!("RegOpenKeyExW({subkey}) failed: {}", err.0));
+        }
+        let val_h = HSTRING::from(value);
+        let val_ptr = if value.is_empty() {
+            PCWSTR::null()
+        } else {
+            PCWSTR(val_h.as_ptr())
+        };
+        let del = RegDeleteValueW(key, val_ptr);
+        let _ = RegCloseKey(key);
+        if del == ERROR_SUCCESS || del == ERROR_FILE_NOT_FOUND {
+            Ok(())
+        } else {
+            Err(format!("RegDeleteValueW({subkey}\\{value}) failed: {}", del.0))
         }
     }
 }

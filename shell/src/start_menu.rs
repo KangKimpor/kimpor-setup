@@ -1,26 +1,33 @@
 //! Windows 11 style rounded Start menu built with Direct2D + DirectWrite + Segoe Fluent Icons.
 //!
-//! Features: top search box with live Unicode-aware filtering, 6-column Pinned grid,
-//! alphabetical scrollable All Apps list, and bottom user + Power menu bar.
+//! Fixes from review round 1:
+//! - Fits safely inside monitor work area at any DPI (including 1920x1080 @ 175%); never panics.
+//! - Pinned grid scrolls smoothly past 18 items; Enter in Pinned mode never launches hidden All Apps.
+//! - Snapshots menu item data before `TrackPopupMenu` and queues pin requests via a safe `Mutex`
+//!   (no `Box::into_raw` in `LPARAM`, no stale indices across modal menu loops).
+//! - In `--preview` mode: writes nothing to disk and disables all Power / system-changing actions.
 
 use crate::d2d::{
     bitmap_from_bgra, create_hwnd_target_from, draw_text, fill_rect, fill_rounded, rect_f,
     stroke_rounded, D2d,
 };
+use crate::session::{fit_popup_above_anchor, primary_monitor_dpi, primary_work_area_rect};
 use crate::theme::{apply_dwm_style, rgba, Theme};
 use crate::util::{
     enumerate_installed_apps, extract_shell_icon, launch_async, open_folder, search_apps,
     system_exe, AppEntry, RgbaIcon,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::Mutex;
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
 use windows::Win32::Graphics::Direct2D::{
-    ID2D1Bitmap, ID2D1Factory1, ID2D1HwndRenderTarget, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+    ID2D1Bitmap, ID2D1Factory1, ID2D1HwndRenderTarget, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+    D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
 };
 use windows::Win32::Graphics::DirectWrite::IDWriteTextFormat;
 use windows::Win32::Graphics::Gdi::{InvalidateRect, ValidateRect};
@@ -29,7 +36,7 @@ use windows::Win32::System::Shutdown::{
     ExitWindowsEx, LockWorkStation, EWX_LOGOFF, SHTDN_REASON_MAJOR_OTHER,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    SetFocus, VK_BACK, VK_DOWN, VK_ESCAPE, VK_RETURN, VK_UP,
+    SetFocus, VK_BACK, VK_DOWN, VK_ESCAPE, VK_LEFT, VK_RETURN, VK_RIGHT, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -37,9 +44,31 @@ pub const WM_START_DATA: u32 = WM_APP + 50;
 pub const WM_START_PIN_TASKBAR: u32 = WM_APP + 51;
 pub const WM_START_RESTORE_EXPLORER: u32 = WM_APP + 52;
 
-const START_W_DIP: f32 = 620.0;
-const START_H_DIP: f32 = 640.0;
+const START_DESIRED_W_DIP: i32 = 620;
+const START_DESIRED_H_DIP: i32 = 640;
 const FOOTER_H_DIP: f32 = 58.0;
+const PIN_COLS: usize = 6;
+const PIN_CELL_H: f32 = 92.0;
+
+/// Safe queue for "Pin to taskbar" requests (avoids raw `Box::into_raw` in `LPARAM`).
+static PENDING_TASKBAR_PINS: Mutex<VecDeque<(String, String)>> = Mutex::new(VecDeque::new());
+
+pub fn take_pending_taskbar_pins() -> Vec<(String, String)> {
+    let mut q = PENDING_TASKBAR_PINS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    q.drain(..).collect()
+}
+
+fn enqueue_taskbar_pin(host_hwnd: HWND, name: String, target: String) {
+    PENDING_TASKBAR_PINS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push_back((name, target));
+    unsafe {
+        let _ = PostMessageW(Some(host_hwnd), WM_START_PIN_TASKBAR, WPARAM(0), LPARAM(0));
+    }
+}
 
 #[derive(Clone)]
 struct PinnedApp {
@@ -74,7 +103,9 @@ pub struct StartMenu {
     query: String,
     show_all_apps: bool,
     scroll_y: f32,
+    pin_scroll_y: f32,
     selected_row: usize,
+    selected_pin: Option<usize>,
     hover_index: Option<i32>,
     hover_footer_power: bool,
     hover_toggle_btn: bool,
@@ -84,7 +115,7 @@ pub struct StartMenu {
     pins: Vec<PinnedApp>,
     raw_icons: HashMap<String, RgbaIcon>,
     bitmaps: HashMap<String, ID2D1Bitmap>,
-    requested_icons: std::collections::HashSet<String>,
+    requested_icons: HashSet<String>,
 
     rx: Receiver<WorkerMsg>,
     tx: Sender<WorkerMsg>,
@@ -99,10 +130,28 @@ impl StartMenu {
         theme: Theme,
     ) -> windows::core::Result<Box<Self>> {
         let (tx, rx) = mpsc::channel();
-        let dpi = crate::session::primary_monitor_dpi();
-        let w_px = crate::session::scale_dip(START_W_DIP as i32, dpi) as u32;
-        let h_px = crate::session::scale_dip(START_H_DIP as i32, dpi) as u32;
-        let pins = load_pins(&config_dir);
+        let dpi = primary_monitor_dpi();
+        let work = primary_work_area_rect();
+        let fitted = fit_popup_above_anchor(
+            START_DESIRED_W_DIP,
+            START_DESIRED_H_DIP,
+            12,
+            dpi,
+            RECT {
+                left: work.left,
+                top: work.bottom,
+                right: work.right,
+                bottom: work.bottom,
+            },
+            work,
+        );
+        let w_px = (fitted.right - fitted.left).max(1) as u32;
+        let h_px = (fitted.bottom - fitted.top).max(1) as u32;
+        let pins = if preview {
+            Vec::new()
+        } else {
+            load_pins(&config_dir)
+        };
         let user_name = std::env::var("USERNAME").unwrap_or_else(|_| "User".into());
 
         let mut state = Box::new(Self {
@@ -125,7 +174,9 @@ impl StartMenu {
             query: String::new(),
             show_all_apps: false,
             scroll_y: 0.0,
+            pin_scroll_y: 0.0,
             selected_row: 0,
+            selected_pin: None,
             hover_index: None,
             hover_footer_power: false,
             hover_toggle_btn: false,
@@ -134,7 +185,7 @@ impl StartMenu {
             pins,
             raw_icons: HashMap::new(),
             bitmaps: HashMap::new(),
-            requested_icons: std::collections::HashSet::new(),
+            requested_icons: HashSet::new(),
             rx,
             tx,
         });
@@ -157,8 +208,8 @@ impl StartMenu {
                 cls,
                 w!("Start"),
                 WS_POPUP,
-                0,
-                0,
+                fitted.left,
+                fitted.top,
                 w_px as i32,
                 h_px as i32,
                 None,
@@ -193,27 +244,30 @@ impl StartMenu {
         }
     }
 
-    pub fn show(&mut self, anchor_rect: RECT, focus_search: bool) {
+    pub fn show(&mut self, anchor_rect: RECT, _focus_search: bool) {
         self.query.clear();
         self.show_all_apps = false;
         self.scroll_y = 0.0;
+        self.pin_scroll_y = 0.0;
         self.selected_row = 0;
-        if focus_search {
-            self.show_all_apps = false;
-        }
-        let dpi = crate::session::primary_monitor_dpi();
+        self.selected_pin = None;
+
+        let dpi = primary_monitor_dpi();
         self.dpi = dpi;
-        let w = crate::session::scale_dip(START_W_DIP as i32, dpi);
-        let h = crate::session::scale_dip(START_H_DIP as i32, dpi);
-        let gap = crate::session::scale_dip(12, dpi);
-        let mon = crate::session::primary_monitor_rect();
+        let work = primary_work_area_rect();
+        let r = fit_popup_above_anchor(
+            START_DESIRED_W_DIP,
+            START_DESIRED_H_DIP,
+            12,
+            dpi,
+            anchor_rect,
+            work,
+        );
+        let w = (r.right - r.left).max(1);
+        let h = (r.bottom - r.top).max(1);
 
-        let cx = (anchor_rect.left + anchor_rect.right) / 2;
-        let x = (cx - w / 2).clamp(mon.left + gap, (mon.right - w - gap).max(mon.left));
-        let y = (anchor_rect.top - h - gap).clamp(mon.top + gap, (mon.bottom - h - gap).max(mon.top));
-
-        self.width_px = w.max(1) as u32;
-        self.height_px = h.max(1) as u32;
+        self.width_px = w as u32;
+        self.height_px = h as u32;
         if let Some(rt) = &self.rt {
             unsafe {
                 let _ = rt.Resize(&windows::Win32::Graphics::Direct2D::Common::D2D_SIZE_U {
@@ -227,8 +281,8 @@ impl StartMenu {
             let _ = SetWindowPos(
                 self.hwnd,
                 Some(HWND_TOPMOST),
-                x,
-                y,
+                r.left,
+                r.top,
                 w,
                 h,
                 SWP_SHOWWINDOW,
@@ -275,12 +329,16 @@ impl StartMenu {
     fn request_missing_icons(&mut self) {
         let mut todo = Vec::new();
         for p in &self.pins {
-            if !self.raw_icons.contains_key(&p.target) && self.requested_icons.insert(p.target.clone()) {
+            if !self.raw_icons.contains_key(&p.target)
+                && self.requested_icons.insert(p.target.clone())
+            {
                 todo.push(p.target.clone());
             }
         }
-        for a in self.apps.iter().take(60) {
-            if !self.raw_icons.contains_key(&a.target) && self.requested_icons.insert(a.target.clone()) {
+        for a in self.apps.iter().take(120) {
+            if !self.raw_icons.contains_key(&a.target)
+                && self.requested_icons.insert(a.target.clone())
+            {
                 todo.push(a.target.clone());
             }
         }
@@ -321,7 +379,10 @@ impl StartMenu {
                     self.apps = apps;
                     if self.pins.is_empty() {
                         self.pins = default_start_pins(&self.apps);
-                        save_pins(&self.config_dir, &self.pins);
+                        // NEVER write to disk in --preview mode!
+                        if !self.preview {
+                            save_pins(&self.config_dir, &self.pins);
+                        }
                     }
                     self.request_missing_icons();
                     dirty = true;
@@ -346,6 +407,14 @@ impl StartMenu {
         self.dpi.max(96) as f32 / 96.0
     }
 
+    fn dip_size(&self) -> (f32, f32) {
+        let s = self.scale();
+        (
+            (self.width_px as f32 / s).max(200.0),
+            (self.height_px as f32 / s).max(200.0),
+        )
+    }
+
     fn invalidate(&self) {
         if !self.hwnd.is_invalid() {
             unsafe {
@@ -355,30 +424,34 @@ impl StartMenu {
     }
 
     fn search_box_rect(&self) -> D2D_RECT_F {
-        rect_f(24.0, 22.0, START_W_DIP - 24.0, 60.0)
+        let (w, _) = self.dip_size();
+        rect_f(24.0, 20.0, (w - 24.0).max(100.0), 58.0)
     }
 
     fn toggle_btn_rect(&self) -> D2D_RECT_F {
-        rect_f(START_W_DIP - 116.0, 76.0, START_W_DIP - 24.0, 102.0)
+        let (w, _) = self.dip_size();
+        rect_f((w - 116.0).max(160.0), 74.0, (w - 24.0).max(220.0), 100.0)
     }
 
     fn power_btn_rect(&self) -> D2D_RECT_F {
-        let y0 = START_H_DIP - FOOTER_H_DIP;
-        rect_f(START_W_DIP - 62.0, y0 + 11.0, START_W_DIP - 26.0, y0 + 47.0)
-    }
-
-    fn pin_rect(&self, idx: usize) -> D2D_RECT_F {
-        let col = (idx % 6) as f32;
-        let row = (idx / 6) as f32;
-        let cell_w = (START_W_DIP - 48.0) / 6.0;
-        let cell_h = 92.0;
-        let x0 = 24.0 + col * cell_w;
-        let y0 = 114.0 + row * cell_h;
-        rect_f(x0 + 3.0, y0 + 3.0, x0 + cell_w - 3.0, y0 + cell_h - 3.0)
+        let (w, h) = self.dip_size();
+        let y0 = h - FOOTER_H_DIP;
+        rect_f(w - 62.0, y0 + 11.0, w - 26.0, y0 + 47.0)
     }
 
     fn list_area(&self) -> D2D_RECT_F {
-        rect_f(24.0, 110.0, START_W_DIP - 24.0, START_H_DIP - FOOTER_H_DIP - 10.0)
+        let (w, h) = self.dip_size();
+        rect_f(24.0, 108.0, (w - 24.0).max(100.0), (h - FOOTER_H_DIP - 10.0).max(140.0))
+    }
+
+    fn pin_rect(&self, idx: usize) -> D2D_RECT_F {
+        let area = self.list_area();
+        let col = (idx % PIN_COLS) as f32;
+        let row = (idx / PIN_COLS) as f32;
+        let cell_w = (area.right - area.left) / PIN_COLS as f32;
+        let x0 = area.left + col * cell_w;
+        let y0 = area.top + row * PIN_CELL_H - self.pin_scroll_y;
+        rect_f(x0 + 3.0, y0 + 3.0, x0 + cell_w - 3.0, y0 + PIN_CELL_H - 3.0)
     }
 
     fn list_items(&self) -> Vec<usize> {
@@ -404,18 +477,19 @@ impl StartMenu {
         }
         let Some(rt) = self.rt.clone() else { return };
         let dpi = self.dpi.max(96) as f32;
+        let (w_dip, h_dip) = self.dip_size();
         let list_mode = !self.query.is_empty() || self.show_all_apps;
         let hits = if list_mode { self.list_items() } else { Vec::new() };
+        let area = self.list_area();
 
         unsafe {
             rt.SetDpi(dpi, dpi);
             rt.BeginDraw();
             rt.Clear(Some(&self.theme.surface_bg));
 
-            // Outer border hairline
             stroke_rounded(
                 &rt,
-                rect_f(0.5, 0.5, START_W_DIP - 0.5, START_H_DIP - 0.5),
+                rect_f(0.5, 0.5, w_dip - 0.5, h_dip - 0.5),
                 8.0,
                 1.0,
                 self.theme.surface_border,
@@ -437,13 +511,7 @@ impl StartMenu {
             if let Some(body) = &self.font_body {
                 let text_r = rect_f(sb.left + 40.0, sb.top, sb.right - 16.0, sb.bottom);
                 if self.query.is_empty() {
-                    draw_text(
-                        &rt,
-                        body,
-                        "Search for apps",
-                        text_r,
-                        self.theme.text_muted,
-                    );
+                    draw_text(&rt, body, "Search for apps", text_r, self.theme.text_muted);
                 } else {
                     let display = format!("{}|", self.query);
                     draw_text(&rt, body, &display, text_r, self.theme.text_primary);
@@ -463,7 +531,7 @@ impl StartMenu {
                     &rt,
                     title,
                     heading,
-                    rect_f(32.0, 76.0, 260.0, 102.0),
+                    rect_f(32.0, 74.0, 260.0, 100.0),
                     self.theme.text_primary,
                 );
             }
@@ -498,11 +566,18 @@ impl StartMenu {
                 }
             }
 
-            // Main content: Pinned Grid OR Search/All Apps list
+            // Content area (clipped so both Pinned grid >18 and All Apps scroll cleanly)
+            rt.PushAxisAlignedClip(&area, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
             if !list_mode {
-                for (i, pin) in self.pins.iter().take(18).enumerate() {
+                for (i, pin) in self.pins.iter().enumerate() {
                     let r = self.pin_rect(i);
-                    if self.hover_index == Some(i as i32) {
+                    if r.bottom < area.top || r.top > area.bottom {
+                        continue;
+                    }
+                    if self.selected_pin == Some(i) {
+                        fill_rounded(&rt, r, 6.0, self.theme.item_active);
+                        stroke_rounded(&rt, r, 6.0, 1.0, self.theme.accent);
+                    } else if self.hover_index == Some(i as i32) {
                         fill_rounded(&rt, r, 6.0, self.theme.item_hover);
                     }
                     let cx = (r.left + r.right) * 0.5;
@@ -529,8 +604,6 @@ impl StartMenu {
                     }
                 }
             } else {
-                let area = self.list_area();
-                rt.PushAxisAlignedClip(&area, windows::Win32::Graphics::Direct2D::D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
                 let row_h = 40.0;
                 if hits.is_empty() {
                     if let Some(body) = &self.font_body {
@@ -580,15 +653,14 @@ impl StartMenu {
                         }
                     }
                 }
-                rt.PopAxisAlignedClip();
             }
+            rt.PopAxisAlignedClip();
 
             // Footer bar
-            let fy = START_H_DIP - FOOTER_H_DIP;
-            fill_rect(&rt, rect_f(0.0, fy, START_W_DIP, START_H_DIP), self.theme.surface_footer);
-            fill_rect(&rt, rect_f(0.0, fy, START_W_DIP, fy + 1.0), self.theme.surface_border);
+            let fy = h_dip - FOOTER_H_DIP;
+            fill_rect(&rt, rect_f(0.0, fy, w_dip, h_dip), self.theme.surface_footer);
+            fill_rect(&rt, rect_f(0.0, fy, w_dip, fy + 1.0), self.theme.surface_border);
 
-            // User avatar + name
             let av = rect_f(28.0, fy + 14.0, 58.0, fy + 44.0);
             fill_rounded(&rt, av, 15.0, self.theme.accent);
             if let Some(ico) = &self.font_icon {
@@ -599,12 +671,11 @@ impl StartMenu {
                     &rt,
                     body,
                     &self.user_name,
-                    rect_f(68.0, fy + 12.0, 320.0, fy + 46.0),
+                    rect_f(68.0, fy + 12.0, (w_dip - 80.0).max(100.0), fy + 46.0),
                     self.theme.text_primary,
                 );
             }
 
-            // Power button
             let pb = self.power_btn_rect();
             if self.hover_footer_power {
                 fill_rounded(&rt, pb, 6.0, self.theme.item_hover);
@@ -629,170 +700,164 @@ impl StartMenu {
         }
     }
 
-    fn show_power_menu(&mut self) {
-        self.menu_open = true;
-        unsafe {
-            let Ok(menu) = CreatePopupMenu() else {
-                self.menu_open = false;
-                return;
-            };
-            const ID_LOCK: usize = 1;
-            const ID_SIGNOUT: usize = 2;
-            const ID_SLEEP: usize = 3;
-            const ID_RESTART: usize = 4;
-            const ID_SHUTDOWN: usize = 5;
-            const ID_EXPLORER: usize = 6;
-
-            let _ = AppendMenuW(menu, MF_STRING, ID_LOCK, w!("Lock"));
-            let _ = AppendMenuW(menu, MF_STRING, ID_SIGNOUT, w!("Sign out"));
-            let _ = AppendMenuW(menu, MF_STRING, ID_SLEEP, w!("Sleep"));
-            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-            let _ = AppendMenuW(menu, MF_STRING, ID_SHUTDOWN, w!("Shut down"));
-            let _ = AppendMenuW(menu, MF_STRING, ID_RESTART, w!("Restart"));
-            if !self.preview {
-                let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-                let _ = AppendMenuW(menu, MF_STRING, ID_EXPLORER, w!("Restore Windows Explorer"));
-            }
-
-            let mut pt = POINT::default();
-            let _ = GetCursorPos(&mut pt);
-            let cmd = TrackPopupMenu(
-                menu,
-                TPM_RIGHTBUTTON | TPM_RETURNCMD | TPM_BOTTOMALIGN,
-                pt.x,
-                pt.y,
-                None,
-                self.hwnd,
-                None,
-            );
-            let _ = DestroyMenu(menu);
-            self.menu_open = false;
-
-            match cmd.0 as usize {
-                ID_LOCK => {
-                    self.hide();
-                    let _ = LockWorkStation();
-                }
-                ID_SIGNOUT if !self.preview => {
-                    self.hide();
-                    let _ = ExitWindowsEx(EWX_LOGOFF, SHTDN_REASON_MAJOR_OTHER);
-                }
-                ID_SLEEP if !self.preview => {
-                    self.hide();
-                    let rundll = system_exe("rundll32.exe").to_string_lossy().into_owned();
-                    launch_async(rundll, Some("powrprof.dll,SetSuspendState 0,1,0".into()), None);
-                }
-                ID_SHUTDOWN if !self.preview => {
-                    self.hide();
-                    let sd = system_exe("shutdown.exe").to_string_lossy().into_owned();
-                    launch_async(sd, Some("/s /t 0".into()), None);
-                }
-                ID_RESTART if !self.preview => {
-                    self.hide();
-                    let sd = system_exe("shutdown.exe").to_string_lossy().into_owned();
-                    launch_async(sd, Some("/r /t 0".into()), None);
-                }
-                ID_EXPLORER if !self.preview => {
-                    self.hide();
-                    let _ = PostMessageW(
-                        Some(self.host_hwnd),
-                        WM_START_RESTORE_EXPLORER,
-                        WPARAM(0),
-                        LPARAM(0),
-                    );
-                }
-                _ => {}
-            }
-        }
-    }
-
-    fn show_item_context_menu(&mut self, name: String, target: String, is_pinned_view: bool, pin_idx: Option<usize>) {
-        self.menu_open = true;
-        unsafe {
-            let Ok(menu) = CreatePopupMenu() else {
-                self.menu_open = false;
-                return;
-            };
-            const ID_OPEN: usize = 1;
-            const ID_PIN_START: usize = 2;
-            const ID_UNPIN_START: usize = 3;
-            const ID_PIN_TASKBAR: usize = 4;
-
-            let _ = AppendMenuW(menu, MF_STRING, ID_OPEN, w!("Open"));
-            if is_pinned_view {
-                let _ = AppendMenuW(menu, MF_STRING, ID_UNPIN_START, w!("Unpin from Start"));
-            } else {
-                let _ = AppendMenuW(menu, MF_STRING, ID_PIN_START, w!("Pin to Start"));
-            }
-            let _ = AppendMenuW(menu, MF_STRING, ID_PIN_TASKBAR, w!("Pin to taskbar"));
-
-            let mut pt = POINT::default();
-            let _ = GetCursorPos(&mut pt);
-            let cmd = TrackPopupMenu(
-                menu,
-                TPM_RIGHTBUTTON | TPM_RETURNCMD,
-                pt.x,
-                pt.y,
-                None,
-                self.hwnd,
-                None,
-            );
-            let _ = DestroyMenu(menu);
-            self.menu_open = false;
-
-            match cmd.0 as usize {
-                ID_OPEN => self.launch_target(&target),
-                ID_UNPIN_START => {
-                    if let Some(i) = pin_idx {
-                        if i < self.pins.len() {
-                            self.pins.remove(i);
-                            save_pins(&self.config_dir, &self.pins);
-                            self.invalidate();
-                        }
-                    }
-                }
-                ID_PIN_START => {
-                    if !self.pins.iter().any(|p| p.target.eq_ignore_ascii_case(&target)) {
-                        self.pins.push(PinnedApp { name, target });
-                        save_pins(&self.config_dir, &self.pins);
-                        self.request_missing_icons();
-                        self.invalidate();
-                    }
-                }
-                ID_PIN_TASKBAR => {
-                    let boxed = Box::new((name, target));
-                    let raw = Box::into_raw(boxed) as isize;
-                    let _ = PostMessageW(
-                        Some(self.host_hwnd),
-                        WM_START_PIN_TASKBAR,
-                        WPARAM(0),
-                        LPARAM(raw),
-                    );
-                }
-                _ => {}
-            }
-        }
-    }
-
     fn hit_test_content(&self, x: f32, y: f32) -> Option<usize> {
+        let area = self.list_area();
+        if !contains(area, x, y) {
+            return None;
+        }
         let list_mode = !self.query.is_empty() || self.show_all_apps;
         if !list_mode {
-            for i in 0..self.pins.len().min(18) {
-                let r = self.pin_rect(i);
-                if contains(r, x, y) {
+            for i in 0..self.pins.len() {
+                if contains(self.pin_rect(i), x, y) {
                     return Some(i);
                 }
             }
             None
         } else {
-            let area = self.list_area();
-            if !contains(area, x, y) {
-                return None;
-            }
             let pos = ((y - area.top + self.scroll_y) / 40.0).floor() as isize;
             let count = self.list_items().len() as isize;
             (pos >= 0 && pos < count).then_some(pos as usize)
         }
+    }
+}
+
+/// Snapshot taken BEFORE releasing `&mut StartMenu` for modal `TrackPopupMenu` (prevents re-entrancy UB).
+struct StartMenuPopupSnapshot {
+    hwnd: HWND,
+    host_hwnd: HWND,
+    preview: bool,
+    kind: StartPopupKind,
+}
+
+enum StartPopupKind {
+    Power,
+    Item {
+        name: String,
+        target: String,
+        is_pinned_view: bool,
+    },
+}
+
+fn run_start_popup_modal(snap: &StartMenuPopupSnapshot) -> usize {
+    unsafe {
+        let Ok(menu) = CreatePopupMenu() else {
+            return 0;
+        };
+        let mut pt = POINT::default();
+        let _ = GetCursorPos(&mut pt);
+        let flags = match &snap.kind {
+            StartPopupKind::Power => {
+                let dis = if snap.preview {
+                    MF_STRING | MF_GRAYED
+                } else {
+                    MF_STRING
+                };
+                let _ = AppendMenuW(menu, dis, 1, w!("Lock"));
+                let _ = AppendMenuW(menu, dis, 2, w!("Sign out"));
+                let _ = AppendMenuW(menu, dis, 3, w!("Sleep"));
+                let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+                let _ = AppendMenuW(menu, dis, 5, w!("Shut down"));
+                let _ = AppendMenuW(menu, dis, 4, w!("Restart"));
+                if !snap.preview {
+                    let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+                    let _ = AppendMenuW(menu, MF_STRING, 6, w!("Restore Windows Explorer"));
+                }
+                TPM_RIGHTBUTTON | TPM_RETURNCMD | TPM_BOTTOMALIGN
+            }
+            StartPopupKind::Item { is_pinned_view, .. } => {
+                let _ = AppendMenuW(menu, MF_STRING, 10, w!("Open"));
+                if *is_pinned_view {
+                    let _ = AppendMenuW(menu, MF_STRING, 12, w!("Unpin from Start"));
+                } else {
+                    let _ = AppendMenuW(menu, MF_STRING, 11, w!("Pin to Start"));
+                }
+                let _ = AppendMenuW(menu, MF_STRING, 13, w!("Pin to taskbar"));
+                TPM_RIGHTBUTTON | TPM_RETURNCMD
+            }
+        };
+        let cmd = TrackPopupMenu(menu, flags, pt.x, pt.y, None, snap.hwnd, None);
+        let _ = DestroyMenu(menu);
+        cmd.0 as usize
+    }
+}
+
+fn apply_start_popup_result(state: &mut StartMenu, snap: StartMenuPopupSnapshot, cmd: usize) {
+    match snap.kind {
+        StartPopupKind::Power => {
+            if snap.preview {
+                return;
+            }
+            match cmd {
+                1 => {
+                    state.hide();
+                    unsafe {
+                        let _ = LockWorkStation();
+                    }
+                }
+                2 => {
+                    state.hide();
+                    unsafe {
+                        let _ = ExitWindowsEx(EWX_LOGOFF, SHTDN_REASON_MAJOR_OTHER);
+                    }
+                }
+                3 => {
+                    state.hide();
+                    let rundll = system_exe("rundll32.exe").to_string_lossy().into_owned();
+                    launch_async(rundll, Some("powrprof.dll,SetSuspendState 0,1,0".into()), None);
+                }
+                4 => {
+                    state.hide();
+                    let sd = system_exe("shutdown.exe").to_string_lossy().into_owned();
+                    launch_async(sd, Some("/r /t 0".into()), None);
+                }
+                5 => {
+                    state.hide();
+                    let sd = system_exe("shutdown.exe").to_string_lossy().into_owned();
+                    launch_async(sd, Some("/s /t 0".into()), None);
+                }
+                6 => {
+                    state.hide();
+                    unsafe {
+                        let _ = PostMessageW(
+                            Some(snap.host_hwnd),
+                            WM_START_RESTORE_EXPLORER,
+                            WPARAM(0),
+                            LPARAM(0),
+                        );
+                    }
+                }
+                _ => {}
+            }
+        }
+        StartPopupKind::Item { name, target, .. } => match cmd {
+            10 => state.launch_target(&target),
+            11 => {
+                if !state
+                    .pins
+                    .iter()
+                    .any(|p| p.target.eq_ignore_ascii_case(&target))
+                {
+                    state.pins.push(PinnedApp { name, target });
+                    if !state.preview {
+                        save_pins(&state.config_dir, &state.pins);
+                    }
+                    state.request_missing_icons();
+                    state.invalidate();
+                }
+            }
+            12 => {
+                state
+                    .pins
+                    .retain(|p| !p.target.eq_ignore_ascii_case(&target));
+                if !state.preview {
+                    save_pins(&state.config_dir, &state.pins);
+                }
+                state.selected_pin = None;
+                state.invalidate();
+            }
+            13 => enqueue_taskbar_pin(snap.host_hwnd, name, target),
+            _ => {}
+        },
     }
 }
 
@@ -815,8 +880,101 @@ unsafe extern "system" fn start_wnd_proc(
     if ptr.is_null() {
         return DefWindowProcW(hwnd, msg, wp, lp);
     }
-    let state = &mut *ptr;
 
+    // Handle menu-triggering messages without holding `&mut StartMenu` across `TrackPopupMenu`.
+    if msg == WM_LBUTTONUP || msg == WM_RBUTTONUP {
+        let popup_snap = {
+            let state = &mut *ptr;
+            let s = state.scale();
+            let x = (lp.0 as i16) as f32 / s;
+            let y = ((lp.0 >> 16) as i16) as f32 / s;
+            if msg == WM_LBUTTONUP {
+                if contains(state.power_btn_rect(), x, y) {
+                    state.menu_open = true;
+                    Some(StartMenuPopupSnapshot {
+                        hwnd: state.hwnd,
+                        host_hwnd: state.host_hwnd,
+                        preview: state.preview,
+                        kind: StartPopupKind::Power,
+                    })
+                } else if state.query.is_empty() && contains(state.toggle_btn_rect(), x, y) {
+                    state.show_all_apps = !state.show_all_apps;
+                    state.scroll_y = 0.0;
+                    state.pin_scroll_y = 0.0;
+                    state.selected_pin = None;
+                    state.invalidate();
+                    None
+                } else {
+                    if let Some(idx) = state.hit_test_content(x, y) {
+                        let list_mode = !state.query.is_empty() || state.show_all_apps;
+                        if !list_mode {
+                            if let Some(pin) = state.pins.get(idx).cloned() {
+                                state.launch_target(&pin.target);
+                            }
+                        } else {
+                            let hits = state.list_items();
+                            if let Some(&app_i) = hits.get(idx) {
+                                let target = state.apps[app_i].target.clone();
+                                state.launch_target(&target);
+                            }
+                        }
+                    }
+                    None
+                }
+            } else if let Some(idx) = state.hit_test_content(x, y) {
+                let list_mode = !state.query.is_empty() || state.show_all_apps;
+                let snap = if !list_mode {
+                    state.pins.get(idx).map(|p| StartMenuPopupSnapshot {
+                        hwnd: state.hwnd,
+                        host_hwnd: state.host_hwnd,
+                        preview: state.preview,
+                        kind: StartPopupKind::Item {
+                            name: p.name.clone(),
+                            target: p.target.clone(),
+                            is_pinned_view: true,
+                        },
+                    })
+                } else {
+                    let hits = state.list_items();
+                    hits.get(idx)
+                        .and_then(|&ai| state.apps.get(ai))
+                        .map(|a| StartMenuPopupSnapshot {
+                            hwnd: state.hwnd,
+                            host_hwnd: state.host_hwnd,
+                            preview: state.preview,
+                            kind: StartPopupKind::Item {
+                                name: a.name.clone(),
+                                target: a.target.clone(),
+                                is_pinned_view: false,
+                            },
+                        })
+                };
+                if snap.is_some() {
+                    state.menu_open = true;
+                }
+                snap
+            } else {
+                None
+            }
+        }; // `&mut StartMenu` borrow ends BEFORE modal `TrackPopupMenu`!
+
+        if let Some(snap) = popup_snap {
+            let cmd = run_start_popup_modal(&snap);
+            if IsWindow(Some(hwnd)).as_bool() {
+                let fresh = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut StartMenu;
+                if !fresh.is_null() {
+                    let state = &mut *fresh;
+                    state.menu_open = false;
+                    if cmd != 0 {
+                        apply_start_popup_result(state, snap, cmd);
+                    }
+                }
+            }
+        }
+        return LRESULT(0);
+    }
+
+    let state = &mut *ptr;
     match msg {
         WM_ERASEBKGND => LRESULT(1),
         WM_PAINT => {
@@ -842,7 +1000,10 @@ unsafe extern "system" fn start_wnd_proc(
             let pwr = contains(state.power_btn_rect(), x, y);
             let tog = state.query.is_empty() && contains(state.toggle_btn_rect(), x, y);
             let idx = state.hit_test_content(x, y).map(|i| i as i32);
-            if pwr != state.hover_footer_power || tog != state.hover_toggle_btn || idx != state.hover_index {
+            if pwr != state.hover_footer_power
+                || tog != state.hover_toggle_btn
+                || idx != state.hover_index
+            {
                 state.hover_footer_power = pwr;
                 state.hover_toggle_btn = tog;
                 state.hover_index = idx;
@@ -853,67 +1014,23 @@ unsafe extern "system" fn start_wnd_proc(
         WM_MOUSEWHEEL => {
             let delta = ((wp.0 >> 16) as i16) as f32 / 120.0;
             let list_mode = !state.query.is_empty() || state.show_all_apps;
+            let area = state.list_area();
+            let view_h = area.bottom - area.top;
             if list_mode {
                 let count = state.list_items().len() as f32;
-                let area = state.list_area();
-                let max_scroll = (count * 40.0 - (area.bottom - area.top)).max(0.0);
+                let max_scroll = (count * 40.0 - view_h).max(0.0);
                 state.scroll_y = (state.scroll_y - delta * 60.0).clamp(0.0, max_scroll);
-                state.invalidate();
+            } else {
+                let rows = state.pins.len().div_ceil(PIN_COLS) as f32;
+                let max_scroll = (rows * PIN_CELL_H - view_h).max(0.0);
+                state.pin_scroll_y = (state.pin_scroll_y - delta * 60.0).clamp(0.0, max_scroll);
             }
-            LRESULT(0)
-        }
-        WM_LBUTTONUP => {
-            let s = state.scale();
-            let x = (lp.0 as i16) as f32 / s;
-            let y = ((lp.0 >> 16) as i16) as f32 / s;
-            if contains(state.power_btn_rect(), x, y) {
-                state.show_power_menu();
-                return LRESULT(0);
-            }
-            if state.query.is_empty() && contains(state.toggle_btn_rect(), x, y) {
-                state.show_all_apps = !state.show_all_apps;
-                state.scroll_y = 0.0;
-                state.invalidate();
-                return LRESULT(0);
-            }
-            if let Some(idx) = state.hit_test_content(x, y) {
-                let list_mode = !state.query.is_empty() || state.show_all_apps;
-                if !list_mode {
-                    if let Some(pin) = state.pins.get(idx).cloned() {
-                        state.launch_target(&pin.target);
-                    }
-                } else {
-                    let hits = state.list_items();
-                    if let Some(&app_i) = hits.get(idx) {
-                        let target = state.apps[app_i].target.clone();
-                        state.launch_target(&target);
-                    }
-                }
-            }
-            LRESULT(0)
-        }
-        WM_RBUTTONUP => {
-            let s = state.scale();
-            let x = (lp.0 as i16) as f32 / s;
-            let y = ((lp.0 >> 16) as i16) as f32 / s;
-            if let Some(idx) = state.hit_test_content(x, y) {
-                let list_mode = !state.query.is_empty() || state.show_all_apps;
-                if !list_mode {
-                    if let Some(pin) = state.pins.get(idx).cloned() {
-                        state.show_item_context_menu(pin.name, pin.target, true, Some(idx));
-                    }
-                } else {
-                    let hits = state.list_items();
-                    if let Some(&app_i) = hits.get(idx) {
-                        let app = state.apps[app_i].clone();
-                        state.show_item_context_menu(app.name, app.target, false, None);
-                    }
-                }
-            }
+            state.invalidate();
             LRESULT(0)
         }
         WM_KEYDOWN => {
             let vk = windows::Win32::UI::Input::KeyboardAndMouse::VIRTUAL_KEY(wp.0 as u16);
+            let list_mode = !state.query.is_empty() || state.show_all_apps;
             match vk {
                 VK_ESCAPE => {
                     if !state.query.is_empty() {
@@ -931,21 +1048,62 @@ unsafe extern "system" fn start_wnd_proc(
                     state.invalidate();
                 }
                 VK_DOWN => {
-                    let n = state.list_items().len();
-                    if n > 0 {
-                        state.selected_row = (state.selected_row + 1).min(n - 1);
+                    if list_mode {
+                        let n = state.list_items().len();
+                        if n > 0 {
+                            state.selected_row = (state.selected_row + 1).min(n - 1);
+                            state.invalidate();
+                        }
+                    } else if !state.pins.is_empty() {
+                        let next = match state.selected_pin {
+                            None => 0,
+                            Some(i) => (i + PIN_COLS).min(state.pins.len() - 1),
+                        };
+                        state.selected_pin = Some(next);
                         state.invalidate();
                     }
                 }
                 VK_UP => {
-                    state.selected_row = state.selected_row.saturating_sub(1);
+                    if list_mode {
+                        state.selected_row = state.selected_row.saturating_sub(1);
+                        state.invalidate();
+                    } else if let Some(i) = state.selected_pin {
+                        state.selected_pin = Some(i.saturating_sub(PIN_COLS));
+                        state.invalidate();
+                    }
+                }
+                VK_RIGHT if !list_mode && !state.pins.is_empty() => {
+                    let next = match state.selected_pin {
+                        None => 0,
+                        Some(i) => (i + 1).min(state.pins.len() - 1),
+                    };
+                    state.selected_pin = Some(next);
+                    state.invalidate();
+                }
+                VK_LEFT if !list_mode && !state.pins.is_empty() => {
+                    let next = match state.selected_pin {
+                        None => 0,
+                        Some(i) => i.saturating_sub(1),
+                    };
+                    state.selected_pin = Some(next);
                     state.invalidate();
                 }
                 VK_RETURN => {
-                    let hits = state.list_items();
-                    if let Some(&app_i) = hits.get(state.selected_row) {
-                        let target = state.apps[app_i].target.clone();
-                        state.launch_target(&target);
+                    // Fix #13: In Pinned mode, Enter launches ONLY the selected pin (never an unrelated All-Apps entry!).
+                    if !list_mode {
+                        if let Some(target) = state
+                            .selected_pin
+                            .and_then(|i| state.pins.get(i))
+                            .map(|p| p.target.clone())
+                        {
+                            state.launch_target(&target);
+                        }
+                    } else {
+                        let hits = state.list_items();
+                        if let Some(&app_i) = hits.get(state.selected_row) {
+                            let target = state.apps[app_i].target.clone();
+                            state.launch_target(&target);
+                        }
                     }
                 }
                 _ => {}
@@ -957,6 +1115,7 @@ unsafe extern "system" fn start_wnd_proc(
                 if !ch.is_control() {
                     state.query.push(ch);
                     state.selected_row = 0;
+                    state.selected_pin = None;
                     state.scroll_y = 0.0;
                     state.invalidate();
                 }
@@ -988,8 +1147,14 @@ fn default_start_pins(apps: &[AppEntry]) -> Vec<PinnedApp> {
         "snipping tool",
     ];
     for w in wanted {
-        if let Some(found) = apps.iter().find(|a| a.key_lower == w || a.key_lower.contains(w)) {
-            if !pins.iter().any(|p: &PinnedApp| p.target.eq_ignore_ascii_case(&found.target)) {
+        if let Some(found) = apps
+            .iter()
+            .find(|a| a.key_lower == w || a.key_lower.contains(w))
+        {
+            if !pins
+                .iter()
+                .any(|p: &PinnedApp| p.target.eq_ignore_ascii_case(&found.target))
+            {
                 pins.push(PinnedApp {
                     name: found.name.clone(),
                     target: found.target.clone(),
