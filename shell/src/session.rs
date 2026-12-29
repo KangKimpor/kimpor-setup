@@ -81,7 +81,8 @@ impl SessionRegistration {
             return;
         }
         let mon = primary_monitor_rect();
-        let work = compute_work_area(mon, taskbar_height_px);
+        let base = self.saved_work_area.unwrap_or(mon);
+        let work = compute_work_area_from_base(base, mon, taskbar_height_px);
         set_work_area(work);
     }
 
@@ -365,15 +366,29 @@ pub fn fit_popup_above_anchor(
     }
 }
 
-pub fn compute_work_area(monitor: RECT, taskbar_height_px: i32) -> RECT {
+/// Computes the new work area starting from `base_work_area` (preserving any existing top, left,
+/// right, or deeper bottom reservations) while ensuring at least `taskbar_height_px` is reserved
+/// at the bottom edge of `monitor`.
+pub fn compute_work_area_from_base(
+    base_work_area: RECT,
+    monitor: RECT,
+    taskbar_height_px: i32,
+) -> RECT {
     let max_h = ((monitor.bottom - monitor.top) / 2).max(0);
     let h = taskbar_height_px.clamp(0, max_h);
+    let taskbar_top = monitor.bottom - h;
+    let min_bottom = (base_work_area.top + 1).min(monitor.bottom);
     RECT {
-        left: monitor.left,
-        top: monitor.top,
-        right: monitor.right,
-        bottom: monitor.bottom - h,
+        left: base_work_area.left,
+        top: base_work_area.top,
+        right: base_work_area.right,
+        bottom: base_work_area.bottom.min(taskbar_top).max(min_bottom),
     }
+}
+
+#[cfg(test)]
+pub fn compute_work_area(monitor: RECT, taskbar_height_px: i32) -> RECT {
+    compute_work_area_from_base(monitor, monitor, taskbar_height_px)
 }
 
 fn set_work_area(mut rect: RECT) {
@@ -486,6 +501,35 @@ mod tests {
         );
         assert_eq!(compute_work_area(m, 0), m);
         assert_eq!(compute_work_area(m, 9999).bottom, 540);
+
+        // Starting from an existing work area with a top bar (32px) and left dock (64px) MUST
+        // preserve those reservations instead of resetting them to full monitor bounds!
+        let existing = RECT {
+            left: 64,
+            top: 32,
+            right: 1920,
+            bottom: 1080,
+        };
+        assert_eq!(
+            compute_work_area_from_base(existing, m, 48),
+            RECT {
+                left: 64,
+                top: 32,
+                right: 1920,
+                bottom: 1032,
+            }
+        );
+        // If existing work area already had a larger bottom reservation, keep it!
+        let deeper_bottom = RECT {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1000,
+        };
+        assert_eq!(
+            compute_work_area_from_base(deeper_bottom, m, 48),
+            deeper_bottom
+        );
     }
 
     #[test]

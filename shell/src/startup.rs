@@ -11,18 +11,26 @@
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use windows::core::{w, HSTRING, PCWSTR};
-use windows::Win32::Foundation::ERROR_SUCCESS;
+use windows::Win32::Foundation::{CloseHandle, ERROR_SUCCESS};
 use windows::Win32::System::Com::{
     CoInitializeEx, CoTaskMemFree, CoUninitialize, COINIT_APARTMENTTHREADED,
     COINIT_DISABLE_OLE1DDE,
 };
 use windows::Win32::System::Registry::*;
+use windows::Win32::System::Threading::WaitForSingleObject;
 use windows::Win32::UI::Shell::{
     FOLDERID_CommonStartup, FOLDERID_Startup, SHGetKnownFolderPath, ShellExecuteExW,
-    KF_FLAG_DEFAULT, SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SHELLEXECUTEINFOW,
+    KF_FLAG_DEFAULT, SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS,
+    SHELLEXECUTEINFOW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CLEANBOOT, SW_SHOWNORMAL};
+
+/// Maximum time to wait for a `!`-prefixed `RunOnce` command to exit before deleting its value.
+const RUN_ONCE_WAIT_TIMEOUT_MS: u32 = 60_000;
+
+static STARTUP_STARTED: AtomicBool = AtomicBool::new(false);
 
 /// Where a startup item came from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -274,31 +282,61 @@ pub fn execute_startup_items(store: &mut impl StartupStore) -> StartupRunReport 
     report
 }
 
+/// Returns true if startup processing already completed for this Windows logon session LUID.
+pub fn is_startup_done_for_session(config_dir: &Path, luid: u64) -> bool {
+    let marker = config_dir.join("startup-luid.txt");
+    let tag = format!("{luid:016x}");
+    std::fs::read_to_string(&marker).is_ok_and(|existing| existing.trim() == tag)
+}
+
+/// Records `luid` in `startup-luid.txt` AFTER startup processing has finished (S9).
+pub fn mark_startup_done_for_session(config_dir: &Path, luid: u64) {
+    let marker = config_dir.join("startup-luid.txt");
+    let tag = format!("{luid:016x}");
+    let _ = std::fs::create_dir_all(config_dir);
+    let _ = std::fs::write(&marker, format!("{tag}\n"));
+}
+
+/// Executes startup items for `luid` if not yet completed, marking `startup-luid.txt` ONLY AFTER
+/// `execute_startup_items` finishes (S9).
+pub fn run_startup_for_session(
+    config_dir: &Path,
+    luid: u64,
+    store: &mut impl StartupStore,
+) -> Option<StartupRunReport> {
+    if is_startup_done_for_session(config_dir, luid) {
+        return None;
+    }
+    let report = execute_startup_items(store);
+    mark_startup_done_for_session(config_dir, luid);
+    Some(report)
+}
+
 /// Returns true and records `luid` if startup has not yet run for this Windows logon session.
 ///
 /// Stored under `config_dir` (`startup-luid.txt`, keyed by logon session LUID) rather than
 /// Windows' `Explorer\SessionInfo\<sid>\RunStuffHasBeenRun` / `StartupHasBeenRun` keys so
 /// `kimpor-guard.exe` can pre-create those Explorer keys for `ShellAppRuntime.exe` while
 /// `kimpor-shell.exe` still executes startup entries exactly once per sign-in.
+#[cfg(test)]
 pub fn claim_startup_for_session(config_dir: &Path, luid: u64) -> bool {
-    let marker = config_dir.join("startup-luid.txt");
-    let tag = format!("{luid:016x}");
-    if let Ok(existing) = std::fs::read_to_string(&marker) {
-        if existing.trim() == tag {
-            return false;
-        }
+    if is_startup_done_for_session(config_dir, luid) {
+        return false;
     }
-    let _ = std::fs::create_dir_all(config_dir);
-    let _ = std::fs::write(&marker, format!("{tag}\n"));
+    mark_startup_done_for_session(config_dir, luid);
     true
 }
 
 /// Spawns startup entries asynchronously once per sign-in. Must only be called in real shell mode.
+/// Does NOT write `startup-luid.txt` until startup execution finishes (S9).
 pub fn run_once_per_signin_async(config_dir: PathBuf) {
     let Some(luid) = crate::session::current_logon_session_luid() else {
         return;
     };
-    if !claim_startup_for_session(&config_dir, luid) {
+    if is_startup_done_for_session(&config_dir, luid) {
+        return;
+    }
+    if STARTUP_STARTED.swap(true, Ordering::SeqCst) {
         return;
     }
     let _ = std::thread::Builder::new()
@@ -306,10 +344,11 @@ pub fn run_once_per_signin_async(config_dir: PathBuf) {
         .stack_size(256 << 10)
         .spawn(move || {
             let mut store = Win32StartupStore;
-            let report = execute_startup_items(&mut store);
-            if !report.errors.is_empty() {
-                let log_path = config_dir.join("startup-errors.log");
-                let _ = std::fs::write(log_path, report.errors.join("\n") + "\n");
+            if let Some(report) = run_startup_for_session(&config_dir, luid, &mut store) {
+                if !report.errors.is_empty() {
+                    let log_path = config_dir.join("startup-errors.log");
+                    let _ = std::fs::write(log_path, report.errors.join("\n") + "\n");
+                }
             }
         });
 }
@@ -476,13 +515,15 @@ impl StartupStore for Win32StartupStore {
     }
 
     fn launch_command(&mut self, item: &StartupItem) -> Result<(), String> {
+        // For `!`-prefixed RunOnce entries (`delete_after == true`), wait for the launched
+        // process to complete before `execute_startup_items` deletes the registry value.
         match item.origin {
             StartupOrigin::CommonStartupFolder | StartupOrigin::UserStartupFolder => {
-                shell_execute_checked(&item.command, None)
+                shell_execute_checked(&item.command, None, item.delete_after)
             }
             _ => {
                 let (file, args) = split_command_line(&item.command);
-                shell_execute_checked(&file, args.as_deref())
+                shell_execute_checked(&file, args.as_deref(), item.delete_after)
             }
         }
     }
@@ -500,6 +541,9 @@ fn expand_env_vars(input: &str) -> String {
     }
 }
 
+/// Splits a Windows Run/RunOnce command line into `(executable, optional_args)` using ASCII-only
+/// case folding so non-ASCII characters whose Unicode lowercasing changes UTF-8 byte length
+/// (e.g. `C:\İ.exe`) can NEVER panic (S9).
 pub fn split_command_line(cmd: &str) -> (String, Option<String>) {
     let s = cmd.trim();
     if let Some(rest) = s.strip_prefix('"') {
@@ -509,12 +553,20 @@ pub fn split_command_line(cmd: &str) -> (String, Option<String>) {
             return (file, (!args.is_empty()).then(|| args.to_string()));
         }
     }
-    if let Some(idx) = s.to_lowercase().find(".exe") {
-        let after = idx + 4;
-        if after == s.len() || s.as_bytes()[after].is_ascii_whitespace() {
-            let file = s[..after].trim().to_string();
-            let args = s[after..].trim();
-            return (file, (!args.is_empty()).then(|| args.to_string()));
+    let bytes = s.as_bytes();
+    if bytes.len() >= 4 {
+        for idx in 0..=(bytes.len() - 4) {
+            if bytes[idx..idx + 4].eq_ignore_ascii_case(b".exe") {
+                let after = idx + 4;
+                if (after == bytes.len() || bytes[after].is_ascii_whitespace())
+                    && s.is_char_boundary(idx)
+                    && s.is_char_boundary(after)
+                {
+                    let file = s[..after].trim().to_string();
+                    let args = s[after..].trim();
+                    return (file, (!args.is_empty()).then(|| args.to_string()));
+                }
+            }
         }
     }
     match s.split_once(char::is_whitespace) {
@@ -526,14 +578,23 @@ pub fn split_command_line(cmd: &str) -> (String, Option<String>) {
     }
 }
 
-fn shell_execute_checked(file: &str, params: Option<&str>) -> Result<(), String> {
+fn shell_execute_checked(
+    file: &str,
+    params: Option<&str>,
+    wait_for_exit: bool,
+) -> Result<(), String> {
     let file_h = HSTRING::from(file);
     let params_h = params.map(HSTRING::from);
     unsafe {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+        let mask = if wait_for_exit {
+            SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI | SEE_MASK_NOCLOSEPROCESS
+        } else {
+            SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI
+        };
         let mut info = SHELLEXECUTEINFOW {
             cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
-            fMask: SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI,
+            fMask: mask,
             lpVerb: w!("open"),
             lpFile: PCWSTR(file_h.as_ptr()),
             lpParameters: params_h
@@ -543,6 +604,10 @@ fn shell_execute_checked(file: &str, params: Option<&str>) -> Result<(), String>
             ..Default::default()
         };
         let res = ShellExecuteExW(&mut info);
+        if res.is_ok() && wait_for_exit && !info.hProcess.is_invalid() {
+            let _ = WaitForSingleObject(info.hProcess, RUN_ONCE_WAIT_TIMEOUT_MS);
+            let _ = CloseHandle(info.hProcess);
+        }
         CoUninitialize();
         res.map_err(|e| format!("ShellExecuteExW({file}) failed: {e}"))
     }
@@ -563,6 +628,8 @@ mod tests {
         fail_delete_for: HashSet<String>,
         fail_launch_for: HashSet<String>,
         events: Vec<String>,
+        /// Optional marker file path checked INSIDE `launch_command` to prove marker wasn't written yet (S9).
+        assert_marker_absent_during_launch: Option<PathBuf>,
     }
 
     impl StartupStore for FakeStore {
@@ -594,11 +661,18 @@ mod tests {
             self.folders.get(&common).cloned().unwrap_or_default()
         }
         fn launch_command(&mut self, item: &StartupItem) -> Result<(), String> {
+            if let Some(marker) = &self.assert_marker_absent_during_launch {
+                assert!(
+                    !marker.exists(),
+                    "startup-luid.txt MUST NOT be written before startup execution finishes (S9)"
+                );
+            }
             if self.fail_launch_for.contains(&item.name) {
                 return Err("file not found".into());
             }
+            let mode = if item.delete_after { "launch_wait" } else { "launch" };
             self.events
-                .push(format!("launch:{}:{}", item.name, item.command));
+                .push(format!("{mode}:{}:{}", item.name, item.command));
             Ok(())
         }
     }
@@ -610,6 +684,7 @@ mod tests {
         assert!(is_approved(Some(&[0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])));
         assert!(is_approved(Some(&[0x06, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])));
         assert!(!is_approved(Some(&[0x03, 0, 0, 0, 0x10, 0x20, 0, 0, 0, 0, 0, 0])));
+        assert!(!is_approved(Some(&[0x07, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])));
         assert!(!is_approved(Some(&[0x01, 0, 0, 0])));
     }
 
@@ -633,10 +708,10 @@ mod tests {
             vec![
                 format!("delete:false:{RUNONCE_KEY}:Before"),
                 r"launch:Before:C:\setup1.exe".to_string(),
-                r"launch:!After:C:\setup2.exe".to_string(),
+                r"launch_wait:!After:C:\setup2.exe".to_string(),
                 format!("delete:false:{RUNONCE_KEY}:!After"),
-                // Command path starting with `!` inside directory name is untouched!
-                r"launch:*!SafeAfter:C:\!bang-folder\setup3.exe".to_string(),
+                // Command path starting with `!` inside directory name is untouched, and waits for completion before delete!
+                r"launch_wait:*!SafeAfter:C:\!bang-folder\setup3.exe".to_string(),
                 format!("delete:false:{RUNONCE_KEY}:*!SafeAfter"),
             ]
         );
@@ -699,6 +774,22 @@ mod tests {
     #[test]
     fn honours_startup_approved_skips_disabled_desktop_ini_and_kimpor_dock() {
         let mut store = FakeStore::default();
+        // HKLM entry enabled in HKLM StartupApproved, but OVERRIDDEN to disabled in HKCU!
+        store.strings.insert(
+            (true, RUN_KEY.into()),
+            vec![
+                ("MachineOverridden".into(), r#""C:\Program Files\m.exe""#.into()),
+                ("MachineEnabled".into(), r#""C:\Program Files\ok.exe""#.into()),
+            ],
+        );
+        store.binaries.insert(
+            (true, APPROVED_RUN.into(), "MachineOverridden".into()),
+            vec![0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        );
+        store.binaries.insert(
+            (false, APPROVED_RUN.into(), "MachineOverridden".into()),
+            vec![0x03, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8],
+        );
         store.strings.insert(
             (false, RUN_KEY.into()),
             vec![
@@ -720,13 +811,18 @@ mod tests {
             vec![
                 ("desktop.ini".into(), PathBuf::from(r"C:\Startup\desktop.ini")),
                 ("Notes.lnk".into(), PathBuf::from(r"C:\Startup\Notes.lnk")),
+                ("Disabled.lnk".into(), PathBuf::from(r"C:\Startup\Disabled.lnk")),
             ],
+        );
+        store.binaries.insert(
+            (false, APPROVED_FOLDER.into(), "Disabled.lnk".into()),
+            vec![0x03, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
         );
         let names: Vec<String> = collect_startup_items(&store)
             .into_iter()
             .map(|i| i.name)
             .collect();
-        assert_eq!(names, vec!["EnabledApp", "Notes.lnk"]);
+        assert_eq!(names, vec!["MachineEnabled", "EnabledApp", "Notes.lnk"]);
     }
 
     #[test]
@@ -736,6 +832,29 @@ mod tests {
         assert!(claim_startup_for_session(&dir, 0x1234_5678));
         assert!(!claim_startup_for_session(&dir, 0x1234_5678));
         assert!(claim_startup_for_session(&dir, 0x9999_0001));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn startup_marker_is_written_only_after_execution_finishes() {
+        let dir = std::env::temp_dir().join(format!("kimpor-startup-s9-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut store = FakeStore::default();
+        store.strings.insert(
+            (false, RUN_KEY.into()),
+            vec![("App".into(), r"C:\Apps\app.exe".into())],
+        );
+        store.assert_marker_absent_during_launch = Some(dir.join("startup-luid.txt"));
+
+        // First call executes items while marker is still absent, then writes marker AFTER finishing.
+        let rep1 = run_startup_for_session(&dir, 0xCAFE_BABE, &mut store);
+        assert!(rep1.is_some());
+        assert_eq!(rep1.unwrap().launched, vec!["App"]);
+        assert!(is_startup_done_for_session(&dir, 0xCAFE_BABE));
+
+        // Second call in same logon session is skipped because startup already finished.
+        let rep2 = run_startup_for_session(&dir, 0xCAFE_BABE, &mut store);
+        assert!(rep2.is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -758,6 +877,30 @@ mod tests {
         assert_eq!(
             split_command_line(r"C:\Tools\tool.exe"),
             (r"C:\Tools\tool.exe".to_string(), None)
+        );
+    }
+
+    #[test]
+    fn split_command_line_handles_non_ascii_uppercase_dotted_i_without_panicking() {
+        // S9 regression: `İ` (U+0130, 2 UTF-8 bytes) lowercases to `i\u{307}` (3 UTF-8 bytes),
+        // shifting byte indices if `.to_lowercase().find(".exe")` is used!
+        assert_eq!(
+            split_command_line("C:\\\u{0130}.exe"),
+            ("C:\\\u{0130}.exe".to_string(), None)
+        );
+        assert_eq!(
+            split_command_line("C:\\Program Files\\\u{0130}\\app.EXE /tray"),
+            (
+                "C:\\Program Files\\\u{0130}\\app.EXE".to_string(),
+                Some("/tray".to_string())
+            )
+        );
+        assert_eq!(
+            split_command_line("C:\\dir.exe.bak\\\u{0130}.exe --flag"),
+            (
+                "C:\\dir.exe.bak\\\u{0130}.exe".to_string(),
+                Some("--flag".to_string())
+            )
         );
     }
 }

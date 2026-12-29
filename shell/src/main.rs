@@ -38,7 +38,7 @@ mod tray_host;
 mod util;
 
 use d2d::D2d;
-use desktop::{DesktopWindow, WM_DESKTOP_PAINTED_OK};
+use desktop::{DesktopWindow, WM_DESKTOP_PAINTED_OK, WM_DESKTOP_RENDER_FAILED};
 use kimpor_common::{config_dir, read_taskbar, write_taskbar, Taskbar};
 use session::{
     is_real_shell, primary_monitor_dpi, primary_monitor_rect, scale_dip, signal_guard_ready,
@@ -997,7 +997,7 @@ unsafe extern "system" fn host_wnd_proc(
                     app.maybe_signal_guard_ready();
                     Some(LRESULT(0))
                 }
-                WM_TASKBAR_RENDER_FAILED => {
+                WM_TASKBAR_RENDER_FAILED | WM_DESKTOP_RENDER_FAILED => {
                     // Ongoing render failure (S6): exit non-zero so guard restarts/recovers.
                     if app.real_shell {
                         app.begin_shutdown(2, &mut ops);
