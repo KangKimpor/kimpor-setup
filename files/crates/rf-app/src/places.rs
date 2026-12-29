@@ -1036,6 +1036,10 @@ impl Places {
         // (the libraries are listed in the sidebar only when the setting is on; reading them costs 30 to 50 ms of CPU at a start, and a
         // library that is opened some other way is read by its own listing: `Msg::LibrarySave`)
         let want_libraries = cx.try_global::<crate::settings::Settings>().is_some_and(|s| s.show_libraries);
+        #[cfg(windows)]
+        if user_pins.is_none() {
+            seed_quick_access_if_unset(cx);
+        }
         let (show_hidden, show_system) = cx
             .try_global::<crate::settings::Settings>()
             .map_or((false, false), |s| (s.show_hidden, s.show_system_files));
@@ -1307,6 +1311,135 @@ pub fn pins_follow(cx: &mut App, from: &std::path::Path, to: Option<&std::path::
     let Some(list) = cx.global::<crate::settings::Settings>().pinned.clone() else { return };
     if let Some(next) = pins_after(&list, from, to) {
         crate::settings::update(cx, move |s| s.pinned = Some(next));
+    }
+}
+
+/// Merges Explorer Quick Access pins into `existing` pins, preserving existing order and skipping
+/// folders already present (case-insensitive, ignoring trailing path separators). Pure.
+pub fn merge_quick_access_pins(existing: &[PathBuf], qa: &[PathBuf]) -> Vec<PathBuf> {
+    let mut out = existing.to_vec();
+    for path in qa {
+        if !path.as_os_str().is_empty() && !out.iter().any(|p| same_folder(p, path)) {
+            out.push(path.clone());
+        }
+    }
+    out
+}
+
+/// Reads Windows Explorer Quick Access pins on a background executor and keeps only existing
+/// filesystem folders without probing WSL paths (which would boot stopped distributions).
+#[cfg(windows)]
+fn read_existing_quick_access_pins() -> anyhow::Result<Vec<PathBuf>> {
+    let pins = rf_win::quick_access::pinned_folders()?;
+    Ok(pins
+        .into_iter()
+        .filter(|p| !p.as_os_str().is_empty() && recent_probe_allowed(p) && p.is_dir())
+        .collect())
+}
+
+/// One-shot first-run enrichment on Windows: when `Settings.pinned` is `None`, checks Explorer's
+/// Quick Access pins off the UI thread and persists them only if they add folders beyond the
+/// default known folders (and `Settings.pinned` is still `None`).
+#[cfg(windows)]
+fn seed_quick_access_if_unset(cx: &mut Context<Places>) {
+    static SEEDED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if SEEDED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
+    cx.spawn(async move |_, cx| {
+        let fetched = cx
+            .background_spawn(async move {
+                let qa = read_existing_quick_access_pins().ok()?;
+                let base: Vec<PathBuf> = rf_win::known_folders().into_iter().map(|(_, p)| p).collect();
+                let merged = merge_quick_access_pins(&base, &qa);
+                (merged.len() > base.len()).then_some(merged)
+            })
+            .await;
+        if let Some(merged) = fetched {
+            let _ = cx.update(|cx| {
+                let still_unset = cx.try_global::<crate::settings::Settings>().is_some_and(|s| s.pinned.is_none());
+                if still_unset {
+                    // Saving Settings refreshes Places and updates Kimpor's Dock Jump List.
+                    crate::settings::update(cx, move |s| s.pinned = Some(merged));
+                }
+            });
+        }
+    })
+    .detach();
+}
+
+/// Merges Explorer's Windows Quick Access pinned folders into `Settings.pinned` off the UI thread,
+/// preserving existing pin order and custom `pinned_names`. Saving Settings refreshes Places and
+/// updates Kimpor's Dock Jump List immediately.
+#[cfg(windows)]
+pub fn sync_from_windows_quick_access(cx: &mut App) {
+    cx.spawn(async move |cx| {
+        let fetched = cx
+            .background_spawn(async move {
+                match read_existing_quick_access_pins() {
+                    Ok(qa) => {
+                        let known: Vec<PathBuf> = rf_win::known_folders().into_iter().map(|(_, p)| p).collect();
+                        Some((known, qa))
+                    }
+                    Err(e) => {
+                        log::warn!("places: Windows Quick Access sync failed: {e:#}");
+                        None
+                    }
+                }
+            })
+            .await;
+        let Some((known, qa)) = fetched else { return };
+        let _ = cx.try_update(|cx| {
+            let current = cx.try_global::<crate::settings::Settings>().and_then(|s| s.pinned.clone());
+            let base = current.as_deref().unwrap_or(&known);
+            let merged = merge_quick_access_pins(base, &qa);
+            if current.as_deref() != Some(merged.as_slice()) {
+                // Keep `pinned_names` untouched; Settings observer refreshes Places and Dock Jump List.
+                crate::settings::update(cx, move |s| s.pinned = Some(merged));
+            }
+        });
+    })
+    .detach();
+}
+
+/// Non-Windows stub: Windows Quick Access is unavailable outside Windows.
+#[cfg(not(windows))]
+pub fn sync_from_windows_quick_access(_cx: &mut App) {}
+
+#[cfg(test)]
+mod quick_access_sync_tests {
+    use super::merge_quick_access_pins;
+    use std::path::PathBuf;
+
+    #[test]
+    fn merge_preserves_existing_order_and_appends_new_pins() {
+        let existing = vec![PathBuf::from(r"C:\Users\me\Desktop"), PathBuf::from(r"D:\Work")];
+        let qa = vec![
+            PathBuf::from(r"D:\Projects"),
+            PathBuf::from(r"d:\work\"),
+            PathBuf::from(r"C:\Users\me\desktop"),
+            PathBuf::from(r"E:\Photos"),
+            PathBuf::from(r"e:\photos\"),
+        ];
+        assert_eq!(
+            merge_quick_access_pins(&existing, &qa),
+            vec![
+                PathBuf::from(r"C:\Users\me\Desktop"),
+                PathBuf::from(r"D:\Work"),
+                PathBuf::from(r"D:\Projects"),
+                PathBuf::from(r"E:\Photos"),
+            ]
+        );
+    }
+
+    #[test]
+    fn merge_handles_empty_inputs_and_roots() {
+        let empty: Vec<PathBuf> = Vec::new();
+        let qa = vec![PathBuf::from(r"C:\"), PathBuf::from(r"D:\Data"), PathBuf::from(r"c:")];
+        assert_eq!(merge_quick_access_pins(&empty, &qa), vec![PathBuf::from(r"C:\"), PathBuf::from(r"D:\Data")]);
+        let existing = vec![PathBuf::from(r"C:\")];
+        assert_eq!(merge_quick_access_pins(&existing, &empty), existing);
+        assert_eq!(merge_quick_access_pins(&existing, &[PathBuf::from(r"c:\")]), existing);
     }
 }
 

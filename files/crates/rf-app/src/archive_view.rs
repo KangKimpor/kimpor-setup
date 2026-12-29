@@ -113,7 +113,7 @@ pub fn remember_passwords() -> bool {
 }
 
 pub fn clear_passwords() {
-    if let Some(m) = PASSWORDS.lock().unwrap().as_mut() {
+    if let Some(m) = PASSWORDS.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
         m.clear();
     }
 }
@@ -121,7 +121,7 @@ pub fn clear_passwords() {
 /// Drops the password for `archive` once an operation has read it when session retention is off (issue 3484).
 pub fn forget_if_not_remembered(archive: &Path) {
     if !remember_passwords() {
-        if let Some(m) = PASSWORDS.lock().unwrap().as_mut() {
+        if let Some(m) = PASSWORDS.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
             m.remove(archive);
         }
     }
@@ -129,7 +129,7 @@ pub fn forget_if_not_remembered(archive: &Path) {
 
 pub fn set_password(archive: &Path, pw: Option<String>) {
     {
-        let mut g = PASSWORDS.lock().unwrap();
+        let mut g = PASSWORDS.lock().unwrap_or_else(|e| e.into_inner());
         let m = g.get_or_insert_with(HashMap::new);
         match pw {
             Some(p) => {
@@ -141,20 +141,20 @@ pub fn set_password(archive: &Path, pw: Option<String>) {
         }
     }
     // a listing made without the password may be incomplete (7z hides even names)
-    if let Some(c) = LISTINGS.lock().unwrap().as_mut() {
+    if let Some(c) = LISTINGS.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
         c.remove(archive);
     }
 }
 
 pub fn options(archive: &Path) -> rf_archive::Options {
-    let direct = PASSWORDS.lock().unwrap().as_ref().and_then(|m| m.get(archive).cloned());
+    let direct = PASSWORDS.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|m| m.get(archive).cloned());
     // the copy of an archive inside another archive (issue 2973) also answers to the password
     // remembered for its place inside the outer archive: the extract menu asks by that place
     let password = direct.or_else(|| {
-        let member = NESTED_COPIES.lock().unwrap().as_ref().and_then(|m| {
+        let member = NESTED_COPIES.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|m| {
             m.iter().find(|(_, real)| real.as_path() == archive).map(|((outer, _, inner), _)| outer.join(inner))
         })?;
-        PASSWORDS.lock().unwrap().as_ref().and_then(|m| m.get(&member).cloned())
+        PASSWORDS.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|m| m.get(&member).cloned())
     });
     rf_archive::Options { password, ..Default::default() }
 }
@@ -189,13 +189,13 @@ pub fn password_gate(archive: &Path) -> Option<bool> {
 /// [`rf_archive::needs_password`] kept by the archive's date, as its listing is: every click inside the archive asks it.
 fn needs_password_kept(archive: &Path) -> bool {
     let m = mtime_ms(archive);
-    if let Some(&(t, b)) = PROBES.lock().unwrap().as_ref().and_then(|c| c.get(archive)) {
+    if let Some(&(t, b)) = PROBES.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|c| c.get(archive)) {
         if t == m {
             return b;
         }
     }
     let Ok(b) = rf_archive::needs_password(archive) else { return false };
-    let mut g = PROBES.lock().unwrap();
+    let mut g = PROBES.lock().unwrap_or_else(|e| e.into_inner());
     let c = g.get_or_insert_with(HashMap::new);
     if c.len() > 32 {
         c.clear();
@@ -221,7 +221,7 @@ pub fn needs_password_now(archive: &Path) -> bool {
 static WRITING: Mutex<Option<HashMap<PathBuf, usize>>> = Mutex::new(None);
 
 fn writing(archive: &Path, on: bool) {
-    let mut g = WRITING.lock().unwrap();
+    let mut g = WRITING.lock().unwrap_or_else(|e| e.into_inner());
     let m = g.get_or_insert_with(HashMap::new);
     if on {
         *m.entry(archive.to_path_buf()).or_insert(0) += 1;
@@ -235,7 +235,7 @@ fn writing(archive: &Path, on: bool) {
 
 /// Whether one of our operations is writing `archive` (the folder view's watcher asks before it reads a change notice as a change).
 pub fn is_writing(archive: &Path) -> bool {
-    WRITING.lock().unwrap().as_ref().is_some_and(|m| m.contains_key(archive))
+    WRITING.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|m| m.contains_key(archive))
 }
 
 /// The end of an operation that rewrote `archive`, on the UI thread and however it ended (a cancelled rewrite has changed some of
@@ -519,7 +519,7 @@ fn mtime_ms(p: &Path) -> i64 {
 fn listing(archive: &Path) -> anyhow::Result<Listing> {
     let m = mtime_ms(archive);
     {
-        let g = LISTINGS.lock().unwrap();
+        let g = LISTINGS.lock().unwrap_or_else(|e| e.into_inner());
         if let Some((t, l)) = g.as_ref().and_then(|c| c.get(archive)) {
             if *t == m {
                 return Ok(l.clone());
@@ -529,7 +529,7 @@ fn listing(archive: &Path) -> anyhow::Result<Listing> {
     let opts = options(archive);
     forget_if_not_remembered(archive);
     let l: Listing = Arc::new(rf_archive::list_with(archive, &opts)?);
-    let mut g = LISTINGS.lock().unwrap();
+    let mut g = LISTINGS.lock().unwrap_or_else(|e| e.into_inner());
     let c = g.get_or_insert_with(HashMap::new);
     if c.len() > 32 {
         c.clear();
@@ -577,7 +577,7 @@ fn nested_place(archive: &Path, place: &Path) -> bool {
 /// archive is unchanged. None when it cannot be taken out for example without its password.
 fn nested_copy(archive: &Path, inner: &Path, cancelled: &dyn Fn() -> bool) -> Option<PathBuf> {
     let key = (archive.to_path_buf(), mtime_ms(archive), inner.to_path_buf());
-    if let Some(p) = NESTED_COPIES.lock().unwrap().as_ref().and_then(|m| m.get(&key).cloned()).filter(|p| p.exists()) {
+    if let Some(p) = NESTED_COPIES.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|m| m.get(&key).cloned()).filter(|p| p.exists()) {
         return Some(p);
     }
     clean_temp();
@@ -599,7 +599,7 @@ fn nested_copy(archive: &Path, inner: &Path, cancelled: &dyn Fn() -> bool) -> Op
         let _ = std::fs::remove_dir_all(&dir);
         return None;
     }
-    let mut g = NESTED_COPIES.lock().unwrap();
+    let mut g = NESTED_COPIES.lock().unwrap_or_else(|e| e.into_inner());
     let m = g.get_or_insert_with(HashMap::new);
     if m.len() > 64 {
         m.clear();
@@ -643,16 +643,16 @@ pub fn member_file_with(path: &Path, cancelled: &dyn Fn() -> bool) -> Option<Pat
 /// DirectLook and the preview pane. A rewrite of the archive must be read again even when its date did not move (a FAT drive keeps
 /// dates to two seconds, and a split set's volumes bring their own), and a copy kept by the old date shows the old bytes.
 pub fn forget(archive: &Path) {
-    if let Some(c) = LISTINGS.lock().unwrap().as_mut() {
+    if let Some(c) = LISTINGS.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
         c.remove(archive);
     }
-    if let Some(c) = PROBES.lock().unwrap().as_mut() {
+    if let Some(c) = PROBES.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
         c.remove(archive);
     }
-    if let Some(c) = LOOK_COPIES.lock().unwrap().as_mut() {
+    if let Some(c) = LOOK_COPIES.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
         c.retain(|(a, _, _), _| a != archive);
     }
-    if let Some(c) = NESTED_COPIES.lock().unwrap().as_mut() {
+    if let Some(c) = NESTED_COPIES.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
         c.retain(|(a, _, _), _| a != archive);
     }
 }
@@ -1071,13 +1071,13 @@ pub fn real_copy(path: &Path) -> Option<PathBuf> {
 pub fn real_copy_with(path: &Path, cancelled: &dyn Fn() -> bool) -> Option<PathBuf> {
     let (archive, inner) = split(path)?;
     let key = (archive.clone(), mtime_ms(&archive), inner);
-    if let Some(p) = LOOK_COPIES.lock().unwrap().as_ref().and_then(|m| m.get(&key).cloned()).filter(|p| p.exists()) {
+    if let Some(p) = LOOK_COPIES.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|m| m.get(&key).cloned()).filter(|p| p.exists()) {
         return Some(p);
     }
     match extract_items_max(&[path.to_path_buf()], Some(AUTO_COPY_MAX), cancelled, &mut |_| {}) {
         Ok(mut v) => {
             let p = v.pop()?;
-            let mut g = LOOK_COPIES.lock().unwrap();
+            let mut g = LOOK_COPIES.lock().unwrap_or_else(|e| e.into_inner());
             let m = g.get_or_insert_with(HashMap::new);
             if m.len() > 256 {
                 m.clear();

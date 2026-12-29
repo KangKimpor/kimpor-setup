@@ -5448,6 +5448,28 @@ fn appearance(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
         },
         cx,
     )));
+    #[cfg(windows)]
+    v.push((
+        ag(AppearanceGroup::Sidebar),
+        card(
+            p,
+            L::FolderSync,
+            t!("Windows Hızlı Erişim'den eşitle"),
+            Some(t!("Explorer'da sabitlenmiş klasörleri kenar çubuğuna ve Dock atlama listesine ekler. Mevcut sabitlenenler ve özel adlar korunur.")),
+            button("sb-sync-qa", p, t!("Eşitle"), |_, cx| crate::places::sync_from_windows_quick_access(cx)),
+        ),
+    ));
+    #[cfg(not(windows))]
+    v.push((
+        ag(AppearanceGroup::Sidebar),
+        card(
+            p,
+            L::FolderSync,
+            t!("Windows Hızlı Erişim'den eşitle"),
+            Some(t!("Bu özellik yalnızca Windows'ta kullanılabilir.")),
+            div().text_sm().text_color(p.text_tertiary).child(t!("Eşitle")).into_any_element(),
+        ),
+    ));
     let (bar_hidden, bar_extra) = (s.toolbar_hidden.clone(), s.toolbar_extra.clone());
     let commands = s.toolbar_commands.clone();
     let explorer = s.windows_file_explorer_theme;

@@ -262,7 +262,9 @@ fn apply_order(current: u64, turn: u64, shown: &mut Vec<usize>, previous_len: us
     if current != turn {
         return false;
     }
-    order.extend_from_slice(&shown[previous_len..]);
+    if let Some(tail) = shown.get(previous_len..) {
+        order.extend_from_slice(tail);
+    }
     *shown = order;
     true
 }
@@ -1738,6 +1740,9 @@ mod tests {
         let mut shown = Vec::new();
         assert!(!super::apply_order(9, 8, &mut shown, 100, vec![99]));
         assert!(shown.is_empty());
+        // A stale previous_len larger than the current list must not panic.
+        assert!(super::apply_order(9, 9, &mut shown, 100, vec![99]));
+        assert_eq!(shown, [99]);
     }
 
     #[test]

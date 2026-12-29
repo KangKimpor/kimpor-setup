@@ -58,11 +58,17 @@ enum PreviewText {
 
 pub struct Preview {
     target: Option<(PathBuf, Entry)>,
+    /// Monotonic counter bumped on every `TargetDecision::New` so stale async results (even on
+    /// A -> B -> A switches or refreshed same-path files) never overwrite the current item.
+    target_gen: u64,
     text: Option<(PathBuf, PreviewText)>,
     /// The code colours of the text above, made off the UI thread by the same highlighter the Space preview uses
     /// (issue 3679). None while they are on their way and for a file that is not code.
     spans: Option<(PathBuf, std::sync::Arc<crate::look::viewers::text::Spans>)>,
     folder_size: Option<(PathBuf, Option<rf_win::foldersize::FolderSize>)>,
+    /// Monotonic counter bumped whenever a new folder-size walk starts (including F5 refreshes).
+    size_gen: u64,
+    _size_task: Option<Task<()>>,
     /// The listing was refreshed since the pane was last fed: the folder shown is measured again (`measured_again`).
     refreshed: bool,
     /// Media/document properties (duration, resolution, …) for the current target.
@@ -245,6 +251,8 @@ fn left_at(position: f64, duration: f64) -> Option<f64> {
 /// A closing window (or tab) must not leave audio playing: the app can stay in the tray.
 impl Drop for Preview {
     fn drop(&mut self) {
+        self.size_cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+        self.archive_cancel.store(true, std::sync::atomic::Ordering::Relaxed);
         if self.host.take().is_some() || self.player.as_ref().is_some_and(|p| p.in_host()) {
             rf_win::preview_host::detach_for_hide();
             rf_win::sta::run_preview(|_| rf_win::preview_host::hide());
@@ -401,10 +409,13 @@ impl Preview {
         cx.observe(&images, |_, _, cx| cx.notify()).detach();
         Self {
             target: None,
+            target_gen: 0,
             text: None,
             pdf: None,
             spans: None,
             folder_size: None,
+            size_gen: 0,
+            _size_task: None,
             refreshed: false,
             media: None,
             _media_task: None,
@@ -632,6 +643,7 @@ impl Preview {
         if occluded && !self.occluded {
             self.hide_host();
             self._autoplay_task = None;
+            self._hold_task = None;
             // a video window would float over the menu / dialog: stop (audio may keep playing)
             if self.player.as_ref().is_some_and(|pl| pl.rect.is_some()) {
                 self.stop_player();
@@ -652,6 +664,7 @@ impl Preview {
         if hidden {
             let had_host = self.host.take().is_some();
             self._autoplay_task = None;
+            self._hold_task = None;
             if self.player.as_ref().is_some_and(|pl| pl.rect.is_some()) {
                 self.stop_player_for(owner);
             }
@@ -801,12 +814,13 @@ impl Preview {
         self.archive_copy = Some((path.clone(), real.clone()));
         // the length, the resolution and the like are read from the copy
         if is_rich(&e) {
+            let gen = self.target_gen;
             let work = cx.background_spawn(async move { preview_properties(&real) });
             let p = path.clone();
             self._media_task = Some(cx.spawn(async move |this, cx| {
                 let props = work.await;
                 let _ = this.update(cx, |v, cx| {
-                    if v.target.as_ref().is_some_and(|(tp, _)| *tp == p) {
+                    if v.target_gen == gen && v.target.as_ref().is_some_and(|(tp, _)| *tp == p) {
                         v.media = Some((p, props));
                         cx.notify();
                     }
@@ -1063,7 +1077,10 @@ impl Preview {
             .as_ref()
             .filter(|(mp, _)| self.target.as_ref().is_some_and(|(t, _)| t == mp))
             .and_then(|(_, list)| list.iter().find(|(k, _)| *k == "Süre"))
-            .and_then(|(_, v)| v.split(':').try_fold(0u64, |acc, part| part.trim().parse::<u64>().ok().map(|n| acc * 60 + n)))
+            .and_then(|(_, v)| v.split(':').try_fold(0u64, |acc, part| {
+                let n = part.trim().parse::<u64>().ok()?;
+                acc.checked_mul(60)?.checked_add(n)
+            }))
             .map(|secs| secs as f64);
         let bar_cell = self.player.as_ref().map(|pl| pl.bar.clone()).unwrap_or_default();
         let bar_for_click = bar_cell.clone();
@@ -1147,12 +1164,16 @@ impl Preview {
     fn own_pdf(&mut self, real: Option<&PathBuf>, e: &Entry, bg: Hsla, cx: &mut Context<Self>) -> Option<AnyElement> {
         let real = real.filter(|_| own_pdf_for(cx.global::<crate::settings::Settings>().preview_pdf_own, e))?;
         if self.pdf.as_ref().is_none_or(|(p, _)| p != real) {
+            let gen = self.target_gen;
             let path = real.clone();
             let open = cx.background_spawn(async move { crate::look::viewers::pdf::open_pdf(path, std::time::Duration::from_secs(120)) });
             let path = real.clone();
             let _task = cx.spawn(async move |this, cx| {
                 let opened = open.await;
                 let _ = this.update(cx, |v, cx| {
+                    if v.target_gen != gen || !v.target.as_ref().is_some_and(|(tp, _)| v.real_of(tp).as_ref() == Some(&path)) {
+                        return;
+                    }
                     let pages = crate::look::viewers::pdf::pane_view(opened, bg, cx);
                     v.pdf = Some((path, pages.map_or(OwnPdf::Refused, OwnPdf::Shown)));
                     cx.notify();
@@ -1317,6 +1338,8 @@ impl Preview {
             self.scroll.set_offset(point(px(0.), px(0.)));
         }
         self.target = target;
+        self.target_gen = self.target_gen.wrapping_add(1);
+        let gen = self.target_gen;
         self.changed_at = std::time::Instant::now();
         if let Some((_, e)) = &self.target {
             self.trace.selected(&e.ext, e.size);
@@ -1330,6 +1353,7 @@ impl Preview {
         self.pdf = None;
         self._autoplay_task = None;
         self._task = None;
+        self.text = None;
         self.ts_video = None;
         self.spans = None;
         self.media = None;
@@ -1339,6 +1363,7 @@ impl Preview {
         // (an extraction still running for the previous target stops)
         self.archive_cancel.store(true, std::sync::atomic::Ordering::Relaxed);
         self._archive_task = None;
+        self.archive_copy = None;
         self.fetching = false;
         self.play_wait = None;
         // by the path alone (no disk access on the UI thread): a parent named like an archive
@@ -1374,9 +1399,11 @@ impl Preview {
                 self._extra_task = Some(cx.spawn(async move |this, cx| {
                     let r = work.await;
                     let _ = this.update(cx, |v, cx| {
-                        if let Some(x) = r {
-                            v.extra = Some((p, x));
-                            cx.notify();
+                        if v.target_gen == gen && v.target.as_ref().is_some_and(|(tp, _)| *tp == p) {
+                            if let Some(x) = r {
+                                v.extra = Some((p, x));
+                                cx.notify();
+                            }
                         }
                     });
                 }));
@@ -1391,7 +1418,7 @@ impl Preview {
                 self._media_task = Some(cx.spawn(async move |this, cx| {
                     let props = work.await;
                     let _ = this.update(cx, |v, cx| {
-                        if v.target.as_ref().is_some_and(|(tp, _)| *tp == p) {
+                        if v.target_gen == gen && v.target.as_ref().is_some_and(|(tp, _)| *tp == p) {
                             v.media = Some((p, props));
                             cx.notify();
                         }
@@ -1400,6 +1427,7 @@ impl Preview {
             }
         }
         self.size_cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+        self._size_task = None;
         self.folder_size = None;
         if let Some((path, e)) = &self.target {
             // a folder inside an archive has no size on disk to walk; with "on request" set, it waits for the pane's button
@@ -1447,6 +1475,9 @@ impl Preview {
                 self._task = Some(cx.spawn(async move |this, cx| {
                     let (is_video, text, spans) = read.await;
                     let _ = this.update(cx, |v, cx| {
+                        if v.target_gen != gen || !v.target.as_ref().is_some_and(|(tp, _)| *tp == path) {
+                            return;
+                        }
                         v.ts_video = Some((path.clone(), is_video));
                         v.text = text.map(|t| (path.clone(), PreviewText::Plain(t.into())));
                         v.spans = spans.map(|s| (path, std::sync::Arc::new(s)));
@@ -1475,6 +1506,9 @@ impl Preview {
                 self._task = Some(cx.spawn(async move |this, cx| {
                     let text = read.await;
                     let _ = this.update(cx, |v, cx| {
+                        if v.target_gen != gen || !v.target.as_ref().is_some_and(|(tp, _)| *tp == path) {
+                            return;
+                        }
                         let (text, spans) = match text {
                             Some((t, s)) => (Some(t), s),
                             None => (None, None),
@@ -1493,17 +1527,24 @@ impl Preview {
 impl Preview {
     /// Walks `path` for the pane's folder size, on a background thread (the shared size cache); a newer target stops it.
     fn start_folder_size(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        self.size_cancel.store(true, std::sync::atomic::Ordering::Relaxed);
         let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         self.size_cancel = cancel.clone();
+        self.size_gen = self.size_gen.wrapping_add(1);
+        let size_gen = self.size_gen;
         self.folder_size = Some((path.clone(), None));
         let p = path.clone();
+        let cancel_bg = cancel.clone();
         let work = cx.background_spawn(async move {
             let cache = size_cache();
-            cache.get_or_compute(&p, &|| cancel.load(std::sync::atomic::Ordering::Relaxed), &mut |_| {}).ok()
+            cache.get_or_compute(&p, &|| cancel_bg.load(std::sync::atomic::Ordering::Relaxed), &mut |_| {}).ok()
         });
-        cx.spawn(async move |this, cx| {
+        self._size_task = Some(cx.spawn(async move |this, cx| {
             let r = work.await;
             let _ = this.update(cx, |v, cx| {
+                if cancel.load(std::sync::atomic::Ordering::Relaxed) || v.size_gen != size_gen {
+                    return;
+                }
                 if let (Some((cur, slot)), Some(r)) = (v.folder_size.as_mut(), r) {
                     if *cur == path {
                         *slot = Some(r);
@@ -1511,8 +1552,7 @@ impl Preview {
                     }
                 }
             });
-        })
-        .detach();
+        }));
         cx.notify();
     }
 }
