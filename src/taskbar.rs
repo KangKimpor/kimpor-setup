@@ -276,8 +276,8 @@ enum Ask {
     /// Shows the taskbar, then puts the keyboard in its notification area.
     Peek,
     Restore(u32),
-    /// Reserve `top_px` along the top and `bottom_px` along the bottom of `monitor`; zero releases.
-    Reserve { bar: isize, top_px: i32, dock: isize, bottom_px: i32, monitor: RECT },
+    /// Reserve space along the bottom of the monitor. Zero releases it.
+    Reserve { dock: isize, bottom_px: i32, monitor: RECT },
     /// Answers once everything before it is done.
     Flush(Sender<()>),
 }
@@ -285,7 +285,6 @@ enum Ask {
 #[derive(Default)]
 struct WorkState {
     appbars: Vec<isize>,
-    applied_top: i32,
     applied_bottom: i32,
 }
 
@@ -327,9 +326,8 @@ impl Shell {
         self.ask(Ask::Restore(state));
     }
 
-    /// Keeps maximised windows out of `top_px` along the top and `bottom_px` along the bottom.
-    pub fn reserve(&self, bar: HWND, top_px: i32, dock: HWND, bottom_px: i32, monitor: RECT) {
-        self.ask(Ask::Reserve { bar: bar.0 as isize, top_px, dock: dock.0 as isize, bottom_px, monitor });
+    pub fn reserve(&self, dock: HWND, bottom_px: i32, monitor: RECT) {
+        self.ask(Ask::Reserve { dock: dock.0 as isize, bottom_px, monitor });
     }
 
     /// Waits until Explorer has dealt with everything asked so far.
@@ -355,7 +353,7 @@ impl Drop for Shell {
     }
 }
 
-fn reserve_appbar(bar: isize, edge: u32, monitor: RECT, px: i32, active: &mut Vec<isize>) {
+fn reserve_appbar(bar: isize, monitor: RECT, px: i32, active: &mut Vec<isize>) {
     let mut d = data(HWND(bar as *mut _));
     let known = active.contains(&bar);
     unsafe {
@@ -371,18 +369,12 @@ fn reserve_appbar(bar: isize, edge: u32, monitor: RECT, px: i32, active: &mut Ve
         if !known {
             active.push(bar);
         }
-        d.uEdge = edge;
+        d.uEdge = ABE_BOTTOM;
         d.rc = monitor;
         // Other bars may push us along the axis; keep the thickness we asked for.
-        if edge == ABE_TOP {
-            d.rc.bottom = d.rc.top + px;
-            SHAppBarMessage(ABM_QUERYPOS, &mut d);
-            d.rc.bottom = d.rc.top + px;
-        } else {
-            d.rc.top = d.rc.bottom - px;
-            SHAppBarMessage(ABM_QUERYPOS, &mut d);
-            d.rc.top = d.rc.bottom - px;
-        }
+        d.rc.top = d.rc.bottom - px;
+        SHAppBarMessage(ABM_QUERYPOS, &mut d);
+        d.rc.top = d.rc.bottom - px;
         SHAppBarMessage(ABM_SETPOS, &mut d);
     }
 }
@@ -441,13 +433,11 @@ fn run(a: Ask, work: &mut WorkState) {
         }
         Ask::Flush(tx) => drop(tx.send(())),
         Ask::Restore(s) => restore(s),
-        Ask::Reserve { bar, top_px, dock, bottom_px, monitor } => {
+        Ask::Reserve { dock, bottom_px, monitor } => {
             match work_area_mode(kimpor_common::shell_running(), !tray().is_invalid()) {
                 WorkAreaMode::AppBar => {
-                    work.applied_top = 0;
                     work.applied_bottom = 0;
-                    reserve_appbar(bar, ABE_TOP, monitor, top_px, &mut work.appbars);
-                    reserve_appbar(dock, ABE_BOTTOM, monitor, bottom_px, &mut work.appbars);
+                    reserve_appbar(dock, monitor, bottom_px, &mut work.appbars);
                 }
                 WorkAreaMode::Direct => {
                     work.appbars.clear();
@@ -455,9 +445,8 @@ fn run(a: Ask, work: &mut WorkState) {
                         return;
                     }
                     let (live_mon, live_work) = live_monitor_work_area(monitor);
-                    let (mut next, applied_top, applied_bottom) =
-                        adjust_work_area(live_mon, live_work, work.applied_top, work.applied_bottom, top_px, bottom_px);
-                    work.applied_top = applied_top;
+                    let (mut next, _, applied_bottom) =
+                        adjust_work_area(live_mon, live_work, 0, work.applied_bottom, 0, bottom_px);
                     work.applied_bottom = applied_bottom;
                     if next != live_work {
                         unsafe {

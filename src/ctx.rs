@@ -15,6 +15,8 @@ pub struct Ctx {
     pub worker: Worker,
     /// Pixels per dip on the primary monitor.
     pub scale: f32,
+    pub dark: bool,
+    pub accent: Color,
     pub monitor: RECT,
     pub quads: Quads,
     pub shapes: Vec<Shape>,
@@ -45,12 +47,38 @@ impl Ctx {
         self.text.mask(code.encode_utf8(&mut [0; 4]), Face::Icon, size * self.scale, 0.0)
     }
 
+    pub fn ink(&self, surface: &Surface) -> Color {
+        if self.cfg.glass() {
+            surface.ink()
+        } else if self.dark {
+            [0.97, 0.97, 0.97, 1.0]
+        } else {
+            [0.12, 0.12, 0.12, 1.0]
+        }
+    }
+
+    pub fn draw_surface(&self, surface: &Surface, optics: &Optics, quads: &mut Quads) -> windows::core::Result<()> {
+        if self.cfg.glass() {
+            return surface.draw(&self.g, optics, &self.shapes, quads);
+        }
+        let base = if self.dark { [0.14, 0.14, 0.15, 1.0] } else { [0.96, 0.96, 0.97, 1.0] };
+        let content = quads.flat_background(&self.shapes, self.scale, optics.opacity, base, self.accent, self.ink(surface));
+        let result = surface.draw(&self.g, optics, &[], quads);
+        quads.remove_background(content);
+        result
+    }
+
     pub fn optics(&self) -> Optics {
         let s = self.scale;
         Optics { scale: s, goo: 0.0, frost: 0.8, refraction: 20.0 * s, bevel: 15.0 * s, tint: 0.45, opacity: 1.0, shadow: 0.30 }
     }
 
     pub fn measure_monitor(&mut self) {
+        #[cfg(feature = "snapshot")]
+        if let Some((monitor, scale)) = crate::snapshot::monitor() {
+            (self.monitor, self.scale) = (monitor, scale);
+            return;
+        }
         (self.monitor, self.scale) = primary_monitor();
     }
 }

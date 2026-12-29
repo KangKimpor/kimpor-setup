@@ -34,7 +34,7 @@ use crate::icons::{IconKey, IconRequest, MediaWorker, PreviewContent, PreviewReq
 use crate::layout::{
     column_header_rects, compute_visible_items, entry_doc_y, grid_params, hit_rect_index,
     home_layout_rects, scrollbar_thumb, show_columns_for, this_pc_drive_rects, CmdId, CmdState,
-    WindowLayout, NAV_ROW_H, TITLE_BAR_H,
+    WindowLayout, TITLE_BAR_H,
 };
 use crate::model::{
     strip_verbatim_prefix, DriveInfo, DriveKind, FileEntry, GroupBy, Location, NavItem, RightPane,
@@ -1092,6 +1092,9 @@ unsafe fn dispatch_window_msg(
             MsgOutcome::Handled(LRESULT(1))
         }
         WM_ACTIVATE if (wparam.0 & 0xFFFF) as u32 != WA_INACTIVE => {
+            if kimpor_common::read_style(&kimpor_common::config_dir()) != win.theme.style {
+                win.refresh_theme();
+            }
             win.refresh_pins();
             MsgOutcome::PassToDef
         }
@@ -1425,7 +1428,7 @@ impl ExplorerWindow {
     }
 
     fn after_create(&mut self, self_rc: SharedWindow) {
-        let mica_ok = apply_window_backdrop(self.hwnd, self.theme.dark);
+        let mica_ok = apply_window_backdrop(self.hwnd, self.theme);
         let mut rc = RECT::default();
         unsafe {
             let _ = GetClientRect(self.hwnd, &mut rc);
@@ -1664,8 +1667,10 @@ impl ExplorerWindow {
     }
 
     fn refresh_theme(&mut self) {
+        let old_height = self.theme.nav_row_height();
         self.theme = Theme::current();
-        let mica = apply_window_backdrop(self.hwnd, self.theme.dark);
+        self.nav_scroll *= self.theme.nav_row_height() / old_height;
+        let mica = apply_window_backdrop(self.hwnd, self.theme);
         if let Some(r) = self.renderer.as_mut() {
             r.transparent_backdrop = mica;
         }
@@ -2456,11 +2461,12 @@ impl ExplorerWindow {
                     ny += 12.0;
                     continue;
                 }
-                let r = rect(l.nav_pane.left + 8.0, ny, l.nav_pane.right - l.nav_pane.left - 16.0, NAV_ROW_H - 2.0);
+                let inset = self.theme.nav_inset();
+                let r = rect(l.nav_pane.left + inset, ny, l.nav_pane.right - l.nav_pane.left - 2.0 * inset, self.theme.nav_row_height() - 2.0);
                 if pt_in_rect(x, y, r) {
                     return HoverTarget::NavItem(i);
                 }
-                ny += NAV_ROW_H;
+                ny += self.theme.nav_row_height();
             }
             return HoverTarget::None;
         }
@@ -2991,7 +2997,7 @@ impl ExplorerWindow {
         }
 
         if pt_in_rect(x, y, self.layout.nav_pane) {
-            let nav_h = self.nav_items.len() as f32 * NAV_ROW_H + 24.0;
+            let nav_h = self.nav_items.len() as f32 * self.theme.nav_row_height() + 24.0;
             let vh = self.layout.nav_pane.bottom - self.layout.nav_pane.top;
             let max_s = (nav_h - vh).max(0.0);
             self.nav_scroll = (self.nav_scroll - steps * 48.0).clamp(0.0, max_s);

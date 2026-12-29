@@ -1,11 +1,9 @@
 # Kimpor's Dock
 
-A Liquid Glass dock, menu bar, launcher, app switcher and Control Center that take the place of the
-Windows 11 taskbar, Start menu, `Alt+Tab` and tray.
+Kimpor's Dock puts app menus, the dock, the tray and Control Center on one full-width bottom strip.
+It also provides an app launcher and an `Alt+Tab` switcher.
 The Dock runs as a small native Rust executable, either over Windows Explorer or as the taskbar of
 Kimpor's own shell (`kimpor-shell`, `kimpor-guard` and the file manager share this repository).
-
-![The dock with colour icons and with clear glass icons](docs/dock.png)
 
 ## What it replaces
 
@@ -16,7 +14,7 @@ Kimpor's own shell (`kimpor-shell`, `kimpor-guard` and the file manager share th
 | `Alt+Tab` | A switcher with a big icon per window, the last one used first |
 | Notification icons | In the bar, with their own menus |
 | Power menu | Lock, sleep, restart, shut down and sign out, on the first button of the bar |
-| Clock, battery and network area | A slim bar along the top |
+| Clock, battery and network area | On the right, next to Control Center |
 | Quick Settings (`Win+A`) | A Control Center that opens like a drop splitting into tiles |
 | Volume pop-up | A glass volume pill (volume keys) |
 
@@ -31,16 +29,15 @@ need Explorer.
 Run `kimpors-dock.exe`. The first start copies the apps pinned to your taskbar.
 
 - **Apps fill the whole screen**, like full-screen apps on a Mac. An app is maximised the first time
-  it comes to the front; if you make it smaller after that, it stays that way. The dock and the top
-  bar slide away while a window reaches them, and stay on the empty desktop.
-- **Push the pointer against the bottom edge** for the dock, **against the top edge** for the bar.
-  Clicks on the topmost row of pixels still reach the tabs and buttons of the app.
+  it comes to the front. If you make it smaller after that, it stays that way. The strip slides away
+  when a window covers its space and returns on the empty desktop.
+- **Push the pointer against the bottom edge** to reveal the whole strip. With *Full Screen Apps*
+  and *Automatically Hide Dock* both off, maximised windows reserve space for the strip.
 - **Click** an app to open it, bring it forward, cycle its windows or minimise it.
 - **Hover** a running app for previews; scroll to move between them.
 - **Drag** to reorder, drag far off the dock to remove, drop a shortcut or `.exe` on it to add.
-- **Right-click** an app for its windows, or an empty part of the dock (or the top bar) for settings:
-  size, magnification, full screen apps, auto-hide, clear glass icons, **Use Kimpor Explorer**, open
-  at login, quit. Under
+- **Right-click** an app for its windows, or an empty part of the strip for settings including size,
+  style, auto-hide and **Use Kimpor Explorer**. Under
   `kimpor-shell`, **Windows 11 Taskbar** switches `shell.ini` back to the shell's taskbar, notifies
   the shell and quits the dock.
 - **`Windows` key**: the launcher. Type to search, arrows and Enter to choose, Esc to leave. Initials
@@ -48,9 +45,11 @@ Run `kimpors-dock.exe`. The first start copies the apps pinned to your taskbar.
   search actions include Windows file search and web search. Shortcuts such as `Win+E` still work (see *Choosing the file manager*).
 - **`Alt+Tab`**: hold Alt and press Tab, `Shift+Tab`, the arrows or use the mouse; Esc stays where you
   are. While a game has the screen, both keys are left to Windows.
-- **Control Center**: `Win+A` or the switches in the top bar. *Edit Controls* adds and removes tiles.
-- **Notification icons**: rest the pointer on one for its name. The arrow in the top bar puts them away
-  and brings them back; right-click it for Windows' own tray.
+- **Control Center** opens above the switches on the right. `Win+A` also opens it. Use *Edit Controls*
+  to add or remove tiles.
+- **Notification icons** show their names on hover. Use the tray arrow to show or hide them, or
+  right-click it for tray options. When apps or notification icons run out of space, click the
+  ellipsis for the next page.
 
 | Command | Effect |
 | --- | --- |
@@ -64,6 +63,21 @@ Run `kimpors-dock.exe`. The first start copies the apps pinned to your taskbar.
 
 Settings are in `%APPDATA%\KimporsDock\config.ini`. The shell taskbar choice (`taskbar=windows11|kimpor`)
 lives in `%APPDATA%\KimporsDock\shell.ini`.
+
+## Choosing a style
+
+Right-click the strip and choose **Style: macOS Glass** or **Style: Windows 11**. The choice applies
+to both Kimpor's Dock and Kimpor's Explorer. An open Explorer window updates the next time it
+becomes active.
+
+- **macOS Glass** uses translucent glass and magnifying icons in the dock, with blurred chrome,
+  rounder controls and roomier sidebar rows in Explorer.
+- **Windows 11** uses flat surfaces with the system light or dark mode and accent in the dock.
+  The dock skips backdrop capture and magnification. Explorer uses its standard Windows 11 style.
+
+Until you choose a style, the dock uses glass and Explorer uses its standard style. Both processes
+read `style=macos-glass` or `style=windows11` from the dock's `config.ini`. Set `KIMPOR_CONFIG_DIR`
+to override the settings directory for both processes.
 
 ## Choosing the file manager
 
@@ -102,8 +116,7 @@ taskbar's menu. It starts off.
 - **Undocumented Windows features** are used for Focus, night light, choosing the audio output and
   window previews. A Windows update can break those; each one falls back to its Settings page or is
   left out.
-- **Games and full-screen video** are left alone: neither edge reacts until they are done.
-- While *Full Screen Apps* is on, the desktop icons are moved down a little to make room for the bar.
+- **Games and full-screen video** suppress bottom-edge reveal until they are done.
 - It lives on the primary monitor. Taskbars on other monitors are hidden too.
 - Brightness covers built-in displays only.
 
@@ -164,15 +177,21 @@ cargo build --release -p kimpors-dock
 cargo test -p kimpors-dock
 ```
 
-`cargo build --features snapshot` builds a test bench that runs the real app against a picture and
-writes frames to disk without touching your desktop; see `src/snapshot.rs`.
+The offscreen bench renders both styles against a raw BGRA desktop and saves raw BGRA frames under
+`macos-glass` and `windows11`. Point `KIMPOR_CONFIG_DIR` at a scratch folder with `replace=0` in
+`config.ini`, set `KIMPOR_SHOT_IN` to the raw image path, `KIMPOR_SHOT_SIZE` to its dimensions
+(such as `1920x1200`), and `KIMPOR_SHOT_OUT` to the output folder. Set `KIMPOR_SHOT_SCALE` to
+`1` or `1.5` and `KIMPOR_SHOT_DARK` to `0` or `1` to exercise the two scales and themes.
+
+    cargo run --bin kimpors-dock --features snapshot
 
 ## How it stays light
 
 - **The graphics driver is only loaded while something moves.** It is by far the largest thing in the
   process, so a few seconds after the last change the Direct3D device is let go. Windows keeps
   showing the last frame, and the next movement brings the device back.
-- The top bar has no glass and is painted without the graphics driver, so the clock does not wake it.
+- The clock and other strip labels are painted on a software layer, so the clock does not wake the
+  graphics driver.
 - Each surface takes one draw for its glass and one for everything on it. The glass is split into
   cells that only look at the shapes next to them. Shaders are compiled at build time.
 - Icon tiles and the list of apps are made by a short-lived helper process (`--tiles`, `--apps`) and
@@ -181,10 +200,8 @@ writes frames to disk without touching your desktop; see `src/snapshot.rs`.
 - At rest nothing is captured or drawn, and nothing at all while the display is off or the PC is
   locked. The dock keeps one small still of the wallpaper and only follows the screen while a window
   is behind it or a panel is open.
-- Behind an app the dock and the bar are not only moved out of the way but hidden, so the compositor
-  has one window to show and not three. Two invisible strips, one and two pixels high, wait for the
-  pointer; no mouse hook runs. Four times a second the dock looks whether the window in front has
-  changed shape, which takes microseconds.
+- The strip's visual layers disappear together when it hides. A two-pixel input strip at the
+  bottom waits for the pointer without a mouse hook.
 - The launcher does its work while the key is still going down, so letting go only has to show it.
 - Closed panels free their surfaces. The system worker thread exits a few seconds after it is needed.
 - Window procedures only queue events and one loop handles them, so there is no locking in the UI.
@@ -218,7 +235,7 @@ About half of what remains at rest is address space that Intel's driver reserves
 | `app.rs` | Decides everything: events in, actions and drawing out |
 | `dock.rs`, `bar.rs`, `panel.rs`, `menu.rs`, `preview.rs`, `pad.rs`, `switch.rs`, `tip.rs` | The surfaces |
 | `gfx.rs`, `shaders/glass.hlsl`, `capture.rs` | Glass rendering and what is behind it |
-| `paper.rs` | Painting the top bar |
+| `paper.rs` | Painting strip labels and tray tooltips |
 | `icons.rs`, `tiles.rs`, `text.rs` | Icon tiles, their cache, and text |
 | `catalog.rs` | Installed apps, how often they are used, and search |
 | `taskbar.rs`, `tray.rs`, `hooks.rs`, `login.rs` | Standing in for the taskbar, its icons and keys, and instant login |

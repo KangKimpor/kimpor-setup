@@ -266,29 +266,34 @@ impl Preview {
         let a = smooth(0.0, 0.8, v);
         let mut q = std::mem::take(&mut ctx.quads);
         q.clear();
+        let glass = ctx.cfg.glass();
+        let ink = ctx.ink(surface);
+        let fill = if glass || ctx.dark { [0.11, 0.115, 0.13, 1.0] } else { [0.96, 0.96, 0.97, 1.0] };
         for (i, c) in self.cards.iter().enumerate() {
             let full = c.h + TITLE * s;
             let k = lerp(0.82, 1.0, v) * lerp(0.965, 1.0, c.pick.x);
-            let angle = c.tilt.x * v.min(1.0);
+            let angle = if glass { c.tilt.x * v.min(1.0) } else { 0.0 };
             // Rise out of the dock, and lift the chosen card a little.
             let cx = c.x + c.w * 0.5;
             let cy = self.top(c, s) + full * 0.5 + (1.0 - v) * 22.0 * s - c.pick.x * 5.0 * s;
             let (sin, cos) = angle.sin_cos();
             // Maps card-local px (origin at the card centre) to the surface.
             let at = |x: f32, y: f32| (cx + (x * cos - y * sin) * k, cy + (x * sin + y * cos) * k);
-            let (hw, hh, r) = (c.w * 0.5, full * 0.5, RADIUS * s);
+            let (hw, hh, r) = (c.w * 0.5, full * 0.5, (if glass { RADIUS } else { 5.0 }) * s);
             q.push(Kind::Soft, cx, cy + 5.0 * s, hw * k, hh * k, r * k, 9.0 * s, angle, [0.0, 0.0, 0.0, 0.38 * a], None);
-            q.push(Kind::Fill, cx, cy, hw * k, hh * k, r * k, 0.0, angle, [0.11, 0.115, 0.13, 0.97 * a], None);
+            q.push(Kind::Fill, cx, cy, hw * k, hh * k, r * k, 0.0, angle, alpha(fill, 0.97 * a), None);
             let title = ctx.label(&c.title, Face::Semibold, 10.5, (c.w / s - 66.0).max(20.0));
             let (tx, ty) = at(0.0, -hh + TITLE * 0.5 * s);
-            q.push(Kind::Mask, tx, ty, title.w * 0.5 * k, title.h * 0.5 * k, 0.0, 0.0, angle, alpha(WHITE, 0.92 * a), Some(&title));
+            q.push(Kind::Mask, tx, ty, title.w * 0.5 * k, title.h * 0.5 * k, 0.0, 0.0, angle, alpha(ink, 0.92 * a), Some(&title));
             let hot = self.inside && i == self.selected;
             for (j, col) in [[1.0, 0.37, 0.34, 1.0], [1.0, 0.74, 0.18, 1.0]].into_iter().enumerate() {
                 let (lx, ly) = at(-hw + (11.0 + 12.0 * j as f32) * s, -hh + TITLE * 0.5 * s);
-                q.disc(lx, ly, 4.2 * s * k, alpha(col, a));
-                if hot {
+                if glass || hot {
+                    q.disc(lx, ly, 4.2 * s * k, alpha(col, a));
+                }
+                if hot || !glass {
                     let g = ctx.glyph(['\u{E711}', '\u{E738}'][j], 6.0);
-                    q.mask_scaled(&g, lx, ly, k, [0.2, 0.05, 0.0, 0.8 * a]);
+                    q.mask_scaled(&g, lx, ly, k, alpha(if hot { [0.2, 0.05, 0.0, 1.0] } else { ink }, 0.8 * a));
                 }
             }
             match (&c.thumb, &self.icon) {
@@ -307,7 +312,7 @@ impl Preview {
             let ring = c.pick.x.clamp(0.0, 1.0) * a;
             if self.cards.len() > 1 || self.inside {
                 let w = 2.2 * s;
-                q.push(Kind::Stroke, cx, cy, hw * k + w, hh * k + w, r * k + w, w, angle, alpha(WHITE, ring), None);
+                q.push(Kind::Stroke, cx, cy, hw * k + w, hh * k + w, r * k + w, w, angle, alpha(if glass { WHITE } else { ctx.accent }, ring), None);
             }
         }
         let r = surface.draw(&ctx.g, &ctx.optics(), &[], &q);

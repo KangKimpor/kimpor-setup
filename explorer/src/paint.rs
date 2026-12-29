@@ -5,7 +5,7 @@
 use crate::icons::{IconKey, PreviewContent};
 use crate::layout::{
     column_header_rects, compute_visible_items, grid_params, home_layout_rects, scrollbar_thumb,
-    this_pc_drive_rects, CmdButton, WindowLayout, NAV_ROW_H,
+    this_pc_drive_rects, CmdButton, WindowLayout,
 };
 use crate::model::{
     format_bytes_exact, format_filetime, format_size, DriveKind, FileEntry, Location, NavItem,
@@ -220,7 +220,7 @@ fn paint_nav_bar(r: &mut Renderer, ctx: &PaintContext<'_>) {
     draw_nav_btn(l.btn_refresh, '\u{E72C}', true, *ctx.hover == HoverTarget::NavRefresh);
 
     // Address bar pill
-    r.fill_rounded_rect(l.address_bar, 6.0, t.input_bg);
+    r.fill_rounded_rect(l.address_bar, t.input_radius(), t.input_bg);
     r.stroke_rounded_rect(
         l.address_bar,
         6.0,
@@ -267,7 +267,7 @@ fn paint_nav_bar(r: &mut Renderer, ctx: &PaintContext<'_>) {
     }
 
     // Search bar pill
-    r.fill_rounded_rect(l.search_bar, 6.0, t.input_bg);
+    r.fill_rounded_rect(l.search_bar, t.input_radius(), t.input_bg);
     r.stroke_rounded_rect(
         l.search_bar,
         6.0,
@@ -320,13 +320,13 @@ fn paint_command_bar(r: &mut Renderer, ctx: &PaintContext<'_>) {
 fn draw_cmd_button(r: &Renderer, btn: &CmdButton, t: Theme, hovered: bool) {
     let br = btn.rect;
     if btn.active {
-        r.fill_rounded_rect(br, 5.0, t.accent_soft);
-        r.stroke_rounded_rect(br, 5.0, t.accent_border, 1.0);
+        r.fill_rounded_rect(br, t.row_radius(), t.accent_soft);
+        r.stroke_rounded_rect(br, t.row_radius(), t.accent_border, 1.0);
     } else if hovered && btn.enabled {
-        r.fill_rounded_rect(br, 5.0, t.item_hover);
+        r.fill_rounded_rect(br, t.row_radius(), t.item_hover);
     } else if btn.primary && btn.enabled {
-        r.fill_rounded_rect(br, 5.0, t.card_bg);
-        r.stroke_rounded_rect(br, 5.0, t.border, 1.0);
+        r.fill_rounded_rect(br, t.row_radius(), t.card_bg);
+        r.stroke_rounded_rect(br, t.row_radius(), t.border, 1.0);
     }
 
     let fg = if !btn.enabled {
@@ -370,7 +370,15 @@ fn paint_nav_pane(r: &mut Renderer, ctx: &mut PaintContext<'_>) {
     let l = ctx.layout;
     let active_loc = &ctx.tabs[ctx.active_tab].location;
 
-    r.fill_rect(l.nav_pane, t.nav_pane_bg);
+    if t.glass() {
+        r.fill_rounded_rect(
+            rect(l.nav_pane.left + 4.0, l.nav_pane.top + 3.0, (l.nav_pane.right - l.nav_pane.left - 8.0).max(0.0),
+                (l.nav_pane.bottom - l.nav_pane.top - 6.0).max(0.0)),
+            t.input_radius(), t.nav_pane_bg,
+        );
+    } else {
+        r.fill_rect(l.nav_pane, t.nav_pane_bg);
+    }
     r.push_clip(l.nav_pane);
 
     let mut y = l.nav_pane.top + 8.0 - ctx.nav_scroll;
@@ -382,21 +390,23 @@ fn paint_nav_pane(r: &mut Renderer, ctx: &mut PaintContext<'_>) {
             y += 12.0;
             continue;
         }
-        let row = rect(l.nav_pane.left + 8.0, y, (l.nav_pane.right - l.nav_pane.left - 16.0).max(40.0), NAV_ROW_H - 2.0);
+        let inset = t.nav_inset();
+        let row = rect(l.nav_pane.left + inset, y, (l.nav_pane.right - l.nav_pane.left - 2.0 * inset).max(40.0), t.nav_row_height() - 2.0);
         if row.bottom >= l.nav_pane.top && row.top <= l.nav_pane.bottom {
             let selected = !item.opens_dock_settings && &item.location == active_loc;
             let hovered = *ctx.hover == HoverTarget::NavItem(idx);
             let drop_hl = ctx.drop_highlight_nav == Some(idx);
 
             if drop_hl {
-                r.fill_rounded_rect(row, 5.0, t.accent_soft);
-                r.stroke_rounded_rect(row, 5.0, t.accent, 1.5);
+                r.fill_rounded_rect(row, t.row_radius(), t.accent_soft);
+                r.stroke_rounded_rect(row, t.row_radius(), t.accent, 1.5);
             } else if selected {
-                r.fill_rounded_rect(row, 5.0, t.item_selected);
-                // Windows 11 vertical accent pill indicator on active nav item!
-                r.fill_rounded_rect(rect(row.left, row.top + 7.0, 3.0, row.bottom - row.top - 14.0), 1.5, t.accent);
+                r.fill_rounded_rect(row, t.row_radius(), t.item_selected);
+                if !t.glass() {
+                    r.fill_rounded_rect(rect(row.left, row.top + 7.0, 3.0, row.bottom - row.top - 14.0), 1.5, t.accent);
+                }
             } else if hovered {
-                r.fill_rounded_rect(row, 5.0, t.item_hover);
+                r.fill_rounded_rect(row, t.row_radius(), t.item_hover);
             }
 
             let indent_x = row.left + 8.0 + item.indent as f32 * 16.0;
@@ -437,7 +447,7 @@ fn paint_nav_pane(r: &mut Renderer, ctx: &mut PaintContext<'_>) {
                 r.draw_glyph('\u{E718}', rect(row.right - 20.0, row.top, 16.0, row.bottom - row.top), 10.0, t.text_secondary);
             }
         }
-        y += NAV_ROW_H;
+        y += t.nav_row_height();
     }
 
     r.pop_clip();
@@ -643,9 +653,9 @@ fn paint_home_view(r: &mut Renderer, ctx: &mut PaintContext<'_>) -> f32 {
         let selected = tab.selection.is_selected(i);
         let hovered = *ctx.hover == HoverTarget::HomeRecent(i);
         if selected {
-            r.fill_rounded_rect(rr, 5.0, if hovered { t.item_selected_hover } else { t.item_selected });
+            r.fill_rounded_rect(rr, t.row_radius(), if hovered { t.item_selected_hover } else { t.item_selected });
         } else if hovered {
-            r.fill_rounded_rect(rr, 5.0, t.item_hover);
+            r.fill_rounded_rect(rr, t.row_radius(), t.item_hover);
         }
 
         let icon_box = rect(rr.left + 8.0, rr.top + 6.0, 18.0, 18.0);
@@ -891,17 +901,17 @@ fn paint_file_list(r: &mut Renderer, ctx: &mut PaintContext<'_>) -> f32 {
                 let drop_hl = ctx.drop_highlight_item == Some(idx);
 
                 if drop_hl {
-                    r.fill_rounded_rect(er, 5.0, t.accent_soft);
-                    r.stroke_rounded_rect(er, 5.0, t.accent, 1.5);
+                    r.fill_rounded_rect(er, t.row_radius(), t.accent_soft);
+                    r.stroke_rounded_rect(er, t.row_radius(), t.accent, 1.5);
                 } else if selected {
-                    r.fill_rounded_rect(er, 5.0, if hovered { t.item_selected_hover } else { t.item_selected });
+                    r.fill_rounded_rect(er, t.row_radius(), if hovered { t.item_selected_hover } else { t.item_selected });
                     if focused {
-                        r.stroke_rounded_rect(er, 5.0, t.accent_border, 1.0);
+                        r.stroke_rounded_rect(er, t.row_radius(), t.accent_border, 1.0);
                     }
                 } else if hovered {
-                    r.fill_rounded_rect(er, 5.0, t.item_hover);
+                    r.fill_rounded_rect(er, t.row_radius(), t.item_hover);
                 } else if focused {
-                    r.stroke_rounded_rect(er, 5.0, t.border, 1.0);
+                    r.stroke_rounded_rect(er, t.row_radius(), t.border, 1.0);
                 }
 
                 let is_cut = ctx.cut_paths.contains(&entry.key.to_ascii_lowercase());

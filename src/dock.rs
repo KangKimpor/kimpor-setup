@@ -4,6 +4,7 @@ use crate::anim::{smooth, Spring};
 use crate::apps::AppInfo;
 use crate::ctx::Ctx;
 use crate::gfx::{alpha, Color, Kind as Quad, Optics, Icon, Shape, Surface, WHITE};
+use crate::strip::{self, Strip};
 use crate::text::Face;
 use crate::wnd::{self, Id};
 use std::f32::consts::{FRAC_PI_2, PI};
@@ -76,9 +77,17 @@ struct Cell {
     size: f32,
 }
 
+impl Cell {
+    fn contains(self, x: f32) -> bool {
+        x >= self.left && x < self.left + self.width
+    }
+}
+
 #[derive(Default)]
 struct Layout {
     cells: Vec<Cell>,
+    overflow: Option<Cell>,
+    resting: (f32, f32),
     x0: f32,
     x1: f32,
 }
@@ -96,6 +105,7 @@ pub enum Click {
     Removed(usize),
     /// Order or pin state changed.
     Rearranged,
+    NextPage,
     None,
 }
 
@@ -108,7 +118,10 @@ pub struct Dock {
     pub win: RECT,
     input_rect: RECT,
     icon: f32,
-    margin: f32,
+    height: f32,
+    page: usize,
+    per_page: usize,
+    overflow_down: bool,
     mouse: Option<(f32, f32)>,
     last_x: f32,
     amp: Spring,
@@ -118,8 +131,6 @@ pub struct Dock {
     pub hover: Option<usize>,
     press: Option<Press>,
     layout: Layout,
-    /// Left and right end of the plate without magnification.
-    rest: (f32, f32),
     pub dirty: bool,
     pub suppress_label: bool,
     pub visible: bool,
@@ -131,9 +142,6 @@ pub struct Dock {
     wide: bool,
 }
 
-const MARGIN: f32 = 7.0; // gap below the plate, dips
-const SIDE: f32 = 34.0; // room for the shadow, dips
-
 impl Dock {
     pub fn new() -> Result<Self> {
         Ok(Self {
@@ -144,7 +152,10 @@ impl Dock {
             win: RECT::default(),
             input_rect: RECT::default(),
             icon: 48.0,
-            margin: 8.0,
+            height: 0.0,
+            page: 0,
+            per_page: usize::MAX,
+            overflow_down: false,
             mouse: None,
             last_x: 0.0,
             amp: Spring::new(0.0, 26.0, 0.95),
@@ -154,7 +165,6 @@ impl Dock {
             hover: None,
             press: None,
             layout: Layout::default(),
-            rest: (0.0, 0.0),
             dirty: true,
             suppress_label: false,
             visible: false,
@@ -164,118 +174,155 @@ impl Dock {
         })
     }
 
-    fn gap(&self) -> f32 {
-        self.icon * 0.20
-    }
-    fn pad(&self) -> f32 {
-        self.icon * 0.14
-    }
-    fn plate_h(&self) -> f32 {
-        self.icon * 1.40
+    fn lane(&self, ctx: &Ctx) -> Strip {
+        strip::lanes((ctx.monitor.right - ctx.monitor.left) as f32, ctx.scale)
     }
 
-    /// Screen space the dock occupies at rest, for the work area.
-    pub fn reserved(&self, ctx: &Ctx) -> i32 {
-        (self.plate_h() + ctx.px(MARGIN) * 2.0).round() as i32
+    /// Screen space reserved for the entire bottom strip.
+    pub fn reserved(&self) -> i32 {
+        self.height as i32
     }
 
-    /// The plate at rest, in screen coordinates.
     pub fn plate(&self) -> RECT {
-        let (h, m) = (self.plate_h(), self.margin);
-        RECT {
-            left: self.win.left + self.rest.0 as i32,
-            right: self.win.left + self.rest.1 as i32,
-            top: (self.win.bottom as f32 - m - h) as i32,
-            bottom: (self.win.bottom as f32 - m) as i32,
+        RECT { top: self.win.bottom - self.reserved(), ..self.win }
+    }
+
+    pub fn offset(&self) -> i32 {
+        (self.hide.x.clamp(0.0, 1.0) * self.height).round() as i32
+    }
+
+    fn apps(&self) -> usize {
+        self.items.len().saturating_sub(2)
+    }
+
+    fn pages(&self) -> usize {
+        self.apps().div_ceil(self.per_page).max(1)
+    }
+
+    pub fn page(&mut self, ctx: &Ctx, next: bool) -> bool {
+        let pages = self.pages();
+        if pages == 1 || self.dragging() {
+            return false;
         }
+        self.cancel_press();
+        self.on_leave();
+        self.page = (self.page + if next { 1 } else { pages - 1 }) % pages;
+        self.layout = self.compute(ctx);
+        self.place_input(ctx, true);
+        self.dirty = true;
+        true
     }
 
     /// Re-derives sizes from settings and item count, rebuilding the surface when it must change.
     pub fn resize(&mut self, ctx: &mut Ctx) -> Result<()> {
         let mon = ctx.monitor;
-        let mw = (mon.right - mon.left) as f32;
-        let n = self.items.iter().filter(|i| !i.leaving).count().max(1) as f32;
-        // Shrink to fit when there are more apps than screen.
-        let fit = (mw - ctx.px(SIDE) * 2.0) / (n * 1.2 + 0.8 + (ctx.cfg.magnify - 1.0) * 2.8);
-        self.icon = ctx.px(ctx.cfg.icon).min(fit).round();
-        self.margin = ctx.px(MARGIN);
-        let rest = n * (self.icon + self.gap()) + self.icon * 0.5 + self.pad() * 2.0;
-        let grow = self.icon * (ctx.cfg.magnify - 1.0) * 3.0;
-        let need = (rest + grow + ctx.px(SIDE) * 2.0).max(ctx.px(300.0)).min(mw).ceil() as u32; // room for a long name too
-        let w = need.next_multiple_of(128).min(mw as u32);
-        let hop = self.icon * (ctx.cfg.magnify - 1.0).max(0.6);
-        let h = (self.plate_h() + ctx.px(MARGIN) + hop + ctx.px(48.0)).ceil() as u32;
-        if self.surface.as_ref().is_none_or(|s| s.h != h || s.w < need || s.w > w + 256) {
+        let width = (mon.right - mon.left) as u32;
+        let lane = self.lane(ctx);
+        let preferred = if ctx.cfg.glass() { ctx.cfg.icon } else { ctx.cfg.icon * 0.66 };
+        (self.icon, self.per_page) = lane.fit_icons(width as f32, ctx.scale, preferred, ctx.cfg.magnification(), self.items.len());
+        self.page = self.page.min(self.pages() - 1);
+        self.height = strip::height(ctx.cfg.icon, ctx.scale, ctx.cfg.glass());
+        let hop = self.icon * (ctx.cfg.magnification() - 1.0).max(0.6);
+        let h = (self.height + hop + ctx.px(48.0)).ceil() as u32;
+        if self.surface.as_ref().is_none_or(|s| s.h != h || s.w != width || s.back.is_some() != ctx.cfg.glass()) {
             self.surface = None;
-            self.surface = Some(Surface::new(&ctx.g, self.hwnd, w, h, true)?);
+            self.surface = Some(Surface::new(&ctx.g, self.hwnd, width, h, ctx.cfg.glass())?);
         }
-        let s = self.surface.as_ref().unwrap();
-        let left = mon.left + (mw as i32 - s.w as i32) / 2;
-        self.win = RECT { left, right: left + s.w as i32, top: mon.bottom - s.h as i32, bottom: mon.bottom };
-        wnd::place(self.hwnd, self.win);
+        self.win = RECT { top: mon.bottom - h as i32, ..mon };
+        wnd::reshape(self.hwnd, self.win);
         self.layout = self.compute(ctx);
-        self.measure_rest();
+        if self.hover.is_some_and(|i| self.layout.cells.get(i).is_none_or(|c| c.width <= 0.0)) {
+            self.on_leave();
+        }
         self.place_input(ctx, true);
         self.dirty = true;
         Ok(())
     }
 
     fn compute(&self, ctx: &Ctx) -> Layout {
-        let (icon, gap) = (self.icon, self.gap());
+        let width = (self.win.right - self.win.left) as f32;
+        let lane = self.lane(ctx);
+        let icon = self.icon;
+        let pitch = icon * 1.20;
         let split = icon * 0.42;
-        let rest: Vec<f32> = self
-            .items
-            .iter()
-            .map(|i| ((icon + gap) + if matches!(i.kind, Kind::Trash) { split } else { 0.0 }) * i.grow.x.clamp(0.0, 1.0))
-            .collect();
-        let total: f32 = rest.iter().sum();
-        let mid = (self.win.right - self.win.left) as f32 * 0.5;
-        let left0 = mid - total * 0.5;
-        let amp = self.amp.x.max(0.0) * (ctx.cfg.magnify - 1.0);
-        let reach = (icon + gap) * 2.7;
-        let m = self.last_x.clamp(left0, left0 + total);
-
-        let mut cells = Vec::with_capacity(rest.len());
-        let (mut x, mut grown, mut anchor) = (left0, 0.0, 0.0);
-        for (i, w) in rest.iter().enumerate() {
-            let lead = if matches!(self.items[i].kind, Kind::Trash) { split * self.items[i].grow.x } else { 0.0 };
-            let centre = x + lead + (w - lead) * 0.5;
-            let d = ((m - centre) / reach).abs().min(1.0);
-            let k = 1.0 + amp * (d * FRAC_PI_2).cos().powi(2);
-            let width = lead + (w - lead) * k;
-            // Keep whatever is under the cursor under the cursor while everything else spreads.
-            if m >= x && m <= x + w {
-                anchor = grown + if *w > 0.0 { (m - x) / w * width } else { 0.0 };
+        let pad = icon * 0.14;
+        let pages = self.pages();
+        let range = if pages > 1 {
+            let first = 1 + self.page * self.per_page;
+            first..(first + self.per_page).min(self.items.len() - 1)
+        } else {
+            1..self.items.len().saturating_sub(1)
+        };
+        let mut entries = Vec::new();
+        for i in (0..self.items.len()).filter(|&i| i == 0 || i == self.items.len() - 1 || range.contains(&i)) {
+            let item = &self.items[i];
+            let grow = item.grow.x.clamp(0.0, 1.0);
+            let trash = matches!(item.kind, Kind::Trash);
+            if trash && pages > 1 {
+                entries.push((None, 1.0, 0.0));
             }
-            cells.push(Cell { left: grown + lead, width: width - lead, size: icon * k * self.items[i].grow.x.clamp(0.0, 1.0) });
-            grown += width;
-            x += w;
+            entries.push((Some(i), grow, if trash { split * grow } else { 0.0 }));
         }
-        let shift = m - anchor;
-        for c in &mut cells {
-            c.left += shift;
+        let total: f32 = entries.iter().map(|(_, grow, lead)| pitch * grow + lead).sum();
+        let left = lane.start(width, total + pad * 2.0) + pad;
+        let m = self.last_x.clamp(left, left + total);
+        let amp = self.amp.x.clamp(0.0, 1.0) * (ctx.cfg.magnification() - 1.0);
+        let mut layout = Layout {
+            cells: vec![Cell::default(); self.items.len()],
+            resting: (left - pad, left + total + pad),
+            ..Layout::default()
+        };
+        let (mut x, mut grown, mut anchor) = (left, 0.0, 0.0);
+        for (i, grow, lead) in entries {
+            let w = pitch * grow;
+            let centre = x + lead + w * 0.5;
+            let d = ((m - centre) / (pitch * 2.7)).abs().min(1.0);
+            let k = 1.0 + amp * (d * FRAC_PI_2).cos().powi(2);
+            let wide = w * k + lead;
+            if m >= x && m <= x + w + lead {
+                anchor = grown + if w + lead > 0.0 { (m - x) / (w + lead) * wide } else { 0.0 };
+            }
+            let cell = Cell { left: grown + lead, width: w * k, size: icon * k * grow };
+            if let Some(i) = i {
+                layout.cells[i] = cell;
+            } else {
+                layout.overflow = Some(cell);
+            }
+            grown += wide;
+            x += w + lead;
         }
-        Layout { cells, x0: shift - self.pad(), x1: shift + grown + self.pad() }
-    }
-
-    fn measure_rest(&mut self) {
-        let mid = (self.win.right - self.win.left) as f32 * 0.5;
-        let half = self.items.iter().map(|i| (self.icon + self.gap()) * i.grow.to).sum::<f32>() * 0.5 + self.icon * 0.21 + self.pad();
-        self.rest = (mid - half, mid + half);
+        // Keep the icon under the pointer as its neighbours spread, within the centre lane.
+        // A wide animation can be larger than the estimate. Compress it only at the lane limit.
+        let room = (lane.right - lane.left - pad * 2.0).max(1.0);
+        let fit = if grown > room { room / grown } else { 1.0 };
+        let shift = (m - anchor * fit).clamp(lane.left + pad, (lane.right - pad - grown * fit).max(lane.left + pad));
+        for c in layout.cells.iter_mut().chain(layout.overflow.iter_mut()) {
+            c.left = shift + c.left * fit;
+            c.width *= fit;
+            c.size *= fit;
+        }
+        layout.x0 = shift - pad;
+        layout.x1 = shift + grown * fit + pad;
+        layout
     }
 
     /// First row of the surface that glass can show up in or look at, refraction included.
     pub fn glass_top(&self, scale: f32) -> u32 {
         let h = (self.win.bottom - self.win.top) as f32;
-        let look = (self.plate_h() * 0.6).max(20.0 * scale + 20.0); // refraction, then blur
-        (h - self.margin - self.plate_h() - look).max(0.0) as u32
+        let look = (self.height * 0.6).max(20.0 * scale + 20.0); // refraction, then blur
+        (h - self.height - look).max(0.0) as u32
     }
 
     fn place_input(&mut self, ctx: &Ctx, force: bool) {
-        let grow = if self.wide { self.icon * (ctx.cfg.magnify - 1.0) } else { 0.0 };
+        let grow = if self.wide { self.icon * (ctx.cfg.magnification() - 1.0) } else { 0.0 };
         // While magnified, room for the widest the dock can get: moving a window on every frame is
         // far more work for Windows than drawing the dock.
-        let (x0, x1) = if self.wide { (self.rest.0 - grow * 3.0, self.rest.1 + grow * 3.0) } else { (self.layout.x0, self.layout.x1) };
+        let lane = self.lane(ctx);
+        let (x0, x1) = if self.wide {
+            ((self.layout.resting.0 - grow * 3.0).max(lane.left), (self.layout.resting.1 + grow * 3.0).min(lane.right))
+        } else {
+            (self.layout.x0, self.layout.x1)
+        };
         let mon = ctx.monitor;
         let r = if self.hide.to > 0.5 {
             // Hidden: only a hair at the screen edge listens.
@@ -283,9 +330,9 @@ impl Dock {
         } else {
             // Down to the very edge, so flinging the cursor to the bottom still lands.
             RECT {
-                left: (self.win.left + x0 as i32).max(self.win.left),
-                right: (self.win.left + x1 as i32).min(self.win.right),
-                top: (self.win.bottom as f32 - self.margin - self.plate_h() - grow) as i32,
+                left: self.win.left + x0.ceil() as i32,
+                right: self.win.left + x1.floor() as i32,
+                top: (self.win.bottom as f32 - self.height - grow) as i32,
                 bottom: mon.bottom,
             }
         };
@@ -293,7 +340,7 @@ impl Dock {
         let o = self.input_rect;
         if force || moved(r.left, o.left) || moved(r.right, o.right) || moved(r.top, o.top) {
             self.input_rect = r;
-            wnd::place(self.input, r);
+            wnd::reshape(self.input, r);
         }
     }
 
@@ -317,12 +364,12 @@ impl Dock {
     fn hit(&self, x: f32, y: f32) -> (bool, Option<usize>) {
         let l = &self.layout;
         let base = self.win.bottom as f32 - self.win.top as f32;
-        if x < l.x0 || x > l.x1 || y > base {
+        if x < l.x0 || x >= l.x1 || y > base {
             return (false, None);
         }
-        let i = l.cells.iter().position(|c| x >= c.left && x < c.left + c.width);
+        let i = l.cells.iter().position(|c| c.contains(x));
         let tall = i.map_or(0.0, |i| l.cells[i].size - self.icon);
-        if y < base - self.margin - self.plate_h() - tall {
+        if y < base - self.height - tall {
             return (false, None);
         }
         (true, i.filter(|i| !self.items[*i].leaving))
@@ -352,11 +399,8 @@ impl Dock {
             self.mouse = Some((x, y));
             // Entering mid-dock should not sweep the wave across from the old position.
             self.last_x = x;
-            self.amp.to = 1.0;
-            if !self.wide {
-                self.wide = true;
-                self.measure_rest();
-            }
+            self.wide = ctx.cfg.magnification() > 1.0;
+            self.amp.to = self.wide as u32 as f32;
             self.hover = hover;
         } else if self.press.is_none() {
             self.on_leave();
@@ -381,7 +425,7 @@ impl Dock {
         // Slide past a neighbour once the cursor crosses its centre.
         let target = l.cells.iter().enumerate().find(|(i, c)| {
             let centre = c.left + c.width * 0.5;
-            *i != from && self.items[*i].app().is_some() && !self.items[*i].leaving && (*i > from && x > centre || *i < from && x < centre)
+            c.width > 0.0 && *i != from && self.items[*i].app().is_some() && !self.items[*i].leaving && (*i > from && x > centre || *i < from && x < centre)
         });
         if let Some((to, _)) = target {
             // One step at a time towards it, so every item in between glides.
@@ -397,6 +441,7 @@ impl Dock {
 
     pub fn on_down(&mut self, sx: f32, sy: f32) {
         let (x, y) = self.local(sx, sy);
+        self.overflow_down = self.over_overflow(x, y);
         if let (true, Some(item)) = self.hit(x, y) {
             self.press = Some(Press { item, x, y, dragging: false });
         }
@@ -405,10 +450,13 @@ impl Dock {
 
     pub fn on_up(&mut self, sx: f32, sy: f32) -> Click {
         self.dirty = true;
-        let Some(p) = self.press.take() else { return Click::None };
         let (x, y) = self.local(sx, sy);
+        if std::mem::take(&mut self.overflow_down) && self.over_overflow(x, y) {
+            return Click::NextPage;
+        }
+        let Some(p) = self.press.take() else { return Click::None };
         if p.dragging {
-            let top = (self.win.bottom - self.win.top) as f32 - self.margin - self.plate_h();
+            let top = (self.win.bottom - self.win.top) as f32 - self.height;
             let removed = y < top - self.icon * 1.1;
             let cell = self.layout.cells[p.item];
             self.items[p.item].dx.x = x - (cell.left + cell.width * 0.5);
@@ -425,7 +473,12 @@ impl Dock {
         }
     }
 
+    fn over_overflow(&self, x: f32, y: f32) -> bool {
+        self.hit(x, y).0 && self.layout.overflow.is_some_and(|c| c.contains(x))
+    }
+
     pub fn cancel_press(&mut self) {
+        self.overflow_down = false;
         if let Some(p) = self.press.take() {
             self.dirty = true;
             if p.dragging {
@@ -446,7 +499,7 @@ impl Dock {
     /// Screen x of an item's centre and the y just above its magnified icon.
     pub fn anchor(&self, ctx: &Ctx, i: usize) -> (f32, f32) {
         let x = self.layout.cells.get(i).map_or(0.0, |c| c.left + c.width * 0.5);
-        let y = self.win.bottom as f32 - self.margin - self.plate_h() - self.icon * (ctx.cfg.magnify - 1.0).max(0.0);
+        let y = self.win.bottom as f32 - self.height - self.icon * (ctx.cfg.magnification() - 1.0).max(0.0);
         (self.win.left as f32 + x, y)
     }
 
@@ -512,33 +565,41 @@ impl Dock {
 
     pub fn draw(&mut self, ctx: &mut Ctx, active: Option<usize>) -> Result<()> {
         self.layout = self.compute(ctx);
-        if !self.wide {
-            self.place_input(ctx, false);
-        }
+        self.place_input(ctx, false);
         let Some(s) = &self.surface else { return Ok(()) };
         let k = ctx.scale;
-        let slide = self.hide.x.max(0.0) * (self.plate_h() + self.margin * 2.0 + 24.0 * k);
-        let bottom = s.h as f32 - self.margin + slide;
-        let h = self.plate_h();
+        let bottom = s.h as f32 + self.offset() as f32;
+        let h = self.height;
         let l = &self.layout;
-        let ink = s.ink();
+        let glass = ctx.cfg.glass();
+        let ink = ctx.ink(s);
         let light = ink != WHITE;
         // Clear icons are white glass; over something bright they turn into dark glass.
-        let base_tint = if light && ctx.cfg.clear_icons { 0.16 } else { 1.0 };
+        let base_tint = if light && ctx.cfg.glass_icons() { 0.16 } else { 1.0 };
 
         ctx.shapes.clear();
-        ctx.shapes.push(Shape { cx: (l.x0 + l.x1) * 0.5, cy: bottom - h * 0.5, hx: (l.x1 - l.x0) * 0.5, hy: h * 0.5, radius: self.icon * 0.42, fill: 0.0, lift: 0.0, opacity: 1.0 });
+        let half_width = s.w as f32 * 0.5;
+        ctx.shapes.push(Shape { cx: half_width, cy: bottom - h * 0.5 + 4.0 * k, hx: half_width + 8.0 * k, hy: h * 0.5 + 4.0 * k, radius: 7.0 * k, fill: 0.0, lift: 0.0, opacity: 1.0 });
         let mut q = std::mem::take(&mut ctx.quads);
         q.clear();
         let dragged = self.press.as_ref().filter(|p| p.dragging).map(|p| p.item);
-        let base = bottom - self.icon * 0.225;
+        let base = bottom - h * 0.5 + self.icon * 0.5 - 2.0 * k;
+        if let Some(c) = l.overflow {
+            let (cx, cy) = (c.left + c.width * 0.5, base - c.size * 0.5);
+            let hot = self.mouse.is_some_and(|(x, y)| self.over_overflow(x, y));
+            q.fill(cx - c.size * 0.5, cy - c.size * 0.4, c.size, c.size * 0.8, 5.0 * k, alpha(ink, if hot { 0.18 } else { 0.08 }));
+            let t = ctx.glyph('\u{E712}', 14.0);
+            q.mask_centered(&t, cx, cy, ink);
+        }
         let order = (0..self.items.len()).filter(|i| Some(*i) != dragged).chain(dragged);
         for i in order {
             let (it, c) = (&self.items[i], l.cells[i]);
             if c.size < 1.0 {
                 continue;
             }
-            let mut cx = c.left + c.width * 0.5 + it.dx.x;
+            let lane = self.lane(ctx);
+            let half_size = c.size * 0.5;
+            let mut cx = (c.left + c.width * 0.5 + it.dx.x).clamp(lane.left + half_size, lane.right - half_size);
             let mut cy = base - c.size * 0.5;
             if matches!(it.kind, Kind::Trash) {
                 let x = c.left - self.icon * 0.21;
@@ -551,7 +612,7 @@ impl Dock {
             let mut half = c.size * 0.5;
             if dragged == Some(i) {
                 if let Some((mx, my)) = self.mouse {
-                    (cx, cy) = (mx, my.min(cy));
+                    (cx, cy) = (mx.clamp(lane.left + half, lane.right - half), my.min(cy));
                     // Fades as it leaves the dock to say "let go and it is gone".
                     let away = smooth(0.4, 1.4, (bottom - h - my) / self.icon);
                     a *= 1.0 - 0.5 * away;
@@ -560,8 +621,8 @@ impl Dock {
                 half *= 0.94;
             }
             if let Some(t) = &it.icon {
-                if !matches!(it.kind, Kind::Trash) {
-                    q.push(Quad::Soft, cx, cy + half * 0.10, half * 0.86, half * 0.86, half * 0.5, half * 0.16, 0.0, [0.0, 0.0, 0.0, if ctx.cfg.clear_icons { 0.07 } else { 0.26 } * a], None);
+                if glass && !matches!(it.kind, Kind::Trash) {
+                    q.push(Quad::Soft, cx, cy + half * 0.10, half * 0.86, half * 0.86, half * 0.5, half * 0.16, 0.0, [0.0, 0.0, 0.0, if ctx.cfg.glass_icons() { 0.07 } else { 0.26 } * a], None);
                 }
                 let pressed = self.press.as_ref().is_some_and(|p| p.item == i && !p.dragging) && self.hover == Some(i);
                 let m = base_tint * if pressed { 0.72 } else { 1.0 };
@@ -573,7 +634,7 @@ impl Dock {
                 let r = 2.0 * k;
                 let on = if active == Some(i) { 1.0 } else { 0.62 };
                 let wide = if active == Some(i) { 2.2 } else { 1.0 };
-                q.push(Quad::Fill, c.left + c.width * 0.5 + it.dx.x, bottom - self.icon * 0.115, r * wide, r, r, 0.0, 0.0, alpha(ink, on * it.grow.x), None);
+                q.push(Quad::Fill, cx, bottom - 4.0 * k, r * wide, r * if glass { 1.0 } else { 0.67 }, r, 0.0, 0.0, alpha(if !glass && active == Some(i) { ctx.accent } else { ink }, on * it.grow.x), None);
             }
         }
         if self.label.x > 0.01 {
@@ -593,7 +654,7 @@ impl Dock {
             }
         }
         let o = Optics { frost: if light { 0.85 } else { 0.42 }, refraction: 17.0 * k, bevel: 12.0 * k, tint: 0.34, shadow: 0.34, ..ctx.optics() };
-        let r = s.draw(&ctx.g, &o, &ctx.shapes, &q);
+        let r = ctx.draw_surface(s, &o, &mut q);
         ctx.quads = q;
         self.dirty = false;
         r
@@ -601,8 +662,26 @@ impl Dock {
 }
 
 fn nearest(l: &Layout, x: f32) -> Option<Cell> {
-    l.cells.iter().copied().min_by(|a, b| {
+    l.cells.iter().copied().filter(|c| c.width > 0.0).min_by(|a, b| {
         let d = |c: &Cell| (c.left + c.width * 0.5 - x).abs();
         d(a).total_cmp(&d(b))
     })
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hit_bounds_do_not_overlap_at_app_and_overflow_edges() {
+        let app = Cell { left: 104.0, width: 30.0, size: 24.0 };
+        let overflow = Cell { left: 134.0, ..app };
+        let hidden = Cell { left: 134.0, ..Cell::default() };
+        assert!(app.contains(104.0));
+        assert!(app.contains(133.5));
+        assert!(!app.contains(134.0));
+        assert!(overflow.contains(134.0));
+        assert!(!hidden.contains(134.0));
+    }
 }

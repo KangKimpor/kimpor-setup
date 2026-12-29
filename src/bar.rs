@@ -1,24 +1,24 @@
-//! The slim bar along the top: active app, status icons, Control Center button and clock.
+//! Text and hit targets to either side of the dock on the bottom strip.
 
-use crate::anim::Spring;
 use crate::ctx::Ctx;
 use crate::gfx::*;
 use crate::paper::{self, Paper};
 use crate::panel::{volume_icon, State};
 use crate::sys::power::{self, Power};
+use crate::strip;
 use crate::text::{Face, Mask};
 use crate::tray;
 use crate::wnd::{self, Id};
 use windows::core::{w, Result, PCWSTR};
 use windows::Win32::Foundation::*;
 use windows::Win32::Globalization::*;
-use windows::Win32::Graphics::Gdi::{MonitorFromRect, MONITOR_DEFAULTTONULL};
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Spot {
     Start,
     App,
     Tray,
+    MoreTray,
     /// A notification icon.
     Icon(u32),
     Volume,
@@ -28,12 +28,8 @@ pub enum Spot {
     Clock,
 }
 
-pub const HEIGHT: f32 = 28.0;
-
 pub struct Bar {
     pub hwnd: HWND,
-    /// Never shown: it only tells how bright the wallpaper is, to pick black or white text.
-    pub back: Backdrop,
     pub win: RECT,
     spots: Vec<(Spot, f32, f32)>,
     hover: Option<Spot>,
@@ -43,71 +39,39 @@ pub struct Bar {
     pub power: Power,
     pub control_open: bool,
     pub dirty: bool,
-    pub visible: bool,
-    /// Whether the window is there at all; it goes once the bar has slid out of sight.
     pub shown: bool,
-    /// 0 in place, 1 above the top of the screen.
-    pub slide: Spring,
-    /// Over an app rather than the wallpaper, so it brings its own background.
-    pub solid: bool,
-    /// Another display sits on top of this one, and the bar must not slide through it.
-    roof: bool,
+    pub ink: Color,
+    offset: usize,
+    tray_page: usize,
+    tray_pages: usize,
     #[cfg(feature = "snapshot")]
     pub shot: Shot,
 }
 
 impl Bar {
     pub fn new() -> Result<Self> {
-        Ok(Self { hwnd: wnd::create(Id::Bar)?, back: Backdrop::new(1, 1), win: RECT::default(), spots: vec![], hover: None, down: None, app: String::new(), clock: String::new(), power: power::status(), control_open: false, dirty: true, visible: false, shown: false, slide: Spring::new(0.0, 30.0, 1.0), solid: false, roof: false, #[cfg(feature = "snapshot")] shot: None })
+        Ok(Self { hwnd: wnd::create(Id::Bar)?, win: RECT::default(), spots: vec![], hover: None, down: None, app: String::new(), clock: String::new(), power: power::status(), control_open: false, dirty: true, shown: false, ink: WHITE, offset: 0, tray_page: 0, tray_pages: 1, #[cfg(feature = "snapshot")] shot: None })
     }
 
-    pub fn resize(&mut self, ctx: &Ctx) {
-        let m = ctx.monitor;
-        self.win = RECT { bottom: m.top + ctx.px(HEIGHT).round() as i32, ..m };
-        let (w, h) = ((m.right - m.left) as u32, (self.win.bottom - m.top) as u32);
-        if (self.back.w, self.back.h) != (w, h) {
-            self.back = Backdrop::new(w, h);
-        }
-        let above = RECT { top: 2 * m.top - self.win.bottom, bottom: m.top, ..m };
-        self.roof = !unsafe { MonitorFromRect(&above, MONITOR_DEFAULTTONULL) }.is_invalid();
-        wnd::place(self.hwnd, self.at());
+    pub fn resize(&mut self, rect: RECT) {
+        self.win = rect;
+        wnd::reshape(self.hwnd, rect);
         self.dirty = true;
     }
 
-    /// Where it is right now, on its way in or out.
-    pub fn at(&self) -> RECT {
-        if self.roof {
-            return self.win; // there is another display to slide onto
-        }
-        let up = ((self.win.bottom - self.win.top) as f32 * self.slide.x.clamp(0.0, 1.0)).round() as i32;
-        RECT { top: self.win.top - up, bottom: self.win.bottom - up, ..self.win }
+    pub fn slide(&mut self, offset: i32) {
+        let offset = offset.max(0) as usize;
+        self.dirty |= self.offset != offset;
+        self.offset = offset;
     }
 
-    /// Slid all the way out.
-    pub fn gone(&self) -> bool {
-        self.slide.to > 0.5 && self.slide.resting()
+    pub fn compact_tray(&self) -> bool {
+        self.tray_pages > 1 && !self.spots.iter().any(|s| s.0 == Spot::MoreTray)
     }
 
-    /// Drawn whenever it changes.
-    pub fn seen(&self) -> bool {
-        self.visible && !self.gone()
-    }
-
-    /// Advances the slide. Returns true while still moving.
-    pub fn tick(&mut self, dt: f32) -> bool {
-        if self.slide.resting() {
-            return false;
-        }
-        let was = self.at().top;
-        if self.roof {
-            self.slide.set(self.slide.to);
-        }
-        self.slide.step(dt);
-        let at = self.at();
-        if at.top != was {
-            wnd::shift(self.hwnd, at.left, at.top);
-        }
-        true
+    pub fn page_tray(&mut self, next: bool) {
+        self.tray_page = (self.tray_page + if next { 1 } else { self.tray_pages - 1 }) % self.tray_pages;
+        self.dirty = true;
     }
 
     /// Refreshes the clock and battery. Returns true if something changed.
@@ -136,11 +100,11 @@ impl Bar {
         self.dirty |= self.hover.take().is_some();
     }
 
-    /// The notification icon under the pointer, and the point below its middle.
+    /// The notification icon under the pointer, and the point above its middle.
     pub fn pointed(&self) -> Option<(u32, (f32, f32))> {
         let Some(Spot::Icon(key)) = self.hover else { return None };
         let s = self.spots.iter().find(|s| s.0 == Spot::Icon(key))?;
-        Some((key, (self.win.left as f32 + (s.1 + s.2) * 0.5, self.win.bottom as f32)))
+        Some((key, (self.win.left as f32 + (s.1 + s.2) * 0.5, self.win.top as f32)))
     }
 
     /// Where a button begins, in screen px: its menu lines up with that.
@@ -150,14 +114,15 @@ impl Bar {
 
     /// Centre of the Control Center button in screen px: the panel grows out of it.
     pub fn control_anchor(&self) -> (f32, f32) {
-        let x = self.spots.iter().find(|s| s.0 == Spot::Control).map_or(self.win.right as f32 - 40.0, |s| (s.1 + s.2) * 0.5);
-        (self.win.left as f32 + x, self.win.bottom as f32)
+        let x = self.spots.iter().find(|s| s.0 == Spot::Control).map_or((self.win.right - self.win.left) as f32 - 40.0, |s| (s.1 + s.2) * 0.5);
+        (self.win.left as f32 + x, self.win.top as f32)
     }
 
     pub fn draw(&mut self, ctx: &mut Ctx, st: &State) -> Result<()> {
         self.dirty = false;
-        paper::paint(self.hwnd, self.at(), |q| {
+        paper::paint(self.hwnd, self.win, |q| {
             self.lay(q, ctx, st);
+            q.slide_down(self.offset);
             #[cfg(feature = "snapshot")]
             {
                 self.shot = Some((q.bytes(), q.w, q.h));
@@ -169,29 +134,22 @@ impl Bar {
         let s = ctx.scale;
         let (w, h) = (q.w as f32, q.h as f32);
         let cy = h * 0.5;
-        // Over an app: the colour of the system, near enough solid, for whatever is behind it.
-        let luma = match (self.solid, st.dark) {
-            (false, _) => self.back.luma,
-            (true, true) => (0.1, 0.1),
-            (true, false) => (0.9, 0.9),
-        };
-        let ink = |l: f32| -> Color { if l > 0.60 { [0.0, 0.0, 0.0, 0.88] } else { [1.0, 1.0, 1.0, 0.96] } };
-        let (left, right) = (ink(luma.0), ink(luma.1));
+        let lane = strip::lanes(w, s);
+        let (left, right) = (self.ink, self.ink);
         self.spots.clear();
-        // A whisper of shade keeps text legible over busy wallpapers without looking like a bar.
-        let shade = |l: f32| if l > 0.60 { [1.0, 1.0, 1.0, 0.10] } else { [0.0, 0.0, 0.0, 0.12] };
-        q.wash(0, q.w / 2, shade(luma.0));
-        q.wash(q.w / 2, q.w, shade(luma.1));
-        if self.solid {
-            q.wash(0, q.w, if st.dark { [0.10, 0.10, 0.11, 0.94] } else { [0.96, 0.96, 0.97, 0.94] });
-            q.fill(w * 0.5, h, w * 0.5, 0.5 * s, 0.0, alpha(left, 0.16));
-        }
+        // The strip itself is painted in the dock's composition surface. This layer catches
+        // clicks on either wing, including the space between buttons.
+        q.wash(0, q.w, [0.0, 0.0, 0.0, 1.0 / 255.0]);
 
         let hover = self.hover;
         let open = self.control_open;
+        let glass = ctx.cfg.glass();
+        let accent = ctx.accent;
         let glow = |q: &mut Paper, spot: Spot, x0: f32, x1: f32, c: Color| {
-            let on = if spot == Spot::Control && open { 0.24 } else if hover == Some(spot) { 0.15 } else { 0.0 };
-            q.pill(x0, x1, 3.0 * s, c, on);
+            let active = spot == Spot::Control && open;
+            let on = if active { 0.20 } else if hover == Some(spot) { 0.12 } else { 0.0 };
+            let radius = if glass { 16.0 } else { 5.0 };
+            q.fill((x0 + x1) * 0.5, cy, (x1 - x0) * 0.5, 16.0 * s, radius * s, alpha(if active && !glass { accent } else { c }, on));
         };
 
         // Left: Start, then the active app.
@@ -204,9 +162,10 @@ impl Bar {
         }
         self.spots.push((Spot::Start, x, x1));
         x = x1 + 2.0 * s;
-        if !self.app.is_empty() {
-            let t = ctx.text_mask(&self.app, Face::Semibold, 13.0, 260.0);
-            let x1 = x + t.w as f32 + 18.0 * s;
+        let name_width = (lane.left - x) / s - 24.0;
+        if !self.app.is_empty() && name_width >= 16.0 {
+            let t = ctx.text_mask(&self.app, Face::Semibold, 13.0, name_width);
+            let x1 = (x + t.w as f32 + 18.0 * s).min(lane.left);
             glow(q, Spot::App, x, x1, left);
             q.mask(&t, x + 9.0 * s, cy - t.h as f32 * 0.5 - 0.5 * s, left);
             self.spots.push((Spot::App, x, x1));
@@ -215,12 +174,23 @@ impl Bar {
         let has_explorer = crate::taskbar::has_explorer();
         // Right to left: clock, Control Center, battery, Wi-Fi, volume, tray.
         let mut x = w - 8.0 * s;
-        let t = ctx.text_mask(&self.clock, Face::Regular, 13.0, 0.0);
-        let x0 = x - t.w as f32 - 18.0 * s;
+        let clock_width = ((w - lane.right) / s - 172.0).clamp(42.0, 98.0);
+        let (date, time) = self.clock.rsplit_once("  ").unwrap_or(("", self.clock.as_str()));
+        let split = !date.is_empty()
+            && ctx.text_mask(&self.clock, Face::Regular, 13.0, 0.0).w as f32 > clock_width * s;
+        let time_text = if split { time } else { &self.clock };
+        let date_width = if split { ctx.text_mask(date, Face::Regular, 10.5, clock_width).w } else { 0 };
+        let t = ctx.text_mask(time_text, Face::Regular, 13.0, clock_width);
+        let x0 = x - t.w.max(date_width) as f32 - 18.0 * s;
+        let mx = (x0 + x) * 0.5;
         if has_explorer {
             glow(q, Spot::Clock, x0, x, right);
         }
-        q.mask(&t, x0 + 9.0 * s, cy - t.h as f32 * 0.5 - 0.5 * s, right);
+        q.mask_centered(&t, mx, cy - if split { 6.0 * s } else { 0.5 * s }, right);
+        if split {
+            let d = ctx.text_mask(date, Face::Regular, 10.5, clock_width);
+            q.mask_centered(&d, mx, cy + 8.0 * s, alpha(right, 0.78));
+        }
         self.spots.push((Spot::Clock, x0, x));
         x = x0 - 2.0 * s;
 
@@ -234,13 +204,13 @@ impl Bar {
         self.spots.push((Spot::Control, x0, x));
         x = x0 - 2.0 * s;
 
-        if let Some(pct) = self.power.battery {
-            let t = ctx.text_mask(&format!("{pct}%"), Face::Regular, 12.0, 0.0);
-            let x0 = x - t.w as f32 - 45.0 * s;
+        if let Some(pct) = self.power.battery.filter(|_| x >= lane.right + 66.0 * s) {
+            let t = ctx.text_mask(&format!("{pct}%"), Face::Regular, 12.0, 30.0);
+            let x0 = x - t.w as f32 - 33.0 * s;
             glow(q, Spot::Battery, x0, x, right);
-            q.mask(&t, x0 + 8.0 * s, cy - t.h as f32 * 0.5 - 0.5 * s, right);
-            let bx = x - 21.0 * s;
-            let (hw, hh) = (11.0 * s, 5.8 * s);
+            q.mask(&t, x0 + 3.0 * s, cy - t.h as f32 * 0.5 - 0.5 * s, right);
+            let bx = x - 15.0 * s;
+            let (hw, hh) = (8.0 * s, 4.6 * s);
             q.stroke(bx, cy, hw, hh, 3.6 * s, 1.1 * s, alpha(right, 0.55));
             q.fill(bx + hw + 2.0 * s, cy, 0.9 * s, 2.0 * s, 0.9 * s, alpha(right, 0.55));
             let full = (hw - 2.0 * s) * 2.0;
@@ -256,6 +226,9 @@ impl Bar {
                 continue;
             }
             let x0 = x - 30.0 * s;
+            if x0 < lane.right + if spot == Spot::Tray { 0.0 } else { 30.0 * s } {
+                continue;
+            }
             glow(q, spot, x0, x, right);
             let g = ctx.glyph_mask(icon, if spot == Spot::Tray { 10.0 } else { 15.0 });
             q.mask_centered(&g, (x0 + x) * 0.5, cy, right);
@@ -263,16 +236,27 @@ impl Bar {
             x = x0 - 2.0 * s;
         }
         let mut places = vec![];
+        self.tray_pages = 1;
         if ctx.cfg.tray {
-            // Never into the name of the app.
-            let stop = self.spots.iter().find(|p| p.0 == Spot::App).map_or(44.0 * s, |p| p.2) + 12.0 * s;
             let (n, wide) = (tray_icon(s), 26.0 * s);
+            let count = ((x - lane.right) / wide).floor().max(0.0) as usize;
             tray::with(|all| {
-                for i in all.iter().filter(|i| i.seen() && i.px.len() == n * n * 4) {
+                let icons: Vec<_> = all.iter().filter(|i| i.seen() && i.px.len() == n * n * 4).collect();
+                let overflow = icons.len() > count;
+                // With a single slot the existing tray button advances through the icons.
+                let per_page = if overflow { count.saturating_sub(1).max(1) } else { count.max(1) };
+                self.tray_pages = icons.len().div_ceil(per_page).max(1);
+                self.tray_page = self.tray_page.min(self.tray_pages - 1);
+                if overflow && count > 1 {
                     let x0 = x - wide;
-                    if x0 < stop {
-                        break;
-                    }
+                    glow(q, Spot::MoreTray, x0, x, right);
+                    let g = ctx.glyph_mask('\u{E712}', 12.0);
+                    q.mask_centered(&g, (x0 + x) * 0.5, cy, right);
+                    self.spots.push((Spot::MoreTray, x0, x));
+                    x = x0;
+                }
+                for i in icons.into_iter().skip(self.tray_page * per_page).take(per_page.min(count)) {
+                    let x0 = x - wide;
                     glow(q, Spot::Icon(i.key), x0, x, right);
                     let (px, py) = (((x0 + x - n as f32) * 0.5).round(), ((h - n as f32) * 0.5).round());
                     if i.plain {
@@ -282,8 +266,7 @@ impl Bar {
                         q.picture(&i.px, n, px as usize, py as usize);
                     }
                     self.spots.push((Spot::Icon(i.key), x0, x));
-                    let at = self.win;
-                    places.push((i.key, RECT { left: at.left + x0 as i32, right: at.left + x as i32, ..at }));
+                    places.push((i.key, RECT { left: self.win.left + x0 as i32, right: self.win.left + x as i32, ..self.win }));
                     x = x0;
                 }
             });

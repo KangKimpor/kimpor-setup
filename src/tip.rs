@@ -1,4 +1,4 @@
-//! The name of a notification icon, below it while the pointer rests there. Painted like the bar, so
+//! The name of a notification icon, above it while the pointer rests there. Painted like the bar, so
 //! that it does not wake the graphics driver either.
 
 use crate::anim::Spring;
@@ -19,7 +19,7 @@ pub struct Tip {
     pub open: bool,
     shown: bool,
     text: String,
-    /// Centre and top in screen px.
+    /// Centre and bottom in screen px.
     at: (f32, f32),
     vis: Spring,
     dirty: bool,
@@ -84,17 +84,23 @@ impl Tip {
         // The shadow may leave the display, the box may not.
         let edge = (SIDE - 6.0) * s;
         let left = (self.at.0 - w * 0.5).min(m.right as f32 + edge - w).max(m.left as f32 - edge).round() as i32;
-        let top = (self.at.1 + (GAP - SIDE) * s).round() as i32;
+        let top = (self.at.1 + (SIDE - GAP) * s - h).round() as i32;
         let v = self.vis.x.clamp(0.0, 1.0);
         let painted = paper::paint(self.hwnd, RECT { left, top, right: left + w as i32, bottom: top + h as i32 }, |q| {
-            let (cx, cy) = (w * 0.5, h * 0.5 - (1.0 - v) * 4.0 * s);
-            let ink: Color = [0.10, 0.11, 0.13, 0.94 * v];
-            q.soft(cx, cy + 1.5 * s, hw, hh, 9.0 * s, 5.0 * s, [0.0, 0.0, 0.0, 0.28 * v]);
-            q.fill(cx, cy, hw, hh, 9.0 * s, ink);
-            q.stroke(cx, cy, hw, hh, 9.0 * s, 1.0, alpha(WHITE, 0.16 * v));
+            let (cx, cy) = (w * 0.5, h * 0.5 + (1.0 - v) * 4.0 * s);
+            let glass = ctx.cfg.glass();
+            let (ink, fill): (Color, Color) = if !glass && !ctx.dark {
+                ([0.12, 0.12, 0.12, 1.0], [0.96, 0.96, 0.97, 1.0])
+            } else {
+                (WHITE, [0.10, 0.11, 0.13, 1.0])
+            };
+            let radius = (if glass { 9.0 } else { 4.0 }) * s;
+            q.soft(cx, cy + 1.5 * s, hw, hh, radius, 5.0 * s, [0.0, 0.0, 0.0, 0.28 * v]);
+            q.fill(cx, cy, hw, hh, radius, alpha(fill, if glass { 0.94 * v } else { v }));
+            q.stroke(cx, cy, hw, hh, radius, 1.0, alpha(ink, 0.16 * v));
             let mut y = cy - high * 0.5 - 0.5 * s;
             for (l, t) in lines.iter().zip(&sizes) {
-                q.mask(&ctx.text_mask(l, Face::Semibold, 12.5, WIDEST), cx - t.0 * 0.5, y, alpha(WHITE, v));
+                q.mask(&ctx.text_mask(l, Face::Semibold, 12.5, WIDEST), cx - t.0 * 0.5, y, alpha(ink, v));
                 y += t.1;
             }
         });

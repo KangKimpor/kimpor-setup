@@ -177,6 +177,26 @@ impl Quads {
         self.push(Kind::Fill, cx, cy, r, r, r, 0.0, 0.0, color, None);
     }
 
+    /// The same shape bounds as the glass pass, using ordinary solid quads.
+    pub fn flat_background(&mut self, shapes: &[Shape], scale: f32, opacity: f32, base: Color, accent: Color, ink: Color) -> usize {
+        let content = self.inst.len();
+        for s in shapes {
+            let (x, y, w, h) = (s.cx - s.hx, s.cy - s.hy, s.hx * 2.0, s.hy * 2.0);
+            let a = opacity * s.opacity;
+            self.fill(x, y, w, h, s.radius.min(5.0 * scale), alpha(base, a));
+            self.fill(x, y, w, h, s.radius.min(5.0 * scale), alpha(accent, a * s.fill * 0.45));
+            self.fill(x, y, w, h, s.radius.min(5.0 * scale), alpha(ink, a * s.lift * 0.12));
+            self.push(Kind::Stroke, s.cx, s.cy, s.hx, s.hy, s.radius.min(5.0 * scale), 1.0, 0.0, alpha(ink, a * 0.10), None);
+        }
+        self.inst.rotate_left(content);
+        content
+    }
+
+    pub fn remove_background(&mut self, content: usize) {
+        self.inst.rotate_right(content);
+        self.inst.truncate(content);
+    }
+
     /// Alpha mask (text, glyph icons) with its top-left at `x, y`, snapped to whole pixels.
     pub fn mask(&mut self, t: &Tex, x: f32, y: f32, color: Color) {
         let (x, y) = (x.round(), y.round());

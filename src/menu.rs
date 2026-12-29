@@ -23,6 +23,7 @@ pub enum Do {
     AutoHide,
     FullScreen,
     ClearIcons,
+    Style(kimpor_common::Style),
     Replace,
     InCaptures,
     AtLogin,
@@ -86,9 +87,9 @@ impl Row {
 pub enum At {
     /// Centred above it.
     Above,
-    /// Below, and to the left or right of it.
-    Left,
-    Right,
+    /// Above, aligned to its left or right edge.
+    AboveLeft,
+    AboveRight,
 }
 
 pub struct Menu {
@@ -102,19 +103,16 @@ pub struct Menu {
     hover: Option<usize>,
     drag: Option<usize>,
     knob: Spring,
-    /// Grows from the bottom edge when it opens above its anchor.
-    up: bool,
     pub dirty: bool,
 }
 
 impl Menu {
     pub fn new() -> Result<Self> {
-        Ok(Self { hwnd: wnd::create(Id::Menu)?, surface: None, win: RECT::default(), open: false, rows: vec![], width: 0.0, vis: Spring::new(0.0, 30.0, 0.9), hover: None, drag: None, knob: Spring::new(0.0, 28.0, 0.8), up: true, dirty: false })
+        Ok(Self { hwnd: wnd::create(Id::Menu)?, surface: None, win: RECT::default(), open: false, rows: vec![], width: 0.0, vis: Spring::new(0.0, 30.0, 0.9), hover: None, drag: None, knob: Spring::new(0.0, 28.0, 0.8), dirty: false })
     }
 
-    /// Lays the menu out at `x` (centred when `up`, right-aligned otherwise) next to `y`.
+    /// Lays the menu out above its anchor.
     pub fn prepare(&mut self, ctx: &mut Ctx, rows: Vec<Row>, x: f32, y: f32, at: At) -> Result<()> {
-        let up = at == At::Above;
         let s = ctx.scale;
         let mut wide = 170f32;
         for r in &rows {
@@ -127,20 +125,19 @@ impl Menu {
         self.surface = None; // a window can only have one composition target
         self.rows = rows;
         self.width = wide;
-        self.up = up;
         let (w, h) = ((wide + SIDE * 2.0) * s, (tall + SIDE * 2.0) * s);
         let mon = ctx.monitor;
         let edge = (SIDE - 8.0) * s;
         let left = match at {
             At::Above => x - w * 0.5,
-            At::Left => x + SIDE * s - w,
-            At::Right => x - SIDE * s,
+            At::AboveLeft => x + SIDE * s - w,
+            At::AboveRight => x - SIDE * s,
         };
         let left = left.min(mon.right as f32 + edge - w).max(mon.left as f32 - edge);
-        let top = if up { y - h + SIDE * s } else { y - SIDE * s }.min(mon.bottom as f32 + edge - h).max(mon.top as f32 - edge);
+        let top = (y - h + SIDE * s).min(mon.bottom as f32 + edge - h).max(mon.top as f32 - edge);
         self.win = RECT { left: left as i32, top: top as i32, right: (left + w).ceil() as i32, bottom: (top + h).ceil() as i32 };
         let (w, h) = (self.win.right - self.win.left, self.win.bottom - self.win.top);
-        self.surface = Some(Surface::new(&ctx.g, self.hwnd, w as u32, h as u32, true)?);
+        self.surface = Some(Surface::new(&ctx.g, self.hwnd, w as u32, h as u32, ctx.cfg.glass())?);
         wnd::place(self.hwnd, self.win);
         self.hover = None;
         self.drag = None;
@@ -301,12 +298,12 @@ impl Menu {
         let k = lerp(0.90, 1.0, v);
         let (w, h) = (surface.w as f32 - 2.0 * SIDE * s, surface.h as f32 - 2.0 * SIDE * s);
         let cx = surface.w as f32 * 0.5;
-        let cy = if self.up { surface.h as f32 - SIDE * s - h * 0.5 * k } else { SIDE * s + h * 0.5 * k };
+        let cy = surface.h as f32 - SIDE * s - h * 0.5 * k;
         ctx.shapes.clear();
         ctx.shapes.push(Shape { cx, cy, hx: w * 0.5 * k, hy: h * 0.5 * k, radius: 15.0 * s, fill: 0.0, lift: 0.0, opacity: 1.0 });
         let mut q = std::mem::take(&mut ctx.quads);
         q.clear();
-        let ink = surface.ink();
+        let ink = ctx.ink(&surface);
         let a = smooth(0.35, 1.0, v);
         let x = SIDE * s;
         let mut y = (SIDE + PAD) * s;
@@ -315,17 +312,22 @@ impl Menu {
             let rh = r.height() * s;
             let hot = self.hover == Some(i);
             if hot {
-                q.fill(x + PAD * s, y, w - 2.0 * PAD * s, rh, 9.0 * s, [0.04, 0.48, 1.0, 0.92 * a]);
+                let (radius, color) = if ctx.cfg.glass() {
+                    (9.0, [0.04, 0.48, 1.0, 0.92 * a])
+                } else {
+                    (4.0, alpha(ctx.accent, 0.20 * a))
+                };
+                q.fill(x + PAD * s, y, w - 2.0 * PAD * s, rh, radius * s, color);
             }
             match r {
                 Row::Line => q.fill(x + 16.0 * s, y + rh * 0.5 - 0.5, w - 32.0 * s, 1.0, 0.0, alpha(ink, 0.20 * a)),
                 Row::Action(t, _) | Row::Check(t, ..) => {
                     let t = ctx.label(t, Face::Regular, 13.0, 300.0);
                     let gutter = if checks { 20.0 } else { 0.0 };
-                    q.mask(&t, x + (16.0 + gutter) * s, y + (rh - t.h) * 0.5 - 0.5 * s, alpha(if hot { WHITE } else { ink }, a));
+                    q.mask(&t, x + (16.0 + gutter) * s, y + (rh - t.h) * 0.5 - 0.5 * s, alpha(if hot && ctx.cfg.glass() { WHITE } else { ink }, a));
                     if matches!(r, Row::Check(_, true, _)) {
                         let g = ctx.glyph('\u{E73E}', 12.0);
-                        q.mask_centered(&g, x + 21.0 * s, y + rh * 0.5, alpha(if hot { WHITE } else { ink }, a));
+                        q.mask_centered(&g, x + 21.0 * s, y + rh * 0.5, alpha(if hot && ctx.cfg.glass() { WHITE } else { ink }, a));
                     }
                 }
                 Row::Slider(t, val, _) => {
@@ -338,7 +340,7 @@ impl Menu {
             y += rh;
         }
         let o = Optics { frost: 0.97, refraction: 14.0 * s, bevel: 11.0 * s, tint: 0.72, opacity: v.clamp(0.0, 1.0), ..ctx.optics() };
-        let r = surface.draw(&ctx.g, &o, &ctx.shapes, &q);
+        let r = ctx.draw_surface(&surface, &o, &mut q);
         ctx.quads = q;
         self.dirty = false;
         r

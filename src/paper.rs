@@ -1,8 +1,8 @@
-//! A small software canvas for the top bar. The bar has no glass, and painting it here means that
+//! A small software canvas for the bar labels. Painting them here means that
 //! the clock does not have to wake the graphics driver every minute.
 
 use crate::anim::smooth;
-use crate::gfx::{alpha, Color};
+use crate::gfx::Color;
 use crate::text::Mask;
 use windows::core::{Error, Result};
 use windows::Win32::Foundation::*;
@@ -46,6 +46,14 @@ impl Paper<'_> {
     #[cfg(feature = "snapshot")]
     pub fn bytes(&self) -> Vec<u8> {
         self.px.as_flattened().to_vec()
+    }
+
+    pub fn slide_down(&mut self, rows: usize) {
+        let shift = rows.min(self.h) * self.w;
+        if shift > 0 {
+            self.px.copy_within(..self.w * self.h - shift, shift);
+            self.px[..shift].fill([0; 4]);
+        }
     }
 
     fn over(&mut self, x: usize, y: usize, c: Color, cover: f32) {
@@ -135,17 +143,12 @@ impl Paper<'_> {
     pub fn mask_centered(&mut self, m: &Mask, cx: f32, cy: f32, c: Color) {
         self.mask(m, cx - m.w as f32 * 0.5, cy - m.h as f32 * 0.5, c);
     }
-
-    pub fn pill(&mut self, x0: f32, x1: f32, inset: f32, c: Color, on: f32) {
-        let hy = self.h as f32 * 0.5 - inset;
-        self.fill((x0 + x1) * 0.5, self.h as f32 * 0.5, (x1 - x0) * 0.5, hy, hy, alpha(c, on));
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::gfx::WHITE;
+    use crate::gfx::{alpha, WHITE};
 
     #[test]
     fn stays_inside_and_blends() {

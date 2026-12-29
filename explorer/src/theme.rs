@@ -1,5 +1,6 @@
 //! Windows 11 Light & Dark theme palette, system accent color, and DWM Mica/corner helpers.
 
+use kimpor_common::{config_dir, read_style, Style};
 use windows::core::{BOOL, HSTRING, PCWSTR};
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F;
@@ -14,6 +15,7 @@ use windows::Win32::UI::Controls::MARGINS;
 #[derive(Clone, Copy, Debug)]
 pub struct Theme {
     pub dark: bool,
+    pub style: Option<Style>,
     /// When Mica is active, titlebar clears to transparent; otherwise uses `mica_fallback`.
     pub mica_fallback: D2D1_COLOR_F,
     pub tab_active_bg: D2D1_COLOR_F,
@@ -110,7 +112,19 @@ pub fn system_accent(dark: bool) -> D2D1_COLOR_F {
 
 impl Theme {
     pub fn current() -> Self {
-        Self::for_mode(system_is_dark())
+        let mut theme = Self::for_mode(system_is_dark());
+        theme.style = read_style(&config_dir());
+        if theme.glass() {
+            theme.mica_fallback = if theme.dark { rgb(40, 40, 45) } else { rgb(237, 239, 245) };
+            let chrome = if theme.dark { rgba(39, 39, 45, 0.62) } else { rgba(250, 251, 255, 0.66) };
+            theme.nav_pane_bg = chrome;
+            theme.nav_bar_bg = chrome;
+            theme.command_bar_bg = chrome;
+            theme.tab_active_bg = if theme.dark { rgba(255, 255, 255, 0.10) } else { rgba(255, 255, 255, 0.80) };
+            theme.item_selected = D2D1_COLOR_F { a: if theme.dark { 0.31 } else { 0.20 }, ..theme.accent };
+            theme.item_selected_hover = D2D1_COLOR_F { a: if theme.dark { 0.39 } else { 0.26 }, ..theme.accent };
+        }
+        theme
     }
 
     pub fn for_mode(dark: bool) -> Self {
@@ -118,6 +132,7 @@ impl Theme {
         if dark {
             Self {
                 dark: true,
+                style: None,
                 mica_fallback: rgb(32, 32, 32),
                 tab_active_bg: rgba(44, 44, 44, 0.96),
                 tab_hover_bg: rgba(255, 255, 255, 0.06),
@@ -151,6 +166,7 @@ impl Theme {
         } else {
             Self {
                 dark: false,
+                style: None,
                 mica_fallback: rgb(232, 236, 241),
                 tab_active_bg: rgba(247, 249, 252, 0.98),
                 tab_hover_bg: rgba(0, 0, 0, 0.045),
@@ -184,6 +200,26 @@ impl Theme {
         }
     }
 
+    pub fn glass(self) -> bool {
+        self.style == Some(Style::MacGlass)
+    }
+
+    pub fn row_radius(self) -> f32 {
+        if self.glass() { 9.0 } else { 5.0 }
+    }
+
+    pub fn input_radius(self) -> f32 {
+        if self.glass() { 11.0 } else { 6.0 }
+    }
+
+    pub fn nav_row_height(self) -> f32 {
+        if self.glass() { 37.0 } else { crate::layout::NAV_ROW_H }
+    }
+
+    pub fn nav_inset(self) -> f32 {
+        if self.glass() { 11.0 } else { 8.0 }
+    }
+
     pub fn edit_bg_colorref(&self) -> u32 {
         if self.dark {
             0x0033_3333
@@ -201,11 +237,11 @@ impl Theme {
     }
 }
 
-/// Applies Windows 11 Mica Alt (Tabbed) backdrop, rounded corners, and dark/light titlebar mode.
+/// Applies the selected system backdrop, rounded corners, and dark/light titlebar mode.
 /// Returns `true` if Windows 11 system backdrop succeeded.
-pub fn apply_window_backdrop(hwnd: HWND, dark: bool) -> bool {
+pub fn apply_window_backdrop(hwnd: HWND, theme: Theme) -> bool {
     unsafe {
-        let dark_flag = BOOL::from(dark);
+        let dark_flag = BOOL::from(theme.dark);
         let _ = DwmSetWindowAttribute(
             hwnd,
             DWMWA_USE_IMMERSIVE_DARK_MODE,
@@ -229,13 +265,13 @@ pub fn apply_window_backdrop(hwnd: HWND, dark: bool) -> bool {
         };
         let _ = DwmExtendFrameIntoClientArea(hwnd, &margins);
 
-        // DWMSBT_TABBEDWINDOW (4) = Mica Alt, used by Windows 11 File Explorer's tab strip.
-        // Fall back to DWMSBT_MAINWINDOW (2) = Mica.
-        let tabbed: u32 = 4;
+        use windows::Win32::Graphics::Dwm::{DWMSBT_TABBEDWINDOW, DWMSBT_TRANSIENTWINDOW};
+        // Desktop Acrylic blurs the glass chrome. Mica Alt supplies the Windows 11 palette.
+        let backdrop = if theme.glass() { DWMSBT_TRANSIENTWINDOW } else { DWMSBT_TABBEDWINDOW };
         if DwmSetWindowAttribute(
             hwnd,
             DWMWA_SYSTEMBACKDROP_TYPE,
-            (&tabbed as *const u32).cast(),
+            (&raw const backdrop).cast(),
             size_of::<u32>() as u32,
         )
         .is_ok()

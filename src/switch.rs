@@ -91,7 +91,7 @@ impl Switch {
         let (left, top) = ((m.left + m.right - w) / 2, (m.top + m.bottom - h) / 2);
         self.win = RECT { left, top, right: left + w, bottom: top + h };
         self.surface = None; // a window can only have one composition target
-        self.surface = Some(Surface::new(&ctx.g, self.hwnd, w as u32, h as u32, true)?);
+        self.surface = Some(Surface::new(&ctx.g, self.hwnd, w as u32, h as u32, ctx.cfg.glass())?);
         wnd::place(self.hwnd, self.win);
         let (x, y) = self.cell(self.chosen);
         self.pick.0.set(x);
@@ -195,7 +195,7 @@ impl Switch {
         ctx.shapes.push(Shape { cx, cy, hx: (cx - SIDE * s) * k, hy: (cy - SIDE * s) * k, radius: 28.0 * s, fill: 0.0, lift: 0.0, opacity: 1.0 });
         let mut q = std::mem::take(&mut ctx.quads);
         q.clear();
-        let (ink, a) = (surface.ink(), smooth(0.2, 0.9, v));
+        let (ink, a) = (ctx.ink(&surface), smooth(0.2, 0.9, v));
         let mid = |col: f32, row: f32| {
             let at = |n: f32| (SIDE + PAD + (n + 0.5) * self.side) * s;
             (cx + (at(col) - cx) * k, cy + (at(row) - cy) * k)
@@ -218,7 +218,7 @@ impl Switch {
             q.mask_scaled(&t, cx, cy + (y - cy) * k, k, alpha(ink, 0.92 * a));
         }
         let o = Optics { frost: 0.96, tint: 0.68, opacity: v.clamp(0.0, 1.0), ..ctx.optics() };
-        let r = surface.draw(&ctx.g, &o, &ctx.shapes, &q);
+        let r = ctx.draw_surface(&surface, &o, &mut q);
         ctx.quads = q;
         self.dirty = false;
         r
