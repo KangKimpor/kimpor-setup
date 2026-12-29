@@ -16,8 +16,8 @@ use windows::Win32::Foundation::{CloseHandle, HWND, S_OK};
 use windows::Win32::Storage::FileSystem::{
     CopyFileExW, CreateFileW, GetFileInformationByHandle, MoveFileExW,
     BY_HANDLE_FILE_INFORMATION, COPY_FILE_FAIL_IF_EXISTS, FILE_ATTRIBUTE_DIRECTORY,
-    FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_SHARE_DELETE, FILE_SHARE_READ,
-    FILE_SHARE_WRITE, MOVEFILE_COPY_ALLOWED, OPEN_EXISTING,
+    FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, MOVEFILE_COPY_ALLOWED, OPEN_EXISTING,
 };
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_ALL,
@@ -44,16 +44,25 @@ pub struct OpOptions {
     pub silent: bool,
 }
 
-/// Stable NTFS/FAT file identity used to verify an item has not been swapped before Undo.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Stable NTFS/FAT file identity used to verify an item has not been swapped before Rename/Undo.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct FileIdentity {
     pub volume_serial: u32,
     pub index_high: u32,
     pub index_low: u32,
 }
 
-/// Queries the OS file identity of a file or folder without following reparse points.
-pub fn query_file_identity(path: &Path) -> Option<FileIdentity> {
+/// Full on-disk metadata fingerprint used to detect any content modification before destructive Undo.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FileFingerprint {
+    pub identity: FileIdentity,
+    pub is_dir: bool,
+    pub size: u64,
+    pub modified: u64,
+}
+
+/// Queries the OS file identity & metadata fingerprint without following reparse points.
+pub fn query_file_fingerprint(path: &Path) -> Option<FileFingerprint> {
     let long = to_long_path(path);
     let wide: Vec<u16> = OsStr::new(&long).encode_wide().chain([0]).collect();
     unsafe {
@@ -63,7 +72,7 @@ pub fn query_file_identity(path: &Path) -> Option<FileIdentity> {
             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
             None,
             OPEN_EXISTING,
-            FILE_FLAG_BACKUP_SEMANTICS,
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
             None,
         )
         .ok()?;
@@ -73,12 +82,30 @@ pub fn query_file_identity(path: &Path) -> Option<FileIdentity> {
         if !ok {
             return None;
         }
-        Some(FileIdentity {
-            volume_serial: info.dwVolumeSerialNumber,
-            index_high: info.nFileIndexHigh,
-            index_low: info.nFileIndexLow,
+        let is_dir = (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY.0) != 0;
+        let size = if is_dir {
+            0
+        } else {
+            ((info.nFileSizeHigh as u64) << 32) | (info.nFileSizeLow as u64)
+        };
+        let modified = ((info.ftLastWriteTime.dwHighDateTime as u64) << 32)
+            | (info.ftLastWriteTime.dwLowDateTime as u64);
+        Some(FileFingerprint {
+            identity: FileIdentity {
+                volume_serial: info.dwVolumeSerialNumber,
+                index_high: info.nFileIndexHigh,
+                index_low: info.nFileIndexLow,
+            },
+            is_dir,
+            size,
+            modified,
         })
     }
+}
+
+/// Queries the OS file identity of a file or folder without following reparse points.
+pub fn query_file_identity(path: &Path) -> Option<FileIdentity> {
+    query_file_fingerprint(path).map(|f| f.identity)
 }
 
 /// Returns true if `dst_dir` is the same folder as `src` or a descendant of `src`.
@@ -449,6 +476,7 @@ pub fn copy_items(sources: &[String], dest_dir: &Path, opts: OpOptions) -> Resul
         });
     if needs_long && sources.iter().all(|s| to_long_path(Path::new(s)).exists()) {
         let mut created = Vec::new();
+        let mut all_verified = true;
         for src in sources {
             let sp = Path::new(src);
             let same_parent = sp
@@ -457,11 +485,18 @@ pub fn copy_items(sources: &[String], dest_dir: &Path, opts: OpOptions) -> Resul
                 .unwrap_or(false);
             let dst = copy_long_path_safe(sp, dest_dir, same_parent)?;
             let src_id = query_file_identity(sp);
-            let dst_id = query_file_identity(&dst);
-            created.push(VerifiedPath { path: dst, identity: dst_id, forbidden_identity: src_id });
+            if let Some(vp) = VerifiedPath::capture_copy(dst, src_id) {
+                created.push(vp);
+            } else {
+                all_verified = false;
+            }
         }
         return Ok(OpOutcome {
-            undo: Some(UndoAction::Copy { created }),
+            undo: if all_verified && created.len() == sources.len() {
+                Some(UndoAction::Copy { created })
+            } else {
+                None
+            },
             aborted: false,
         });
     }
@@ -493,17 +528,12 @@ pub fn copy_items(sources: &[String], dest_dir: &Path, opts: OpOptions) -> Resul
 
             let rec = records.lock().unwrap();
             let undo = if !aborted && !rec.ambiguous && rec.copied.len() == sources.len() {
-                Some(UndoAction::Copy {
-                    created: rec
-                        .copied
-                        .iter()
-                        .map(|(src_id, p, dst_id)| VerifiedPath {
-                            path: p.clone(),
-                            identity: *dst_id,
-                            forbidden_identity: *src_id,
-                        })
-                        .collect(),
-                })
+                let verified: Option<Vec<VerifiedPath>> = rec
+                    .copied
+                    .iter()
+                    .map(|(src_id, p, _)| VerifiedPath::capture_copy(p.clone(), *src_id))
+                    .collect();
+                verified.map(|created| UndoAction::Copy { created })
             } else {
                 None
             };
@@ -567,25 +597,21 @@ pub fn paste_shell_array(
         let rec = records.lock().unwrap();
         let undo = if !aborted && !rec.ambiguous {
             if is_move && rec.moved.len() == count {
-                Some(UndoAction::Move {
-                    items: rec
-                        .moved
-                        .iter()
-                        .map(|(cur, orig_parent, id)| (VerifiedPath { path: cur.clone(), identity: *id, forbidden_identity: None }, orig_parent.clone()))
-                        .collect(),
-                })
+                let verified: Option<Vec<(VerifiedPath, PathBuf)>> = rec
+                    .moved
+                    .iter()
+                    .map(|(cur, orig_parent, _)| {
+                        VerifiedPath::capture_identity_only(cur.clone()).map(|vp| (vp, orig_parent.clone()))
+                    })
+                    .collect();
+                verified.map(|items| UndoAction::Move { items })
             } else if !is_move && rec.copied.len() == count {
-                Some(UndoAction::Copy {
-                    created: rec
-                        .copied
-                        .iter()
-                        .map(|(src_id, p, dst_id)| VerifiedPath {
-                            path: p.clone(),
-                            identity: *dst_id,
-                            forbidden_identity: *src_id,
-                        })
-                        .collect(),
-                })
+                let verified: Option<Vec<VerifiedPath>> = rec
+                    .copied
+                    .iter()
+                    .map(|(src_id, p, _)| VerifiedPath::capture_copy(p.clone(), *src_id))
+                    .collect();
+                verified.map(|created| UndoAction::Copy { created })
             } else {
                 None
             }
@@ -625,11 +651,16 @@ pub fn move_items(sources: &[String], dest_dir: &Path, opts: OpOptions) -> Resul
                 return Err(format!("Destination already exists: {}", dst.display()));
             }
             move_long_path_safe(sp, &dst)?;
-            let id = query_file_identity(&dst);
-            moved.push((VerifiedPath { path: dst, identity: id, forbidden_identity: None }, orig_parent));
+            if let Some(vp) = VerifiedPath::capture_identity_only(dst) {
+                moved.push((vp, orig_parent));
+            }
         }
         return Ok(OpOutcome {
-            undo: Some(UndoAction::Move { items: moved }),
+            undo: if moved.len() == sources.len() {
+                Some(UndoAction::Move { items: moved })
+            } else {
+                None
+            },
             aborted: false,
         });
     }
@@ -650,18 +681,14 @@ pub fn move_items(sources: &[String], dest_dir: &Path, opts: OpOptions) -> Resul
 
             let rec = records.lock().unwrap();
             let undo = if !aborted && !rec.ambiguous && rec.moved.len() == sources.len() {
-                Some(UndoAction::Move {
-                    items: rec
-                        .moved
-                        .iter()
-                        .map(|(cur, orig_parent, id)| {
-                            (
-                                VerifiedPath { path: cur.clone(), identity: *id, forbidden_identity: None },
-                                orig_parent.clone(),
-                            )
-                        })
-                        .collect(),
-                })
+                let verified: Option<Vec<(VerifiedPath, PathBuf)>> = rec
+                    .moved
+                    .iter()
+                    .map(|(cur, orig_parent, _)| {
+                        VerifiedPath::capture_identity_only(cur.clone()).map(|vp| (vp, orig_parent.clone()))
+                    })
+                    .collect();
+                verified.map(|items| UndoAction::Move { items })
             } else {
                 None
             };
@@ -670,6 +697,23 @@ pub fn move_items(sources: &[String], dest_dir: &Path, opts: OpOptions) -> Resul
         CoUninitialize();
         res.map_err(|e| format!("Move failed: {e}"))
     }
+}
+
+/// Renames a file or folder ONLY if its on-disk `FileIdentity` still matches `expected_identity` (fixes E1).
+pub fn rename_item_verified(
+    source: &Path,
+    expected_identity: Option<FileIdentity>,
+    new_name: &str,
+    opts: OpOptions,
+) -> Result<(PathBuf, Option<UndoAction>), String> {
+    let Some(expected) = expected_identity else {
+        return Err("Rename refused: original file identity could not be verified.".to_string());
+    };
+    let current = query_file_identity(source);
+    if current != Some(expected) {
+        return Err("Rename refused: file was replaced or removed before commit.".to_string());
+    }
+    rename_item(source, new_name, opts)
 }
 
 /// Renames a file or folder via `IFileOperation::RenameItem` (never silently overwrites).
@@ -697,14 +741,9 @@ pub fn rename_item(source: &Path, new_name: &str, opts: OpOptions) -> Result<(Pa
             return Err("A file or folder with that name already exists.".to_string());
         }
         move_long_path_safe(source, &new_path)?;
-        let id = query_file_identity(&new_path);
-        return Ok((
-            new_path.clone(),
-            Some(UndoAction::Rename {
-                target: VerifiedPath { path: new_path, identity: id, forbidden_identity: None },
-                old_name,
-            }),
-        ));
+        let undo = VerifiedPath::capture_identity_only(new_path.clone())
+            .map(|target| UndoAction::Rename { target, old_name });
+        return Ok((new_path, undo));
     }
 
     unsafe {
@@ -720,14 +759,14 @@ pub fn rename_item(source: &Path, new_name: &str, opts: OpOptions) -> Result<(Pa
 
             let rec = records.lock().unwrap();
             if !aborted && !rec.ambiguous && rec.renamed.len() == 1 {
-                let (actual_path, recorded_old, id) = &rec.renamed[0];
-                Ok((
-                    actual_path.clone(),
-                    Some(UndoAction::Rename {
-                        target: VerifiedPath { path: actual_path.clone(), identity: *id, forbidden_identity: None },
+                let (actual_path, recorded_old, _) = &rec.renamed[0];
+                let undo = VerifiedPath::capture_identity_only(actual_path.clone()).map(|target| {
+                    UndoAction::Rename {
+                        target,
                         old_name: recorded_old.clone(),
-                    }),
-                ))
+                    }
+                });
+                Ok((actual_path.clone(), undo))
             } else {
                 Ok((new_path, None))
             }
@@ -847,13 +886,9 @@ pub fn create_folder(parent: &Path, base_name: &str, opts: OpOptions) -> Result<
     if is_long_fs_path(&created) {
         std::fs::create_dir(to_long_path(&created))
             .map_err(|e| format!("Create folder failed: {e}"))?;
-        let id = query_file_identity(&created);
-        return Ok((
-            created.clone(),
-            Some(UndoAction::Create {
-                target: VerifiedPath { path: created, identity: id, forbidden_identity: None },
-            }),
-        ));
+        let undo = VerifiedPath::capture_created(created.clone())
+            .map(|target| UndoAction::Create { target });
+        return Ok((created, undo));
     }
 
     unsafe {
@@ -874,15 +909,13 @@ pub fn create_folder(parent: &Path, base_name: &str, opts: OpOptions) -> Result<
             perf?;
 
             let rec = records.lock().unwrap();
-            let (actual, id) = rec
+            let actual = rec
                 .created
                 .first()
-                .cloned()
-                .unwrap_or_else(|| (created.clone(), query_file_identity(&created)));
+                .map(|(p, _)| p.clone())
+                .unwrap_or_else(|| created.clone());
             let undo = if !aborted && !rec.ambiguous {
-                Some(UndoAction::Create {
-                    target: VerifiedPath { path: actual.clone(), identity: id, forbidden_identity: None },
-                })
+                VerifiedPath::capture_created(actual.clone()).map(|target| UndoAction::Create { target })
             } else {
                 None
             };
@@ -909,13 +942,9 @@ pub fn create_file(
             .create_new(true)
             .open(to_long_path(&created))
             .map_err(|e| format!("Create file failed: {e}"))?;
-        let id = query_file_identity(&created);
-        return Ok((
-            created.clone(),
-            Some(UndoAction::Create {
-                target: VerifiedPath { path: created, identity: id, forbidden_identity: None },
-            }),
-        ));
+        let undo = VerifiedPath::capture_created(created.clone())
+            .map(|target| UndoAction::Create { target });
+        return Ok((created, undo));
     }
 
     unsafe {
@@ -930,15 +959,13 @@ pub fn create_file(
             perf?;
 
             let rec = records.lock().unwrap();
-            let (actual, id) = rec
+            let actual = rec
                 .created
                 .first()
-                .cloned()
-                .unwrap_or_else(|| (created.clone(), query_file_identity(&created)));
+                .map(|(p, _)| p.clone())
+                .unwrap_or_else(|| created.clone());
             let undo = if !aborted && !rec.ambiguous {
-                Some(UndoAction::Create {
-                    target: VerifiedPath { path: actual.clone(), identity: id, forbidden_identity: None },
-                })
+                VerifiedPath::capture_created(actual.clone()).map(|target| UndoAction::Create { target })
             } else {
                 None
             };
@@ -1244,7 +1271,19 @@ fn remove_dir_no_follow(dir: &Path) -> Result<(), String> {
     std::fs::remove_dir(dir).map_err(|e| format!("Delete failed: {e}"))
 }
 
-// --- Identity-verified Undo stack (fixes #14 + adds Recycle Bin undo) ---
+// --- Identity- & content-verified Undo stack (fixes #14, E4 + adds Recycle Bin undo) ---
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ContentGuard {
+    /// Non-destructive undo (Rename / Move): requires exact FileIdentity match.
+    IdentityOnly,
+    /// Newly created folder: must still have exact FileIdentity AND zero entries.
+    EmptyDir,
+    /// Newly created or copied file: must still have exact FileIdentity, size, and modified time.
+    UnmodifiedFile { size: u64, modified: u64 },
+    /// Copied folder: must still have exact FileIdentity AND identical recursive contents.
+    UnmodifiedDir { snapshot: Vec<(String, FileFingerprint)> },
+}
 
 #[derive(Clone, Debug)]
 pub struct VerifiedPath {
@@ -1252,20 +1291,137 @@ pub struct VerifiedPath {
     pub identity: Option<FileIdentity>,
     /// For copies: if current target has the same identity as the original source, NEVER undo!
     pub forbidden_identity: Option<FileIdentity>,
+    pub guard: ContentGuard,
+}
+
+fn snapshot_dir_fingerprints(root: &Path, limit: usize) -> Option<Vec<(String, FileFingerprint)>> {
+    let mut out = Vec::new();
+    let mut stack = vec![(root.to_path_buf(), String::new())];
+    while let Some((dir, rel_prefix)) = stack.pop() {
+        let rd = std::fs::read_dir(to_long_path(&dir)).ok()?;
+        for entry in rd {
+            let entry = entry.ok()?;
+            let child = entry.path();
+            if is_reparse_point(&child) {
+                return None;
+            }
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let rel = if rel_prefix.is_empty() {
+                name.to_ascii_lowercase()
+            } else {
+                format!("{rel_prefix}\\{}", name.to_ascii_lowercase())
+            };
+            let fp = query_file_fingerprint(&child)?;
+            out.push((rel.clone(), fp));
+            if out.len() > limit {
+                return None;
+            }
+            if fp.is_dir {
+                stack.push((child, rel));
+            }
+        }
+    }
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    Some(out)
 }
 
 impl VerifiedPath {
+    pub fn capture_identity_only(path: PathBuf) -> Option<Self> {
+        let fp = query_file_fingerprint(&path)?;
+        Some(Self {
+            path,
+            identity: Some(fp.identity),
+            forbidden_identity: None,
+            guard: ContentGuard::IdentityOnly,
+        })
+    }
+
+    pub fn capture_created(path: PathBuf) -> Option<Self> {
+        let fp = query_file_fingerprint(&path)?;
+        let guard = if fp.is_dir {
+            ContentGuard::EmptyDir
+        } else {
+            ContentGuard::UnmodifiedFile { size: fp.size, modified: fp.modified }
+        };
+        Some(Self {
+            path,
+            identity: Some(fp.identity),
+            forbidden_identity: None,
+            guard,
+        })
+    }
+
+    pub fn capture_copy(path: PathBuf, forbidden_identity: Option<FileIdentity>) -> Option<Self> {
+        let fp = query_file_fingerprint(&path)?;
+        if forbidden_identity.is_some() && forbidden_identity == Some(fp.identity) {
+            return None;
+        }
+        let guard = if fp.is_dir {
+            let snapshot = snapshot_dir_fingerprints(&path, 2048)?;
+            ContentGuard::UnmodifiedDir { snapshot }
+        } else {
+            ContentGuard::UnmodifiedFile { size: fp.size, modified: fp.modified }
+        };
+        Some(Self {
+            path,
+            identity: Some(fp.identity),
+            forbidden_identity,
+            guard,
+        })
+    }
+
     fn verify_unchanged(&self) -> Result<(), String> {
+        // NEVER allow undo when recorded identity is unknown (fixes E4)!
+        let Some(expected) = self.identity else {
+            return Err("Undo refused: file identity was not recorded.".to_string());
+        };
         if !to_long_path(&self.path).exists() {
             return Err(format!("Undo skipped: \"{}\" no longer exists.", self.path.display()));
         }
-        let cur = query_file_identity(&self.path);
-        if self.forbidden_identity.is_some() && cur == self.forbidden_identity {
+        let Some(cur) = query_file_fingerprint(&self.path) else {
+            return Err(format!("Undo refused: cannot verify identity of \"{}\".", self.path.display()));
+        };
+        if self.forbidden_identity.is_some() && Some(cur.identity) == self.forbidden_identity {
             return Err("Undo blocked: target matches original source identity.".to_string());
         }
-        if let Some(expected) = self.identity {
-            if cur != Some(expected) {
-                return Err(format!("Undo skipped: \"{}\" was modified or replaced.", self.path.display()));
+        if cur.identity != expected {
+            return Err(format!("Undo skipped: \"{}\" was replaced.", self.path.display()));
+        }
+        match &self.guard {
+            ContentGuard::IdentityOnly => {}
+            ContentGuard::EmptyDir => {
+                if !cur.is_dir {
+                    return Err("Undo refused: expected folder.".to_string());
+                }
+                let mut rd = std::fs::read_dir(to_long_path(&self.path))
+                    .map_err(|_| "Undo refused: cannot inspect folder contents.".to_string())?;
+                if rd.next().is_some() {
+                    return Err(format!(
+                        "Undo refused: folder \"{}\" is no longer empty.",
+                        self.path.display()
+                    ));
+                }
+            }
+            ContentGuard::UnmodifiedFile { size, modified } => {
+                if cur.is_dir || cur.size != *size || cur.modified != *modified {
+                    return Err(format!(
+                        "Undo refused: \"{}\" was modified since creation/copy.",
+                        self.path.display()
+                    ));
+                }
+            }
+            ContentGuard::UnmodifiedDir { snapshot } => {
+                if !cur.is_dir {
+                    return Err("Undo refused: expected folder.".to_string());
+                }
+                let current = snapshot_dir_fingerprints(&self.path, snapshot.len() + 1)
+                    .ok_or_else(|| "Undo refused: folder contents grew or could not be verified.".to_string())?;
+                if &current != snapshot {
+                    return Err(format!(
+                        "Undo refused: copied folder \"{}\" has been modified.",
+                        self.path.display()
+                    ));
+                }
             }
         }
         Ok(())
@@ -1303,21 +1459,25 @@ impl UndoStack {
     }
 }
 
-/// Executes an `UndoAction` off the UI thread after verifying file identities.
-pub fn execute_undo(action: UndoAction, opts: OpOptions) -> Result<(), String> {
+/// Executes an `UndoAction` off the UI thread after verifying file identities and content guards.
+/// Returns `Ok(true)` if undone, `Ok(false)` if user aborted, or `Err(msg)` if refused/failed.
+pub fn execute_undo(action: UndoAction, opts: OpOptions) -> Result<bool, String> {
     match action {
         UndoAction::Rename { target, old_name } => {
             target.verify_unchanged()?;
-            rename_item(&target.path, &old_name, opts).map(|_| ())
+            rename_item(&target.path, &old_name, opts).map(|_| true)
         }
         UndoAction::Move { items } => {
             for (cur, _) in &items {
                 cur.verify_unchanged()?;
             }
             for (cur, orig_parent) in items {
-                move_items(&[cur.path.to_string_lossy().into_owned()], &orig_parent, opts)?;
+                let out = move_items(&[cur.path.to_string_lossy().into_owned()], &orig_parent, opts)?;
+                if out.aborted {
+                    return Ok(false);
+                }
             }
-            Ok(())
+            Ok(true)
         }
         UndoAction::Copy { created } => {
             for vp in &created {
@@ -1327,11 +1487,13 @@ pub fn execute_undo(action: UndoAction, opts: OpOptions) -> Result<(), String> {
                 .into_iter()
                 .map(|vp| vp.path.to_string_lossy().into_owned())
                 .collect();
-            delete_items(&targets, false, opts).map(|_| ())
+            let out = delete_items(&targets, false, opts)?;
+            Ok(!out.aborted)
         }
         UndoAction::Create { target } => {
             target.verify_unchanged()?;
-            delete_items(&[target.path.to_string_lossy().into_owned()], false, opts).map(|_| ())
+            let out = delete_items(&[target.path.to_string_lossy().into_owned()], false, opts)?;
+            Ok(!out.aborted)
         }
         UndoAction::Recycle { items } => {
             for r in &items {
@@ -1343,7 +1505,8 @@ pub fn execute_undo(action: UndoAction, opts: OpOptions) -> Result<(), String> {
                 }
             }
             let names: Vec<String> = items.into_iter().map(|r| r.bin_parsing_name).collect();
-            restore_from_recycle_bin(opts.hwnd.unwrap_or_default(), &names)
+            restore_from_recycle_bin(opts.hwnd.unwrap_or_default(), &names)?;
+            Ok(true)
         }
     }
 }
@@ -1489,5 +1652,102 @@ mod tests {
         assert_eq!(std::fs::read_to_string(to_long_path(&existing)).unwrap(), "keep-me");
 
         let _ = std::fs::remove_dir_all(to_long_path(&root));
+    }
+
+    /// Regression test for E1: renaming `a.txt` after `a.txt` was replaced on disk by another file
+    /// MUST be refused and leave the replacement file completely untouched.
+    #[test]
+    fn regression_e1_rename_refuses_when_file_replaced_on_disk() {
+        let root = std::env::temp_dir().join(format!("kimpor-reg-e1-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        let a = root.join("a.txt");
+        let replacement_src = root.join("replacement.tmp");
+        std::fs::write(&a, "original A").unwrap();
+        let captured_id = query_file_identity(&a);
+        assert!(captured_id.is_some());
+
+        // Externally replace a.txt with a brand-new file (different NTFS FileIdentity!)
+        std::fs::write(&replacement_src, "brand new replacement").unwrap();
+        std::fs::remove_file(&a).unwrap();
+        std::fs::rename(&replacement_src, &a).unwrap();
+        assert_ne!(query_file_identity(&a), captured_id);
+
+        let opts = OpOptions { hwnd: None, silent: true };
+        // Must refuse when identity does not match OR when identity is None!
+        assert!(rename_item_verified(&a, captured_id, "renamed.txt", opts).is_err());
+        assert!(rename_item_verified(&a, None, "renamed.txt", opts).is_err());
+        assert!(a.is_file());
+        assert!(!root.join("renamed.txt").exists());
+        assert_eq!(std::fs::read_to_string(&a).unwrap(), "brand new replacement");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Regression test for E4: undo refuses unknown identity, refuses non-empty created folder,
+    /// refuses modified created/copied file, and refuses copied folder that gained new content.
+    #[test]
+    fn regression_e4_undo_requires_identity_and_refuses_modified_file_or_nonempty_folder() {
+        let root = std::env::temp_dir().join(format!("kimpor-reg-e4-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let opts = OpOptions { hwnd: None, silent: true };
+
+        // 1. Unknown identity is NEVER accepted for destructive undo
+        let f = root.join("untracked.txt");
+        std::fs::write(&f, "precious").unwrap();
+        let bogus = UndoAction::Create {
+            target: VerifiedPath {
+                path: f.clone(),
+                identity: None,
+                forbidden_identity: None,
+                guard: ContentGuard::IdentityOnly,
+            },
+        };
+        assert!(execute_undo(bogus, opts).is_err());
+        assert!(f.is_file());
+
+        // 2. Created folder that gained a file -> undo REFUSES
+        let (new_dir, dir_undo) = create_folder(&root, "New folder", opts).unwrap();
+        let dir_undo = dir_undo.expect("empty new folder gets undo");
+        let precious_inside = new_dir.join("work.txt");
+        std::fs::write(&precious_inside, "do not lose").unwrap();
+        assert!(execute_undo(dir_undo, opts).is_err());
+        assert!(precious_inside.is_file());
+
+        // 3. Created file that was edited -> undo REFUSES
+        let (new_file, file_undo) = create_file(&root, "draft", Some("txt"), opts).unwrap();
+        let file_undo = file_undo.expect("new file gets undo");
+        std::fs::write(&new_file, "user typed valuable notes").unwrap();
+        assert!(execute_undo(file_undo, opts).is_err());
+        assert_eq!(std::fs::read_to_string(&new_file).unwrap(), "user typed valuable notes");
+
+        // 4. Copied file that was edited -> undo REFUSES
+        let src_file = root.join("orig.txt");
+        std::fs::write(&src_file, "v1").unwrap();
+        let copy_out = copy_items(&[src_file.to_string_lossy().into_owned()], &root, opts).unwrap();
+        let copy_undo = copy_out.undo.expect("copy gets undo");
+        let copy_path = match &copy_undo {
+            UndoAction::Copy { created } => created[0].path.clone(),
+            _ => panic!("expected Copy"),
+        };
+        std::fs::write(&copy_path, "v2 edited by user").unwrap();
+        assert!(execute_undo(copy_undo, opts).is_err());
+        assert_eq!(std::fs::read_to_string(&copy_path).unwrap(), "v2 edited by user");
+
+        // 5. Copied folder that gained a new file -> undo REFUSES
+        let src_dir = root.join("src_tree");
+        let dst_parent = root.join("dst_parent");
+        std::fs::create_dir_all(&src_dir).unwrap();
+        std::fs::create_dir_all(&dst_parent).unwrap();
+        let copy_dir_out = copy_items(&[src_dir.to_string_lossy().into_owned()], &dst_parent, opts).unwrap();
+        let copy_dir_undo = copy_dir_out.undo.expect("empty dir copy gets undo");
+        let copied_dir = dst_parent.join("src_tree");
+        std::fs::write(copied_dir.join("added.txt"), "new work").unwrap();
+        assert!(execute_undo(copy_dir_undo, opts).is_err());
+        assert!(copied_dir.join("added.txt").is_file());
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

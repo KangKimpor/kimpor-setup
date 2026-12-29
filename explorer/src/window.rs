@@ -23,8 +23,8 @@ use crate::dnd::{register_drop_target, revoke_drop_target, start_drag, DropHost}
 use crate::file_ops::{
     confirm_permanent_delete, copy_items, create_file, create_folder, delete_items,
     empty_recycle_bin, execute_undo, launch_item, move_items, open_properties, open_with,
-    paste_shell_array, rename_item, restore_from_recycle_bin, share_items, OpOptions, UndoAction,
-    UndoStack,
+    paste_shell_array, query_file_identity, rename_item_verified, restore_from_recycle_bin,
+    share_items, FileIdentity, OpOptions, UndoAction, UndoStack,
 };
 use crate::fs_enum::{
     enumerate_directory, enumerate_drives, enumerate_portable_devices, enumerate_recent,
@@ -43,12 +43,12 @@ use crate::model::{
 use crate::paint::{paint_window, HoverTarget, PaintContext};
 use crate::render::{pt_in_rect, rect, rects_intersect, Renderer, TextWeight};
 use crate::sort::DisplayItem;
-use crate::tab::Tab;
+use crate::tab::{PendingSelect, Tab};
 use crate::theme::{apply_window_backdrop, Theme};
 use crate::watcher::DirWatcher;
 use std::cell::RefCell;
 use std::collections::{HashSet, VecDeque};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
@@ -158,7 +158,8 @@ enum EditRole {
     Rename = 3,
 }
 
-/// Strictly binds an active inline rename to a specific tab, load generation, and file identity (fixes #15).
+/// Strictly binds an active inline rename to a specific tab, load generation, entry key, and
+/// real OS `FileIdentity` (fixes #15 and E1).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RenameSession {
     pub tab_id: u64,
@@ -166,9 +167,10 @@ pub struct RenameSession {
     pub entry_key: String,
     pub source_path: PathBuf,
     pub original_name: String,
+    pub file_identity: Option<FileIdentity>,
 }
 
-/// Validates that a queued rename commit still targets the exact same tab, folder load, and file (fixes #15).
+/// Validates that a queued rename commit still targets the exact same tab, folder load, and entry (fixes #15).
 pub fn validate_rename_commit(
     session: &RenameSession,
     active_tab_id: u64,
@@ -183,6 +185,14 @@ pub fn validate_rename_commit(
             && e.path == session.source_path
             && e.name == session.original_name
     })
+}
+
+/// Verifies on-disk `FileIdentity` matches what was captured when rename began (fixes E1).
+pub fn verify_rename_identity(session: &RenameSession) -> bool {
+    let Some(expected) = session.file_identity else {
+        return false;
+    };
+    query_file_identity(&session.source_path) == Some(expected)
 }
 
 /// Pure keyboard shortcut resolver so `Alt+F4` ALWAYS passes through to DefWindowProcW (fixes #26).
@@ -368,8 +378,9 @@ enum BgEvent {
     },
     OpDone {
         tab_id: u64,
-        select_name: Option<String>,
-        start_rename: bool,
+        op_dir: Option<PathBuf>,
+        op_load_gen: Option<u64>,
+        pending: Option<PendingSelect>,
         undo: Option<UndoAction>,
         error: Option<String>,
         refresh_all_bins: bool,
@@ -971,8 +982,13 @@ unsafe fn dispatch_window_msg(
         WM_APP_DIR_CHANGED => {
             let tab_id = wparam.0 as u64;
             if let Some(idx) = win.tabs.iter().position(|t| t.id == tab_id) {
-                if !win.tabs[idx].searching && win.rename_session.is_none() {
-                    win.reload_tab(idx, true);
+                if !win.tabs[idx].searching {
+                    if win.rename_session.as_ref().map(|s| s.tab_id) == Some(tab_id) {
+                        // Defer refresh until inline rename finishes so we never miss external changes (fixes E1).
+                        win.tabs[idx].deferred_refresh = true;
+                    } else {
+                        win.reload_tab(idx, true);
+                    }
                 }
             }
             LRESULT(0)
@@ -1046,7 +1062,7 @@ impl ExplorerWindow {
         let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96) as f32;
 
         let mut tab = Tab::new(1, initial.location, config.default_view);
-        tab.pending_select = initial.select_item;
+        tab.pending_select = initial.select_item.map(PendingSelect::by_name);
 
         let dummy_cmd = CmdState {
             can_write: false,
@@ -1173,10 +1189,11 @@ impl ExplorerWindow {
             return;
         }
         self.last_shell_notify = Instant::now();
+        let idx = self.active_tab;
         if self.rename_session.is_some() {
+            self.tabs[idx].deferred_refresh = true;
             return;
         }
-        let idx = self.active_tab;
         let is_virtual = !self.tabs[idx].searching
             && matches!(
                 self.tabs[idx].location,
@@ -1744,19 +1761,15 @@ impl ExplorerWindow {
                         match entries {
                             Ok(list) => {
                                 tab.error_message = None;
-                                // Restores selection strictly by item identity key (fixes #16)!
+                                // Restores selection strictly by item identity key against LATEST selection (fixes #16 & E2)!
                                 tab.apply_loaded_entries(list);
-                                if let Some(sel_idx) = tab.apply_pending_selection() {
-                                    let want_rename = tab.pending_rename;
-                                    tab.pending_rename = false;
+                                if let Some((sel_idx, want_rename)) = tab.apply_pending_selection() {
                                     if idx == self.active_tab {
                                         self.scroll_entry_into_view(sel_idx);
                                         if want_rename {
                                             rename_target = Some(sel_idx);
                                         }
                                     }
-                                } else {
-                                    tab.pending_rename = false;
                                 }
                             }
                             Err(msg) => {
@@ -1764,7 +1777,7 @@ impl ExplorerWindow {
                                 tab.display.clear();
                                 tab.selection.clear();
                                 tab.error_message = Some(msg);
-                                tab.pending_rename = false;
+                                tab.pending_select = None;
                             }
                         }
                         if idx == self.active_tab {
@@ -1818,8 +1831,9 @@ impl ExplorerWindow {
                 }
                 BgEvent::OpDone {
                     tab_id,
-                    select_name,
-                    start_rename,
+                    op_dir,
+                    op_load_gen,
+                    pending,
                     undo,
                     error,
                     refresh_all_bins,
@@ -1833,13 +1847,24 @@ impl ExplorerWindow {
                         self.undo.push(u);
                     }
                     if let Some(idx) = self.tabs.iter().position(|t| t.id == tab_id) {
-                        self.tabs[idx].status_hint = error;
-                        let keep_sel = select_name.is_none();
-                        if select_name.is_some() {
-                            self.tabs[idx].pending_select = select_name;
-                            self.tabs[idx].pending_rename = start_rename;
+                        let same_dir = op_dir
+                            .as_ref()
+                            .map(|d| self.tabs[idx].is_at_dir(d))
+                            .unwrap_or(true);
+                        let same_gen = op_load_gen
+                            .map(|g| self.tabs[idx].load_gen == g)
+                            .unwrap_or(true);
+                        if same_dir {
+                            self.tabs[idx].status_hint = error;
+                            let mut keep_sel = true;
+                            if let Some(p) = pending {
+                                if same_gen {
+                                    self.tabs[idx].pending_select = Some(p);
+                                    keep_sel = false;
+                                }
+                            }
+                            self.reload_tab(idx, keep_sel);
                         }
-                        self.reload_tab(idx, keep_sel);
                     }
                     if refresh_all_bins {
                         for i in 0..self.tabs.len() {
@@ -3011,7 +3036,7 @@ impl ExplorerWindow {
         let id = self.next_tab_id;
         self.next_tab_id += 1;
         let mut tab = Tab::new(id, req.location, self.config.default_view);
-        tab.pending_select = req.select_item;
+        tab.pending_select = req.select_item.map(PendingSelect::by_name);
         self.tabs.push(tab);
         self.active_tab = self.tabs.len() - 1;
         self.requested_icons.clear();
@@ -3140,6 +3165,13 @@ impl ExplorerWindow {
             }
         };
 
+        let file_identity = query_file_identity(&entry.path);
+        if file_identity.is_none() {
+            self.tabs[self.active_tab].status_hint = Some("Cannot rename: file identity unavailable.".into());
+            self.invalidate();
+            return;
+        }
+
         let tab = &self.tabs[self.active_tab];
         self.rename_session = Some(RenameSession {
             tab_id: tab.id,
@@ -3147,6 +3179,7 @@ impl ExplorerWindow {
             entry_key: entry.key.clone(),
             source_path: entry.path.clone(),
             original_name: entry.name.clone(),
+            file_identity,
         });
 
         let stem_len = if !entry.is_dir {
@@ -3206,33 +3239,63 @@ impl ExplorerWindow {
                 let _ = ShowWindow(self.rename_edit, SW_HIDE);
                 let _ = SetFocus(Some(self.hwnd));
             }
-            // Strictly verify tab_id, load_gen, and entry identity before renaming (fixes #15)!
-            if !validate_rename_commit(&session, active.id, active.load_gen, &active.entries) {
+            let session_tab_idx = self.tabs.iter().position(|t| t.id == session.tab_id);
+            let flush_deferred = |win: &mut ExplorerWindow| {
+                if let Some(i) = session_tab_idx {
+                    if win.tabs.get(i).map(|t| t.deferred_refresh).unwrap_or(false) {
+                        win.tabs[i].deferred_refresh = false;
+                        win.reload_tab(i, true);
+                    }
+                }
+            };
+            // Strictly verify tab_id, load_gen, entry identity, AND live on-disk FileIdentity (fixes #15 & E1)!
+            if !validate_rename_commit(&session, active.id, active.load_gen, &active.entries)
+                || !verify_rename_identity(&session)
+            {
+                if let Some(i) = session_tab_idx {
+                    self.tabs[i].status_hint = Some("Rename cancelled: file changed externally.".into());
+                    self.tabs[i].deferred_refresh = false;
+                    self.reload_tab(i, true);
+                }
                 self.invalidate();
                 return;
             }
             if !new_name.trim().is_empty() && new_name.trim() != session.original_name {
                 let src = session.source_path;
+                let expected_id = session.file_identity;
                 let tab_id = session.tab_id;
+                let op_dir = src.parent().map(Path::to_path_buf);
+                let op_load_gen = Some(session.load_gen);
                 let hwnd_raw = self.hwnd.0 as usize;
                 let q = self.bg_queue.clone();
                 let _ = thread::Builder::new().name("explorer-rename".into()).spawn(move || {
                     let opts = OpOptions { hwnd: Some(HWND(hwnd_raw as *mut _)), silent: false };
-                    let ev = match rename_item(&src, &new_name, opts) {
-                        Ok((new_path, undo)) => BgEvent::OpDone {
-                            tab_id,
-                            select_name: new_path.file_name().map(|n| n.to_string_lossy().into_owned()),
-                            start_rename: false,
-                            undo,
-                            error: None,
-                            refresh_all_bins: false,
-                            clear_cut: false,
-                            aborted: false,
-                        },
+                    let ev = match rename_item_verified(&src, expected_id, &new_name, opts) {
+                        Ok((new_path, undo)) => {
+                            let new_id = query_file_identity(&new_path);
+                            let pending = new_path.file_name().map(|n| PendingSelect {
+                                name: n.to_string_lossy().into_owned(),
+                                expected_dir: op_dir.clone(),
+                                expected_identity: new_id,
+                                start_rename: false,
+                            });
+                            BgEvent::OpDone {
+                                tab_id,
+                                op_dir,
+                                op_load_gen,
+                                pending,
+                                undo,
+                                error: None,
+                                refresh_all_bins: false,
+                                clear_cut: false,
+                                aborted: false,
+                            }
+                        }
                         Err(err) => BgEvent::OpDone {
                             tab_id,
-                            select_name: None,
-                            start_rename: false,
+                            op_dir,
+                            op_load_gen,
+                            pending: None,
                             undo: None,
                             error: Some(err),
                             refresh_all_bins: false,
@@ -3247,6 +3310,8 @@ impl ExplorerWindow {
                         let _ = PostMessageW(Some(HWND(hwnd_raw as *mut _)), WM_APP_BG_EVENT, WPARAM(0), LPARAM(0));
                     }
                 });
+            } else {
+                flush_deferred(self);
             }
             self.invalidate();
         }
@@ -3259,9 +3324,17 @@ impl ExplorerWindow {
         } else if role == EditRole::Search as usize && self.search_edit_tab.take().is_some() {
             unsafe { let _ = ShowWindow(self.search_edit, SW_HIDE); }
             self.invalidate();
-        } else if role == EditRole::Rename as usize && self.rename_session.take().is_some() {
-            unsafe { let _ = ShowWindow(self.rename_edit, SW_HIDE); }
-            self.invalidate();
+        } else if role == EditRole::Rename as usize {
+            if let Some(session) = self.rename_session.take() {
+                unsafe { let _ = ShowWindow(self.rename_edit, SW_HIDE); }
+                if let Some(idx) = self.tabs.iter().position(|t| t.id == session.tab_id) {
+                    if self.tabs[idx].deferred_refresh {
+                        self.tabs[idx].deferred_refresh = false;
+                        self.reload_tab(idx, true);
+                    }
+                }
+                self.invalidate();
+            }
         }
     }
 
@@ -3580,10 +3653,10 @@ impl ExplorerWindow {
                 }
             }
             ACT_OPEN_FILE_LOCATION => {
-                if let Some(parent) = entry.path.parent() {
+                if let Some(parent) = entry.path.parent().map(std::path::Path::to_path_buf) {
                     let name = entry.path.file_name().map(|n| n.to_string_lossy().into_owned());
-                    self.tabs[self.active_tab].pending_select = name;
-                    self.navigate_active(Location::Path(parent.to_path_buf()), true);
+                    self.navigate_active(Location::Path(parent), true);
+                    self.tabs[self.active_tab].pending_select = name.map(PendingSelect::by_name);
                 }
             }
             ACT_OPEN_WITH => {
@@ -3863,6 +3936,8 @@ impl ExplorerWindow {
         };
 
         let tab_id = self.tabs[self.active_tab].id;
+        let op_load_gen = Some(self.tabs[self.active_tab].load_gen);
+        let op_dir = Some(dest_dir.clone());
         let hwnd_raw = self.hwnd.0 as usize;
         let q = self.bg_queue.clone();
 
@@ -3877,8 +3952,9 @@ impl ExplorerWindow {
                     Ok(arr) => match paste_shell_array(&arr, &dest_dir, is_move, opts) {
                         Ok(outcome) => BgEvent::OpDone {
                             tab_id,
-                            select_name: None,
-                            start_rename: false,
+                            op_dir,
+                            op_load_gen,
+                            pending: None,
                             undo: outcome.undo,
                             error: None,
                             refresh_all_bins: false,
@@ -3887,8 +3963,9 @@ impl ExplorerWindow {
                         },
                         Err(e) => BgEvent::OpDone {
                             tab_id,
-                            select_name: None,
-                            start_rename: false,
+                            op_dir,
+                            op_load_gen,
+                            pending: None,
                             undo: None,
                             error: Some(e),
                             refresh_all_bins: false,
@@ -3898,8 +3975,9 @@ impl ExplorerWindow {
                     },
                     Err(e) => BgEvent::OpDone {
                         tab_id,
-                        select_name: None,
-                        start_rename: false,
+                        op_dir,
+                        op_load_gen,
+                        pending: None,
                         undo: None,
                         error: Some(format!("Paste marshal error: {e}")),
                         refresh_all_bins: false,
@@ -3925,6 +4003,8 @@ impl ExplorerWindow {
         clear_cut_on_ok: bool,
     ) {
         let tab_id = self.tabs[self.active_tab].id;
+        let op_load_gen = Some(self.tabs[self.active_tab].load_gen);
+        let op_dir = Some(dest_dir.clone());
         let hwnd_raw = self.hwnd.0 as usize;
         let q = self.bg_queue.clone();
         let _ = thread::Builder::new().name("explorer-op".into()).spawn(move || {
@@ -3937,8 +4017,9 @@ impl ExplorerWindow {
             let ev = match res {
                 Ok(outcome) => BgEvent::OpDone {
                     tab_id,
-                    select_name: None,
-                    start_rename: false,
+                    op_dir,
+                    op_load_gen,
+                    pending: None,
                     undo: outcome.undo,
                     error: None,
                     refresh_all_bins: false,
@@ -3947,8 +4028,9 @@ impl ExplorerWindow {
                 },
                 Err(e) => BgEvent::OpDone {
                     tab_id,
-                    select_name: None,
-                    start_rename: false,
+                    op_dir,
+                    op_load_gen,
+                    pending: None,
                     undo: None,
                     error: Some(e),
                     refresh_all_bins: false,
@@ -3990,6 +4072,8 @@ impl ExplorerWindow {
 
     fn spawn_delete(&mut self, sources: Vec<String>, permanent: bool) {
         let tab_id = self.tabs[self.active_tab].id;
+        let op_dir = self.tabs[self.active_tab].location.as_path().map(PathBuf::from);
+        let op_load_gen = Some(self.tabs[self.active_tab].load_gen);
         let hwnd_raw = self.hwnd.0 as usize;
         let q = self.bg_queue.clone();
         let _ = thread::Builder::new().name("explorer-del".into()).spawn(move || {
@@ -3997,8 +4081,9 @@ impl ExplorerWindow {
             let ev = match delete_items(&sources, permanent, opts) {
                 Ok(outcome) => BgEvent::OpDone {
                     tab_id,
-                    select_name: None,
-                    start_rename: false,
+                    op_dir,
+                    op_load_gen,
+                    pending: None,
                     undo: outcome.undo,
                     error: None,
                     refresh_all_bins: true,
@@ -4007,8 +4092,9 @@ impl ExplorerWindow {
                 },
                 Err(e) => BgEvent::OpDone {
                     tab_id,
-                    select_name: None,
-                    start_rename: false,
+                    op_dir,
+                    op_load_gen,
+                    pending: None,
                     undo: None,
                     error: Some(e),
                     refresh_all_bins: true,
@@ -4030,25 +4116,36 @@ impl ExplorerWindow {
             return;
         };
         let tab_id = self.tabs[self.active_tab].id;
+        let op_load_gen = Some(self.tabs[self.active_tab].load_gen);
         let hwnd_raw = self.hwnd.0 as usize;
         let q = self.bg_queue.clone();
         let _ = thread::Builder::new().name("explorer-mkdir".into()).spawn(move || {
             let opts = OpOptions { hwnd: Some(HWND(hwnd_raw as *mut _)), silent: false };
             let ev = match create_folder(&parent, "New folder", opts) {
-                Ok((created, undo)) => BgEvent::OpDone {
-                    tab_id,
-                    select_name: created.file_name().map(|n| n.to_string_lossy().into_owned()),
-                    start_rename: true,
-                    undo,
-                    error: None,
-                    refresh_all_bins: false,
-                    clear_cut: false,
-                    aborted: false,
-                },
+                Ok((created, undo)) => {
+                    let pending = created.file_name().map(|n| PendingSelect {
+                        name: n.to_string_lossy().into_owned(),
+                        expected_dir: Some(parent.clone()),
+                        expected_identity: query_file_identity(&created),
+                        start_rename: true,
+                    });
+                    BgEvent::OpDone {
+                        tab_id,
+                        op_dir: Some(parent),
+                        op_load_gen,
+                        pending,
+                        undo,
+                        error: None,
+                        refresh_all_bins: false,
+                        clear_cut: false,
+                        aborted: false,
+                    }
+                }
                 Err(e) => BgEvent::OpDone {
                     tab_id,
-                    select_name: None,
-                    start_rename: false,
+                    op_dir: Some(parent),
+                    op_load_gen,
+                    pending: None,
                     undo: None,
                     error: Some(e),
                     refresh_all_bins: false,
@@ -4070,25 +4167,36 @@ impl ExplorerWindow {
             return;
         };
         let tab_id = self.tabs[self.active_tab].id;
+        let op_load_gen = Some(self.tabs[self.active_tab].load_gen);
         let hwnd_raw = self.hwnd.0 as usize;
         let q = self.bg_queue.clone();
         let _ = thread::Builder::new().name("explorer-mkfile".into()).spawn(move || {
             let opts = OpOptions { hwnd: Some(HWND(hwnd_raw as *mut _)), silent: false };
             let ev = match create_file(&parent, base, ext, opts) {
-                Ok((created, undo)) => BgEvent::OpDone {
-                    tab_id,
-                    select_name: created.file_name().map(|n| n.to_string_lossy().into_owned()),
-                    start_rename: true,
-                    undo,
-                    error: None,
-                    refresh_all_bins: false,
-                    clear_cut: false,
-                    aborted: false,
-                },
+                Ok((created, undo)) => {
+                    let pending = created.file_name().map(|n| PendingSelect {
+                        name: n.to_string_lossy().into_owned(),
+                        expected_dir: Some(parent.clone()),
+                        expected_identity: query_file_identity(&created),
+                        start_rename: true,
+                    });
+                    BgEvent::OpDone {
+                        tab_id,
+                        op_dir: Some(parent),
+                        op_load_gen,
+                        pending,
+                        undo,
+                        error: None,
+                        refresh_all_bins: false,
+                        clear_cut: false,
+                        aborted: false,
+                    }
+                }
                 Err(e) => BgEvent::OpDone {
                     tab_id,
-                    select_name: None,
-                    start_rename: false,
+                    op_dir: Some(parent),
+                    op_load_gen,
+                    pending: None,
                     undo: None,
                     error: Some(e),
                     refresh_all_bins: false,
@@ -4112,16 +4220,42 @@ impl ExplorerWindow {
         let q = self.bg_queue.clone();
         let _ = thread::Builder::new().name("explorer-undo".into()).spawn(move || {
             let opts = OpOptions { hwnd: Some(HWND(hwnd_raw as *mut _)), silent: false };
-            let res = execute_undo(action, opts);
-            let ev = BgEvent::OpDone {
-                tab_id,
-                select_name: None,
-                start_rename: false,
-                undo: None,
-                error: res.err(),
-                refresh_all_bins: true,
-                clear_cut: false,
-                aborted: false,
+            let backup = action.clone();
+            let ev = match execute_undo(action, opts) {
+                Ok(true) => BgEvent::OpDone {
+                    tab_id,
+                    op_dir: None,
+                    op_load_gen: None,
+                    pending: None,
+                    undo: None,
+                    error: None,
+                    refresh_all_bins: true,
+                    clear_cut: false,
+                    aborted: false,
+                },
+                // Preserve the undo record if the user cancelled/aborted the undo operation!
+                Ok(false) => BgEvent::OpDone {
+                    tab_id,
+                    op_dir: None,
+                    op_load_gen: None,
+                    pending: None,
+                    undo: Some(backup),
+                    error: None,
+                    refresh_all_bins: true,
+                    clear_cut: false,
+                    aborted: false,
+                },
+                Err(e) => BgEvent::OpDone {
+                    tab_id,
+                    op_dir: None,
+                    op_load_gen: None,
+                    pending: None,
+                    undo: None,
+                    error: Some(e),
+                    refresh_all_bins: true,
+                    clear_cut: false,
+                    aborted: false,
+                },
             };
             if let Ok(mut lock) = q.lock() {
                 lock.push_back(ev);
@@ -4148,8 +4282,9 @@ impl ExplorerWindow {
             let res = restore_from_recycle_bin(HWND(hwnd_raw as *mut _), &names);
             let ev = BgEvent::OpDone {
                 tab_id,
-                select_name: None,
-                start_rename: false,
+                op_dir: None,
+                op_load_gen: None,
+                pending: None,
                 undo: None,
                 error: res.err(),
                 refresh_all_bins: true,
@@ -4173,8 +4308,9 @@ impl ExplorerWindow {
             let res = empty_recycle_bin(HWND(hwnd_raw as *mut _));
             let ev = BgEvent::OpDone {
                 tab_id,
-                select_name: None,
-                start_rename: false,
+                op_dir: None,
+                op_load_gen: None,
+                pending: None,
                 undo: None,
                 error: res.err(),
                 refresh_all_bins: true,
@@ -4413,6 +4549,7 @@ mod tests {
             entry_key: r"C:\FolderA\b.txt".into(),
             source_path: PathBuf::from(r"C:\FolderA\b.txt"),
             original_name: "b.txt".into(),
+            file_identity: None,
         };
         let folder_a = vec![mk(r"C:\FolderA\a.txt", "a.txt"), mk(r"C:\FolderA\b.txt", "b.txt")];
         let folder_b = vec![mk(r"C:\FolderB\other.txt", "other.txt"), mk(r"C:\FolderB\b.txt", "b.txt")];
@@ -4425,6 +4562,44 @@ mod tests {
         assert!(!validate_rename_commit(&session, 1, 8, &folder_a));
         // Rejected if entry identity is no longer present in the list
         assert!(!validate_rename_commit(&session, 1, 7, &folder_b));
+    }
+
+    /// Regression test for E1: verify_rename_identity rejects commit if the file on disk
+    /// was replaced with a different file (different OS file identity) or if identity is unknown.
+    #[test]
+    fn regression_e1_verify_rename_identity_rejects_replacement_and_unknown() {
+        let dir = std::env::temp_dir().join(format!("kimpor_e1_win_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let a = dir.join("a.txt");
+        let b = dir.join("b.txt");
+        std::fs::write(&a, b"original").unwrap();
+        std::fs::write(&b, b"replacement").unwrap();
+
+        let id_a = query_file_identity(&a).expect("query a");
+        let session = RenameSession {
+            tab_id: 1,
+            load_gen: 1,
+            entry_key: a.to_string_lossy().into_owned(),
+            source_path: a.clone(),
+            original_name: "a.txt".into(),
+            file_identity: Some(id_a),
+        };
+        assert!(verify_rename_identity(&session));
+
+        // Replace a.txt with b.txt (different file identity)
+        std::fs::remove_file(&a).unwrap();
+        std::fs::rename(&b, &a).unwrap();
+        assert!(!verify_rename_identity(&session), "must reject when file was replaced");
+
+        // Unknown identity at session start must also be refused
+        let unknown = RenameSession {
+            file_identity: None,
+            ..session
+        };
+        assert!(!verify_rename_identity(&unknown), "must refuse when identity is unknown");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Regression test for #26: Alt+F4 must NOT open address editor; must pass through to close window.
