@@ -738,4 +738,26 @@ mod tests {
         assert!(claim_startup_for_session(&dir, 0x9999_0001));
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn command_line_splitting_handles_quoted_and_unquoted_spaces() {
+        assert_eq!(
+            split_command_line(r#""C:\Program Files\App\app.exe" --minimized"#),
+            (
+                r"C:\Program Files\App\app.exe".to_string(),
+                Some("--minimized".to_string())
+            )
+        );
+        assert_eq!(
+            split_command_line(r"C:\Program Files\App\app.exe /tray"),
+            (
+                r"C:\Program Files\App\app.exe".to_string(),
+                Some("/tray".to_string())
+            )
+        );
+        assert_eq!(
+            split_command_line(r"C:\Tools\tool.exe"),
+            (r"C:\Tools\tool.exe".to_string(), None)
+        );
+    }
 }

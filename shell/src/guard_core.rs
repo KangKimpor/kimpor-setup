@@ -942,6 +942,389 @@ mod tests {
     }
 
     #[test]
+    fn already_running_shell_app_runtime_only_hides_desktop_without_restarting() {
+        let mut host = FakeHost::new();
+        host.shell_owner = ShellOwner::ShellAppRuntime;
+        host.runtime_running = true;
+        host.exits
+            .push_back((ShellExit::Exited(EXIT_SESSION_END), Duration::from_secs(5)));
+
+        assert_eq!(run_guard(&mut host), GuardOutcome::SessionEnded);
+        assert_eq!(
+            host.events,
+            vec!["hide_shell_app_runtime_desktop", "spawn_shell"]
+        );
+    }
+
+    #[test]
+    fn shift_at_sign_in_immediately_restores_explorer_and_ends_runtime_first() {
+        let mut host = FakeHost::new();
+        host.shift_held = true;
+        host.shell_owner = ShellOwner::ShellAppRuntime;
+        host.runtime_running = true;
+
+        let out = run_guard(&mut host);
+        assert_eq!(
+            out,
+            GuardOutcome::RestoredExplorer {
+                reason: FallbackReason::ShiftHeldAtSignIn,
+                attempts: 1,
+                registry_verified: true,
+                runtime_verified_gone: true,
+                explorer_verified: true,
+                folder_handlers_restored: true,
+            }
+        );
+        // Must delete Shell value and end ShellAppRuntime BEFORE launching explorer.exe, and never spawn shell.
+        assert_eq!(
+            host.events,
+            vec![
+                "stop_shell_and_dock",
+                "signal_ready",
+                "delete_shell_value",
+                "restore_folder_handlers",
+                "end_shell_app_runtime",
+                "launch_explorer",
+                "signal_restore_done",
+            ]
+        );
+    }
+
+    #[test]
+    fn missing_shell_immediately_restores_explorer_and_ends_runtime_before_explorer() {
+        let mut host = FakeHost::new();
+        host.shell_exists = false;
+
+        let out = run_guard(&mut host);
+        assert_eq!(
+            out,
+            GuardOutcome::RestoredExplorer {
+                reason: FallbackReason::ShellMissing,
+                attempts: 1,
+                registry_verified: true,
+                runtime_verified_gone: true,
+                explorer_verified: true,
+                folder_handlers_restored: true,
+            }
+        );
+        assert_eq!(
+            host.events,
+            vec![
+                "stop_shell_and_dock",
+                "signal_ready",
+                "delete_shell_value",
+                "restore_folder_handlers",
+                "end_shell_app_runtime",
+                "launch_explorer",
+                "signal_restore_done",
+            ]
+        );
+    }
+
+    #[test]
+    fn three_crashes_within_one_minute_ends_shell_app_runtime_before_launching_explorer() {
+        let mut host = FakeHost::new();
+        host.exits
+            .push_back((ShellExit::Exited(1), Duration::from_secs(5)));
+        host.exits
+            .push_back((ShellExit::Exited(0xC0000005), Duration::from_secs(10)));
+        host.exits
+            .push_back((ShellExit::Exited(2), Duration::from_secs(20)));
+
+        let out = run_guard(&mut host);
+        assert_eq!(
+            out,
+            GuardOutcome::RestoredExplorer {
+                reason: FallbackReason::CrashLoop {
+                    crashes: 3,
+                    last_code: 2,
+                },
+                attempts: 1,
+                registry_verified: true,
+                runtime_verified_gone: true,
+                explorer_verified: true,
+                folder_handlers_restored: true,
+            }
+        );
+        let mark_pos = host
+            .events
+            .iter()
+            .position(|e| e == "mark_startup_run")
+            .unwrap();
+        let start_rt_pos = host
+            .events
+            .iter()
+            .position(|e| e == "start_shell_app_runtime")
+            .unwrap();
+        let shell_pos = host.events.iter().position(|e| e == "spawn_shell").unwrap();
+        let del_pos = host
+            .events
+            .iter()
+            .position(|e| e == "delete_shell_value")
+            .unwrap();
+        let end_rt_pos = host
+            .events
+            .iter()
+            .position(|e| e == "end_shell_app_runtime")
+            .unwrap();
+        let exp_pos = host
+            .events
+            .iter()
+            .position(|e| e == "launch_explorer")
+            .unwrap();
+        assert!(mark_pos < start_rt_pos);
+        assert!(start_rt_pos < shell_pos);
+        assert!(del_pos < end_rt_pos);
+        assert!(end_rt_pos < exp_pos);
+    }
+
+    #[test]
+    fn crashes_spread_past_60s_window_do_not_trigger_fallback() {
+        let mut host = FakeHost::new();
+        host.exits
+            .push_back((ShellExit::Exited(1), Duration::from_secs(10)));
+        host.exits
+            .push_back((ShellExit::Exited(1), Duration::from_secs(10)));
+        host.exits
+            .push_back((ShellExit::Exited(1), Duration::from_secs(70)));
+        host.exits
+            .push_back((ShellExit::Exited(1), Duration::from_secs(10)));
+        host.exits
+            .push_back((ShellExit::Exited(EXIT_SESSION_END), Duration::from_secs(5)));
+
+        let out = run_guard(&mut host);
+        assert_eq!(out, GuardOutcome::SessionEnded);
+        assert!(!host.events.iter().any(|e| e == "launch_explorer"));
+    }
+
+    #[test]
+    fn shell_requesting_explorer_ends_runtime_before_launching_explorer() {
+        let mut host = FakeHost::new();
+        host.exits.push_back((
+            ShellExit::Exited(EXIT_RESTORE_EXPLORER),
+            Duration::from_secs(120),
+        ));
+
+        let out = run_guard(&mut host);
+        assert_eq!(
+            out,
+            GuardOutcome::RestoredExplorer {
+                reason: FallbackReason::ShellRequestedExplorer,
+                attempts: 1,
+                registry_verified: true,
+                runtime_verified_gone: true,
+                explorer_verified: true,
+                folder_handlers_restored: true,
+            }
+        );
+        let end_pos = host
+            .events
+            .iter()
+            .position(|e| e == "end_shell_app_runtime")
+            .unwrap();
+        let exp_pos = host
+            .events
+            .iter()
+            .position(|e| e == "launch_explorer")
+            .unwrap();
+        assert!(end_pos < exp_pos);
+    }
+
+    #[test]
+    fn spawn_or_wait_failure_ends_runtime_and_launches_explorer() {
+        for (exit, expected) in [
+            (ShellExit::SpawnFailed, FallbackReason::SpawnFailed),
+            (ShellExit::WaitFailed, FallbackReason::WaitFailed),
+        ] {
+            let mut host = FakeHost::new();
+            host.exits.push_back((exit, Duration::from_secs(0)));
+            let out = run_guard(&mut host);
+            assert_eq!(
+                out,
+                GuardOutcome::RestoredExplorer {
+                    reason: expected,
+                    attempts: 1,
+                    registry_verified: true,
+                    runtime_verified_gone: true,
+                    explorer_verified: true,
+                    folder_handlers_restored: true,
+                }
+            );
+            let end_pos = host
+                .events
+                .iter()
+                .position(|e| e == "end_shell_app_runtime")
+                .unwrap();
+            let exp_pos = host
+                .events
+                .iter()
+                .position(|e| e == "launch_explorer")
+                .unwrap();
+            assert!(end_pos < exp_pos);
+        }
+    }
+
+    #[test]
+    fn unexpected_zero_exit_still_counts_as_crash_not_black_screen() {
+        let mut host = FakeHost::new();
+        host.exits
+            .push_back((ShellExit::Exited(0), Duration::from_secs(1)));
+        host.exits
+            .push_back((ShellExit::Exited(0), Duration::from_secs(1)));
+        host.exits
+            .push_back((ShellExit::Exited(0), Duration::from_secs(1)));
+
+        let out = run_guard(&mut host);
+        assert_eq!(
+            out,
+            GuardOutcome::RestoredExplorer {
+                reason: FallbackReason::CrashLoop {
+                    crashes: 3,
+                    last_code: 0,
+                },
+                attempts: 1,
+                registry_verified: true,
+                runtime_verified_gone: true,
+                explorer_verified: true,
+                folder_handlers_restored: true,
+            }
+        );
+    }
+
+    #[test]
+    fn shift_held_during_restart_delay_ends_runtime_and_restores_explorer() {
+        let mut host = FakeHost::new();
+        host.shift_after_sleep = true;
+        host.exits
+            .push_back((ShellExit::Exited(1), Duration::from_secs(1)));
+
+        let out = run_guard(&mut host);
+        assert_eq!(
+            out,
+            GuardOutcome::RestoredExplorer {
+                reason: FallbackReason::ShiftHeldDuringRestart,
+                attempts: 1,
+                registry_verified: true,
+                runtime_verified_gone: true,
+                explorer_verified: true,
+                folder_handlers_restored: true,
+            }
+        );
+        let end_pos = host
+            .events
+            .iter()
+            .position(|e| e == "end_shell_app_runtime")
+            .unwrap();
+        let exp_pos = host
+            .events
+            .iter()
+            .position(|e| e == "launch_explorer")
+            .unwrap();
+        assert!(end_pos < exp_pos);
+    }
+
+    #[test]
+    fn registry_delete_error_still_ends_runtime_and_launches_explorer() {
+        let mut host = FakeHost::new();
+        host.shift_held = true;
+        host.shell_owner = ShellOwner::ShellAppRuntime;
+        host.runtime_running = true;
+        host.delete_result = Err("access denied".into());
+
+        let out = run_guard(&mut host);
+        assert_eq!(
+            out,
+            GuardOutcome::FallbackFailed {
+                reason: FallbackReason::ShiftHeldAtSignIn,
+                attempts: MAX_FALLBACK_ATTEMPTS,
+                registry_verified: false,
+                runtime_verified_gone: true,
+                explorer_verified: true,
+            }
+        );
+        assert!(host.recovery_shown);
+        let end_pos = host
+            .events
+            .iter()
+            .position(|e| e == "end_shell_app_runtime")
+            .unwrap();
+        let exp_pos = host
+            .events
+            .iter()
+            .position(|e| e == "launch_explorer")
+            .unwrap();
+        assert!(end_pos < exp_pos);
+    }
+
+    #[test]
+    fn manual_restore_ends_shell_app_runtime_and_launches_explorer_even_though_shell_window_exists()
+    {
+        // Explorer owns shell window -> do not relaunch Explorer or touch ShellAppRuntime.
+        let mut with_explorer = FakeHost::new();
+        with_explorer.shell_owner = ShellOwner::Explorer;
+        let rep = run_restore(&mut with_explorer);
+        assert!(rep.ok);
+        assert!(rep.registry_verified);
+        assert!(rep.runtime_verified_gone);
+        assert!(rep.explorer_verified);
+        assert!(!with_explorer.events.iter().any(|e| e == "end_shell_app_runtime"));
+        assert!(!with_explorer.events.iter().any(|e| e == "launch_explorer"));
+
+        // ShellAppRuntime owns shell window -> MUST end ShellAppRuntime first and launch Explorer!
+        let mut with_runtime = FakeHost::new();
+        with_runtime.shell_owner = ShellOwner::ShellAppRuntime;
+        with_runtime.runtime_running = true;
+        let rep = run_restore(&mut with_runtime);
+        assert!(rep.ok);
+        assert!(rep.registry_verified);
+        assert!(rep.runtime_verified_gone);
+        assert!(rep.explorer_verified);
+        assert_eq!(
+            with_runtime.events,
+            vec![
+                "ipc_restore",
+                "stop_shell_and_dock",
+                "delete_shell_value",
+                "restore_folder_handlers",
+                "end_shell_app_runtime",
+                "signal_ready",
+                "launch_explorer",
+            ]
+        );
+
+        // No shell window -> launch Explorer cleanly.
+        let mut with_none = FakeHost::new();
+        with_none.shell_owner = ShellOwner::None;
+        let rep = run_restore(&mut with_none);
+        assert!(rep.ok);
+        assert!(rep.registry_verified);
+        assert!(rep.runtime_verified_gone);
+        assert!(rep.explorer_verified);
+        assert_eq!(
+            with_none.events,
+            vec![
+                "ipc_restore",
+                "stop_shell_and_dock",
+                "delete_shell_value",
+                "restore_folder_handlers",
+                "end_shell_app_runtime",
+                "signal_ready",
+                "launch_explorer",
+            ]
+        );
+    }
+
+    #[test]
+    fn session_ending_stops_cleanly_without_restoring_explorer() {
+        let mut host = FakeHost::new();
+        host.exits
+            .push_back((ShellExit::SessionEnding, Duration::from_secs(10)));
+        assert_eq!(run_guard(&mut host), GuardOutcome::SessionEnded);
+        assert!(!host.events.iter().any(|e| e == "delete_shell_value"));
+        assert!(!host.events.iter().any(|e| e == "launch_explorer"));
+    }
+
+    #[test]
     fn pure_machine_window_pruning_boundary() {
         let mut m = GuardMachine::new(Duration::from_secs(60), 3);
         assert_eq!(

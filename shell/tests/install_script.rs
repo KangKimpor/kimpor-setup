@@ -334,11 +334,26 @@ fn install_preserves_existing_winlogon_values_versions_installs_and_restores_saf
 
 #[test]
 fn install_script_refuses_replace_shell_and_restore_together() {
+    let dst = temp_dir("both-dst");
+    let cfg = temp_dir("both-cfg");
+    let sm = temp_dir("both-sm");
+    let reg = ThrowawayRegGuard::new("both");
     let out = run_ps(&[
         "-File",
         &install_script().to_string_lossy(),
         "-ReplaceShell",
         "-Restore",
+        "-InstallDir",
+        &dst.to_string_lossy(),
+        "-ConfigDir",
+        &cfg.to_string_lossy(),
+        "-StartMenuDir",
+        &sm.to_string_lossy(),
+        "-RegistryRoot",
+        &reg.root_subkey,
     ]);
     assert!(!out.status.success());
+    let _ = std::fs::remove_dir_all(&dst);
+    let _ = std::fs::remove_dir_all(&cfg);
+    let _ = std::fs::remove_dir_all(&sm);
 }
