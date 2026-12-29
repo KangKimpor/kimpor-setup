@@ -192,7 +192,7 @@ fn query_explorer_location(target_hwnd: isize) -> Option<ExplorerLocation> {
 
                 // Preserve single-item selection (e.g. "Show in Folder") when present.
                 let selected_file = fv
-                    .Items::<IShellItemArray>(SVGIO_SELECTION.0 as u32)
+                    .Items::<IShellItemArray>(SVGIO_SELECTION)
                     .ok()
                     .and_then(|arr| {
                         let n = arr.GetCount().ok()?;

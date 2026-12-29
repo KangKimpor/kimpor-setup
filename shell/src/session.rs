@@ -366,7 +366,8 @@ pub fn fit_popup_above_anchor(
 }
 
 pub fn compute_work_area(monitor: RECT, taskbar_height_px: i32) -> RECT {
-    let h = taskbar_height_px.clamp(0, (monitor.bottom - monitor.top) / 2);
+    let max_h = ((monitor.bottom - monitor.top) / 2).max(0);
+    let h = taskbar_height_px.clamp(0, max_h);
     RECT {
         left: monitor.left,
         top: monitor.top,
