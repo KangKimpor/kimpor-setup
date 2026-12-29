@@ -7,7 +7,7 @@ use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use windows::core::{Interface, HSTRING, PCWSTR};
 use windows::Win32::Foundation::{FILETIME, MAX_PATH, PROPERTYKEY};
 use windows::Win32::Storage::FileSystem::{
@@ -569,83 +569,242 @@ pub fn enumerate_recent(limit: usize, cancel: &AtomicBool) -> Vec<FileEntry> {
     let Some(recent_dir) = KnownFolders::resolve().recent else {
         return Vec::new();
     };
-    let Ok(mut lnks) = enumerate_directory(&recent_dir, false, cancel) else {
-        return Vec::new();
-    };
+    let mut lnks = scan_recent_links(&recent_dir, cancel);
     lnks.sort_by(|a, b| b.modified.cmp(&a.modified));
 
     let mut out = Vec::new();
     let mut seen = std::collections::HashSet::new();
-    unsafe {
-        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-        for lnk in lnks {
-            if cancel.load(Ordering::Relaxed) || out.len() >= limit {
-                break;
+    let n = lnks.len();
+    if n > 0 {
+        let workers = std::thread::available_parallelism()
+            .map(|p| p.get())
+            .unwrap_or(1)
+            .min(8)
+            .min(n);
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let (tx, rx) = std::sync::mpsc::channel::<(usize, Option<PathBuf>)>();
+        std::thread::scope(|scope| {
+            for _ in 0..workers {
+                let tx = tx.clone();
+                let next = &next;
+                let links = &lnks;
+                scope.spawn(move || {
+                    unsafe {
+                        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+                        let link = CoCreateInstance::<_, IShellLinkW>(
+                            &ShellLink,
+                            None,
+                            CLSCTX_INPROC_SERVER,
+                        )
+                        .ok();
+                        let persist = link.as_ref().and_then(|l| l.cast::<IPersistFile>().ok());
+                        if let (Some(link), Some(persist)) = (&link, &persist) {
+                            let mut buf = [0u16; MAX_PATH as usize * 2];
+                            loop {
+                                let i = next.fetch_add(1, Ordering::Relaxed);
+                                if i >= links.len() {
+                                    break;
+                                }
+                                let recent = &links[i];
+                                let target = match lnk_cache_lookup(recent.modified, &recent.path) {
+                                    Some(cached) => cached,
+                                    None => {
+                                        let resolved = resolve_lnk_into(
+                                            link,
+                                            persist,
+                                            &mut buf,
+                                            &recent.path,
+                                        );
+                                        lnk_cache_store(recent.modified, &recent.path, &resolved);
+                                        resolved
+                                    }
+                                };
+                                if tx.send((i, target)).is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                        CoUninitialize();
+                    }
+                });
             }
-            if !lnk.extension.eq_ignore_ascii_case("lnk") {
-                continue;
+            drop(tx);
+
+            // Process results in order as workers resolve them, stopping as soon as enough
+            // shortcuts have been resolved; warm workers exit once the receiver is dropped.
+            let mut slots: Vec<Option<Option<PathBuf>>> = (0..n).map(|_| None).collect();
+            let mut idx = 0usize;
+            while idx < n && out.len() < limit && !cancel.load(Ordering::Relaxed) {
+                while slots[idx].is_none() {
+                    match rx.recv() {
+                        Ok((i, target)) => {
+                            if i < n {
+                                slots[i] = Some(target);
+                            }
+                        }
+                        Err(_) => break,
+                    }
+                }
+                let lnk = &lnks[idx];
+                idx += 1;
+                let Some(Some(target)) = slots[idx - 1].take() else {
+                    continue;
+                };
+                let key = target.to_string_lossy().into_owned();
+                let key_lc = key.to_ascii_lowercase();
+                if !seen.insert(key_lc) {
+                    continue;
+                }
+                let Ok(meta) = std::fs::metadata(to_long_path(&target)) else {
+                    continue;
+                };
+                let is_dir = meta.is_dir();
+                let name = target
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| key.clone());
+                let ext = if is_dir {
+                    String::new()
+                } else {
+                    target
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .unwrap_or("")
+                        .to_string()
+                };
+                let parent_loc = target
+                    .parent()
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                out.push(FileEntry {
+                    name,
+                    path: target,
+                    parsing_name: key.clone(),
+                    key,
+                    is_dir,
+                    is_container: is_dir || ext.eq_ignore_ascii_case("zip"),
+                    is_hidden: false,
+                    is_system: false,
+                    is_readonly: meta.permissions().readonly(),
+                    is_reparse_point: false,
+                    size: if is_dir { 0 } else { meta.len() },
+                    modified: lnk.modified,
+                    created: 0,
+                    file_type: fast_file_type(&ext, is_dir),
+                    extension: Arc::from(ext),
+                    original_location: parent_loc,
+                    date_deleted: 0,
+                    is_virtual: false,
+                });
             }
-            let Some(target) = resolve_lnk(&lnk.path) else {
-                continue;
-            };
-            let key_lc = target.to_string_lossy().to_ascii_lowercase();
-            if !seen.insert(key_lc) {
-                continue;
-            }
-            let Ok(meta) = std::fs::metadata(to_long_path(&target)) else {
-                continue;
-            };
-            let is_dir = meta.is_dir();
-            let name = target
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_else(|| target.to_string_lossy().into_owned());
-            let ext = if is_dir {
-                String::new()
-            } else {
-                target
-                    .extension()
-                    .and_then(|e| e.to_str())
-                    .unwrap_or("")
-                    .to_string()
-            };
-            let parent_loc = target
-                .parent()
-                .map(|p| p.to_string_lossy().into_owned())
-                .unwrap_or_default();
-            let key = target.to_string_lossy().into_owned();
-            out.push(FileEntry {
-                name,
-                path: target,
-                parsing_name: key.clone(),
-                key,
-                is_dir,
-                is_container: is_dir || ext.eq_ignore_ascii_case("zip"),
-                is_hidden: false,
-                is_system: false,
-                is_readonly: meta.permissions().readonly(),
-                is_reparse_point: false,
-                size: if is_dir { 0 } else { meta.len() },
-                modified: lnk.modified,
-                created: 0,
-                file_type: fast_file_type(&ext, is_dir),
-                extension: Arc::from(ext),
-                original_location: parent_loc,
-                date_deleted: 0,
-                is_virtual: false,
-            });
-        }
-        CoUninitialize();
+            drop(rx);
+        });
     }
     out
 }
 
-unsafe fn resolve_lnk(path: &Path) -> Option<PathBuf> {
-    let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).ok()?;
-    let persist: IPersistFile = link.cast().ok()?;
+struct RecentLink {
+    path: PathBuf,
+    modified: u64,
+}
+
+/// Process-wide cache of resolved shortcut targets, invalidated when a `.lnk`'s last-write
+/// time changes. Shell link parsing (`IPersistFile::Load`) is the dominant startup cost and
+/// the same shortcuts are re-read on every sidebar refresh.
+fn lnk_cache() -> &'static std::sync::Mutex<HashMap<u64, HashMap<PathBuf, Option<PathBuf>>>> {
+    static CACHE: OnceLock<std::sync::Mutex<HashMap<u64, HashMap<PathBuf, Option<PathBuf>>>>> =
+        OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+
+fn lnk_cache_lookup(modified: u64, path: &Path) -> Option<Option<PathBuf>> {
+    let guard = lnk_cache().lock().ok()?;
+    guard.get(&modified)?.get(path).cloned()
+}
+
+fn lnk_cache_store(modified: u64, path: &Path, resolved: &Option<PathBuf>) {
+    let Ok(mut guard) = lnk_cache().lock() else {
+        return;
+    };
+    let total: usize = guard.values().map(|m| m.len()).sum();
+    if total >= 1024 {
+        guard.clear();
+    }
+    guard
+        .entry(modified)
+        .or_default()
+        .insert(path.to_path_buf(), resolved.clone());
+}
+
+/// Scans the Recent folder for visible, non-directory `.lnk` files without building full
+/// `FileEntry` values for skipped items.
+fn scan_recent_links(dir: &Path, cancel: &AtomicBool) -> Vec<RecentLink> {
+    let long_dir = to_long_path(dir);
+    let mut pattern = long_dir;
+    pattern.push("*");
+    let wide: Vec<u16> = OsStr::new(&pattern).encode_wide().chain([0]).collect();
+    let mut out = Vec::new();
+    let mut data = WIN32_FIND_DATAW::default();
+    unsafe {
+        let handle = match FindFirstFileExW(
+            PCWSTR(wide.as_ptr()),
+            FindExInfoBasic,
+            (&mut data as *mut WIN32_FIND_DATAW).cast(),
+            FindExSearchNameMatch,
+            None,
+            FIND_FIRST_EX_LARGE_FETCH,
+        ) {
+            Ok(h) => h,
+            Err(_) => return out,
+        };
+        let display_dir = strip_verbatim_prefix(dir);
+        let dir_has_sep = display_dir.ends_with('\\') || display_dir.ends_with('/');
+        loop {
+            if cancel.load(Ordering::Relaxed) {
+                break;
+            }
+            let len = data.cFileName.iter().position(|&c| c == 0).unwrap_or(data.cFileName.len());
+            let name = String::from_utf16_lossy(&data.cFileName[..len]);
+            if name != "." && name != ".." {
+                let attrs = data.dwFileAttributes;
+                let is_dir = (attrs & FILE_ATTRIBUTE_DIRECTORY.0) != 0;
+                let is_hidden = (attrs & FILE_ATTRIBUTE_HIDDEN.0) != 0;
+                let is_system = (attrs & FILE_ATTRIBUTE_SYSTEM.0) != 0;
+                let is_lnk = match name.rfind('.') {
+                    Some(dot) if dot > 0 => name[dot + 1..].eq_ignore_ascii_case("lnk"),
+                    _ => false,
+                };
+                if !is_dir && !is_hidden && !is_system && is_lnk {
+                    let mut key = String::with_capacity(display_dir.len() + 1 + name.len());
+                    key.push_str(&display_dir);
+                    if !display_dir.is_empty() && !dir_has_sep {
+                        key.push('\\');
+                    }
+                    key.push_str(&name);
+                    out.push(RecentLink {
+                        path: PathBuf::from(key),
+                        modified: ft_to_u64(data.ftLastWriteTime),
+                    });
+                }
+            }
+            if FindNextFileW(handle, &mut data).is_err() {
+                break;
+            }
+        }
+        let _ = FindClose(handle);
+    }
+    out
+}
+
+unsafe fn resolve_lnk_into(
+    link: &IShellLinkW,
+    persist: &IPersistFile,
+    buf: &mut [u16; MAX_PATH as usize * 2],
+    path: &Path,
+) -> Option<PathBuf> {
     persist.Load(&HSTRING::from(path.as_os_str()), STGM_READ).ok()?;
-    let mut buf = [0u16; MAX_PATH as usize * 2];
-    link.GetPath(&mut buf, std::ptr::null_mut(), 0).ok()?;
+    buf.fill(0);
+    link.GetPath(buf, std::ptr::null_mut(), 0).ok()?;
     let len = buf.iter().position(|&c| c == 0).unwrap_or(0);
     if len == 0 {
         return None;
@@ -886,6 +1045,40 @@ mod tests {
 
         let names: Vec<&str> = found.iter().map(|e| e.name.as_str()).collect();
         assert_eq!(names, vec!["target_in_sub.txt"]);
+    }
+
+    #[test]
+    fn scan_recent_links_filters_to_visible_lnk_files() {
+        let dir = std::env::temp_dir().join(format!("kimpor-recent-scan-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("folder.lnk")).unwrap();
+        for name in ["One.lnk", "two.LNK", "notes.txt", ".invisible", "noext"] {
+            std::fs::File::create(dir.join(name)).unwrap();
+        }
+        let cancel = AtomicBool::new(false);
+        let mut links = scan_recent_links(&dir, &cancel);
+        links.sort_by(|a, b| a.path.cmp(&b.path));
+        let names: Vec<String> = links
+            .iter()
+            .map(|l| l.path.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, vec!["One.lnk", "two.LNK"]);
+        assert!(links.iter().all(|l| l.path.starts_with(&dir)));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn shortcut_cache_is_keyed_by_modified_time_and_path() {
+        let stamp = u64::MAX - 77;
+        let path = PathBuf::from(r"C:\kimpor-test-cache\sample.lnk");
+        assert_eq!(lnk_cache_lookup(stamp, &path), None);
+        let target = Some(PathBuf::from(r"C:\Windows\notepad.exe"));
+        lnk_cache_store(stamp, &path, &target);
+        assert_eq!(lnk_cache_lookup(stamp, &path), Some(target.clone()));
+        // A different last-write time must not reuse the stale entry.
+        assert_eq!(lnk_cache_lookup(stamp - 1, &path), None);
+        lnk_cache_store(stamp - 1, &path, &None);
+        assert_eq!(lnk_cache_lookup(stamp - 1, &path), Some(None));
     }
 
     #[test]
