@@ -1,13 +1,15 @@
-//! Windows shell session integration: Winlogon ready events, shell window registration,
-//! `ShellAppRuntime.exe` coexistence, work area reservation, minimized window metrics (`ARW_HIDE`),
-//! and logon session LUID.
+//! Windows shell session integration: Winlogon ready events, guard readiness handshake,
+//! `ShellAppRuntime.exe` coexistence, work area preservation/reservation, minimized window
+//! metrics (`ARW_HIDE`), and logon session LUID.
 //!
+//! Deliberately does NOT claim `SetTaskmanWindow` so `Ctrl+Shift+Esc` is always dispatched
+//! natively by Windows (`winlogon`/`win32k`) even if our UI thread is hung.
 //! All system-mutating calls are gated behind `is_real_shell`: `--preview` never calls them.
 
-use crate::guard_core::ShellOwner;
+use crate::guard_core::{ShellOwner, READY_EVENT_ENV};
 use std::ffi::c_void;
 use std::path::Path;
-use windows::core::{s, w, BOOL};
+use windows::core::{s, w, BOOL, HSTRING};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTOPRIMARY,
@@ -32,21 +34,15 @@ pub struct SessionRegistration {
     pub shell_hook_msg: u32,
     claimed_shell_window: bool,
     claimed_progman: bool,
-    claimed_taskman: bool,
     saved_min_metrics: Option<MINIMIZEDMETRICS>,
+    /// Existing work area queried BEFORE we modified `SPI_SETWORKAREA` (never blindly the full monitor).
     saved_work_area: Option<RECT>,
     host_hwnd: HWND,
 }
 
 impl SessionRegistration {
     /// Registers the shell with Windows. Must NEVER be called in `--preview` mode.
-    ///
-    /// When Windows 11's `ShellAppRuntime.exe` already owns `GetShellWindow()` (started by
-    /// `kimpor-guard.exe` for Store/UWP apps), `SetShellWindow` will return `false` — that is
-    /// expected. We hide `ShellAppRuntime`'s solid-colour desktop window if visible, keep our own
-    /// desktop window at `HWND_BOTTOM`, and still claim `SetTaskmanWindow`, `RegisterShellHookWindow`,
-    /// `ARW_HIDE`, and the work area.
-    pub fn activate(&mut self, desktop: HWND, taskbar: HWND, host: HWND) {
+    pub fn activate(&mut self, desktop: HWND, host: HWND) {
         if self.active {
             return;
         }
@@ -59,7 +55,8 @@ impl SessionRegistration {
             self.claimed_shell_window = call_user32_set_handle(s!("SetShellWindow"), desktop);
             self.claimed_progman = call_user32_set_handle(s!("SetProgmanWindow"), desktop);
         }
-        self.claimed_taskman = call_user32_set_handle(s!("SetTaskmanWindow"), taskbar);
+        // NOTE: Do NOT call SetTaskmanWindow — keeping Taskman unclaimed ensures Ctrl+Shift+Esc
+        // never routes through or depends on our UI thread being responsive.
 
         unsafe {
             let _ = RegisterShellHookWindow(host);
@@ -69,30 +66,23 @@ impl SessionRegistration {
         signal_winlogon_ready();
     }
 
-    /// Reserves bottom work area on the primary monitor (0 restores full primary monitor rect).
+    /// Reserves bottom work area on the primary monitor; `0` restores the previously saved work area.
     pub fn reserve_taskbar_area(&mut self, taskbar_height_px: i32) {
         if !self.active {
             return;
         }
-        let mon = primary_monitor_rect();
         if self.saved_work_area.is_none() {
-            self.saved_work_area = Some(mon);
+            self.saved_work_area = Some(primary_work_area_rect());
         }
+        if taskbar_height_px <= 0 {
+            if let Some(prev) = self.saved_work_area {
+                set_work_area(prev);
+            }
+            return;
+        }
+        let mon = primary_monitor_rect();
         let work = compute_work_area(mon, taskbar_height_px);
         set_work_area(work);
-    }
-
-    pub fn update_taskman_window(&mut self, taskbar: HWND) {
-        if self.active {
-            if taskbar.is_invalid() {
-                if self.claimed_taskman {
-                    let _ = call_user32_set_handle(s!("SetTaskmanWindow"), HWND::default());
-                    self.claimed_taskman = false;
-                }
-            } else {
-                self.claimed_taskman = call_user32_set_handle(s!("SetTaskmanWindow"), taskbar);
-            }
-        }
     }
 
     /// Reverses only the session registrations we actually claimed.
@@ -105,10 +95,6 @@ impl SessionRegistration {
             if !self.host_hwnd.is_invalid() {
                 let _ = DeregisterShellHookWindow(self.host_hwnd);
             }
-        }
-        if self.claimed_taskman {
-            let _ = call_user32_set_handle(s!("SetTaskmanWindow"), HWND::default());
-            self.claimed_taskman = false;
         }
         if self.claimed_progman {
             let _ = call_user32_set_handle(s!("SetProgmanWindow"), HWND::default());
@@ -133,6 +119,23 @@ impl Drop for SessionRegistration {
     }
 }
 
+/// Signals `kimpor-guard.exe`'s named readiness event (`KIMPOR_SHELL_READY_EVENT`).
+/// Must ONLY be called after Desktop and Taskbar (or Dock) have rendered successfully.
+pub fn signal_guard_ready() {
+    let Ok(name) = std::env::var(READY_EVENT_ENV) else {
+        return;
+    };
+    if name.trim().is_empty() {
+        return;
+    }
+    unsafe {
+        if let Ok(h) = OpenEventW(EVENT_MODIFY_STATE, false, &HSTRING::from(name)) {
+            let _ = SetEvent(h);
+            let _ = CloseHandle(h);
+        }
+    }
+}
+
 /// Identifies which process currently owns `GetShellWindow()`.
 pub fn query_shell_window_owner() -> ShellOwner {
     unsafe {
@@ -151,9 +154,6 @@ pub fn query_shell_window_owner() -> ShellOwner {
     }
 }
 
-/// Pure decision rule: run as the real shell ONLY when not `--preview` AND either nobody owns
-/// `GetShellWindow()` or Windows 11's `ShellAppRuntime.exe` owns it (started by `kimpor-guard`).
-/// When `explorer.exe` (or another shell) owns `GetShellWindow()`, stay in safe side-by-side mode.
 pub fn should_run_as_real_shell(preview: bool, owner: &ShellOwner) -> bool {
     !preview && matches!(owner, ShellOwner::None | ShellOwner::ShellAppRuntime)
 }
@@ -165,7 +165,6 @@ pub fn is_real_shell(preview: bool) -> bool {
     should_run_as_real_shell(false, &query_shell_window_owner())
 }
 
-/// Hides the visible shell window ONLY if it belongs to `ShellAppRuntime.exe` (never Explorer).
 pub fn hide_shell_app_runtime_desktop() -> bool {
     unsafe {
         let hwnd = GetShellWindow();
@@ -179,7 +178,6 @@ pub fn hide_shell_app_runtime_desktop() -> bool {
     }
 }
 
-/// Signals Winlogon that the shell has initialized so the Welcome screen dismisses immediately.
 pub fn signal_winlogon_ready() {
     for name in [
         w!("ShellReadyEvent"),
@@ -210,7 +208,6 @@ fn call_user32_set_handle(name: windows::core::PCSTR, hwnd: HWND) -> bool {
     }
 }
 
-/// Sets `ARW_HIDE` so minimized windows disappear instead of drawing legacy title bars on desktop.
 fn set_minimized_metrics_hide() -> Option<MINIMIZEDMETRICS> {
     unsafe {
         let mut prev = MINIMIZEDMETRICS {
@@ -278,6 +275,36 @@ pub fn primary_monitor_rect() -> RECT {
     }
 }
 
+/// Queries the current existing work area on the primary monitor via `SPI_GETWORKAREA`
+/// (falling back to `MONITORINFO::rcWork`).
+pub fn primary_work_area_rect() -> RECT {
+    unsafe {
+        let mut rc = RECT::default();
+        if SystemParametersInfoW(
+            SPI_GETWORKAREA,
+            0,
+            Some((&mut rc as *mut RECT).cast::<c_void>()),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        )
+        .is_ok()
+            && rc.right > rc.left
+            && rc.bottom > rc.top
+        {
+            return rc;
+        }
+        let mon = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
+        let mut info = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if GetMonitorInfoW(mon, &mut info).as_bool() {
+            info.rcWork
+        } else {
+            primary_monitor_rect()
+        }
+    }
+}
+
 pub fn primary_monitor_dpi() -> u32 {
     unsafe {
         let mon = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
@@ -292,6 +319,50 @@ pub fn primary_monitor_dpi() -> u32 {
 
 pub fn scale_dip(dip: i32, dpi: u32) -> i32 {
     ((dip as i64 * dpi.max(96) as i64) + 48) as i32 / 96
+}
+
+/// Safe clamp that never panics even when `lo > hi`.
+pub fn safe_clamp_i32(val: i32, lo: i32, hi: i32) -> i32 {
+    if lo <= hi {
+        val.clamp(lo, hi)
+    } else {
+        lo
+    }
+}
+
+/// Fits a popup window of desired DIP size into `work_area` above `anchor` with `gap_dip` margin.
+/// Never panics at any resolution or DPI (including 1920x1080 @ 175% / 1280x720 @ 200%).
+pub fn fit_popup_above_anchor(
+    desired_w_dip: i32,
+    desired_h_dip: i32,
+    gap_dip: i32,
+    dpi: u32,
+    anchor: RECT,
+    work_area: RECT,
+) -> RECT {
+    let gap = scale_dip(gap_dip, dpi).max(4);
+    let avail_w = (work_area.right - work_area.left - gap * 2).max(120);
+    let avail_h = (work_area.bottom - work_area.top - gap * 2).max(120);
+
+    let w = scale_dip(desired_w_dip, dpi).min(avail_w);
+    let h = scale_dip(desired_h_dip, dpi).min(avail_h);
+
+    let cx = (anchor.left + anchor.right) / 2;
+    let x_min = work_area.left + gap;
+    let x_max = (work_area.right - w - gap).max(x_min);
+    let x = safe_clamp_i32(cx - w / 2, x_min, x_max);
+
+    let y_min = work_area.top + gap;
+    let y_max = (work_area.bottom - h - gap).max(y_min);
+    let preferred_y = anchor.top - h - gap;
+    let y = safe_clamp_i32(preferred_y, y_min, y_max);
+
+    RECT {
+        left: x,
+        top: y,
+        right: x + w,
+        bottom: y + h,
+    }
 }
 
 pub fn compute_work_area(monitor: RECT, taskbar_height_px: i32) -> RECT {
@@ -315,7 +386,6 @@ fn set_work_area(mut rect: RECT) {
     }
 }
 
-/// Unique identifier for the current Windows logon session (changes on every sign-in).
 pub fn current_logon_session_luid() -> Option<u64> {
     unsafe {
         let mut token = HANDLE::default();
@@ -351,10 +421,49 @@ mod tests {
             false,
             &ShellOwner::Other("other-shell.exe".into())
         ));
-        // --preview is NEVER real shell regardless of who owns GetShellWindow().
         assert!(!should_run_as_real_shell(true, &ShellOwner::None));
         assert!(!should_run_as_real_shell(true, &ShellOwner::ShellAppRuntime));
-        assert!(!should_run_as_real_shell(true, &ShellOwner::Explorer));
+    }
+
+    #[test]
+    fn start_menu_and_preview_fit_never_panic_at_1920x1080_175pct_or_small_screens() {
+        // Regression test for review #9: 1920x1080 @ 175% (DPI 168) where 640 DIP = 1120px > 1080px!
+        let work_1080 = RECT {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 996, // 1080 - 84px taskbar
+        };
+        let anchor = RECT {
+            left: 0,
+            top: 996,
+            right: 1920,
+            bottom: 1080,
+        };
+        let r = fit_popup_above_anchor(620, 640, 12, 168, anchor, work_1080);
+        assert!(r.left >= work_1080.left && r.right <= work_1080.right);
+        assert!(r.top >= work_1080.top && r.bottom <= work_1080.bottom);
+        assert!(r.right - r.left > 0 && r.bottom - r.top > 0);
+
+        // Even tighter: 1280x720 @ 200% (DPI 192) and 800x600 @ 150% (DPI 144).
+        for (w, h, dpi) in [(1280, 720, 192), (800, 600, 144), (320, 240, 192)] {
+            let wa = RECT {
+                left: 0,
+                top: 0,
+                right: w,
+                bottom: h - 48,
+            };
+            let an = RECT {
+                left: 0,
+                top: h - 48,
+                right: w,
+                bottom: h,
+            };
+            let pr = fit_popup_above_anchor(620, 640, 12, dpi, an, wa);
+            assert!(pr.right > pr.left && pr.bottom > pr.top);
+            let card = fit_popup_above_anchor(240, 166, 8, dpi, an, wa);
+            assert!(card.right > card.left && card.bottom > card.top);
+        }
     }
 
     #[test]

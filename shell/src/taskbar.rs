@@ -1,12 +1,23 @@
-//! Windows 11 style Direct2D + DirectWrite taskbar with centred icons, hover window preview
-//! (using live DWM thumbnails), hosted tray icons, system indicators (network, volume, battery),
-//! locale clock/date, Show Desktop strip, and right-click switching to Kimpor's Dock.
+//! Windows 11 style Direct2D + DirectWrite taskbar with centred icons, overflow paging,
+//! unlimited floating tray overflow flyout, live DWM hover previews, system indicators,
+//! locale clock/date, Show Desktop strip, and re-entrancy-safe menus.
+//!
+//! Fixes from review round 1:
+//! - Propagates Direct2D render-target creation failure and signals first successful `EndDraw`
+//!   so `kimpor-guard` knows the taskbar actually painted (#3).
+//! - Uses `fit_popup_above_anchor` so hover preview and tray overflow never panic at any DPI (#9).
+//! - In `--preview`: disables volume control, dock switching, window closing, and disk writes (#12).
+//! - Unlimited tray overflow flyout + `<`/`>` taskbar button paging when bar is full (#13).
+//! - Snapshots menu targets before releasing `&mut TaskbarWindow` for `TrackPopupMenu`/`MessageBoxW` (#32).
 
 use crate::d2d::{
     bitmap_from_bgra, create_hwnd_target_from, draw_start_logo, draw_text, fill_rect, fill_rounded,
     rect_f, stroke_rounded, D2d,
 };
-use crate::session::{scale_dip, TASKBAR_HEIGHT_DIP};
+use crate::session::{
+    fit_popup_above_anchor, primary_monitor_dpi, primary_monitor_rect, primary_work_area_rect,
+    scale_dip, TASKBAR_HEIGHT_DIP,
+};
 use crate::theme::{apply_dwm_style, rgba, Theme};
 use crate::tray_host::{self, TrayIcon};
 use crate::util::{
@@ -42,9 +53,11 @@ pub const WM_TASKBAR_OPEN_START: u32 = WM_APP + 61;
 pub const WM_TASKBAR_SHOW_DESKTOP: u32 = WM_APP + 62;
 pub const WM_TASKBAR_USE_DOCK: u32 = WM_APP + 63;
 pub const WM_TASKBAR_RESTORE_EXPLORER: u32 = WM_APP + 64;
+pub const WM_TASKBAR_PAINTED_OK: u32 = WM_APP + 65;
 
 const TIMER_POLL_WINDOWS: usize = 1;
 const TIMER_POLL_STATUS: usize = 2;
+const INLINE_TRAY_COUNT: usize = 4;
 
 #[derive(Clone, Debug)]
 pub struct PinnedTaskbarApp {
@@ -68,6 +81,8 @@ struct TaskButton {
 enum HoverTarget {
     Start,
     Search,
+    ScrollPrev,
+    ScrollNext,
     App(usize),
     TrayOverflow,
     Tray(u32),
@@ -89,6 +104,7 @@ pub struct TaskbarWindow {
     theme: Theme,
     factory: ID2D1Factory1,
     rt: Option<ID2D1HwndRenderTarget>,
+    painted_once: bool,
     font_clock_time: Option<IDWriteTextFormat>,
     font_clock_date: Option<IDWriteTextFormat>,
     font_icon: Option<IDWriteTextFormat>,
@@ -102,8 +118,8 @@ pub struct TaskbarWindow {
     id_cache: HashMap<isize, AppId>,
     flashing: HashSet<isize>,
     buttons: Vec<TaskButton>,
+    app_scroll: usize,
     tray_icons: Vec<TrayIcon>,
-    tray_overflow_open: bool,
 
     raw_icons: HashMap<String, RgbaIcon>,
     bitmaps: HashMap<String, ID2D1Bitmap>,
@@ -112,8 +128,8 @@ pub struct TaskbarWindow {
     status: SystemStatus,
     hover: Option<HoverTarget>,
 
-    // Hover preview popup
     preview_popup: Option<Box<HoverPreview>>,
+    tray_overflow_popup: Option<Box<TrayOverflowPopup>>,
 
     rx: Receiver<WorkerMsg>,
     tx: Sender<WorkerMsg>,
@@ -129,11 +145,16 @@ impl TaskbarWindow {
         theme: Theme,
     ) -> windows::core::Result<Box<Self>> {
         let (tx, rx) = mpsc::channel();
-        let dpi = crate::session::primary_monitor_dpi();
-        let pins = load_taskbar_pins(&config_dir);
+        let dpi = primary_monitor_dpi();
+        let pins = if preview {
+            default_taskbar_pins()
+        } else {
+            load_taskbar_pins(&config_dir)
+        };
+        let (t_str, d_str) = crate::util::format_clock_now();
         let status = SystemStatus {
-            time_str: crate::util::format_clock_now().0,
-            date_str: crate::util::format_clock_now().1,
+            time_str: t_str,
+            date_str: d_str,
             ..Default::default()
         };
 
@@ -145,6 +166,7 @@ impl TaskbarWindow {
             theme,
             factory: d2d.factory.clone(),
             rt: None,
+            painted_once: false,
             font_clock_time: d2d.ui_font(12.0, false, false).ok(),
             font_clock_date: d2d.ui_font(11.0, false, false).ok(),
             font_icon: d2d.icon_font(15.0).ok(),
@@ -156,14 +178,15 @@ impl TaskbarWindow {
             id_cache: HashMap::new(),
             flashing: HashSet::new(),
             buttons: Vec::new(),
+            app_scroll: 0,
             tray_icons: Vec::new(),
-            tray_overflow_open: false,
             raw_icons: HashMap::new(),
             bitmaps: HashMap::new(),
             requested_icons: HashSet::new(),
             status,
             hover: None,
             preview_popup: None,
+            tray_overflow_popup: None,
             rx,
             tx,
         });
@@ -225,12 +248,14 @@ impl TaskbarWindow {
             let _ = SetTimer(Some(hwnd), TIMER_POLL_STATUS, 3000, None);
         }
 
-        state.rt = d2d
-            .create_hwnd_target(state.hwnd, state.width_px, state.height_px)
-            .ok();
-        state.preview_popup = HoverPreview::create(d2d, theme).ok();
+        // Propagate Direct2D creation error instead of silently creating a blank taskbar (#3).
+        let rt = d2d.create_hwnd_target(state.hwnd, state.width_px, state.height_px)?;
+        state.rt = Some(rt);
+        state.preview_popup = HoverPreview::create(d2d, theme, preview).ok();
+        state.tray_overflow_popup = TrayOverflowPopup::create(d2d, theme).ok();
         state.refresh_windows();
         state.spawn_status_poll();
+        state.invalidate();
         Ok(state)
     }
 
@@ -242,16 +267,25 @@ impl TaskbarWindow {
         if let Some(p) = &mut self.preview_popup {
             p.set_theme(theme);
         }
+        if let Some(o) = &mut self.tray_overflow_popup {
+            o.set_theme(theme);
+        }
         self.invalidate();
     }
 
     pub fn pin_app(&mut self, name: String, target: String) {
-        if self.pins.iter().any(|p| p.target.eq_ignore_ascii_case(&target)) {
+        if self
+            .pins
+            .iter()
+            .any(|p| p.target.eq_ignore_ascii_case(&target))
+        {
             return;
         }
         let id = app_id_from_target(&target);
         self.pins.push(PinnedTaskbarApp { name, target, id });
-        save_taskbar_pins(&self.config_dir, &self.pins);
+        if !self.preview {
+            save_taskbar_pins(&self.config_dir, &self.pins);
+        }
         self.refresh_windows();
     }
 
@@ -266,6 +300,11 @@ impl TaskbarWindow {
 
     pub fn refresh_tray(&mut self) {
         self.tray_icons = tray_host::visible_icons();
+        if let Some(ov) = &mut self.tray_overflow_popup {
+            let overflow_icons: Vec<TrayIcon> =
+                self.tray_icons.iter().skip(INLINE_TRAY_COUNT).cloned().collect();
+            ov.update_icons(overflow_icons);
+        }
         self.invalidate();
     }
 
@@ -317,11 +356,13 @@ impl TaskbarWindow {
         }
 
         self.buttons = buttons;
+        if self.app_scroll >= self.buttons.len() {
+            self.app_scroll = 0;
+        }
         self.request_missing_icons();
         self.invalidate();
     }
 
-    /// Activates or launches the N-th (0-indexed) taskbar app button (for `Win+1..9`).
     pub fn activate_index(&mut self, idx: usize, new_instance: bool) {
         let Some(btn) = self.buttons.get(idx).cloned() else {
             return;
@@ -368,27 +409,17 @@ impl TaskbarWindow {
     }
 
     fn request_missing_icons(&mut self) {
-        let mut todo: Vec<(String, Option<isize>)> = Vec::new();
+        let mut keys_targets: Vec<(String, String, Option<isize>)> = Vec::new();
         for btn in &self.buttons {
             let key = btn.id.key();
             if !self.raw_icons.contains_key(&key) && self.requested_icons.insert(key.clone()) {
                 let hwnd = btn.windows.first().map(|w| w.hwnd);
-                todo.push((btn.target.clone(), hwnd));
+                keys_targets.push((key, btn.target.clone(), hwnd));
             }
         }
-        if todo.is_empty() {
+        if keys_targets.is_empty() {
             return;
         }
-        let keys_targets: Vec<(String, String, Option<isize>)> = self
-            .buttons
-            .iter()
-            .filter_map(|b| {
-                let k = b.id.key();
-                todo.iter()
-                    .find(|(t, _)| t == &b.target)
-                    .map(|(_, h)| (k, b.target.clone(), *h))
-            })
-            .collect();
         let tx = self.tx.clone();
         let hwnd_raw = self.hwnd.0 as isize;
         let _ = std::thread::Builder::new()
@@ -401,8 +432,9 @@ impl TaskbarWindow {
                         | windows::Win32::System::Com::COINIT_DISABLE_OLE1DDE,
                 );
                 for (key, target, win_hwnd) in keys_targets {
-                    let icon = extract_shell_icon(&target, 32)
-                        .or_else(|| win_hwnd.and_then(|h| window_icon_bgra(hwnd_from_isize(h), 32)));
+                    let icon = extract_shell_icon(&target, 32).or_else(|| {
+                        win_hwnd.and_then(|h| window_icon_bgra(hwnd_from_isize(h), 32))
+                    });
                     if let Some(ic) = icon {
                         let _ = tx.send(WorkerMsg::Icon(key, ic));
                         let _ = PostMessageW(
@@ -462,12 +494,12 @@ impl TaskbarWindow {
 
     fn layout(&self) -> TaskbarLayout {
         let (w, h) = self.dip_size();
-        let btn_w = 40.0;
-        let btn_h = 40.0_f32.min(h - 6.0);
+        let btn_w = 40.0_f32;
+        let btn_h = 40.0_f32.min((h - 6.0).max(20.0));
         let btn_y = (h - btn_h) * 0.5;
-        let gap = 4.0;
+        let gap = 4.0_f32;
 
-        // Right-side anchored elements (right to left)
+        // Right-side anchored elements
         let show_desktop = rect_f(w - 7.0, 0.0, w, h);
         let clock = rect_f(show_desktop.left - 82.0, 4.0, show_desktop.left - 4.0, h - 4.0);
         let sys_w = if self.status.battery_percent.is_some() {
@@ -479,8 +511,7 @@ impl TaskbarWindow {
 
         let mut tray_slots = Vec::new();
         let mut cursor_x = system_status.left - 6.0;
-        let max_inline = if self.tray_overflow_open { 12 } else { 4 };
-        let shown_count = self.tray_icons.len().min(max_inline);
+        let shown_count = self.tray_icons.len().min(INLINE_TRAY_COUNT);
         for ic in self.tray_icons.iter().take(shown_count).rev() {
             let r = rect_f(cursor_x - 26.0, btn_y + 4.0, cursor_x, btn_y + btn_h - 4.0);
             tray_slots.push((ic.key, r));
@@ -488,7 +519,7 @@ impl TaskbarWindow {
         }
         tray_slots.reverse();
 
-        let tray_overflow = if self.tray_icons.len() > 4 {
+        let tray_overflow = if self.tray_icons.len() > INLINE_TRAY_COUNT {
             let r = rect_f(cursor_x - 24.0, btn_y + 4.0, cursor_x, btn_y + btn_h - 4.0);
             cursor_x = r.left - 4.0;
             Some(r)
@@ -496,27 +527,71 @@ impl TaskbarWindow {
             None
         };
 
-        // Centred strip: Start + Search + app buttons (clamped left of tray area)
-        let total_items = 2 + self.buttons.len();
-        let strip_w = total_items as f32 * btn_w + (total_items.saturating_sub(1)) as f32 * gap;
-        let max_right = (cursor_x - 10.0).max(120.0);
-        let start_x = ((w - strip_w) * 0.5).min(max_right - strip_w).max(8.0);
+        // Centred strip with overflow paging (< and >) so buttons NEVER vanish (#13).
+        let max_right = (cursor_x - 10.0).max(160.0);
+        let fixed_w = 2.0 * btn_w + gap; // Start + Search
+        let avail_for_apps = (max_right - 8.0 - fixed_w - gap).max(btn_w);
+        let step = btn_w + gap;
+        let full_cap = ((avail_for_apps + gap) / step).floor().max(1.0) as usize;
+        let overflow = self.buttons.len() > full_cap;
+        let arrow_w = 22.0_f32;
+        let visible_cap = if overflow {
+            (((avail_for_apps - (arrow_w + gap) * 2.0) + gap) / step)
+                .floor()
+                .max(1.0) as usize
+        } else {
+            self.buttons.len()
+        };
+
+        let scroll = if overflow {
+            self.app_scroll
+                .min(self.buttons.len().saturating_sub(visible_cap))
+        } else {
+            0
+        };
+        let shown_apps = self.buttons.len().saturating_sub(scroll).min(visible_cap);
+
+        let apps_w = if shown_apps > 0 {
+            shown_apps as f32 * btn_w + (shown_apps - 1) as f32 * gap
+        } else {
+            0.0
+        };
+        let total_w = fixed_w
+            + if shown_apps > 0 { gap + apps_w } else { 0.0 }
+            + if overflow { (arrow_w + gap) * 2.0 } else { 0.0 };
+        let start_x = ((w - total_w) * 0.5)
+            .min(max_right - total_w)
+            .max(8.0);
 
         let start = rect_f(start_x, btn_y, start_x + btn_w, btn_y + btn_h);
         let search = rect_f(start.right + gap, btn_y, start.right + gap + btn_w, btn_y + btn_h);
-        let mut apps = Vec::with_capacity(self.buttons.len());
         let mut x = search.right + gap;
-        for _ in &self.buttons {
-            if x + btn_w > max_right {
-                break;
-            }
-            apps.push(rect_f(x, btn_y, x + btn_w, btn_y + btn_h));
+
+        let scroll_prev = if overflow {
+            let r = rect_f(x, btn_y + 4.0, x + arrow_w, btn_y + btn_h - 4.0);
+            x = r.right + gap;
+            Some(r)
+        } else {
+            None
+        };
+
+        let mut apps = Vec::with_capacity(shown_apps);
+        for i in scroll..(scroll + shown_apps) {
+            apps.push((i, rect_f(x, btn_y, x + btn_w, btn_y + btn_h)));
             x += btn_w + gap;
         }
+
+        let scroll_next = if overflow {
+            Some(rect_f(x, btn_y + 4.0, x + arrow_w, btn_y + btn_h - 4.0))
+        } else {
+            None
+        };
 
         TaskbarLayout {
             start,
             search,
+            scroll_prev,
+            scroll_next,
             apps,
             tray_overflow,
             tray_slots,
@@ -534,8 +609,14 @@ impl TaskbarWindow {
         if contains(lay.search, x, y) {
             return Some(HoverTarget::Search);
         }
-        for (i, r) in lay.apps.iter().enumerate() {
-            if contains(*r, x, y) {
+        if lay.scroll_prev.is_some_and(|r| contains(r, x, y)) {
+            return Some(HoverTarget::ScrollPrev);
+        }
+        if lay.scroll_next.is_some_and(|r| contains(r, x, y)) {
+            return Some(HoverTarget::ScrollNext);
+        }
+        for &(i, r) in &lay.apps {
+            if contains(r, x, y) {
                 return Some(HoverTarget::App(i));
             }
         }
@@ -606,8 +687,6 @@ impl TaskbarWindow {
             rt.SetDpi(dpi, dpi);
             rt.BeginDraw();
             rt.Clear(Some(&self.theme.taskbar_bg));
-
-            // Top 1px separator hairline
             fill_rect(&rt, rect_f(0.0, 0.0, w_dip, 1.0), self.theme.taskbar_border);
 
             // Start button
@@ -630,17 +709,35 @@ impl TaskbarWindow {
                 draw_text(&rt, ico, "\u{E721}", lay.search, self.theme.text_primary);
             }
 
+            // Overflow paging arrows (< / >)
+            if let Some(prev) = lay.scroll_prev {
+                if self.hover == Some(HoverTarget::ScrollPrev) {
+                    fill_rounded(&rt, prev, 4.0, self.theme.item_hover);
+                }
+                if let Some(ico) = &self.font_icon {
+                    draw_text(&rt, ico, "\u{E76B}", prev, self.theme.text_secondary);
+                }
+            }
+            if let Some(next) = lay.scroll_next {
+                if self.hover == Some(HoverTarget::ScrollNext) {
+                    fill_rounded(&rt, next, 4.0, self.theme.item_hover);
+                }
+                if let Some(ico) = &self.font_icon {
+                    draw_text(&rt, ico, "\u{E76C}", next, self.theme.text_secondary);
+                }
+            }
+
             // App buttons
-            for (i, r) in lay.apps.iter().enumerate() {
+            for &(i, r) in &lay.apps {
                 let btn = &self.buttons[i];
                 let hovered = self.hover == Some(HoverTarget::App(i));
                 if btn.flashing {
-                    fill_rounded(&rt, *r, 6.0, rgba(255, 160, 40, 0.28));
+                    fill_rounded(&rt, r, 6.0, rgba(255, 160, 40, 0.28));
                 } else if btn.active {
-                    fill_rounded(&rt, *r, 6.0, self.theme.item_active);
-                    stroke_rounded(&rt, *r, 6.0, 1.0, self.theme.surface_border);
+                    fill_rounded(&rt, r, 6.0, self.theme.item_active);
+                    stroke_rounded(&rt, r, 6.0, 1.0, self.theme.surface_border);
                 } else if hovered {
-                    fill_rounded(&rt, *r, 6.0, self.theme.item_hover);
+                    fill_rounded(&rt, r, 6.0, self.theme.item_hover);
                 }
 
                 let cx = (r.left + r.right) * 0.5;
@@ -658,7 +755,6 @@ impl TaskbarWindow {
                     fill_rounded(&rt, icon_r, 5.0, self.theme.accent);
                 }
 
-                // Windows 11 bottom running/active pill indicator
                 if !btn.windows.is_empty() {
                     let pill_w = if btn.active { 16.0 } else { 6.0 };
                     let pill_c = if btn.active {
@@ -668,7 +764,12 @@ impl TaskbarWindow {
                     };
                     fill_rounded(
                         &rt,
-                        rect_f(cx - pill_w * 0.5, r.bottom - 3.5, cx + pill_w * 0.5, r.bottom - 0.5),
+                        rect_f(
+                            cx - pill_w * 0.5,
+                            r.bottom - 3.5,
+                            cx + pill_w * 0.5,
+                            r.bottom - 0.5,
+                        ),
                         1.5,
                         pill_c,
                     );
@@ -681,16 +782,11 @@ impl TaskbarWindow {
                     fill_rounded(&rt, ov, 5.0, self.theme.item_hover);
                 }
                 if let Some(ico) = &self.font_icon {
-                    let glyph = if self.tray_overflow_open {
-                        "\u{E70D}"
-                    } else {
-                        "\u{E70E}"
-                    };
-                    draw_text(&rt, ico, glyph, ov, self.theme.text_primary);
+                    draw_text(&rt, ico, "\u{E70E}", ov, self.theme.text_primary);
                 }
             }
 
-            // Hosted tray icons
+            // Inline hosted tray icons
             for (key, r) in &lay.tray_slots {
                 if self.hover == Some(HoverTarget::Tray(*key)) {
                     fill_rounded(&rt, *r, 5.0, self.theme.item_hover);
@@ -701,13 +797,19 @@ impl TaskbarWindow {
                             let cx = (r.left + r.right) * 0.5;
                             let cy = (r.top + r.bottom) * 0.5;
                             let ir = rect_f(cx - 8.0, cy - 8.0, cx + 8.0, cy + 8.0);
-                            rt.DrawBitmap(&bmp, Some(&ir), 1.0, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None);
+                            rt.DrawBitmap(
+                                &bmp,
+                                Some(&ir),
+                                1.0,
+                                D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                                None,
+                            );
                         }
                     }
                 }
             }
 
-            // System indicators (Network + Volume + Battery)
+            // System indicators
             if self.hover == Some(HoverTarget::SystemStatus) {
                 fill_rounded(&rt, lay.system_status, 6.0, self.theme.item_hover);
             }
@@ -742,7 +844,7 @@ impl TaskbarWindow {
                 }
             }
 
-            // Clock (Time + Date)
+            // Clock
             if self.hover == Some(HoverTarget::Clock) {
                 fill_rounded(&rt, lay.clock, 6.0, self.theme.item_hover);
             }
@@ -752,7 +854,12 @@ impl TaskbarWindow {
                     &rt,
                     ft,
                     &self.status.time_str,
-                    rect_f(lay.clock.left + 8.0, lay.clock.top + 2.0, lay.clock.right - 6.0, mid + 1.0),
+                    rect_f(
+                        lay.clock.left + 8.0,
+                        lay.clock.top + 2.0,
+                        lay.clock.right - 6.0,
+                        mid + 1.0,
+                    ),
                     self.theme.text_primary,
                 );
             }
@@ -761,7 +868,12 @@ impl TaskbarWindow {
                     &rt,
                     fd,
                     &self.status.date_str,
-                    rect_f(lay.clock.left + 8.0, mid - 1.0, lay.clock.right - 6.0, lay.clock.bottom - 2.0),
+                    rect_f(
+                        lay.clock.left + 8.0,
+                        mid - 1.0,
+                        lay.clock.right - 6.0,
+                        lay.clock.bottom - 2.0,
+                    ),
                     self.theme.text_secondary,
                 );
             }
@@ -770,15 +882,34 @@ impl TaskbarWindow {
             if self.hover == Some(HoverTarget::ShowDesktop) {
                 fill_rect(
                     &rt,
-                    rect_f(lay.show_desktop.left, 8.0, lay.show_desktop.left + 1.0, h_dip - 8.0),
+                    rect_f(
+                        lay.show_desktop.left,
+                        8.0,
+                        lay.show_desktop.left + 1.0,
+                        h_dip - 8.0,
+                    ),
                     self.theme.text_muted,
                 );
                 fill_rect(&rt, lay.show_desktop, self.theme.item_hover);
             }
 
-            if rt.EndDraw(None, None) == Err(D2DERR_RECREATE_TARGET.into()) {
-                self.rt = None;
-                self.bitmaps.clear();
+            match rt.EndDraw(None, None) {
+                Ok(()) => {
+                    if !self.painted_once {
+                        self.painted_once = true;
+                        let _ = PostMessageW(
+                            Some(self.host_hwnd),
+                            WM_TASKBAR_PAINTED_OK,
+                            WPARAM(0),
+                            LPARAM(0),
+                        );
+                    }
+                }
+                Err(e) if e == D2DERR_RECREATE_TARGET.into() => {
+                    self.rt = None;
+                    self.bitmaps.clear();
+                }
+                Err(_) => {}
             }
         }
     }
@@ -788,18 +919,21 @@ impl TaskbarWindow {
             if let Some(btn) = self.buttons.get(idx) {
                 if let Some(win) = btn.windows.first() {
                     let lay = self.layout();
-                    if let Some(r) = lay.apps.get(idx) {
+                    if let Some(&(_, r)) = lay.apps.iter().find(|&&(bi, _)| bi == idx) {
                         let wr = self.window_rect();
                         let s = self.scale();
-                        let anchor_cx = wr.left + (((r.left + r.right) * 0.5) * s).round() as i32;
-                        let anchor_top = wr.top;
+                        let anchor = RECT {
+                            left: wr.left + (r.left * s).round() as i32,
+                            top: wr.top,
+                            right: wr.left + (r.right * s).round() as i32,
+                            bottom: wr.bottom,
+                        };
                         if let Some(popup) = &mut self.preview_popup {
                             popup.show_for_window(
                                 win.hwnd,
                                 &win.title,
                                 win.minimized,
-                                anchor_cx,
-                                anchor_top,
+                                anchor,
                                 self.dpi,
                             );
                             return;
@@ -810,129 +944,140 @@ impl TaskbarWindow {
         }
         self.hide_hover_preview();
     }
+}
 
-    fn show_taskbar_context_menu(&mut self, pt: POINT, target: Option<HoverTarget>) {
-        self.hide_hover_preview();
-        unsafe {
-            let Ok(menu) = CreatePopupMenu() else { return };
-            const ID_LAUNCH: usize = 101;
-            const ID_PIN: usize = 102;
-            const ID_UNPIN: usize = 103;
-            const ID_CLOSE_ALL: usize = 104;
-            const ID_USE_DOCK: usize = 201;
-            const ID_TASKMGR: usize = 202;
-            const ID_SETTINGS: usize = 203;
-            const ID_RESTORE_EXP: usize = 204;
+/// Owned snapshot taken BEFORE releasing `&mut TaskbarWindow` for modal `TrackPopupMenu` (#32).
+struct TaskbarMenuSnapshot {
+    hwnd: HWND,
+    host_hwnd: HWND,
+    preview: bool,
+    pt: POINT,
+    app: Option<AppMenuSnapshot>,
+}
 
-            if let Some(HoverTarget::App(idx)) = target {
-                if let Some(btn) = self.buttons.get(idx) {
-                    let _ = AppendMenuW(menu, MF_STRING, ID_LAUNCH, w!("Open new window"));
-                    if btn.pinned {
-                        let _ = AppendMenuW(menu, MF_STRING, ID_UNPIN, w!("Unpin from taskbar"));
-                    } else {
-                        let _ = AppendMenuW(menu, MF_STRING, ID_PIN, w!("Pin to taskbar"));
-                    }
-                    if !btn.windows.is_empty() {
-                        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-                        let _ = AppendMenuW(menu, MF_STRING, ID_CLOSE_ALL, w!("Close window"));
-                    }
-                }
+struct AppMenuSnapshot {
+    name: String,
+    target: String,
+    id: AppId,
+    pinned: bool,
+    hwnds: Vec<isize>,
+}
+
+fn run_taskbar_menu_modal(snap: &TaskbarMenuSnapshot) -> usize {
+    unsafe {
+        let Ok(menu) = CreatePopupMenu() else {
+            return 0;
+        };
+        if let Some(app) = &snap.app {
+            let _ = AppendMenuW(menu, MF_STRING, 101, w!("Open new window"));
+            if app.pinned {
+                let _ = AppendMenuW(menu, MF_STRING, 103, w!("Unpin from taskbar"));
             } else {
-                let _ = AppendMenuW(menu, MF_STRING, ID_USE_DOCK, w!("Use Kimpor's Dock"));
-                let _ = AppendMenuW(menu, MF_STRING, ID_TASKMGR, w!("Task Manager"));
-                let _ = AppendMenuW(menu, MF_STRING, ID_SETTINGS, w!("Taskbar settings"));
-                if !self.preview {
-                    let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-                    let _ = AppendMenuW(menu, MF_STRING, ID_RESTORE_EXP, w!("Restore Windows Explorer..."));
-                }
+                let _ = AppendMenuW(menu, MF_STRING, 102, w!("Pin to taskbar"));
             }
+            if !app.hwnds.is_empty() {
+                let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+                // Disable closing real user windows in --preview (#12)!
+                let close_flags = if snap.preview {
+                    MF_STRING | MF_GRAYED
+                } else {
+                    MF_STRING
+                };
+                let _ = AppendMenuW(menu, close_flags, 104, w!("Close window"));
+            }
+        } else {
+            // Disable switching next sign-in's taskbar in --preview (#12)!
+            let dock_flags = if snap.preview {
+                MF_STRING | MF_GRAYED
+            } else {
+                MF_STRING
+            };
+            let _ = AppendMenuW(menu, dock_flags, 201, w!("Use Kimpor's Dock"));
+            let _ = AppendMenuW(menu, MF_STRING, 202, w!("Task Manager"));
+            let _ = AppendMenuW(menu, MF_STRING, 203, w!("Taskbar settings"));
+            if !snap.preview {
+                let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+                let _ = AppendMenuW(menu, MF_STRING, 204, w!("Restore Windows Explorer..."));
+            }
+        }
+        let _ = SetForegroundWindow(snap.hwnd);
+        let cmd = TrackPopupMenu(
+            menu,
+            TPM_RIGHTBUTTON | TPM_RETURNCMD | TPM_BOTTOMALIGN,
+            snap.pt.x,
+            snap.pt.y,
+            None,
+            snap.hwnd,
+            None,
+        );
+        let _ = DestroyMenu(menu);
+        cmd.0 as usize
+    }
+}
 
-            let _ = SetForegroundWindow(self.hwnd);
-            let cmd = TrackPopupMenu(
-                menu,
-                TPM_RIGHTBUTTON | TPM_RETURNCMD | TPM_BOTTOMALIGN,
-                pt.x,
-                pt.y,
-                None,
-                self.hwnd,
-                None,
-            );
-            let _ = DestroyMenu(menu);
-
-            match cmd.0 as usize {
-                ID_LAUNCH => {
-                    if let Some(HoverTarget::App(idx)) = target {
-                        if let Some(btn) = self.buttons.get(idx) {
-                            launch_taskbar_target(&btn.target, true);
-                        }
-                    }
+fn apply_taskbar_menu_result(state: &mut TaskbarWindow, snap: TaskbarMenuSnapshot, cmd: usize) {
+    match cmd {
+        101 => {
+            if let Some(app) = snap.app {
+                launch_taskbar_target(&app.target, true);
+            }
+        }
+        102 => {
+            if let Some(app) = snap.app {
+                state.pin_app(app.name, app.target);
+            }
+        }
+        103 => {
+            if let Some(app) = snap.app {
+                state.pins.retain(|p| !p.id.matches(&app.id));
+                if !state.preview {
+                    save_taskbar_pins(&state.config_dir, &state.pins);
                 }
-                ID_PIN => {
-                    if let Some(HoverTarget::App(idx)) = target {
-                        if let Some(btn) = self.buttons.get(idx).cloned() {
-                            self.pin_app(btn.name, btn.target);
-                        }
-                    }
-                }
-                ID_UNPIN => {
-                    if let Some(HoverTarget::App(idx)) = target {
-                        if let Some(btn) = self.buttons.get(idx).cloned() {
-                            self.pins.retain(|p| !p.id.matches(&btn.id));
-                            save_taskbar_pins(&self.config_dir, &self.pins);
-                            self.refresh_windows();
-                        }
-                    }
-                }
-                ID_CLOSE_ALL => {
-                    if let Some(HoverTarget::App(idx)) = target {
-                        if let Some(btn) = self.buttons.get(idx) {
-                            for w in &btn.windows {
-                                let _ = PostMessageW(
-                                    Some(hwnd_from_isize(w.hwnd)),
-                                    WM_CLOSE,
-                                    WPARAM(0),
-                                    LPARAM(0),
-                                );
-                            }
-                        }
-                    }
-                }
-                ID_USE_DOCK => {
-                    let _ = PostMessageW(
-                        Some(self.host_hwnd),
-                        WM_TASKBAR_USE_DOCK,
-                        WPARAM(0),
-                        LPARAM(0),
-                    );
-                }
-                ID_TASKMGR => launch_task_manager(),
-                ID_SETTINGS => launch_async("ms-settings:taskbar".into(), None, None),
-                ID_RESTORE_EXP if !self.preview => {
-                    let res = MessageBoxW(
-                        Some(self.hwnd),
-                        w!("Restore Windows Explorer as your desktop shell now?"),
-                        w!("Kimpor Shell"),
-                        MB_YESNO | MB_ICONQUESTION,
-                    );
-                    if res == IDYES {
+                state.refresh_windows();
+            }
+        }
+        104 if !snap.preview => {
+            if let Some(app) = snap.app {
+                for raw in app.hwnds {
+                    unsafe {
                         let _ = PostMessageW(
-                            Some(self.host_hwnd),
-                            WM_TASKBAR_RESTORE_EXPLORER,
+                            Some(hwnd_from_isize(raw)),
+                            WM_CLOSE,
                             WPARAM(0),
                             LPARAM(0),
                         );
                     }
                 }
-                _ => {}
             }
         }
+        201 if !snap.preview => unsafe {
+            let _ = PostMessageW(
+                Some(snap.host_hwnd),
+                WM_TASKBAR_USE_DOCK,
+                WPARAM(0),
+                LPARAM(0),
+            );
+        },
+        202 => launch_task_manager(),
+        203 => launch_async("ms-settings:taskbar".into(), None, None),
+        204 if !snap.preview => unsafe {
+            let _ = PostMessageW(
+                Some(snap.host_hwnd),
+                WM_TASKBAR_RESTORE_EXPLORER,
+                WPARAM(0),
+                LPARAM(0),
+            );
+        },
+        _ => {}
     }
 }
 
 struct TaskbarLayout {
     start: D2D_RECT_F,
     search: D2D_RECT_F,
-    apps: Vec<D2D_RECT_F>,
+    scroll_prev: Option<D2D_RECT_F>,
+    scroll_next: Option<D2D_RECT_F>,
+    apps: Vec<(usize, D2D_RECT_F)>,
     tray_overflow: Option<D2D_RECT_F>,
     tray_slots: Vec<(u32, D2D_RECT_F)>,
     system_status: D2D_RECT_F,
@@ -959,14 +1104,55 @@ unsafe extern "system" fn taskbar_wnd_proc(
     if ptr.is_null() {
         return DefWindowProcW(hwnd, msg, wp, lp);
     }
-    let state = &mut *ptr;
 
-    match msg {
-        WM_SYSCOMMAND if (wp.0 & 0xFFF0) == SC_TASKLIST as usize => {
-            // Ctrl+Shift+Esc routed to Taskman window by win32k!
-            launch_task_manager();
-            LRESULT(0)
+    // Handle WM_RBUTTONUP without holding `&mut TaskbarWindow` across modal `TrackPopupMenu` (#32).
+    if msg == WM_RBUTTONUP {
+        let menu_snap = {
+            let state = &mut *ptr;
+            state.hide_hover_preview();
+            let s = state.scale();
+            let x = (lp.0 as i16) as f32 / s;
+            let y = ((lp.0 >> 16) as i16) as f32 / s;
+            let hit = state.hit_test(x, y);
+            let mut pt = POINT::default();
+            let _ = GetCursorPos(&mut pt);
+            if let Some(HoverTarget::Tray(key)) = hit {
+                tray_host::click_icon(key, true, pt.x, pt.y);
+                None
+            } else {
+                let app = match hit {
+                    Some(HoverTarget::App(idx)) => state.buttons.get(idx).map(|b| AppMenuSnapshot {
+                        name: b.name.clone(),
+                        target: b.target.clone(),
+                        id: b.id.clone(),
+                        pinned: b.pinned,
+                        hwnds: b.windows.iter().map(|w| w.hwnd).collect(),
+                    }),
+                    _ => None,
+                };
+                Some(TaskbarMenuSnapshot {
+                    hwnd: state.hwnd,
+                    host_hwnd: state.host_hwnd,
+                    preview: state.preview,
+                    pt,
+                    app,
+                })
+            }
+        };
+        if let Some(snap) = menu_snap {
+            let cmd = run_taskbar_menu_modal(&snap);
+            if cmd != 0 && IsWindow(Some(hwnd)).as_bool() {
+                let fresh = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut TaskbarWindow;
+                if !fresh.is_null() {
+                    apply_taskbar_menu_result(&mut *fresh, snap, cmd);
+                }
+            }
         }
+        return LRESULT(0);
+    }
+
+    let state = &mut *ptr;
+    match msg {
         WM_ERASEBKGND => LRESULT(1),
         WM_SIZE => {
             let w = (lp.0 & 0xFFFF) as u32;
@@ -1031,7 +1217,6 @@ unsafe extern "system" fn taskbar_wnd_proc(
         WM_MOUSELEAVE => {
             state.tracking_mouse = false;
             state.hover = None;
-            // Keep preview open if cursor moved directly onto the hover preview card.
             let over_preview = state.preview_popup.as_ref().is_some_and(|p| p.cursor_inside());
             if !over_preview {
                 state.hide_hover_preview();
@@ -1040,7 +1225,8 @@ unsafe extern "system" fn taskbar_wnd_proc(
             LRESULT(0)
         }
         WM_MOUSEWHEEL => {
-            if state.hover == Some(HoverTarget::SystemStatus) {
+            // Never change real system volume in --preview (#12)!
+            if !state.preview && state.hover == Some(HoverTarget::SystemStatus) {
                 let delta = ((wp.0 >> 16) as i16) as f32 / 120.0;
                 adjust_volume(delta * 0.04, false);
                 state.spawn_status_poll();
@@ -1069,21 +1255,48 @@ unsafe extern "system" fn taskbar_wnd_proc(
                         LPARAM(0),
                     );
                 }
+                Some(HoverTarget::ScrollPrev) => {
+                    state.app_scroll = state.app_scroll.saturating_sub(1);
+                    state.invalidate();
+                }
+                Some(HoverTarget::ScrollNext) => {
+                    if state.app_scroll + 1 < state.buttons.len() {
+                        state.app_scroll += 1;
+                        state.invalidate();
+                    }
+                }
                 Some(HoverTarget::App(idx)) => state.activate_index(idx, false),
                 Some(HoverTarget::TrayOverflow) => {
-                    state.tray_overflow_open = !state.tray_overflow_open;
-                    state.invalidate();
+                    let wr = state.window_rect();
+                    let lay = state.layout();
+                    if let Some(ov_r) = lay.tray_overflow {
+                        let anchor = RECT {
+                            left: wr.left + (ov_r.left * s).round() as i32,
+                            top: wr.top,
+                            right: wr.left + (ov_r.right * s).round() as i32,
+                            bottom: wr.bottom,
+                        };
+                        let extra: Vec<TrayIcon> = state
+                            .tray_icons
+                            .iter()
+                            .skip(INLINE_TRAY_COUNT)
+                            .cloned()
+                            .collect();
+                        if let Some(popup) = &mut state.tray_overflow_popup {
+                            popup.toggle(extra, anchor, state.dpi);
+                        }
+                    }
                 }
                 Some(HoverTarget::Tray(key)) => {
                     let mut pt = POINT::default();
                     let _ = GetCursorPos(&mut pt);
                     tray_host::click_icon(key, false, pt.x, pt.y);
                 }
-                Some(HoverTarget::SystemStatus) => {
+                Some(HoverTarget::SystemStatus) if !state.preview => {
                     adjust_volume(0.0, true);
                     state.spawn_status_poll();
                 }
-                Some(HoverTarget::ShowDesktop) => {
+                Some(HoverTarget::ShowDesktop) if !state.preview => {
                     let _ = PostMessageW(
                         Some(state.host_hwnd),
                         WM_TASKBAR_SHOW_DESKTOP,
@@ -1092,20 +1305,6 @@ unsafe extern "system" fn taskbar_wnd_proc(
                     );
                 }
                 _ => {}
-            }
-            LRESULT(0)
-        }
-        WM_RBUTTONUP => {
-            let s = state.scale();
-            let x = (lp.0 as i16) as f32 / s;
-            let y = ((lp.0 >> 16) as i16) as f32 / s;
-            let hit = state.hit_test(x, y);
-            let mut pt = POINT::default();
-            let _ = GetCursorPos(&mut pt);
-            if let Some(HoverTarget::Tray(key)) = hit {
-                tray_host::click_icon(key, true, pt.x, pt.y);
-            } else {
-                state.show_taskbar_context_menu(pt, hit);
             }
             LRESULT(0)
         }
@@ -1118,9 +1317,263 @@ unsafe extern "system" fn taskbar_wnd_proc(
     }
 }
 
+/// Floating tray overflow flyout supporting unlimited notification icons (#13).
+struct TrayOverflowPopup {
+    hwnd: HWND,
+    theme: Theme,
+    factory: ID2D1Factory1,
+    rt: Option<ID2D1HwndRenderTarget>,
+    dpi: u32,
+    width_px: u32,
+    height_px: u32,
+    visible: bool,
+    icons: Vec<TrayIcon>,
+    hover_idx: Option<usize>,
+}
+
+impl TrayOverflowPopup {
+    const COLS: usize = 5;
+    const CELL_DIP: f32 = 34.0;
+    const PAD_DIP: f32 = 8.0;
+
+    fn create(d2d: &D2d, theme: Theme) -> windows::core::Result<Box<Self>> {
+        let mut state = Box::new(Self {
+            hwnd: HWND::default(),
+            theme,
+            factory: d2d.factory.clone(),
+            rt: None,
+            dpi: primary_monitor_dpi(),
+            width_px: 180,
+            height_px: 60,
+            visible: false,
+            icons: Vec::new(),
+            hover_idx: None,
+        });
+        unsafe {
+            let hinst = GetModuleHandleW(None)?;
+            let cls = w!("KimporTrayOverflowPopup");
+            let wc = WNDCLASSW {
+                lpfnWndProc: Some(tray_overflow_proc),
+                hInstance: hinst.into(),
+                hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
+                lpszClassName: cls,
+                ..Default::default()
+            };
+            RegisterClassW(&wc);
+            let ptr = state.as_mut() as *mut Self as *const c_void;
+            let hwnd = CreateWindowExW(
+                WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
+                cls,
+                PCWSTR::null(),
+                WS_POPUP,
+                0,
+                0,
+                180,
+                60,
+                None,
+                None,
+                Some(hinst.into()),
+                Some(ptr),
+            )?;
+            state.hwnd = hwnd;
+            apply_dwm_style(hwnd, theme.is_dark, true);
+        }
+        Ok(state)
+    }
+
+    fn set_theme(&mut self, theme: Theme) {
+        self.theme = theme;
+        if !self.hwnd.is_invalid() {
+            apply_dwm_style(self.hwnd, theme.is_dark, true);
+        }
+    }
+
+    fn update_icons(&mut self, icons: Vec<TrayIcon>) {
+        self.icons = icons;
+        if self.icons.is_empty() {
+            self.hide();
+        } else if self.visible {
+            unsafe {
+                let _ = InvalidateRect(Some(self.hwnd), None, false);
+            }
+        }
+    }
+
+    fn toggle(&mut self, icons: Vec<TrayIcon>, anchor: RECT, dpi: u32) {
+        if self.visible || icons.is_empty() {
+            self.hide();
+            return;
+        }
+        self.icons = icons;
+        self.dpi = dpi;
+        let cols = self.icons.len().min(Self::COLS).max(1);
+        let rows = self.icons.len().div_ceil(Self::COLS).max(1);
+        let w_dip = (cols as f32 * Self::CELL_DIP + Self::PAD_DIP * 2.0).ceil() as i32;
+        let h_dip = (rows as f32 * Self::CELL_DIP + Self::PAD_DIP * 2.0).ceil() as i32;
+        let work = primary_work_area_rect();
+        let r = fit_popup_above_anchor(w_dip, h_dip, 8, dpi, anchor, work);
+        self.width_px = (r.right - r.left).max(1) as u32;
+        self.height_px = (r.bottom - r.top).max(1) as u32;
+        if let Some(rt) = &self.rt {
+            unsafe {
+                let _ = rt.Resize(&windows::Win32::Graphics::Direct2D::Common::D2D_SIZE_U {
+                    width: self.width_px,
+                    height: self.height_px,
+                });
+            }
+        }
+        unsafe {
+            let _ = SetWindowPos(
+                self.hwnd,
+                Some(HWND_TOPMOST),
+                r.left,
+                r.top,
+                self.width_px as i32,
+                self.height_px as i32,
+                SWP_SHOWWINDOW,
+            );
+            let _ = SetForegroundWindow(self.hwnd);
+            let _ = InvalidateRect(Some(self.hwnd), None, false);
+        }
+        self.visible = true;
+    }
+
+    fn hide(&mut self) {
+        self.visible = false;
+        self.hover_idx = None;
+        unsafe {
+            let _ = ShowWindow(self.hwnd, SW_HIDE);
+        }
+    }
+
+    fn cell_rect(&self, i: usize) -> D2D_RECT_F {
+        let col = (i % Self::COLS) as f32;
+        let row = (i / Self::COLS) as f32;
+        let x0 = Self::PAD_DIP + col * Self::CELL_DIP;
+        let y0 = Self::PAD_DIP + row * Self::CELL_DIP;
+        rect_f(x0 + 2.0, y0 + 2.0, x0 + Self::CELL_DIP - 2.0, y0 + Self::CELL_DIP - 2.0)
+    }
+
+    fn hit(&self, x: f32, y: f32) -> Option<usize> {
+        (0..self.icons.len()).find(|&i| contains(self.cell_rect(i), x, y))
+    }
+
+    fn paint(&mut self) {
+        if self.rt.is_none() && !self.hwnd.is_invalid() {
+            self.rt = create_hwnd_target_from(
+                &self.factory,
+                self.hwnd,
+                self.width_px,
+                self.height_px,
+            )
+            .ok();
+        }
+        let Some(rt) = self.rt.clone() else { return };
+        let dpi = self.dpi.max(96) as f32;
+        let s = dpi / 96.0;
+        let (w_dip, h_dip) = (self.width_px as f32 / s, self.height_px as f32 / s);
+        unsafe {
+            rt.SetDpi(dpi, dpi);
+            rt.BeginDraw();
+            rt.Clear(Some(&self.theme.surface_bg));
+            stroke_rounded(
+                &rt,
+                rect_f(0.5, 0.5, w_dip - 0.5, h_dip - 0.5),
+                8.0,
+                1.0,
+                self.theme.surface_border,
+            );
+            for (i, ic) in self.icons.iter().enumerate() {
+                let r = self.cell_rect(i);
+                if self.hover_idx == Some(i) {
+                    fill_rounded(&rt, r, 5.0, self.theme.item_hover);
+                }
+                if let Some(px) = &ic.icon {
+                    if let Ok(bmp) = bitmap_from_bgra(&rt, px.width, px.height, &px.bgra) {
+                        let cx = (r.left + r.right) * 0.5;
+                        let cy = (r.top + r.bottom) * 0.5;
+                        let ir = rect_f(cx - 8.0, cy - 8.0, cx + 8.0, cy + 8.0);
+                        rt.DrawBitmap(&bmp, Some(&ir), 1.0, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None);
+                    }
+                }
+            }
+            if rt.EndDraw(None, None) == Err(D2DERR_RECREATE_TARGET.into()) {
+                self.rt = None;
+            }
+        }
+    }
+}
+
+impl Drop for TrayOverflowPopup {
+    fn drop(&mut self) {
+        if !self.hwnd.is_invalid() {
+            unsafe {
+                let _ = DestroyWindow(self.hwnd);
+            }
+        }
+    }
+}
+
+unsafe extern "system" fn tray_overflow_proc(
+    hwnd: HWND,
+    msg: u32,
+    wp: WPARAM,
+    lp: LPARAM,
+) -> LRESULT {
+    if msg == WM_NCCREATE {
+        let cs = &*(lp.0 as *const CREATESTRUCTW);
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, cs.lpCreateParams as isize);
+        return DefWindowProcW(hwnd, msg, wp, lp);
+    }
+    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut TrayOverflowPopup;
+    if ptr.is_null() {
+        return DefWindowProcW(hwnd, msg, wp, lp);
+    }
+    let state = &mut *ptr;
+    match msg {
+        WM_ERASEBKGND => LRESULT(1),
+        WM_PAINT => {
+            state.paint();
+            let _ = ValidateRect(Some(hwnd), None);
+            LRESULT(0)
+        }
+        WM_ACTIVATE => {
+            if (wp.0 & 0xFFFF) == WA_INACTIVE as usize {
+                state.hide();
+            }
+            LRESULT(0)
+        }
+        WM_MOUSEMOVE => {
+            let s = state.dpi.max(96) as f32 / 96.0;
+            let h = state.hit((lp.0 as i16) as f32 / s, ((lp.0 >> 16) as i16) as f32 / s);
+            if h != state.hover_idx {
+                state.hover_idx = h;
+                let _ = InvalidateRect(Some(hwnd), None, false);
+            }
+            LRESULT(0)
+        }
+        WM_LBUTTONUP | WM_RBUTTONUP => {
+            let s = state.dpi.max(96) as f32 / 96.0;
+            if let Some(i) =
+                state.hit((lp.0 as i16) as f32 / s, ((lp.0 >> 16) as i16) as f32 / s)
+            {
+                if let Some(key) = state.icons.get(i).map(|ic| ic.key) {
+                    let mut pt = POINT::default();
+                    let _ = GetCursorPos(&mut pt);
+                    tray_host::click_icon(key, msg == WM_RBUTTONUP, pt.x, pt.y);
+                }
+            }
+            state.hide();
+            LRESULT(0)
+        }
+        _ => DefWindowProcW(hwnd, msg, wp, lp),
+    }
+}
+
 /// Live hover preview popup showing a running window's title, state, and DWM thumbnail.
 struct HoverPreview {
     hwnd: HWND,
+    preview_mode: bool,
     theme: Theme,
     rt: Option<ID2D1HwndRenderTarget>,
     font_title: Option<IDWriteTextFormat>,
@@ -1136,19 +1589,20 @@ struct HoverPreview {
 }
 
 impl HoverPreview {
-    const W_DIP: f32 = 240.0;
-    const H_DIP: f32 = 166.0;
+    const W_DIP: i32 = 240;
+    const H_DIP: i32 = 166;
 
     fn close_rect() -> D2D_RECT_F {
-        rect_f(Self::W_DIP - 30.0, 4.0, Self::W_DIP - 6.0, 28.0)
+        rect_f(Self::W_DIP as f32 - 30.0, 4.0, Self::W_DIP as f32 - 6.0, 28.0)
     }
 
-    fn create(d2d: &D2d, theme: Theme) -> windows::core::Result<Box<Self>> {
-        let dpi = crate::session::primary_monitor_dpi();
-        let w = scale_dip(Self::W_DIP as i32, dpi) as u32;
-        let h = scale_dip(Self::H_DIP as i32, dpi) as u32;
+    fn create(d2d: &D2d, theme: Theme, preview_mode: bool) -> windows::core::Result<Box<Self>> {
+        let dpi = primary_monitor_dpi();
+        let w = scale_dip(Self::W_DIP, dpi) as u32;
+        let h = scale_dip(Self::H_DIP, dpi) as u32;
         let mut state = Box::new(Self {
             hwnd: HWND::default(),
+            preview_mode,
             theme,
             rt: None,
             font_title: d2d.ui_font(12.0, true, false).ok(),
@@ -1206,8 +1660,7 @@ impl HoverPreview {
         target: isize,
         title: &str,
         minimized: bool,
-        anchor_cx: i32,
-        anchor_top: i32,
+        anchor: RECT,
         dpi: u32,
     ) {
         self.dpi = dpi;
@@ -1216,19 +1669,17 @@ impl HoverPreview {
         self.minimized = minimized;
         self.unregister_thumb();
 
-        let w = scale_dip(Self::W_DIP as i32, dpi);
-        let h = scale_dip(Self::H_DIP as i32, dpi);
-        let gap = scale_dip(8, dpi);
-        let mon = crate::session::primary_monitor_rect();
-        let x = (anchor_cx - w / 2).clamp(mon.left + gap, (mon.right - w - gap).max(mon.left));
-        let y = (anchor_top - h - gap).max(mon.top + gap);
+        let work = primary_work_area_rect();
+        let r = fit_popup_above_anchor(Self::W_DIP, Self::H_DIP, 8, dpi, anchor, work);
+        let w = (r.right - r.left).max(1);
+        let h = (r.bottom - r.top).max(1);
 
         unsafe {
             let _ = SetWindowPos(
                 self.hwnd,
                 Some(HWND_TOPMOST),
-                x,
-                y,
+                r.left,
+                r.top,
                 w,
                 h,
                 SWP_NOACTIVATE | SWP_SHOWWINDOW,
@@ -1244,8 +1695,8 @@ impl HoverPreview {
                     rcDestination: RECT {
                         left: pad,
                         top,
-                        right: w - pad,
-                        bottom: h - pad,
+                        right: (w - pad).max(pad + 1),
+                        bottom: (h - pad).max(top + 1),
                     },
                     fVisible: BOOL(1),
                     fSourceClientAreaOnly: BOOL(1),
@@ -1293,37 +1744,43 @@ impl HoverPreview {
     fn paint(&mut self) {
         let Some(rt) = self.rt.clone() else { return };
         let dpi = self.dpi.max(96) as f32;
+        let wf = Self::W_DIP as f32;
+        let hf = Self::H_DIP as f32;
         unsafe {
             rt.SetDpi(dpi, dpi);
             rt.BeginDraw();
             rt.Clear(Some(&self.theme.surface_bg));
             stroke_rounded(
                 &rt,
-                rect_f(0.5, 0.5, Self::W_DIP - 0.5, Self::H_DIP - 0.5),
+                rect_f(0.5, 0.5, wf - 0.5, hf - 0.5),
                 8.0,
                 1.0,
                 self.theme.surface_border,
             );
             if let Some(ft) = &self.font_title {
+                let right_lim = if self.preview_mode { wf - 12.0 } else { wf - 34.0 };
                 draw_text(
                     &rt,
                     ft,
                     &self.title,
-                    rect_f(12.0, 6.0, Self::W_DIP - 34.0, 28.0),
+                    rect_f(12.0, 6.0, right_lim, 28.0),
                     self.theme.text_primary,
                 );
             }
-            let cr = Self::close_rect();
-            if self.hover_close {
-                fill_rounded(&rt, cr, 4.0, self.theme.close_hover);
-            }
-            if let Some(fi) = &self.font_icon {
-                let c = if self.hover_close {
-                    rgba(255, 255, 255, 1.0)
-                } else {
-                    self.theme.text_secondary
-                };
-                draw_text(&rt, fi, "\u{E8BB}", cr, c);
+            // Hide close button in --preview so preview can never close real user windows (#12).
+            if !self.preview_mode {
+                let cr = Self::close_rect();
+                if self.hover_close {
+                    fill_rounded(&rt, cr, 4.0, self.theme.close_hover);
+                }
+                if let Some(fi) = &self.font_icon {
+                    let c = if self.hover_close {
+                        rgba(255, 255, 255, 1.0)
+                    } else {
+                        self.theme.text_secondary
+                    };
+                    draw_text(&rt, fi, "\u{E8BB}", cr, c);
+                }
             }
             if self.thumb == 0 {
                 let state_text = if self.minimized {
@@ -1336,7 +1793,7 @@ impl HoverPreview {
                         &rt,
                         fs,
                         state_text,
-                        rect_f(12.0, 66.0, Self::W_DIP - 12.0, 100.0),
+                        rect_f(12.0, 66.0, wf - 12.0, 100.0),
                         self.theme.text_secondary,
                     );
                 }
@@ -1391,13 +1848,15 @@ unsafe extern "system" fn preview_card_proc(
                 let _ = TrackMouseEvent(&mut tme);
                 state.tracking_mouse = true;
             }
-            let s = state.dpi.max(96) as f32 / 96.0;
-            let x = (lp.0 as i16) as f32 / s;
-            let y = ((lp.0 >> 16) as i16) as f32 / s;
-            let over = contains(HoverPreview::close_rect(), x, y);
-            if over != state.hover_close {
-                state.hover_close = over;
-                let _ = InvalidateRect(Some(hwnd), None, false);
+            if !state.preview_mode {
+                let s = state.dpi.max(96) as f32 / 96.0;
+                let x = (lp.0 as i16) as f32 / s;
+                let y = ((lp.0 >> 16) as i16) as f32 / s;
+                let over = contains(HoverPreview::close_rect(), x, y);
+                if over != state.hover_close {
+                    state.hover_close = over;
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                }
             }
             LRESULT(0)
         }
@@ -1410,7 +1869,7 @@ unsafe extern "system" fn preview_card_proc(
             let x = (lp.0 as i16) as f32 / s;
             let y = ((lp.0 >> 16) as i16) as f32 / s;
             let target = hwnd_from_isize(state.target_hwnd);
-            if contains(HoverPreview::close_rect(), x, y) {
+            if !state.preview_mode && contains(HoverPreview::close_rect(), x, y) {
                 let _ = PostMessageW(Some(target), WM_CLOSE, WPARAM(0), LPARAM(0));
             } else if state.target_hwnd != 0 {
                 activate_window(target);
@@ -1435,7 +1894,6 @@ fn activate_or_toggle_group(windows: &[TrackedWindow]) {
         }
         return;
     }
-    // Cycle to the next window in the group.
     if let Some(cur) = windows.iter().position(|w| w.active) {
         let next = &windows[(cur + 1) % windows.len()];
         activate_window(hwnd_from_isize(next.hwnd));
@@ -1525,7 +1983,7 @@ fn save_taskbar_pins(config_dir: &Path, pins: &[PinnedTaskbarApp]) {
 }
 
 pub fn taskbar_rect_for_primary_monitor(dpi: u32) -> RECT {
-    let mon = crate::session::primary_monitor_rect();
+    let mon = primary_monitor_rect();
     let h = scale_dip(TASKBAR_HEIGHT_DIP, dpi);
     RECT {
         left: mon.left,
