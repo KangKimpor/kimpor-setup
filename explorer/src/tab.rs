@@ -322,22 +322,42 @@ impl Tab {
 
     /// Visual display order of entry indices (handles grouped views properly, fixes #24).
     pub fn visual_entry_order(&self) -> Vec<usize> {
+        self.visual_order_iter().collect()
+    }
+
+    /// Iterator over visual entry indices without allocating (used by type-ahead scans).
+    pub fn visual_order_iter(&self) -> VisualOrderIter<'_> {
         if !self.searching && self.location == Location::Home {
-            return (0..self.recent_items.len()).collect();
+            return VisualOrderIter::Indices(0..self.recent_items.len());
         }
         if !self.searching && self.location == Location::ThisPc {
-            return Vec::new();
+            return VisualOrderIter::Indices(0..0);
         }
         if self.group_by == GroupBy::None {
-            return (0..self.entries.len()).collect();
+            return VisualOrderIter::Indices(0..self.entries.len());
         }
-        self.display
-            .iter()
-            .filter_map(|d| match d {
+        fn entry_index(d: &DisplayItem) -> Option<usize> {
+            match d {
                 DisplayItem::Entry(i) => Some(*i),
                 DisplayItem::GroupHeader { .. } => None,
-            })
-            .collect()
+            }
+        }
+        VisualOrderIter::Grouped(self.display.iter().filter_map(entry_index))
+    }
+}
+
+pub enum VisualOrderIter<'a> {
+    Indices(std::ops::Range<usize>),
+    Grouped(std::iter::FilterMap<std::slice::Iter<'a, DisplayItem>, fn(&DisplayItem) -> Option<usize>>),
+}
+
+impl Iterator for VisualOrderIter<'_> {
+    type Item = usize;
+    fn next(&mut self) -> Option<usize> {
+        match self {
+            VisualOrderIter::Indices(range) => range.next(),
+            VisualOrderIter::Grouped(iter) => iter.next(),
+        }
     }
 }
 
@@ -513,6 +533,30 @@ mod tests {
     }
 
     /// Regression test for #25: streaming search batches append in O(batch) without re-sorting every batch.
+    #[test]
+    fn visual_order_iter_matches_materialized_order() {
+        let mut tab = Tab::new(1, Location::Path(PathBuf::from(r"C:\Temp")), ViewMode::Details);
+        tab.group_by = GroupBy::Name;
+        tab.apply_loaded_entries(vec![
+            entry("10.txt"),
+            entry("apple.txt"),
+            entry("Zed.txt"),
+            entry("beta.txt"),
+            entry("folder"),
+        ]);
+        let materialized = tab.visual_entry_order();
+        let iterated: Vec<usize> = tab.visual_order_iter().collect();
+        assert_eq!(iterated, materialized);
+        assert_eq!(iterated.len(), 5);
+        tab.group_by = GroupBy::None;
+        tab.resort_and_regroup();
+        assert_eq!(tab.visual_order_iter().collect::<Vec<_>>(), tab.visual_entry_order());
+        tab.location = Location::ThisPc;
+        assert_eq!(tab.visual_order_iter().count(), 0);
+        tab.searching = true;
+        assert_eq!(tab.visual_order_iter().collect::<Vec<_>>(), tab.visual_entry_order());
+    }
+
     #[test]
     fn regression_25_search_batch_appends_without_per_batch_resort() {
         let mut tab = Tab::new(1, Location::Path(PathBuf::from(r"C:\Temp")), ViewMode::Details);

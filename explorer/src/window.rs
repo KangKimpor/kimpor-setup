@@ -3232,31 +3232,56 @@ impl ExplorerWindow {
         self.type_ahead.push(ch);
         self.type_ahead_at = now;
 
-        let order = self.tabs[self.active_tab].visual_entry_order();
-        let vis = self.tabs[self.active_tab].visible_entries();
-        if order.is_empty() {
-            return;
-        }
         let hit_pos = {
+            let tab = &self.tabs[self.active_tab];
+            let vis = tab.visible_entries();
+            let focus = tab.selection.focus;
             let needle = self.type_ahead.to_lowercase();
-            let cur_pos = self.tabs[self.active_tab]
-                .selection
-                .focus
-                .and_then(|f| order.iter().position(|&e| e == f));
-            let start = match cur_pos {
-                Some(p) if needle.chars().count() == 1 => (p + 1) % order.len(),
-                Some(p) => p,
-                None => 0,
-            };
-            (0..order.len()).find_map(|off| {
-                let pos = (start + off) % order.len();
-                let entry_idx = order[pos];
-                vis.get(entry_idx)
-                    .filter(|e| crate::sort::lowercase_starts_with(&e.name, &needle))
-                    .map(|_| pos)
-            })
+            let single_char = needle.chars().count() == 1;
+            let mut total = 0usize;
+            let mut cur_pos = None;
+            for (pos, entry_idx) in tab.visual_order_iter().enumerate() {
+                total += 1;
+                if focus == Some(entry_idx) {
+                    cur_pos = Some(pos);
+                }
+            }
+            if total == 0 {
+                None
+            } else {
+                let start = match cur_pos {
+                    Some(p) if single_char => (p + 1) % total,
+                    Some(p) => p,
+                    None => 0,
+                };
+                let matches = |entry_idx: usize| {
+                    vis.get(entry_idx)
+                        .is_some_and(|e| crate::sort::lowercase_starts_with(&e.name, &needle))
+                };
+                let mut hit = None;
+                let mut pos = start;
+                for entry_idx in tab.visual_order_iter().skip(start) {
+                    if matches(entry_idx) {
+                        hit = Some(pos);
+                        break;
+                    }
+                    pos += 1;
+                }
+                if hit.is_none() {
+                    pos = 0;
+                    for entry_idx in tab.visual_order_iter().take(start) {
+                        if matches(entry_idx) {
+                            hit = Some(pos);
+                            break;
+                        }
+                        pos += 1;
+                    }
+                }
+                hit
+            }
         };
         if let Some(pos) = hit_pos {
+            let order = self.tabs[self.active_tab].visual_entry_order();
             self.move_selection_in_order(pos, &order, false, false);
         }
     }
