@@ -457,7 +457,7 @@ pub fn classify_folder_target(path: &str, is_dir: bool) -> FolderTarget<'_> {
             FolderTarget::NotFolder
         };
     }
-    if trimmed.len() >= 6 && trimmed[..6].eq_ignore_ascii_case("shell:") {
+    if trimmed.as_bytes().get(..6).is_some_and(|p| p.eq_ignore_ascii_case(b"shell:")) {
         return FolderTarget::Location(trimmed);
     }
     if trimmed.starts_with("::{") {
@@ -630,6 +630,16 @@ mod tests {
 
     fn id(aumid: &str, exe: &str) -> Identity {
         Identity { aumid: aumid.into(), exe: exe.into() }
+    }
+
+    #[test]
+    fn handles_khmer_and_non_ascii_paths_without_panicking() {
+        assert_eq!(classify_folder_target(r"C:\Aកក", false), FolderTarget::NotFolder);
+        assert_eq!(classify_folder_target(r"C:\Aកក", true), FolderTarget::Location(r"C:\Aកក"));
+        assert_eq!(classify_folder_target(r"C:\Users\ក\ឯកសារ", true), FolderTarget::Location(r"C:\Users\ក\ឯកសារ"));
+        assert_eq!(classify_folder_target("កកកក", false), FolderTarget::NotFolder);
+        assert_eq!(classify_folder_target("shell:កក", false), FolderTarget::Location("shell:កក"));
+        assert_eq!(classify_folder_target("SHELL:កក", false), FolderTarget::Location("SHELL:កក"));
     }
 
     #[test]
