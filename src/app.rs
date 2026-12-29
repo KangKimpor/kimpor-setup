@@ -133,6 +133,7 @@ pub struct App {
     shape: (HWND, RECT),
     st: State,
     tracker: Tracker,
+    files: apps::FilesCache,
     capture: Capture,
     rx: Receiver<Reply>,
     out: Poster,
@@ -214,6 +215,7 @@ impl App {
             shape: Default::default(),
             st: State::default(),
             tracker: Tracker::default(),
+            files: apps::FilesCache::default(),
             capture: Capture::default(),
             rx,
             timers: vec![],
@@ -244,6 +246,7 @@ impl App {
     }
 
     fn start(&mut self) -> Result<()> {
+        self.files.refresh();
         if self.ctx.cfg.replace {
             self.take_over();
         }
@@ -498,6 +501,7 @@ impl App {
 
     fn housekeeping(&mut self) {
         self.arm(Timer::House, 2000);
+        self.files.refresh();
         self.bar.update();
         // Whatever kept them up may be over.
         if self.dock_tucks() && self.dock.hide.to < 0.5 && self.dock.hover.is_none() {
@@ -928,7 +932,7 @@ impl App {
         };
         let ours = self.dock.visible && self.ctx.cfg.replace && !self.takes_all(front, i.rcMonitor);
         hooks::OURS.store(ours, Relaxed);
-        hooks::FILES_WIN_E.store(ours && apps::files().is_some() && apps::files_is_default(), Relaxed);
+        hooks::FILES_WIN_E.store(ours && self.files.state.is_default, Relaxed);
     }
 
     fn set_visible(&mut self, on: bool) {
@@ -1386,8 +1390,12 @@ impl App {
                 }
                 rows.push(Row::Action(if it.windows.is_empty() { "Open" } else { "New Window" }.into(), Do::NewWindow(app())));
                 if apps::is_files(&a.path) {
-                    rows.push(Row::Action("This PC".into(), Do::Files("shell:MyComputerFolder")));
-                    rows.push(Row::Action("Recycle Bin".into(), Do::Files(TRASH)));
+                    rows.push(Row::Line);
+                    rows.push(Row::Action("This PC".into(), Do::Files(apps::THIS_PC.into())));
+                    rows.push(Row::Action("Recycle Bin".into(), Do::Files(TRASH.into())));
+                    rows.extend(self.files.state.destinations.iter().take(8).map(|(label, path)| Row::Action(label.clone(), Do::Files(path.clone()))));
+                    rows.push(Row::Line);
+                    rows.push(Row::Action("Settings…".into(), Do::FilesSettings(app())));
                 }
                 rows.push(if it.pinned { Row::Action("Remove from Dock".into(), Do::Unpin(app())) } else { Row::Action("Keep in Dock".into(), Do::Pin(app())) });
                 match it.windows.len() {
@@ -1487,7 +1495,8 @@ impl App {
     fn run(&mut self, d: Do) {
         match d {
             Do::Raise(h) => apps::activate(HWND(h as *mut _)),
-            Do::Files(uri) => apps::open_files(uri.into()),
+            Do::Files(uri) => apps::open_files(uri),
+            Do::FilesSettings(path) => apps::files_settings(path),
             Do::NewWindow(p) => {
                 apps::new_window(&p);
                 if let Some(i) = self.item_of(&p) {
@@ -2066,9 +2075,7 @@ impl App {
                         self.menu.close();
                         self.preview.close();
                         self.pad.close();
-                        if let Some(p) = apps::files() {
-                            apps::new_window(&p);
-                        }
+                        apps::win_e(self.files.state.exe.clone());
                     }
                     HookKey::Switch(back) => self.switch_step(back),
                     HookKey::SwitchTo => self.switch_to(),
@@ -2102,6 +2109,9 @@ impl App {
                 self.arm(Timer::Rebuild, 300);
             }
             Event::WallpaperChanged | Event::SettingsChanged => {
+                if e == Event::SettingsChanged {
+                    self.files.invalidate();
+                }
                 self.st.dark = crate::sys::theme::is_dark();
                 self.bar.dirty |= self.bar.solid;
                 self.panel.sync(&self.st);
@@ -2338,6 +2348,10 @@ impl App {
     /// of the screen: something is moving, or was just drawn and may be about to move again.
     pub fn frame(&mut self, dt: f32) -> bool {
         self.replies();
+        if self.files.receive() {
+            self.claim_keys();
+            self.files.refresh();
+        }
         self.run_timers();
         self.name_icon();
         if self.capture.active() && self.wants_live() {

@@ -15,7 +15,8 @@ pub enum Do {
     Raise(isize),
     /// These name the app by path: dock positions can shift while the menu is open.
     NewWindow(String),
-    Files(&'static str),
+    Files(String),
+    FilesSettings(String),
     Pin(String),
     Unpin(String),
     CloseAll(String),

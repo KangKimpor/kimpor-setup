@@ -2,7 +2,9 @@
 
 use crate::tiles::{self, Seen};
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::time::{Duration, Instant};
 use windows::core::{Interface, Result, BOOL, HSTRING, PCWSTR, PWSTR};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Dwm::*;
@@ -14,6 +16,11 @@ use windows::Win32::System::Threading::*;
 use windows::Win32::UI::Shell::PropertiesSystem::*;
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
+
+#[path = "files_support.rs"]
+mod files_support;
+use files_support::{command_program, folder_title, pinned_folders, refresh_due, search_uri, NEW_WINDOW, WIN_SETTINGS};
+pub use files_support::{escape, THIS_PC};
 
 /// How an app is recognised. Either side may be empty.
 #[derive(Clone, Default, PartialEq, Debug)]
@@ -66,16 +73,21 @@ pub struct Tracker {
 impl Tracker {
     /// Every window that would have had a taskbar button, front to back.
     pub fn windows(&mut self) -> Vec<AppWindow> {
-        let mut handles: Vec<HWND> = Vec::with_capacity(64);
-        unsafe {
-            let _ = EnumWindows(Some(collect), LPARAM(&mut handles as *mut _ as isize));
-        }
+        let handles = app_windows();
         self.known.retain(|h, _| handles.iter().any(|w| w.0 as isize == *h));
         handles
             .into_iter()
             .map(|hwnd| AppWindow { hwnd, id: self.known.entry(hwnd.0 as isize).or_insert_with(|| identify(hwnd)).clone() })
             .collect()
     }
+}
+
+fn app_windows() -> Vec<HWND> {
+    let mut handles: Vec<HWND> = Vec::with_capacity(64);
+    unsafe {
+        let _ = EnumWindows(Some(collect), LPARAM(&mut handles as *mut _ as isize));
+    }
+    handles
 }
 
 unsafe extern "system" fn collect(hwnd: HWND, out: LPARAM) -> BOOL {
@@ -375,22 +387,68 @@ pub fn is_files(path: &str) -> bool {
     Path::new(path).file_name().is_some_and(|n| n.eq_ignore_ascii_case(FILES_EXE))
 }
 
-fn command_program(cmd: &str) -> Option<&str> {
-    let s = cmd.trim();
-    if let Some(rest) = s.strip_prefix('"') {
-        rest.split('"').next().filter(|p| !p.is_empty())
-    } else {
-        s.split_whitespace().next()
+#[derive(Default)]
+pub struct FilesState {
+    pub exe: Option<String>,
+    pub is_default: bool,
+    pub destinations: Vec<(String, String)>,
+}
+
+#[derive(Default)]
+pub struct FilesCache {
+    pub state: FilesState,
+    last_checked: Option<Instant>,
+    pending: Option<Receiver<FilesState>>,
+}
+
+impl FilesCache {
+    /// Scheduled by the Dock's housekeeping timer and Windows settings notifications.
+    pub fn refresh(&mut self) {
+        let now = Instant::now();
+        if self.pending.is_some() || !refresh_due(self.last_checked, now) {
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        if std::thread::Builder::new().name("files-state".into()).spawn(move || {
+            let exe = files();
+            let is_default = exe.as_deref().is_some_and(files_is_default);
+            let destinations = if exe.is_some() { quick_access() } else { Vec::new() };
+            let _ = tx.send(FilesState { exe, is_default, destinations });
+            crate::wnd::wake();
+        }).is_ok() {
+            self.pending = Some(rx);
+            self.last_checked = Some(now);
+        }
+    }
+
+    pub fn invalidate(&mut self) {
+        self.last_checked = None;
+        self.refresh();
+    }
+
+    pub fn receive(&mut self) -> bool {
+        let Some(rx) = &self.pending else { return false };
+        match rx.try_recv() {
+            Ok(state) => {
+                self.state = state;
+                self.pending = None;
+                true
+            }
+            Err(TryRecvError::Disconnected) => {
+                self.pending = None;
+                false
+            }
+            Err(TryRecvError::Empty) => false,
+        }
     }
 }
 
 /// True when the user's HKCU Folder open verb points at this Dock's adjacent Kimpor's Files binary.
-pub fn files_is_default() -> bool {
-    let Some(ours) = files() else { return false };
+fn files_is_default(ours: &str) -> bool {
     crate::reg::string(r"Software\Classes\Folder\shell\open\command", "")
         .as_deref()
         .and_then(command_program)
-        .is_some_and(|p| p.eq_ignore_ascii_case(&ours))
+        .is_some_and(|p| p.eq_ignore_ascii_case(ours))
 }
 
 /// Only the companion next to this Dock, never a program on PATH.
@@ -402,20 +460,54 @@ pub fn files() -> Option<String> {
     exe.into_os_string().into_string().ok()
 }
 
+fn quick_access() -> Vec<(String, String)> {
+    let settings = std::env::var_os("KIMPORS_FILES_CONFIG_DIR")
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("LOCALAPPDATA").map(|p| PathBuf::from(p).join(r"KimporsDock\Files")));
+    let mut pins: Vec<(String, String)> = Vec::new();
+    if let Some(pinned) = settings.and_then(|dir| std::fs::read_to_string(dir.join("settings.toml")).ok()).as_deref().and_then(pinned_folders) {
+        for path in pinned {
+            let Some(title) = folder_title(&path) else { continue };
+            if !pins.iter().any(|(_, p)| p.eq_ignore_ascii_case(&path)) {
+                pins.push((title.to_owned(), path));
+            }
+        }
+    }
+    if !pins.is_empty() {
+        return pins;
+    }
+    [
+        ("Desktop", FOLDERID_Desktop),
+        ("Downloads", FOLDERID_Downloads),
+        ("Documents", FOLDERID_Documents),
+        ("Pictures", FOLDERID_Pictures),
+    ].into_iter().filter_map(|(name, id)| unsafe {
+        let path = SHGetKnownFolderPath(&id, KF_FLAG_DONT_VERIFY, None).ok()?;
+        Some((name.to_owned(), take(path)?))
+    }).collect()
+}
+
+fn spawn_files(exe: &str, arg: &str) -> std::io::Result<()> {
+    let process = std::process::Command::new(exe).arg(arg).spawn()?;
+    // Files can pass this permission on to its running instance, which makes the new window.
+    let _ = unsafe { AllowSetForegroundWindow(process.id()) };
+    Ok(())
+}
+
 /// Open a folder or a scoped search in the companion. Windows handles the same URI if it is gone.
 pub fn open_files(uri: String) {
     let _ = std::thread::Builder::new().spawn(move || {
-        if files().is_none_or(|exe| std::process::Command::new(exe).arg(&uri).spawn().is_err()) {
+        if files().is_none_or(|exe| spawn_files(&exe, &uri).is_err()) {
             launch(&uri);
         }
     });
 }
 
 pub fn search_files(query: &str) {
-    let uri = format!("search-ms:query={}", escape(query));
     match std::env::var("USERPROFILE") {
-        Ok(home) if Path::new(&home).is_absolute() => open_files(format!("{uri}&crumb=location:{}", escape(&home))),
-        _ => launch(&uri),
+        Ok(home) if Path::new(&home).is_absolute() => open_files(search_uri(query, Some(&home))),
+        _ => launch(&search_uri(query, None)),
     }
 }
 
@@ -425,10 +517,51 @@ pub fn new_window(path: &str) {
     }
     let path = path.to_owned();
     let _ = std::thread::Builder::new().spawn(move || {
-        if std::process::Command::new(&path).arg("--new-window").spawn().is_err() {
+        if spawn_files(&path, NEW_WINDOW).is_err() {
             launch(&path);
         }
     });
+}
+
+pub fn files_settings(path: String) {
+    let _ = std::thread::Builder::new().spawn(move || {
+        let _ = spawn_files(&path, WIN_SETTINGS);
+    });
+}
+
+pub fn win_e(exe: Option<String>) {
+    let _ = std::thread::Builder::new().spawn(move || {
+        if let Some(exe) = exe {
+            let previous = unsafe { GetForegroundWindow() };
+            let known = app_windows();
+            if spawn_files(&exe, NEW_WINDOW).is_ok() {
+                focus_new_files_window(&exe, &known, previous);
+                return;
+            }
+        }
+        // Win+E already went to the Dock. Bring up Explorer if the cached exe disappeared.
+        let _ = std::process::Command::new(explorer()).spawn();
+    });
+}
+
+fn focus_new_files_window(exe: &str, known: &[HWND], previous: HWND) {
+    // If the Files processes could not hand off foreground permission, raise the new window
+    // ourselves. A different foreground window means Windows or the user already moved focus.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline && unsafe { GetForegroundWindow() } == previous {
+        let new = app_windows().into_iter().filter(|h| !known.contains(h)).find(|h| {
+            let mut pid = 0;
+            unsafe { GetWindowThreadProcessId(*h, Some(&mut pid)) };
+            exe_of(pid).is_some_and(|p| p.eq_ignore_ascii_case(exe))
+        });
+        if let Some(window) = new {
+            if unsafe { GetForegroundWindow() } == previous {
+                crate::wnd::focus(window);
+            }
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(75));
+    }
 }
 
 /// Starts something through the shell on a throwaway thread, because the shell may block.
@@ -470,11 +603,6 @@ pub fn may_shut_down() {
         }
         let _ = CloseHandle(token);
     }
-}
-
-/// For putting text into an address.
-pub fn escape(s: &str) -> String {
-    s.bytes().map(|b| if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect()
 }
 
 pub fn empty_trash() {

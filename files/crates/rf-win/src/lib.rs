@@ -117,6 +117,8 @@ pub mod journal;
 pub mod editors;
 pub mod jumplist;
 pub mod jumplists;
+#[cfg(windows)]
+pub mod quick_access;
 pub mod wsearch;
 pub mod preview_host;
 pub mod props;

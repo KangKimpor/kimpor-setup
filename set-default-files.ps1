@@ -15,7 +15,14 @@ $shellClassVerbs = @(
     @{ Clsid = 'CLSID\{20D04FE0-3AEA-1069-A2D8-08002B30309D}'; Target = 'shell:MyComputerFolder' }
 )
 $archiveExts = @('.zip', '.7z', '.rar', '.tar', '.tgz', '.txz', '.tzst', '.tbz2', '.tbz', '.gz', '.bz2', '.xz', '.zst')
+$archiveVerbs = @('CompressedFolder\shell\open', 'ArchiveFolder\shell\open')
 $backupRel = "$softwareRel\$appName\FolderHandlerBackup"
+$folderBackups = @(
+    @{ Class = 'Directory'; Default = 'ShellDefault'; Open = 'OpenCommand'; Saved = 'Saved' },
+    @{ Class = 'Drive'; Default = 'DriveShellDefault'; Open = 'DriveOpenCommand'; Saved = 'DriveSaved' }
+)
+$dialogName = 'kimpors_files_dialog.dll'
+$dialogClsids = @('{DC1C5A9C-E88A-4DDE-A5A1-60F82A20AEF7}', '{C0B4E2F3-BA21-4773-8DBA-335EC946EB8B}')
 
 $hkcu = [Microsoft.Win32.Registry]::CurrentUser
 $hklm = [Microsoft.Win32.Registry]::LocalMachine
@@ -51,12 +58,73 @@ function Get-VerbCommand([string]$relVerb) {
     return [string](Get-RegValue $hkcu "$classesRel\$relVerb\command" '')
 }
 
-function Test-OurCommand([string]$cmd, [string]$expectedExe) {
-    if ([string]::IsNullOrWhiteSpace($cmd)) { return $false }
+function Get-CommandProgram([string]$cmd) {
+    if ([string]::IsNullOrWhiteSpace($cmd)) { return $null }
     $s = $cmd.Trim()
-    $exe = if ($s.StartsWith('"')) { ($s.Substring(1) -split '"', 2)[0] } else { ($s -split '\s+', 2)[0] }
-    if ([string]::IsNullOrWhiteSpace($exe)) { return $false }
-    return ($exe -ieq $expectedExe)
+    $exe = if ($s.StartsWith('"')) { ($s.Substring(1) -split '"', 2)[0] } else { ($s -split ' ', 2)[0] }
+    if ($exe) { return [Environment]::ExpandEnvironmentVariables($exe) }
+}
+
+function Remove-OurVerb([string]$verb) {
+    $exe = Get-CommandProgram (Get-VerbCommand $verb)
+    if ($exe -and ($exe -split '[\\/]')[-1] -ieq 'kimpors-files.exe') {
+        Remove-RegTree $hkcu "$classesRel\$verb"
+    }
+}
+
+function Restore-FolderHandlers {
+    # Keep the backup format and ownership checks in rf_win::default_fm_undo.
+    foreach ($entry in $folderBackups) {
+        if ($null -eq (Get-RegValue $hkcu $backupRel $entry.Saved)) { continue }
+        $verb = "$($entry.Class)\shell\open"
+        $shell = "$classesRel\$($entry.Class)\shell"
+        $auto = if ($entry.Class -eq 'Directory') { Get-RegValue $hkcu $backupRel 'AutoDirectory' }
+        if ($null -ne $auto -and (Get-VerbCommand $verb) -cne $auto) { continue }
+
+        $previousDefault = [string](Get-RegValue $hkcu $backupRel $entry.Default)
+        $previousOpen = [string](Get-RegValue $hkcu $backupRel $entry.Open)
+        if ($previousOpen) {
+            $program = Get-CommandProgram $previousOpen
+            if (-not $program -or ($program -match '^(?:[A-Za-z]:[\\/]|[\\/]{2})' -and -not (Test-Path -LiteralPath $program))) {
+                $previousOpen = ''
+                $previousDefault = ''
+            }
+        }
+        if ($previousOpen) {
+            Set-RegValue $hkcu "$classesRel\$verb\command" '' $previousOpen
+            Remove-RegValue $hkcu "$classesRel\$verb\command" 'DelegateExecute'
+        } else {
+            Remove-RegTree $hkcu "$classesRel\$verb"
+        }
+        # A later choice of default verb still belongs to the user.
+        if ($null -ne $auto -and (Get-RegValue $hkcu $shell '') -cne 'open') { continue }
+        if ($previousDefault) {
+            Set-RegValue $hkcu $shell '' $previousDefault
+        } else {
+            Remove-RegValue $hkcu $shell ''
+        }
+    }
+    Remove-RegTree $hkcu $backupRel
+}
+
+function Remove-OurDialogRegistration {
+    # Files registers a versioned copy of this DLL, so match its name as dialog_reg::disable does.
+    foreach ($clsid in $dialogClsids) {
+        $class = "$classesRel\CLSID\$clsid"
+        $server = "$class\InprocServer32"
+        $dll = [string](Get-RegValue $hkcu $server '')
+        if (($dll -split '[\\/]')[-1] -ine $dialogName) { continue }
+        Remove-RegTree $hkcu $server
+        $key = $hkcu.OpenSubKey($class)
+        if ($key) {
+            try { $empty = $key.SubKeyCount -eq 0 -and $key.ValueCount -eq 0 } finally { $key.Dispose() }
+            if ($empty) { $hkcu.DeleteSubKey($class, $false) }
+        }
+    }
+}
+
+function Get-IconFile([string]$value) {
+    return ($value.Trim().TrimStart('@') -replace ',\s*[+-]?\d+\s*$', '').Trim().Trim('"')
 }
 
 function Set-CommandVerb([string]$relSub, [string]$cmd) {
@@ -144,41 +212,24 @@ function Copy-FileWithRetry([string]$src, [string]$dst) {
     }
 }
 
+$InstallDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($InstallDir)
 $dockInstalled = Join-Path $InstallDir 'kimpors-dock.exe'
 $filesInstalled = Join-Path $InstallDir 'kimpors-files.exe'
 
 if ($RestoreExplorer) {
     $dockWasRunning = Stop-InstalledDock $dockInstalled
     try {
-        # Remove only verbs owned by this installation's kimpors-files.exe
         foreach ($verb in @('Folder\shell\open', 'Folder\shell\explore', "$winEClsid\shell\opennewwindow")) {
-            if (Test-OurCommand (Get-VerbCommand $verb) $filesInstalled) {
-                Remove-RegTree $hkcu "$classesRel\$verb"
-            }
+            Remove-OurVerb $verb
         }
         foreach ($entry in $shellClassVerbs) {
-            $v = "$($entry.Clsid)\shell\open"
-            if (Test-OurCommand (Get-VerbCommand $v) $filesInstalled) {
-                Remove-RegTree $hkcu "$classesRel\$v"
-            }
+            Remove-OurVerb "$($entry.Clsid)\shell\open"
         }
-        # Restore Directory\shell backup if we saved one and still own Directory\shell\open
-        $saved = Get-RegValue $hkcu $backupRel 'Saved'
-        if ($saved -eq '1' -and (Test-OurCommand (Get-VerbCommand 'Directory\shell\open') $filesInstalled)) {
-            $prevOpen = Get-RegValue $hkcu $backupRel 'OpenCommand'
-            $prevDefault = Get-RegValue $hkcu $backupRel 'ShellDefault'
-            if ([string]::IsNullOrEmpty($prevOpen)) {
-                Remove-RegTree $hkcu "$classesRel\Directory\shell\open"
-            } else {
-                Set-RegValue $hkcu "$classesRel\Directory\shell\open\command" '' $prevOpen
-                Remove-RegValue $hkcu "$classesRel\Directory\shell\open\command" 'DelegateExecute'
-            }
-            if ([string]::IsNullOrEmpty($prevDefault)) {
-                Remove-RegValue $hkcu "$classesRel\Directory\shell" ''
-            } else {
-                Set-RegValue $hkcu "$classesRel\Directory\shell" '' $prevDefault
-            }
+        Restore-FolderHandlers
+        foreach ($verb in $archiveVerbs) {
+            Remove-OurVerb $verb
         }
+        Remove-OurDialogRegistration
         # Remove archive capabilities & ProgID (preserving all other apps' values)
         Remove-RegTree $hkcu "$classesRel\$progId"
         foreach ($ext in $archiveExts) {
@@ -226,7 +277,7 @@ $dockWasRunning = Stop-InstalledDock $dockInstalled
 try {
     Copy-FileWithRetry $distDock $dockInstalled
     Copy-FileWithRetry $distFiles $filesInstalled
-    foreach ($extra in @('LICENSE-rustyfiles.txt', 'THIRD-PARTY-NOTICES.md')) {
+    foreach ($extra in @('LICENSE-rustyfiles.txt', 'THIRD-PARTY-NOTICES.md', $dialogName)) {
         $srcExtra = Join-Path $distDir $extra
         if (Test-Path -LiteralPath $srcExtra) {
             Copy-FileWithRetry $srcExtra (Join-Path $InstallDir $extra)
@@ -242,34 +293,35 @@ try {
     $dirShellRel = "$classesRel\Directory\shell"
     $existingDefault = [string](Get-RegValue $hkcu $dirShellRel '')
     $canClaimDir = ([string]::IsNullOrEmpty($existingDefault) -or ($existingDefault -ieq 'open'))
-    $dirOpenKey = $hkcu.OpenSubKey("$dirShellRel\open", $false)
-    if ($canClaimDir -and $dirOpenKey) {
-        $dirOpenKey.Dispose()
-        $autoSaved = Get-RegValue $hkcu $backupRel 'AutoDirectory'
-        $curDirOpen = Get-VerbCommand 'Directory\shell\open'
-        $canClaimDir = ($null -ne $autoSaved) -and ($curDirOpen -eq $autoSaved)
-    } elseif ($canClaimDir) {
-        $lmDir = $hklm.OpenSubKey($dirShellRel, $false)
-        if ($lmDir) {
-            try {
-                $lmVerb = [string]$lmDir.GetValue('', '')
-                $lmOpen = $lmDir.OpenSubKey('open', $false)
-                if ($lmOpen) {
-                    $lmOpen.Dispose()
-                    $canClaimDir = $false
-                } elseif ($lmVerb -notin @('', 'none', 'open')) {
-                    $canClaimDir = $false
+    if ($canClaimDir) {
+        $dirOpenKey = $hkcu.OpenSubKey("$dirShellRel\open", $false)
+        if ($dirOpenKey) {
+            $dirOpenKey.Dispose()
+            $autoSaved = Get-RegValue $hkcu $backupRel 'AutoDirectory'
+            $curDirOpen = Get-VerbCommand 'Directory\shell\open'
+            $canClaimDir = ($null -ne $autoSaved) -and ($curDirOpen -ceq $autoSaved)
+        } else {
+            $lmDir = $hklm.OpenSubKey($dirShellRel, $false)
+            if ($lmDir) {
+                try {
+                    $lmVerb = [string]$lmDir.GetValue('', '')
+                    $lmOpen = $lmDir.OpenSubKey('open', $false)
+                    if ($lmOpen) {
+                        $lmOpen.Dispose()
+                        $canClaimDir = $false
+                    } elseif ($lmVerb -notin @('', 'none', 'open')) {
+                        $canClaimDir = $false
+                    }
+                } finally {
+                    $lmDir.Dispose()
                 }
-            } finally {
-                $lmDir.Dispose()
             }
         }
     }
     if ($canClaimDir) {
-        $existingOpen = [string](Get-VerbCommand 'Directory\shell\open')
-        if ((Get-RegValue $hkcu $backupRel 'Saved') -ne '1') {
+        if ($null -eq (Get-RegValue $hkcu $backupRel 'Saved')) {
             Set-RegValue $hkcu $backupRel 'ShellDefault' $existingDefault
-            Set-RegValue $hkcu $backupRel 'OpenCommand' $existingOpen
+            Set-RegValue $hkcu $backupRel 'OpenCommand' ''
             Set-RegValue $hkcu $backupRel 'Saved' '1'
         }
         Set-RegValue $hkcu $backupRel 'AutoDirectory' $openCmd
@@ -282,15 +334,26 @@ try {
     foreach ($entry in $shellClassVerbs) {
         Set-CommandVerb "$($entry.Clsid)\shell\open\command" "`"$filesInstalled`" `"$($entry.Target)`""
     }
+    foreach ($verb in $archiveVerbs) {
+        Remove-OurVerb $verb
+    }
 
     # Register archive app capabilities (preserving all existing values in RegisteredApplications and OpenWithProgids)
     Set-RegValue $hkcu "$classesRel\$progId" '' 'Compressed archive'
-    Set-RegValue $hkcu "$classesRel\$progId\DefaultIcon" '' '%SystemRoot%\system32\zipfldr.dll' ([Microsoft.Win32.RegistryValueKind]::ExpandString)
+    $defaultIconRel = "$classesRel\$progId\DefaultIcon"
+    $defaultIcon = Get-IconFile ([Environment]::ExpandEnvironmentVariables([string](Get-RegValue $hkcu $defaultIconRel '')))
+    if (-not $defaultIcon -or ($defaultIcon -match '^(?:[A-Za-z]:[\\/]|[\\/]{2})' -and -not (Test-Path -LiteralPath $defaultIcon))) {
+        Set-RegValue $hkcu $defaultIconRel '' '%SystemRoot%\system32\zipfldr.dll' ([Microsoft.Win32.RegistryValueKind]::ExpandString)
+    }
     Remove-RegTree $hkcu "$classesRel\$progId\shell"
     Set-RegValue $hkcu "$classesRel\$progId\shell\open\command" '' $openCmd
-    Set-RegValue $hkcu "$classesRel\$progId\Application" 'ApplicationName' "Kimpor's Files"
-    Set-RegValue $hkcu "$classesRel\$progId\Application" 'ApplicationIcon' "`"$filesInstalled`",0"
-    Set-RegValue $hkcu "$classesRel\$progId\Application" 'ApplicationCompany' "Kimpor's Dock"
+    $applicationRel = "$classesRel\$progId\Application"
+    Set-RegValue $hkcu $applicationRel 'ApplicationName' "Kimpor's Files"
+    $chosenIcon = Get-IconFile ([string](Get-RegValue $hkcu $applicationRel 'ApplicationIcon'))
+    if (-not $chosenIcon -or ($chosenIcon -split '[\\/]')[-1] -ieq 'kimpors-files.exe' -or -not (Test-Path -LiteralPath $chosenIcon)) {
+        Set-RegValue $hkcu $applicationRel 'ApplicationIcon' "`"$filesInstalled`",0"
+    }
+    Set-RegValue $hkcu $applicationRel 'ApplicationCompany' "Kimpor's Dock"
     foreach ($ext in $archiveExts) {
         Set-RegValue $hkcu "$classesRel\$ext\OpenWithProgids" $progId ''
     }
