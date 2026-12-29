@@ -27,10 +27,11 @@ use windows::Win32::UI::Shell::{
     BHID_SFUIObject, FileOperation, IContextMenu, IDataTransferManagerInterop, IFileOperation,
     IFileOperationProgressSink, IFileOperationProgressSink_Impl, IShellItem, IShellItemArray,
     SHCreateItemFromParsingName, SHEmptyRecycleBinW, SHOpenWithDialog, SHParseDisplayName,
-    ShellExecuteExW, CMINVOKECOMMANDINFO, FILEOPERATION_FLAGS, FOFX_ADDUNDORECORD,
-    FOFX_RECYCLEONDELETE, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_RENAMEONCOLLISION,
-    FOF_SILENT, OAIF_ALLOW_REGISTRATION, OAIF_EXEC, OPENASINFO, SEE_MASK_IDLIST,
-    SEE_MASK_INVOKEIDLIST, SHELLEXECUTEINFOW, SIGDN_DESKTOPABSOLUTEPARSING, SIGDN_FILESYSPATH,
+    ShellExecuteExW, CMINVOKECOMMANDINFO, COPYENGINE_S_DONT_PROCESS_CHILDREN,
+    COPYENGINE_S_KEEP_BOTH, FILEOPERATION_FLAGS, FOFX_ADDUNDORECORD, FOFX_RECYCLEONDELETE,
+    FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_RENAMEONCOLLISION, FOF_SILENT,
+    OAIF_ALLOW_REGISTRATION, OAIF_EXEC, OPENASINFO, SEE_MASK_IDLIST, SEE_MASK_INVOKEIDLIST,
+    SHELLEXECUTEINFOW, SIGDN_DESKTOPABSOLUTEPARSING, SIGDN_FILESYSPATH,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     MessageBoxW, IDYES, MB_DEFBUTTON2, MB_ICONWARNING, MB_YESNO, SW_SHOWNORMAL,
@@ -124,7 +125,12 @@ struct SinkRecords {
     renamed: Vec<(PathBuf, String, Option<FileIdentity>)>,
     created: Vec<(PathBuf, Option<FileIdentity>)>,
     recycled: Vec<RecycledRecord>,
+    pre_existing_targets: std::collections::HashSet<String>,
     ambiguous: bool,
+}
+
+fn is_clean_op_hr(hr: HRESULT) -> bool {
+    hr == S_OK || hr == COPYENGINE_S_DONT_PROCESS_CHILDREN || hr == COPYENGINE_S_KEEP_BOTH
 }
 
 #[derive(Clone, Debug)]
@@ -161,21 +167,28 @@ impl IFileOperationProgressSink_Impl for ProgressTracker_Impl {
         &self,
         _flags: u32,
         item: Ref<IShellItem>,
-        _new_name: &PCWSTR,
+        new_name: &PCWSTR,
         hr_rename: HRESULT,
         newly_created: Ref<IShellItem>,
     ) -> windows::core::Result<()> {
         let mut rec = self.records.lock().unwrap();
-        if hr_rename != S_OK {
+        if !is_clean_op_hr(hr_rename) {
             rec.ambiguous = true;
             return Ok(());
         }
         unsafe {
-            let old_name = item
+            let old_path = item.as_ref().and_then(|i| shell_item_fs_path(i));
+            let old_name = old_path
+                .as_ref()
+                .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()));
+            let new_path = newly_created
                 .as_ref()
                 .and_then(|i| shell_item_fs_path(i))
-                .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()));
-            let new_path = newly_created.as_ref().and_then(|i| shell_item_fs_path(i));
+                .or_else(|| {
+                    let nn = new_name.to_string().ok()?;
+                    let parent = old_path.as_ref()?.parent()?;
+                    Some(parent.join(nn))
+                });
             if let (Some(old), Some(np)) = (old_name, new_path) {
                 let id = query_file_identity(&np);
                 rec.renamed.push((np, old, id));
@@ -189,10 +202,29 @@ impl IFileOperationProgressSink_Impl for ProgressTracker_Impl {
     fn PreMoveItem(
         &self,
         _flags: u32,
-        _item: Ref<IShellItem>,
-        _dest_folder: Ref<IShellItem>,
-        _new_name: &PCWSTR,
+        item: Ref<IShellItem>,
+        dest_folder: Ref<IShellItem>,
+        new_name: &PCWSTR,
     ) -> windows::core::Result<()> {
+        unsafe {
+            if let Some(df) = dest_folder.as_ref().and_then(|d| shell_item_fs_path(d)) {
+                let name = new_name
+                    .to_string()
+                    .ok()
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| {
+                        item.as_ref()
+                            .and_then(|i| shell_item_fs_path(i))
+                            .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+                    });
+                if let Some(n) = name {
+                    let candidate = df.join(n);
+                    if to_long_path(&candidate).exists() {
+                        self.records.lock().unwrap().pre_existing_targets.insert(normalize_cmp_path(&candidate));
+                    }
+                }
+            }
+        }
         Ok(())
     }
 
@@ -206,7 +238,7 @@ impl IFileOperationProgressSink_Impl for ProgressTracker_Impl {
         newly_created: Ref<IShellItem>,
     ) -> windows::core::Result<()> {
         let mut rec = self.records.lock().unwrap();
-        if hr_move != S_OK {
+        if !is_clean_op_hr(hr_move) {
             rec.ambiguous = true;
             return Ok(());
         }
@@ -217,6 +249,10 @@ impl IFileOperationProgressSink_Impl for ProgressTracker_Impl {
                 .and_then(|p| p.parent().map(Path::to_path_buf));
             let new_path = newly_created.as_ref().and_then(|i| shell_item_fs_path(i));
             if let (Some(parent), Some(np)) = (orig_parent, new_path) {
+                if rec.pre_existing_targets.contains(&normalize_cmp_path(&np)) {
+                    rec.ambiguous = true;
+                    return Ok(());
+                }
                 let id = query_file_identity(&np);
                 rec.moved.push((np, parent, id));
             } else {
@@ -229,10 +265,29 @@ impl IFileOperationProgressSink_Impl for ProgressTracker_Impl {
     fn PreCopyItem(
         &self,
         _flags: u32,
-        _item: Ref<IShellItem>,
-        _dest_folder: Ref<IShellItem>,
-        _new_name: &PCWSTR,
+        item: Ref<IShellItem>,
+        dest_folder: Ref<IShellItem>,
+        new_name: &PCWSTR,
     ) -> windows::core::Result<()> {
+        unsafe {
+            if let Some(df) = dest_folder.as_ref().and_then(|d| shell_item_fs_path(d)) {
+                let name = new_name
+                    .to_string()
+                    .ok()
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| {
+                        item.as_ref()
+                            .and_then(|i| shell_item_fs_path(i))
+                            .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+                    });
+                if let Some(n) = name {
+                    let candidate = df.join(n);
+                    if to_long_path(&candidate).exists() {
+                        self.records.lock().unwrap().pre_existing_targets.insert(normalize_cmp_path(&candidate));
+                    }
+                }
+            }
+        }
         Ok(())
     }
 
@@ -246,8 +301,7 @@ impl IFileOperationProgressSink_Impl for ProgressTracker_Impl {
         newly_created: Ref<IShellItem>,
     ) -> windows::core::Result<()> {
         let mut rec = self.records.lock().unwrap();
-        // S_OK only — COPYENGINE_S_USER_IGNORED / merges / overwrites mark ambiguous!
-        if hr_copy != S_OK {
+        if !is_clean_op_hr(hr_copy) {
             rec.ambiguous = true;
             return Ok(());
         }
@@ -255,7 +309,11 @@ impl IFileOperationProgressSink_Impl for ProgressTracker_Impl {
             let src_path = item.as_ref().and_then(|i| shell_item_fs_path(i));
             let dst_path = newly_created.as_ref().and_then(|i| shell_item_fs_path(i));
             if let Some(dp) = dst_path {
-                // Never record the original source path as a created copy!
+                // Reject overwrite/merge onto pre-existing path OR collision with original source!
+                if rec.pre_existing_targets.contains(&normalize_cmp_path(&dp)) {
+                    rec.ambiguous = true;
+                    return Ok(());
+                }
                 if let Some(ref sp) = src_path {
                     if normalize_cmp_path(sp) == normalize_cmp_path(&dp) {
                         rec.ambiguous = true;
@@ -286,7 +344,7 @@ impl IFileOperationProgressSink_Impl for ProgressTracker_Impl {
         newly_created: Ref<IShellItem>,
     ) -> windows::core::Result<()> {
         let mut rec = self.records.lock().unwrap();
-        if hr_delete != S_OK {
+        if !is_clean_op_hr(hr_delete) {
             rec.ambiguous = true;
             return Ok(());
         }
@@ -316,7 +374,7 @@ impl IFileOperationProgressSink_Impl for ProgressTracker_Impl {
         new_item: Ref<IShellItem>,
     ) -> windows::core::Result<()> {
         let mut rec = self.records.lock().unwrap();
-        if hr_new != S_OK {
+        if !is_clean_op_hr(hr_new) {
             rec.ambiguous = true;
             return Ok(());
         }
@@ -383,7 +441,12 @@ pub fn copy_items(sources: &[String], dest_dir: &Path, opts: OpOptions) -> Resul
     }
 
     // Long-path (>248 chars) pure-filesystem route BEFORE calling IFileOperation (never retries cancelled ops).
-    let needs_long = is_long_fs_path(dest_dir) || sources.iter().any(|s| is_long_fs_path(Path::new(s)));
+    let needs_long = is_long_fs_path(dest_dir)
+        || sources.iter().any(|s| {
+            let sp = Path::new(s);
+            is_long_fs_path(sp)
+                || sp.file_name().map(|n| is_long_fs_path(&dest_dir.join(n))).unwrap_or(false)
+        });
     if needs_long && sources.iter().all(|s| to_long_path(Path::new(s)).exists()) {
         let mut created = Vec::new();
         for src in sources {
@@ -545,7 +608,12 @@ pub fn move_items(sources: &[String], dest_dir: &Path, opts: OpOptions) -> Resul
         }
     }
 
-    let needs_long = is_long_fs_path(dest_dir) || sources.iter().any(|s| is_long_fs_path(Path::new(s)));
+    let needs_long = is_long_fs_path(dest_dir)
+        || sources.iter().any(|s| {
+            let sp = Path::new(s);
+            is_long_fs_path(sp)
+                || sp.file_name().map(|n| is_long_fs_path(&dest_dir.join(n))).unwrap_or(false)
+        });
     if needs_long && sources.iter().all(|s| to_long_path(Path::new(s)).exists()) {
         let mut moved = Vec::new();
         for src in sources {
@@ -1266,6 +1334,14 @@ pub fn execute_undo(action: UndoAction, opts: OpOptions) -> Result<(), String> {
             delete_items(&[target.path.to_string_lossy().into_owned()], false, opts).map(|_| ())
         }
         UndoAction::Recycle { items } => {
+            for r in &items {
+                if to_long_path(&r.original_path).exists() {
+                    return Err(format!(
+                        "Undo skipped: \"{}\" already exists at original location.",
+                        r.original_path.display()
+                    ));
+                }
+            }
             let names: Vec<String> = items.into_iter().map(|r| r.bin_parsing_name).collect();
             restore_from_recycle_bin(opts.hwnd.unwrap_or_default(), &names)
         }
@@ -1367,6 +1443,13 @@ mod tests {
         assert!(execute_undo(undo.clone(), opts).is_err(), "undo must refuse when file identity changed");
         assert!(orig.is_file());
         assert_eq!(std::fs::read_to_string(&orig).unwrap(), "precious original data");
+
+        // Overwriting an existing file in another folder is ambiguous -> NO undo action recorded!
+        let dest = root.join("dest_overwrite");
+        std::fs::create_dir_all(&dest).unwrap();
+        std::fs::write(dest.join("original.txt"), "existing content").unwrap();
+        let overwrite_outcome = copy_items(&[orig.to_string_lossy().into_owned()], &dest, opts).unwrap();
+        assert!(overwrite_outcome.undo.is_none(), "overwrite must not push an ambiguous undo record");
 
         let _ = std::fs::remove_dir_all(&root);
     }

@@ -129,16 +129,21 @@ impl Tab {
 
     /// Snapshots currently selected item identities before an async refresh (fixes #16).
     pub fn snapshot_selection_keys(&mut self) {
-        let list = self.visible_entries();
-        self.preserved_selection_keys = self
-            .selection
-            .indices()
-            .filter_map(|i| list.get(i).map(|e| e.key.to_ascii_lowercase()))
-            .collect();
-        self.preserved_focus_key = self
-            .selection
-            .focus
-            .and_then(|i| list.get(i).map(|e| e.key.to_ascii_lowercase()));
+        let (keys, focus_key) = {
+            let list = self.visible_entries();
+            let keys: HashSet<String> = self
+                .selection
+                .indices()
+                .filter_map(|i| list.get(i).map(|e| e.key.to_ascii_lowercase()))
+                .collect();
+            let focus_key = self
+                .selection
+                .focus
+                .and_then(|i| list.get(i).map(|e| e.key.to_ascii_lowercase()));
+            (keys, focus_key)
+        };
+        self.preserved_selection_keys = keys;
+        self.preserved_focus_key = focus_key;
     }
 
     pub fn clear_preserved_selection(&mut self) {
@@ -359,5 +364,22 @@ mod tests {
         assert!(tab.recent_items.is_empty());
         assert!(tab.visible_entries().is_empty());
         assert!(tab.selected_entries().is_empty());
+    }
+
+    /// Regression test for #25: streaming search batches append in O(batch) without re-sorting every batch.
+    #[test]
+    fn regression_25_search_batch_appends_without_per_batch_resort() {
+        let mut tab = Tab::new(1, Location::Path(PathBuf::from(r"C:\Temp")), ViewMode::Details);
+        tab.searching = true;
+        tab.search_query = "txt".into();
+        tab.append_search_batch(vec![entry("z.txt"), entry("m.txt")]);
+        tab.append_search_batch(vec![entry("a.txt")]);
+        let streamed: Vec<&str> = tab.entries.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(streamed, vec!["z.txt", "m.txt", "a.txt"]);
+        assert_eq!(tab.display.len(), 3);
+        // Final sort runs once on SearchDone
+        tab.resort_and_regroup();
+        let sorted: Vec<&str> = tab.entries.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(sorted, vec!["a.txt", "m.txt", "z.txt"]);
     }
 }

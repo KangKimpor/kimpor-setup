@@ -10,7 +10,7 @@ use crate::file_ops::is_same_or_descendant;
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use windows::core::{implement, Interface, Ref, Result, HSTRING};
+use windows::core::{implement, Ref, Result, HSTRING};
 use windows::Win32::Foundation::{
     DRAGDROP_S_CANCEL, DRAGDROP_S_DROP, DRAGDROP_S_USEDEFAULTCURSORS, E_FAIL, HWND, POINT,
     POINTL, S_OK,
@@ -207,9 +207,9 @@ impl IDropTarget_Impl for ExplorerDropTarget_Impl {
         pdw_effect: *mut DROPEFFECT,
     ) -> Result<()> {
         let allowed = unsafe { if pdw_effect.is_null() { DROPEFFECT_NONE } else { *pdw_effect } };
-        let shell_arr = data_obj
+        let shell_arr: Option<IShellItemArray> = data_obj
             .as_ref()
-            .and_then(|obj| unsafe { SHCreateShellItemArrayFromDataObject(obj).ok() })
+            .and_then(|obj| unsafe { SHCreateShellItemArrayFromDataObject::<_, IShellItemArray>(obj).ok() })
             .filter(|a| unsafe { a.GetCount().unwrap_or(0) > 0 });
         let paths = data_obj
             .as_ref()
@@ -227,14 +227,18 @@ impl IDropTarget_Impl for ExplorerDropTarget_Impl {
             let eff = self.effect_for(&paths, has_shell, grf_key_state, allowed, &dest);
             if eff != DROPEFFECT_NONE {
                 let is_move = (eff.0 & DROPEFFECT_MOVE.0) != 0;
-                let ok = if !paths.is_empty() {
+                let started = if !paths.is_empty() {
                     host.handle_drop_paths(paths, dest, is_move)
                 } else if let Some(arr) = shell_arr {
                     host.handle_drop_shell(arr, dest, is_move)
                 } else {
                     false
                 };
-                if ok { eff } else { DROPEFFECT_NONE }
+                // Because file ops run asynchronously off the UI thread (and IFileOperation::MoveItem
+                // performs an optimized move itself), return DROPEFFECT_NONE so the drag source NEVER
+                // prematurely deletes files before our async operation succeeds (fixes #21).
+                let _ = started;
+                DROPEFFECT_NONE
             } else {
                 DROPEFFECT_NONE
             }
@@ -258,7 +262,7 @@ fn inspect_data_object(data_obj: &IDataObject) -> (Vec<PathBuf>, bool) {
     let mut paths = extract_hdrop(data_obj);
     let mut has_shell = false;
     unsafe {
-        if let Ok(arr) = SHCreateShellItemArrayFromDataObject(data_obj) {
+        if let Ok(arr) = SHCreateShellItemArrayFromDataObject::<_, IShellItemArray>(data_obj) {
             let count = arr.GetCount().unwrap_or(0);
             if count > 0 {
                 has_shell = true;
@@ -470,5 +474,34 @@ mod tests {
             select_drop_effect(&src_c, &child, DROPEFFECT_COPY | DROPEFFECT_MOVE, false, false),
             DROPEFFECT_NONE
         );
+    }
+
+    /// Regression test for #23: multi-item Shell IDataObject preserves ALL items (never drops to 1).
+    #[test]
+    fn regression_23_multi_item_shell_data_object_preserves_all_items() {
+        let root = std::env::temp_dir().join(format!("kimpor-reg23-dnd-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let files: Vec<String> = ["one.txt", "two.txt", "ឯកសារ_three.txt"]
+            .iter()
+            .map(|n| {
+                let p = root.join(n);
+                std::fs::write(&p, n).unwrap();
+                p.to_string_lossy().into_owned()
+            })
+            .collect();
+
+        unsafe {
+            let _ = windows::Win32::System::Com::CoInitializeEx(
+                None,
+                windows::Win32::System::Com::COINIT_APARTMENTTHREADED,
+            );
+            let obj = create_shell_data_object(&files).expect("multi-item IDataObject");
+            let arr: IShellItemArray = SHCreateShellItemArrayFromDataObject(&obj)
+                .expect("IShellItemArray from IDataObject");
+            assert_eq!(arr.GetCount().unwrap(), 3, "all 3 items must survive IDataObject round-trip");
+            windows::Win32::System::Com::CoUninitialize();
+        }
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

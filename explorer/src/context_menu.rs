@@ -618,3 +618,36 @@ unsafe fn track_and_invoke_icontextmenu(
 
     let _ = DestroyMenu(hmenu);
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Regression test for #35: folder background IContextMenu uses IShellFolder::CreateViewObject
+    /// and populates real folder-background commands without crashing.
+    #[test]
+    fn regression_35_background_shell_context_menu_queries_folder_view_object() {
+        let dir = std::env::temp_dir().join(format!("kimpor-reg35-bg-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        unsafe {
+            let _ = windows::Win32::System::Com::CoInitializeEx(
+                None,
+                windows::Win32::System::Com::COINIT_APARTMENTTHREADED,
+            );
+            let item: IShellItem =
+                SHCreateItemFromParsingName(&HSTRING::from(dir.as_os_str()), None).unwrap();
+            let folder: IShellFolder = item.BindToHandler(None, &BHID_SFObject).unwrap();
+            let cm: IContextMenu = folder.CreateViewObject(HWND::default()).unwrap();
+            let hmenu = CreatePopupMenu().unwrap();
+            let res = cm.QueryContextMenu(hmenu, 0, 1, 0x7FFF, CMF_NORMAL | CMF_EXPLORE);
+            assert!(res.is_ok(), "QueryContextMenu on folder background failed: {res:?}");
+            let count = windows::Win32::UI::WindowsAndMessaging::GetMenuItemCount(Some(hmenu));
+            assert!(count > 0, "expected background menu items, got {count}");
+            let _ = DestroyMenu(hmenu);
+            windows::Win32::System::Com::CoUninitialize();
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

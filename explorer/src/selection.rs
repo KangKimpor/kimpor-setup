@@ -27,6 +27,7 @@ impl Selection {
         self.selected.len()
     }
 
+    #[cfg(test)]
     pub fn is_empty(&self) -> bool {
         self.selected.is_empty()
     }
@@ -213,6 +214,7 @@ impl Selection {
     }
 
     /// Finds the next item whose name starts with `prefix` (case-insensitive) in visual order.
+    #[cfg(test)]
     pub fn find_type_ahead<F>(&self, prefix: &str, total: usize, name_at: F) -> Option<usize>
     where
         F: Fn(usize) -> String,

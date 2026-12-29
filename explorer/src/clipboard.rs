@@ -169,7 +169,7 @@ pub fn get_clipboard_payload(hwnd: HWND) -> Option<ClipboardPayload> {
     unsafe {
         if let Ok(data_obj) = OleGetClipboard() {
             let is_cut = read_drop_effect_from_obj(&data_obj);
-            if let Ok(array) = SHCreateShellItemArrayFromDataObject(&data_obj) {
+            if let Ok(array) = SHCreateShellItemArrayFromDataObject::<_, IShellItemArray>(&data_obj) {
                 if array.GetCount().unwrap_or(0) > 0 {
                     return Some(ClipboardPayload::ShellItems { array, is_cut });
                 }

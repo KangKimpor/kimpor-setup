@@ -63,9 +63,10 @@ use windows::Win32::Graphics::Gdi::{
     SetTextColor, BLACK_BRUSH, FONT_CHARSET, FONT_CLIP_PRECISION, FONT_OUTPUT_PRECISION,
     FONT_QUALITY, HBRUSH, HDC, HFONT, MONITORINFO, MONITOR_DEFAULTTONEAREST, PAINTSTRUCT,
 };
+use windows::Win32::System::Com::Marshal::CoMarshalInterThreadInterfaceInStream;
+use windows::Win32::System::Com::StructuredStorage::CoGetInterfaceAndReleaseStream;
 use windows::Win32::System::Com::{
-    CoGetInterfaceAndReleaseStream, CoInitializeEx, CoMarshalInterThreadInterfaceInStream,
-    CoTaskMemFree, CoUninitialize, IStream, COINIT_APARTMENTTHREADED,
+    CoInitializeEx, CoTaskMemFree, CoUninitialize, IStream, COINIT_APARTMENTTHREADED,
 };
 use windows::Win32::System::DataExchange::COPYDATASTRUCT;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -1809,11 +1810,12 @@ impl ExplorerWindow {
                     }
                     if let Some(idx) = self.tabs.iter().position(|t| t.id == tab_id) {
                         self.tabs[idx].status_hint = error;
+                        let keep_sel = select_name.is_none();
                         if select_name.is_some() {
                             self.tabs[idx].pending_select = select_name;
                             self.tabs[idx].pending_rename = start_rename;
                         }
-                        self.reload_tab(idx, select_name.is_none());
+                        self.reload_tab(idx, keep_sel);
                     }
                     if refresh_all_bins {
                         for i in 0..self.tabs.len() {
@@ -2789,7 +2791,8 @@ impl ExplorerWindow {
                 true
             }
             v if v == VK_SPACE.0 && ctrl => {
-                self.tabs[self.active_tab].selection.toggle_focus(self.tabs[self.active_tab].visible_entries().len());
+                let len = self.tabs[self.active_tab].visible_entries().len();
+                self.tabs[self.active_tab].selection.toggle_focus(len);
                 self.recompute_layout();
                 self.request_preview_for_selection();
                 self.invalidate();
@@ -3839,12 +3842,12 @@ impl ExplorerWindow {
         let hwnd_raw = self.hwnd.0 as usize;
         let q = self.bg_queue.clone();
 
-        let _ = thread::Builder::new().name("explorer-paste").spawn(move || {
+        let _ = thread::Builder::new().name("explorer-paste".into()).spawn(move || {
             unsafe {
                 let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
                 let stream = IStream::from_raw(stream_ptr as *mut _);
                 let opts = OpOptions { hwnd: Some(HWND(hwnd_raw as *mut _)), silent: false };
-                let ev = match CoGetInterfaceAndReleaseStream::<IShellItemArray>(&stream) {
+                let ev = match CoGetInterfaceAndReleaseStream::<_, IShellItemArray>(&stream) {
                     Ok(arr) => match paste_shell_array(&arr, &dest_dir, is_move, opts) {
                         Ok(outcome) => BgEvent::OpDone {
                             tab_id,
