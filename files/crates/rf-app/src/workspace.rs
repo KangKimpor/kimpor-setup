@@ -11,6 +11,8 @@ use rf_ui::{Icon, IconName as L, tokens::{icon, scroll, toolbar}};
 use rf_ui::input::{InputEvent, InputState};
 use gpui::*;
 use rf_core::{Location, format};
+use rf_core::path_complete::{self, Sources, Suggestion, SuggestionKind};
+use rf_core::search_query::SearchScope;
 use rf_ui::{FluentBuilder as _, h_flex, v_flex};
 
 use crate::actions::*;
@@ -27,6 +29,10 @@ pub(crate) mod sidebar_tree;
 // the preview pane under the file list (setting `preview_position` = bottom)
 #[path = "preview_dock.rs"]
 mod preview_dock;
+#[path = "details_pane.rs"]
+mod details_pane;
+#[path = "search_bar_filters.rs"]
+mod search_bar_filters;
 #[cfg(windows)]
 #[path = "cloud_preview.rs"]
 mod cloud_preview;
@@ -1062,6 +1068,8 @@ pub struct Workspace {
     images: Entity<ImageCache>,
     ops: Entity<crate::status_center::Ops>,
     preview: Entity<Preview>,
+    details_pane: Entity<details_pane::DetailsPane>,
+    details_open: bool,
     #[cfg(windows)]
     cloud_preview: Option<cloud_preview::CloudPreview>,
     #[cfg(windows)]
@@ -1086,6 +1094,8 @@ pub struct Workspace {
     /// The search runs over every indexed drive (issue 736) instead of the tab's folder: the
     /// scope the Omnibar's globe button picks, taken up again from an active search's root.
     search_everywhere: bool,
+    /// The folder in which the Search Options menu explicitly chose in-place filtering.
+    search_current_folder: Option<(EntityId, PathBuf)>,
     /// The wait after the last letter before the search box searches the subfolders; dropped (and so cancelled) by the next one.
     live_search: Option<Task<()>>,
     /// (dark, system appearance) last pushed to the window frame (see render).
@@ -1121,7 +1131,7 @@ pub struct Workspace {
     tab_lens_claimed: bool,
     plus_lens_claimed: bool,
     /// Address-bar folder completions for the typed text, and the highlighted one.
-    addr_suggest: Vec<PathBuf>,
+    addr_suggest: Vec<Suggestion>,
     addr_sel: Option<usize>,
     _addr_task: Option<Task<()>>,
     search: Entity<InputState>,
@@ -1835,6 +1845,7 @@ fn session_text(loc: &Location) -> String {
         Location::Search { root, .. } => root.to_string_lossy().into_owned(),
         Location::RecycleBin => "shell:RecycleBinFolder".into(),
         Location::Downloads => "rustyfiles:downloads".into(),
+        Location::Gallery => rf_core::history::GALLERY_SHELL_NAME.into(),
         // (a Settings tab came back as Home after a restart, Discord 2026-12-20)
         Location::Settings => "rustyfiles:settings".into(),
         Location::Shell { parsing, name } => format!("{SHELL_PREFIX}{parsing}\t{name}"),
@@ -2761,7 +2772,7 @@ mod search_history_tests {
 
 /// The pages a window keeps in one tab: asked for again, the tab that shows them comes to the front (issues 281, 300, 1412).
 fn one_tab_per_window(loc: &Location) -> bool {
-    matches!(loc, Location::Settings | Location::RecycleBin | Location::Downloads | Location::WhatsNew)
+    matches!(loc, Location::Settings | Location::RecycleBin | Location::Downloads | Location::WhatsNew | Location::Gallery)
 }
 
 /// Whether two places are the same one for a tab that is there already: equal, or This PC and Home when `this_pc_opens_home` turns
@@ -2995,6 +3006,7 @@ impl Workspace {
             let images = images.clone();
             cx.new(|cx| Preview::new(images, cx))
         };
+        let details_pane = cx.new(|cx| details_pane::DetailsPane::new(images.clone(), cx));
         cx.observe(&places, |_, places, cx| {
             update_jump_list(places.read(cx), &cx.global::<crate::settings::Settings>().pinned_names);
             cx.notify()
@@ -3047,28 +3059,11 @@ impl Workspace {
         }));
         subs.push(cx.subscribe_in(&address, window, |this, input, ev: &InputEvent, window, cx| match ev {
             InputEvent::PressEnter { .. } => {
-                let from_completion = this.addr_sel.and_then(|i| this.addr_suggest.get(i)).is_some();
-                let text = match this.addr_sel.and_then(|i| this.addr_suggest.get(i)) {
-                    Some(p) => p.to_string_lossy().into_owned(),
-                    None => input.read(cx).value().to_string(),
-                };
-                this.finish_address_edit();
-                if text.trim().to_lowercase().starts_with("shell:") {
-                    // resolve in the background (shell namespace), then navigate
-                    let t = text.trim().to_string();
-                    let work = cx.background_spawn(async move { rf_win::shell::resolve_shell_path(&t) });
-                    cx.spawn_in(window, async move |this, cx| {
-                        if let Some(p) = work.await {
-                            let _ = this.update_in(cx, |ws, window, cx| ws.navigate(Location::Path(p), window, cx));
-                        }
-                    })
-                    .detach();
-                    this.focus_active(window, cx);
-                    cx.notify();
-                    return;
+                if let Some(row) = this.addr_sel.and_then(|i| this.addr_suggest.get(i)).cloned() {
+                    this.submit_suggestion(row, window, cx);
+                } else {
+                    this.submit_address(input.read(cx).value().to_string(), false, window, cx);
                 }
-                // a place as always; with the setting on, text that names no place is tried as a program (address_cmd.rs)
-                this.enter_address_text(text, from_completion, window, cx);
             }
             // (not while the box's own right-click menu has the keyboard: text_menu.rs)
             InputEvent::Blur if !crate::fluent_menu::is_open(cx) => {
@@ -3196,7 +3191,8 @@ impl Workspace {
             let s = cx.global::<crate::settings::Settings>();
             // a file dialog keeps its own preview state (`picker_preview_open`)
             if this.picker.is_none() {
-                this.preview_open = s.preview_open;
+                this.details_open = s.details_pane_open;
+                this.preview_open = s.preview_open && !this.details_open;
                 if this.sidebar_rail != s.sidebar_rail {
                     this.sidebar_rail = s.sidebar_rail;
                     this.rail_peek = [false; 2];
@@ -3205,6 +3201,9 @@ impl Workspace {
                 }
             }
             this.sidebar_open = s.sidebar_open;
+            if !s.address_autocomplete && this.editing_address {
+                this.clear_suggestions();
+            }
             cx.notify();
         })
         .detach();
@@ -3290,13 +3289,15 @@ impl Workspace {
             images,
             ops,
             preview,
+            details_pane,
+            details_open: prefs.details_pane_open,
             #[cfg(windows)]
             cloud_preview: None,
             #[cfg(windows)]
             device_preview: None,
             quick_look: None,
             moved_off: Vec::new(),
-            preview_open: prefs.preview_open,
+            preview_open: prefs.preview_open && !prefs.details_pane_open,
             preview_no_room: false,
             preview_narrow_float: false,
             shelf,
@@ -3306,6 +3307,7 @@ impl Workspace {
             address_edit_loc: None,
             search_mode: false,
             search_everywhere: false,
+            search_current_folder: None,
             live_search: None,
             frame_dark: None,
             applied_backdrop: None,
@@ -3493,8 +3495,34 @@ impl Workspace {
             crate::settings::update(cx, |s| s.picker_preview_open = v);
             cx.notify();
         } else {
-            crate::settings::update(cx, |s| s.preview_open = v);
+            self.preview_open = v;
+            if v {
+                self.details_open = false;
+            }
+            let details_open = self.details_open;
+            crate::settings::update(cx, |s| {
+                s.preview_open = v;
+                s.details_pane_open = details_open;
+            });
+            cx.notify();
         }
+    }
+
+    fn toggle_details_pane(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        if self.picker.is_some() {
+            return;
+        }
+        self.details_open = !self.details_open;
+        if self.details_open {
+            self.preview_open = false;
+            self.preview_narrow_float = false;
+        }
+        let (details_open, preview_open) = (self.details_open, self.preview_open);
+        crate::settings::update(cx, |s| {
+            s.details_pane_open = details_open;
+            s.preview_open = preview_open;
+        });
+        cx.notify();
     }
 
     #[cfg(windows)]
@@ -3533,6 +3561,7 @@ impl Workspace {
         // the preview pane helps picking (Windows' dialogs have one too): on until it is closed in a dialog, which the next dialogs
         // remember (issue 87); the sidebar starts as a strip of icons (it opens over the list while hovered)
         self.preview_open = cx.global::<crate::settings::Settings>().picker_preview_open;
+        self.details_open = false;
         self.sidebar_rail = cx.global::<crate::settings::Settings>().picker_sidebar_rail;
         // closing the window (X, Alt+F4) cancels; it is not the user's session
         let ws = cx.entity().downgrade();
@@ -3740,6 +3769,28 @@ impl Workspace {
         self.active_tab().read(cx).preview_target()
     }
 
+    fn details_target(&self, cx: &App) -> Option<details_pane::Target> {
+        let tab = self.active_tab().read(cx);
+        let location = tab.location();
+        let local = |path: &Path| path.is_absolute()
+            && location.cloud_address().is_none()
+            && !rf_win::ftp::is_remote(path)
+            && rf_win::network::server_root(path).is_none();
+        let mut target = if let Some((path, entry)) = tab.preview_target().or_else(|| self.pane_target(cx)) {
+            let local = local(&path) && !path.parent().is_some_and(crate::archive_view::is_browsable_path_by_name);
+            details_pane::Target { path, entry, local, item_count: None, volume: None }
+        } else {
+            let Location::Path(path) = location else { return None };
+            let local = local(path) && !crate::archive_view::is_browsable_path_by_name(path);
+            details_pane::Target::folder(path.clone(), tab.title(cx), tab.item_count(), local)
+        };
+        if target.entry.is_dir() {
+            target.volume = cached_local_drive(&target.path, &self.places.read(cx).drives)
+                .map(|drive| (places::drive_name(drive), drive.fs.clone(), drive.free));
+        }
+        Some(target)
+    }
+
     fn pane_content(&self, _p: &Palette, _cx: &Context<Self>) -> AnyElement {
         #[cfg(windows)]
         if let Some(panel) = self.cloud_preview.as_ref().and_then(|pv| pv.placeholder(_p, _cx)) {
@@ -3873,7 +3924,7 @@ impl Workspace {
                 }
             }
             to => {
-                self.set_active_pane(to == Ring::Right, cx);
+                self.set_active_pane(to == Ring::Right, window, cx);
                 self.focus_active(window, cx);
                 self.active_tab().clone().update(cx, |v, cx| v.keyboard_entered(cx));
             }
@@ -4032,6 +4083,7 @@ impl Workspace {
             FolderEvent::Refreshed => {
                 if emitter.entity_id() == this.active_tab().entity_id() {
                     this.preview.update(cx, |pv, _| pv.listing_refreshed());
+                    this.details_pane.update(cx, |pane, cx| pane.set_target(None, cx));
                     cx.notify();
                 }
             }
@@ -4420,11 +4472,12 @@ impl Workspace {
         })
     }
 
-    fn set_active_pane(&mut self, right: bool, cx: &mut Context<Self>) {
+    fn set_active_pane(&mut self, right: bool, window: &mut Window, cx: &mut Context<Self>) {
         let t = &mut self.tabs[self.active];
         if t.right.is_some() && t.right_active != right {
             t.right_active = right;
             self.filter_arrow_used = false;
+            self.sync_search_input(window, cx);
             cx.notify();
         }
     }
@@ -4447,10 +4500,20 @@ impl Workspace {
                 }
             }
         }
-        // the tab's text goes back where it was typed: the filter strip (opened again if another tab closed it) or the search box
+        self.sync_search_input(window, cx);
+        self.finish_address_edit();
+        self.focus_active(window, cx);
+        cx.notify();
+    }
+
+    // The active pane's text goes back to the filter strip or the search box.
+    fn sync_search_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let (q, by_filter) = {
             let v = self.active_tab().read(cx);
-            (v.filter.query.clone(), v.query_by_filter)
+            match v.location() {
+                Location::Search { query, .. } => (query.clone(), false),
+                _ => (v.filter.query.clone(), v.query_by_filter),
+            }
         };
         if by_filter && !q.is_empty() {
             self.filter_bar = true;
@@ -4458,9 +4521,6 @@ impl Workspace {
         } else {
             self.search.update(cx, |s, cx| s.set_value(q, window, cx));
         }
-        self.finish_address_edit();
-        self.focus_active(window, cx);
-        cx.notify();
     }
 
     fn select_tab_number(&mut self, num: usize, window: &mut Window, cx: &mut Context<Self>) {
@@ -5863,9 +5923,12 @@ impl Workspace {
     fn nav_history(&mut self, window: &mut Window, cx: &mut Context<Self>, f: impl FnOnce(&mut FolderView, &mut Context<FolderView>)) {
         let before = self.active_tab().read(cx).location().clone();
         self.with_tab(cx, f);
-        if self.editing_address && *self.active_tab().read(cx).location() != before {
-            self.finish_address_edit();
-            self.focus_active(window, cx);
+        if *self.active_tab().read(cx).location() != before {
+            self.sync_search_input(window, cx);
+            if self.editing_address {
+                self.finish_address_edit();
+                self.focus_active(window, cx);
+            }
             cx.notify();
         }
     }
@@ -5876,29 +5939,74 @@ impl Workspace {
         self._addr_task = None;
     }
 
-    /// Folder completions for the address text, computed off the UI thread (network paths can
-    /// be slow); stale answers are dropped with the task.
+    fn address_folder(&self, cx: &App) -> Option<PathBuf> {
+        self.active_tab().read(cx).location().path().map(Path::to_path_buf)
+    }
+
+    /// The first rows are cheap. Directory enumeration and the first read of folder history run on a worker.
     fn update_suggestions(&mut self, text: String, cx: &mut Context<Self>) {
-        // "@pro": the matching folder aliases
-        if text.trim_start().starts_with(crate::aliases::PREFIX) && !text.contains(['\\', '/']) {
-            self._addr_task = None;
-            self.addr_suggest = crate::aliases::matches(&text).into_iter().map(|(_, p)| p).take(8).collect();
-            self.addr_sel = None;
+        const LIMIT: usize = 8;
+        self.clear_suggestions();
+        let settings = cx.global::<crate::settings::Settings>();
+        if !settings.address_autocomplete {
             cx.notify();
             return;
         }
-        let expanded = expand_env(text.trim());
-        if rf_core::hyperdrive::is_cloud(Path::new(&expanded)) || !rf_win::complete::completable(&expanded) {
-            self.clear_suggestions();
+        let hidden = settings.show_hidden;
+        let typed = text.trim().trim_matches('"');
+        if typed.starts_with(crate::aliases::PREFIX) && !typed.contains(['\\', '/']) {
+            self.addr_suggest = crate::aliases::matches(typed)
+                .into_iter()
+                .take(LIMIT)
+                .map(|(name, path)| Suggestion {
+                    display: format!("@{name}"),
+                    insert_text: path.to_string_lossy().into_owned(),
+                    subtitle: Some(rf_core::history::redact_credentials(&path.to_string_lossy())),
+                    kind: SuggestionKind::Folder,
+                })
+                .collect();
             cx.notify();
             return;
         }
-        let hidden = cx.global::<crate::settings::Settings>().show_hidden;
-        let work = cx.background_spawn(async move { rf_win::complete::complete_dirs(&expanded, 8, hidden) });
+        let env: Vec<_> = path_complete::STANDARD_ENV_VARS.iter()
+            .filter_map(|&key| std::env::var(key).ok().map(|value| (key.to_owned(), value)))
+            .collect();
+        self.addr_suggest = path_complete::complete(&text, &Sources { env: &env, ..Sources::default() }, LIMIT);
+        cx.notify();
+        if self.addr_suggest.first().is_some_and(|row| matches!(row.kind, SuggestionKind::EnvVar | SuggestionKind::ShellPlace)) {
+            return;
+        }
+
+        let pinned: Vec<_> = self.places.read(cx).pinned.iter().map(|pin| pin.path.to_string_lossy().into_owned()).collect();
+        let current = self.address_folder(cx);
         self._addr_task = Some(cx.spawn(async move |this, cx| {
-            let list = work.await;
+            // A short pause avoids starting a new directory walk on each key while typing a path.
+            cx.background_executor().timer(std::time::Duration::from_millis(50)).await;
+            let list = cx.background_spawn(async move {
+                let (_, partial) = path_complete::split_input(&text);
+                let parent = path_complete::listing_dir(&text, &env).map(|p| PathBuf::from(expand_env(&p)));
+                let dir = match (parent, current) {
+                    (Some(path), Some(base)) if path.is_relative() && !rf_win::complete::completable(&path.to_string_lossy()) => Some(base.join(path)),
+                    (Some(path), _) => Some(path),
+                    (None, base) if !partial.is_empty() && !partial.starts_with('%') => base,
+                    _ => None,
+                };
+                let folders: Vec<String> = dir
+                    .filter(|path| !rf_core::hyperdrive::is_cloud(path) && !rf_win::ftp::is_remote(path) && !crate::archive_view::is_browsable_path_by_name(path))
+                    .filter(|path| rf_win::complete::completable(&path.to_string_lossy()))
+                    .map(|path| {
+                        let input = format!("{}{partial}", path_complete::with_trailing_separator(&path.to_string_lossy()));
+                        rf_win::complete::complete_dirs(&input, LIMIT * 4, hidden).into_iter()
+                            .filter_map(|path| path.file_name().map(|name| name.to_string_lossy().into_owned()))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let mut recent: Vec<_> = crate::folder_history::snapshot().into_iter().map(|visit| visit.path.to_string_lossy().into_owned()).collect();
+                recent.extend(pinned);
+                path_complete::complete(&text, &Sources { env: &env, recent: &recent, folders: &folders }, LIMIT)
+            }).await;
             let _ = this.update(cx, |ws, cx| {
-                if ws.editing_address {
+                if ws.editing_address && cx.global::<crate::settings::Settings>().address_autocomplete {
                     ws.addr_suggest = list;
                     ws.addr_sel = None;
                     cx.notify();
@@ -5907,21 +6015,94 @@ impl Workspace {
         }));
     }
 
-    /// Tab (arrives as the input's unhandled `IndentInline`): takes the highlighted (or first)
-    /// completion into the text and lists its children.
-    fn accept_suggestion(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.editing_address && self.addr_suggest.is_empty() {
-            // no suggestion to take: Tab goes on to the next pane, as it does from the list (issue 38)
-            self.cycle_focus(true, window, cx);
+    fn submit_suggestion(&mut self, row: Suggestion, window: &mut Window, cx: &mut Context<Self>) {
+        let target = match row.kind {
+            // The core provides typed text for directory candidates. Recent folders and alias rows already have a path.
+            SuggestionKind::Folder if row.subtitle.is_none() => {
+                let path = PathBuf::from(rf_core::addrcmd::tidy_typed_path(&expand_env(&row.insert_text)));
+                match self.address_folder(cx) {
+                    Some(dir) if path.is_relative() => dir.join(path),
+                    _ => path,
+                }
+            }
+            SuggestionKind::Folder | SuggestionKind::RecentFolder => PathBuf::from(row.insert_text),
+            SuggestionKind::EnvVar | SuggestionKind::ShellPlace => {
+                self.submit_address(row.insert_text, true, window, cx);
+                return;
+            }
+        };
+        self.finish_address_edit();
+        self.navigate(Location::Path(target), window, cx);
+        self.focus_active(window, cx);
+        cx.notify();
+    }
+
+    fn submit_address(&mut self, text: String, from_completion: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.finish_address_edit();
+        let typed = text.trim().trim_matches('"');
+        if typed.get(..6).is_some_and(|prefix| prefix.eq_ignore_ascii_case("shell:")) {
+            if let Some(place) = Location::from_shell_name(typed) {
+                self.navigate(place, window, cx);
+                self.focus_active(window, cx);
+            } else {
+                let text = typed.to_owned();
+                let tab = self.active_tab().downgrade();
+                let from = self.active_tab().read(cx).location().clone();
+                let work = cx.background_spawn(async move {
+                    let path = rf_win::shell::resolve_shell_path(&text);
+                    path.map(Location::Path).or_else(|| {
+                        cfg!(windows).then(|| Location::Shell { parsing: text, name: String::new() })
+                    })
+                });
+                self._addr_task = Some(cx.spawn_in(window, async move |this, cx| {
+                    let Some(place) = work.await else { return };
+                    let _ = this.update_in(cx, |ws, window, cx| {
+                        if tab.upgrade().as_ref() == Some(ws.active_tab())
+                            && *ws.active_tab().read(cx).location() == from
+                            && !ws.editing_address
+                        {
+                            ws.navigate(place, window, cx);
+                        }
+                    });
+                }));
+                self.focus_active(window, cx);
+            }
+            cx.notify();
             return;
         }
-        if !self.editing_address || self.addr_suggest.is_empty() {
+        self.enter_address_text(text, from_completion, window, cx);
+    }
+
+    fn accept_suggestion(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.editing_address {
             cx.propagate();
             return;
         }
-        let pick = self.addr_sel.unwrap_or(0);
-        if let Some(p) = self.addr_suggest.get(pick).cloned() {
-            let text = format!("{}\\", p.to_string_lossy().trim_end_matches('\\'));
+        if self.addr_suggest.is_empty() || !cx.global::<crate::settings::Settings>().address_autocomplete {
+            self.cycle_focus(true, window, cx);
+            return;
+        }
+        let input = self.address.read(cx).value();
+        let text = match self.addr_sel.and_then(|i| self.addr_suggest.get(i)) {
+            Some(row) if matches!(row.kind, SuggestionKind::Folder | SuggestionKind::RecentFolder) => {
+                Some(path_complete::with_trailing_separator(&row.insert_text))
+            }
+            Some(row) => Some(row.insert_text.clone()),
+            None => match self.addr_suggest.as_slice() {
+                [row] if input.trim_start().starts_with(crate::aliases::PREFIX) => {
+                    Some(path_complete::with_trailing_separator(&row.insert_text))
+                }
+                rows if input.trim_start().starts_with(crate::aliases::PREFIX) => {
+                    let names: Vec<_> = rows.iter().cloned().map(|mut row| {
+                        row.insert_text = row.display.clone();
+                        row
+                    }).collect();
+                    path_complete::longest_common_prefix(&names).filter(|prefix| prefix.chars().count() > input.trim_start().chars().count())
+                }
+                rows => path_complete::tab_complete(input.as_ref(), rows),
+            },
+        };
+        if let Some(text) = text {
             self.address.update(cx, |s, cx| s.set_value(text.clone(), window, cx));
             self.update_suggestions(text, cx);
         }
@@ -5951,8 +6132,8 @@ impl Workspace {
                 });
                 // the highlighted folder goes into the box too, as in Explorer (issue 2196), so
                 // typing "\" next goes on into it; set_value sends no Change, so the list stays
-                if let Some(p) = self.addr_sel.and_then(|i| self.addr_suggest.get(i)) {
-                    let text = p.to_string_lossy().into_owned();
+                if let Some(row) = self.addr_sel.and_then(|i| self.addr_suggest.get(i)) {
+                    let text = row.insert_text.clone();
                     self.address.update(cx, |s, cx| s.set_value(text, window, cx));
                 }
                 cx.stop_propagation();
@@ -5995,7 +6176,7 @@ impl Workspace {
     /// it, without Enter. Not on pages that are no folder, and not remembered in the list of searches (Enter does that).
     fn schedule_live_search(&mut self, cx: &mut Context<Self>) {
         self.live_search = None;
-        if !cx.global::<crate::settings::Settings>().search_as_you_type {
+        if !cx.global::<crate::settings::Settings>().search_as_you_type || self.search_scope(cx) == SearchScope::CurrentFolder {
             return;
         }
         let tab = self.active_tab().clone();
@@ -6011,35 +6192,95 @@ impl Workspace {
                 if q.chars().count() == 1 {
                     return;
                 }
-                let folder = match tab.read(cx).location() {
-                    Location::Path(path) | Location::Search { root: path, .. } => path.clone(),
-                    _ => return,
+                if !matches!(tab.read(cx).location(), Location::Path(_) | Location::Search { .. }) {
+                    return;
+                }
+                let root = match this.search_scope(cx) {
+                    SearchScope::CurrentFolder => return,
+                    SearchScope::Subfolders => this.search_folder(cx).unwrap_or_default(),
+                    SearchScope::ThisPc => PathBuf::new(),
                 };
-                let root = if this.search_everywhere { PathBuf::new() } else { folder };
                 tab.update(cx, |v, cx| v.live_search(root, q, cx));
             });
         }));
     }
 
-    /// Searches the active tab's folder and its subfolders for `q`, and remembers the search.
-    fn run_search(&mut self, q: String, window: &mut Window, cx: &mut Context<Self>) {
-        // (a page that is no folder, Home: every indexed drive, the empty root; it searched nothing at all before, issue 377)
-        // the globe button (or an everywhere-search being edited) widens the scope to every indexed drive, issue 736
-        let root = if self.search_everywhere {
-            PathBuf::new()
-        } else {
-            match self.active_tab().read(cx).location() {
-                Location::Search { root, .. } => root.clone(),
-                l => l.path().map(Path::to_path_buf).unwrap_or_default(),
+    fn search_folder(&self, cx: &App) -> Option<PathBuf> {
+        let tab = self.active_tab().read(cx);
+        match tab.location() {
+            Location::Search { root, .. } if root.as_os_str().is_empty() => {
+                // A This PC search has an empty root. Its Back history still knows where it started.
+                tab.history.back_entries().find(|loc| !matches!(loc, Location::Search { root, .. } if root.as_os_str().is_empty()))
+                    .and_then(Location::path).map(Path::to_path_buf)
             }
-        };
-        if q.is_empty() {
-            return;
+            location => location.path().map(Path::to_path_buf),
         }
+    }
+
+    fn search_scope(&self, cx: &App) -> SearchScope {
+        let tab = self.active_tab();
+        let location = tab.read(cx).location();
+        let everywhere = if self.search_mode {
+            self.search_everywhere
+        } else {
+            matches!(location, Location::Search { root, .. } if root.as_os_str().is_empty())
+        };
+        if everywhere || self.search_folder(cx).is_none() {
+            SearchScope::ThisPc
+        } else if cx.global::<crate::settings::Settings>().search_filter_bar
+            && let Location::Path(path) = location
+            && self.search_current_folder.as_ref().is_some_and(|(id, dir)| *id == tab.entity_id() && dir == path)
+        {
+            SearchScope::CurrentFolder
+        } else {
+            SearchScope::Subfolders
+        }
+    }
+
+    fn apply_search_options(&mut self, search: rf_core::search_query::StructuredSearch, window: &mut Window, cx: &mut Context<Self>) {
+        let query = search.to_query();
+        self.search_everywhere = search.scope == SearchScope::ThisPc;
+        self.search.update(cx, |s, cx| s.set_value(query.clone(), window, cx));
+        self.run_search_in(query, search.scope, window, cx);
+        cx.notify();
+    }
+
+    /// Searches the chosen scope and remembers the query.
+    fn run_search(&mut self, q: String, window: &mut Window, cx: &mut Context<Self>) {
+        if !q.is_empty() {
+            self.run_search_in(q, self.search_scope(cx), window, cx);
+        }
+    }
+
+    fn run_search_in(&mut self, q: String, scope: SearchScope, window: &mut Window, cx: &mut Context<Self>) {
         self.live_search = None;
-        crate::settings::update(cx, |s| remember_search(&mut s.search_history, &q));
-        self.active_tab().clone().update(cx, |v, cx| v.navigate(Location::Search { root, query: q }, cx));
-        self.focus_active(window, cx);
+        let tab = self.active_tab().clone();
+        let folder = self.search_folder(cx);
+        self.search_current_folder = folder.as_ref().filter(|_| scope == SearchScope::CurrentFolder)
+            .map(|path| (tab.entity_id(), path.clone()));
+        if !q.is_empty() {
+            crate::settings::update(cx, |s| remember_search(&mut s.search_history, &q));
+        }
+        tab.update(cx, |v, cx| {
+            if scope == SearchScope::CurrentFolder || q.is_empty() {
+                if matches!(v.location(), Location::Search { .. }) {
+                    v.navigate(folder.map_or(Location::Home, Location::Path), cx);
+                }
+                if !v.query_by_filter || !q.is_empty() {
+                    v.set_query(q, cx);
+                }
+            } else {
+                let root = if scope == SearchScope::ThisPc { PathBuf::new() } else { folder.unwrap_or_default() };
+                if matches!(v.location(), Location::Search { root: active_root, .. } if *active_root == root) {
+                    v.live_search(root, q, cx);
+                } else {
+                    v.navigate(Location::Search { root, query: q }, cx);
+                }
+            }
+        });
+        if !self.search.read(cx).value().is_empty() || matches!(self.active_tab().read(cx).location(), Location::Search { .. }) {
+            self.focus_active(window, cx);
+        }
     }
 
     /// Under the empty search box: the searches run before (a click, or the arrows and Enter, run one again).
@@ -6095,7 +6336,9 @@ impl Workspace {
         if !self.editing_address || self.addr_suggest.is_empty() {
             return None;
         }
-        let alias_mode = self.address.read(cx).value().trim_start().starts_with(crate::aliases::PREFIX);
+        if !cx.global::<crate::settings::Settings>().address_autocomplete {
+            return None;
+        }
         let mut list = v_flex()
             .absolute()
             .top(px(38.))
@@ -6107,15 +6350,21 @@ impl Workspace {
             .border_1()
             .border_color(p.border)
             .shadow_lg();
-        for (i, path) in self.addr_suggest.iter().enumerate() {
+        for (i, row) in self.addr_suggest.iter().enumerate() {
             let sel = self.addr_sel == Some(i);
-            let target = path.clone();
+            let target = row.clone();
+            let icon = match row.kind {
+                SuggestionKind::Folder => L::Folder,
+                SuggestionKind::EnvVar => L::Terminal,
+                SuggestionKind::ShellPlace => L::Monitor,
+                SuggestionKind::RecentFolder => L::Clock,
+            };
             list = list.child(
                 h_flex()
                     .id(("addr-sug", i))
                     .mx_1()
                     .px_2()
-                    .h(px(28.))
+                    .h(px(if row.subtitle.is_some() { 42. } else { 28. }))
                     .gap_2()
                     .items_center()
                     .rounded(theme::RADIUS_SM)
@@ -6123,19 +6372,22 @@ impl Workspace {
                     .when(sel, |d| d.bg(p.selection))
                     .hover(|s| s.bg(p.hover))
                     .cursor_pointer()
-                    .child(Icon::new(L::Folder).size(icon::SM).text_color(p.accent))
-                    .children(alias_mode.then(|| crate::aliases::name_of(path)).flatten().map(|n| {
-                        div().flex_shrink_0().font_weight(FontWeight::SEMIBOLD).child(format!("@{n}"))
-                    }))
-                    .child(div().overflow_hidden().text_ellipsis().whitespace_nowrap().when(alias_mode, |d| d.text_color(p.text_secondary)).child(crate::rtl::display_path(&path.to_string_lossy())))
+                    .child(Icon::new(icon).size(icon::SM).text_color(p.accent))
+                    .child(v_flex().min_w_0().flex_1()
+                        .child(div().truncate().child(row.display.clone()))
+                        .children(row.subtitle.as_ref().map(|subtitle| {
+                            div().truncate().text_xs().text_color(p.text_secondary).child(if row.kind == SuggestionKind::ShellPlace {
+                                subtitle.clone()
+                            } else {
+                                crate::rtl::display_path(&rf_core::history::redact_credentials(subtitle))
+                            })
+                        }))
+                    )
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |this, _, window, cx| {
                             cx.stop_propagation();
-                            this.finish_address_edit();
-                            this.navigate(Location::Path(target.clone()), window, cx);
-                            this.focus_active(window, cx);
-                            cx.notify();
+                            this.submit_suggestion(target.clone(), window, cx);
                         }),
                     ),
             );
@@ -6144,10 +6396,12 @@ impl Workspace {
     }
 
     fn begin_address_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.clear_suggestions();
         let loc = self.active_tab().read(cx).location().clone();
         let text = match &loc {
             Location::Path(p) => p.to_string_lossy().into_owned(),
             Location::Search { root, .. } => root.to_string_lossy().into_owned(),
+            Location::Gallery => rf_core::history::GALLERY_SHELL_NAME.into(),
             // a phone, a router's storage: its names, as Explorer has them (issue 5694: the box was empty)
             Location::Shell { parsing, .. } => self.active_tab().read(cx).shell_address.clone().unwrap_or_else(|| parsing.clone()),
             _ => String::new(),
@@ -6155,10 +6409,13 @@ impl Workspace {
         self.editing_address = true;
         self.address_edit_loc = Some(loc);
         self.address.update(cx, |s, cx| {
-            s.set_value(text, window, cx);
+            s.set_value(text.clone(), window, cx);
             s.focus(window, cx);
             s.select_all(window, cx);
         });
+        if text.is_empty() {
+            self.update_suggestions(text, cx);
+        }
         cx.notify();
     }
 
@@ -8447,6 +8704,7 @@ impl Workspace {
             .when(searching, |d| {
                 d.child(mode_btn("omni-scope", L::Network, self.search_everywhere, t!("Her yerde ara"), cx, |this, _, cx| {
                     this.search_everywhere = !this.search_everywhere;
+                    this.search_current_folder = None;
                     if this.picker().is_some() {
                         let on = this.search_everywhere;
                         crate::settings::update(cx, |s| s.picker_search_everywhere = on);
@@ -8527,6 +8785,10 @@ impl Workspace {
             }
             return;
         }
+        if self.search_mode {
+            self.search.update(cx, |s, cx| s.focus(window, cx));
+            return;
+        }
         self.search_mode = true;
         self.search_hist_sel = None;
         self.finish_address_edit();
@@ -8536,6 +8798,7 @@ impl Workspace {
             // somewhere else, as Listary's)
             || (self.picker().is_some() && cx.global::<crate::settings::Settings>().picker_search_everywhere);
         self.clear_suggestions();
+        self.sync_search_input(window, cx);
         self.search.update(cx, |s, cx| s.focus(window, cx));
         cx.notify();
     }
@@ -8544,6 +8807,8 @@ impl Workspace {
         self.search_mode = false;
         self.search_hist_sel = None;
         self.live_search = None;
+        self.search_current_folder = None;
+        let folder = self.search_folder(cx);
         self.search.update(cx, |s, cx| s.set_value("", window, cx));
         if let Some(tab) = self.tabs.get(self.active).map(|t| t.view().clone()) {
             tab.update(cx, |v, cx| {
@@ -8553,8 +8818,8 @@ impl Workspace {
                 }
                 // leave a recursive search result back to its folder
                 // (a search started on Home has no folder: back to Home)
-                if let Location::Search { root, .. } = v.location().clone() {
-                    v.navigate(if root.as_os_str().is_empty() { Location::Home } else { Location::Path(root) }, cx);
+                if matches!(v.location(), Location::Search { .. }) {
+                    v.navigate(folder.map_or(Location::Home, Location::Path), cx);
                 }
             });
         }
@@ -9072,10 +9337,12 @@ impl Workspace {
                             drop("cb-view", L::LayoutGrid, None, "Görünüm", true, look("view"), cx, move |this, _| crate::ctx_menu::BarMenu::View { dual: this.tabs[this.active].right.is_some(), shelf: this.shelf_open }).into_any_element()
                         }),
                         // (the line before it stays with it, wherever it stands)
-                        "preview" => on("preview").then(|| {
-                            let button = toggle("cb-preview", L::PanelRight, t!("Önizleme bölmesi  (Alt+P)"), preview_open, true,
-                                crate::toolbar_layout::Look::Icon, cx, |this, _, cx| this.toggle_preview(cx));
-                            h_flex().child(sep()).child(button).into_any_element()
+                        "preview" => (on("preview") || self.picker.is_none()).then(|| {
+                            let preview = on("preview").then(|| toggle("cb-preview", L::PanelRight, t!("Önizleme bölmesi  (Alt+P)"), preview_open, true,
+                                crate::toolbar_layout::Look::Icon, cx, |this, _, cx| this.toggle_preview(cx)));
+                            let details = self.picker.is_none().then(|| toggle("cb-details", L::Info, t!("Ayrıntılar  (Alt+Shift+P)"), self.details_open, true,
+                                crate::toolbar_layout::Look::Icon, cx, Self::toggle_details_pane));
+                            h_flex().child(sep()).children(preview).children(details).into_any_element()
                         }),
                         _ => None,
                     };
@@ -10295,6 +10562,12 @@ impl Workspace {
             cx,
             &["user-home", "folder-home"],
         ));
+        if cx.global::<crate::settings::Settings>().show_gallery && self.picker.is_none() {
+            head = head.child(self.sidebar_item(
+                "sb-gallery".into(), L::Images, p.accent, t!("Galeri").into(),
+                Location::Gallery, cur == Location::Gallery, false, None, p, cx, &["folder-pictures"],
+            ));
+        }
         if !rail && explorer_look {
             head = head.child(div().mx_2().mt(px(if extra_compact { 4. } else { 8. })).mb(below_divider).h(px(1.)).flex_shrink_0().bg(section_divider));
         }
@@ -11096,7 +11369,7 @@ impl Workspace {
         let in_folder = {
             let loc = self.active_tab().read(cx).location();
             // (a search started on Home has no folder, and its results had no count, issue 5208)
-            loc.path().is_some() || loc.cloud_address().is_some() || matches!(loc, Location::Tag(_) | Location::Library { .. } | Location::Search { .. })
+            loc.path().is_some() || loc.cloud_address().is_some() || matches!(loc, Location::Tag(_) | Location::Library { .. } | Location::Search { .. } | Location::Gallery)
         };
         let dur_enabled = cx.global::<crate::settings::Settings>().statusbar_media_duration;
         self.active_tab().update(cx, |tab, cx| tab.sync_selection_duration(in_folder && dur_enabled, cx));
@@ -11177,6 +11450,25 @@ impl Workspace {
                 busy = true;
             }
         }
+        let prefs = cx.global::<crate::settings::Settings>();
+        let perf = prefs.show_perf_info;
+        let free = prefs.statusbar_free_space.then(|| {
+            let path = tab.location().path()?;
+            cached_local_drive(path, &self.places.read(cx).drives).map(|drive| free_space_text(drive.free))
+        }).flatten();
+        let views = (in_folder && prefs.statusbar_view_toggles).then(|| {
+            let colors = p.toggle_colors(p.text_secondary);
+            let button = |id, name: &'static str, glyph, selected, action: Box<dyn Action>| {
+                colors.button(id, name, selected, true, Some(Icon::new(glyph).size(icon::XS).into_any_element()),
+                    move |_, window, cx| window.dispatch_action(action.boxed_clone(), cx))
+                    .size(px(22.))
+                    .tooltip(move |_, cx| rf_ui::tooltip::label(name, cx))
+            };
+            h_flex().gap_0p5().flex_shrink_0()
+                .child(button("status-view-details", t!("Ayrıntılar"), L::List, tab.view_mode == ViewMode::Details, Box::new(ViewDetails)))
+                .child(button("status-view-grid", t!("Büyük önizleme resimleri"), L::LayoutGrid,
+                    tab.view_mode == ViewMode::Grid && tab.grid_style == GridStyle::Tiles, Box::new(ViewGrid)))
+        });
         // a running operation's strip, given what else this bar holds (it takes the room that is left)
         let strip = strip_bar_w.and_then(|bar_w| {
             let held = rf_core::transfer::BarContents {
@@ -11188,9 +11480,9 @@ impl Workspace {
                 ide: ide_button.is_some(),
                 update: matches!(crate::installer::state(), crate::installer::State::Ready(_)) || crate::addons_page::update_waiting().is_some(),
             };
-            crate::transfer_view::strip(&self.ops, p, rf_core::transfer::strip_room(bar_w, held), window, cx)
+            let right_controls = (if free.is_some() { 100. } else { 0. }) + (if views.is_some() { 56. } else { 0. });
+            crate::transfer_view::strip(&self.ops, p, rf_core::transfer::strip_room(bar_w - right_controls, held), window, cx)
         });
-        let perf = cx.global::<crate::settings::Settings>().show_perf_info;
         h_flex()
             .h(px(28.))
             .flex_shrink_0()
@@ -11286,9 +11578,30 @@ impl Workspace {
                             .on_click(|_, _, cx| crate::addons_page::update_waiting_now(cx))
                     }))
                     .children(ms.filter(|_| in_folder && perf).map(|ms| format!("{ms} ms")))
-                    .children(perf.then(|| render_backend_badge(p))),
+                    .children(perf.then(|| render_backend_badge(p)))
+                    .children(free.map(|text| div().flex_shrink_0().whitespace_nowrap().child(text)))
+                    .children(views),
             )
     }
+}
+
+fn cached_local_drive<'a>(path: &Path, drives: &'a [rf_win::drives::Drive]) -> Option<&'a rf_win::drives::Drive> {
+    use rf_win::drives::DriveKind;
+    let path = path.to_string_lossy().replace('\\', "/").to_ascii_lowercase();
+    let path = path.strip_prefix("//?/").unwrap_or(&path);
+    drives.iter()
+        .filter_map(|drive| {
+            let root = drive.root.to_string_lossy().replace('\\', "/").to_ascii_lowercase();
+            let root = root.trim_end_matches('/');
+            (path == root || path.strip_prefix(root).is_some_and(|rest| rest.starts_with('/'))).then_some((root.len(), drive))
+        })
+        .max_by_key(|(len, _)| *len)
+        .map(|(_, drive)| drive)
+        .filter(|drive| drive.kind != DriveKind::Network && !drive.no_media && drive.total != 0)
+}
+
+fn free_space_text(bytes: u64) -> String {
+    t!("{size} boş").replace("{size}", &format::size(bytes))
 }
 
 /// Formats the status bar's selection summary (`"50 items selected · 4.20 GB · Total duration 1:24:15"`),
@@ -12921,8 +13234,9 @@ fn expand_env(s: &str) -> String {
     if let Some(r) = crate::aliases::resolve(s) {
         return r;
     }
-    // "~\Downloads": the user's folder, as in a shell (issue 212)
-    if let Some(r) = std::env::var("USERPROFILE").ok().and_then(|home| rf_core::addrcmd::expand_home(s, &home)) {
+    // "~\Downloads" or "~/Downloads": the user's folder, as in a shell (issue 212)
+    let home_var = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
+    if let Some(r) = std::env::var(home_var).ok().and_then(|home| rf_core::addrcmd::expand_home(s, &home)) {
         return r;
     }
     let mut out = String::new();
@@ -13306,12 +13620,15 @@ impl Render for Workspace {
             let s = cx.global::<crate::settings::Settings>();
             if s.windows_file_explorer_theme { s.commandbar_on_home_explorer_look } else { s.commandbar_on_home }
         };
-        let shows_files = matches!(self.active_tab().read(cx).location(), Location::Path(_) | Location::Search { .. } | Location::Library { .. } | Location::Tag(_) | Location::Shell { .. } | Location::RecycleBin);
+        let shows_files = matches!(self.active_tab().read(cx).location(), Location::Path(_) | Location::Search { .. } | Location::Library { .. } | Location::Tag(_) | Location::Shell { .. } | Location::RecycleBin | Location::Gallery);
         let show_commandbar = shows_files || (on_home && matches!(self.active_tab().read(cx).location(), Location::Home));
         let commandbar = (show_commandbar && show_toolbar).then(|| self.render_commandbar(&p, window, cx).into_any_element());
         // (Settings › "The command bar over the list only" keeps it over the list in the Windows look too, clear of the sidebar)
         let over_list = cx.global::<crate::settings::Settings>().commandbar_over_list;
-        let (top_commandbar, content_commandbar) = if windows_theme && !over_list { (commandbar, None) } else { (None, commandbar) };
+        let top_search_options = windows_theme && !over_list;
+        let search_options = self.render_search_options(&p, cx);
+        let (top_commandbar, content_commandbar) = if top_search_options { (commandbar, None) } else { (None, commandbar) };
+        let (search_options_top, search_options_content) = if top_search_options { (search_options, None) } else { (None, search_options) };
         // the filter strip acts on the tab's list: a page without one (Settings…, and Home even when it keeps the command bar) does
         // not show it; it is still open and comes back with a page that has a list
         let filter_strip = if shows_files { self.render_filter_bar(&p, window, cx) } else { None };
@@ -13320,7 +13637,7 @@ impl Render for Workspace {
         let side_w = if self.sidebar_rail { RAIL_W } else { self.sidebar_w };
         let show_sidebar = main_sidebar_visible(self.sidebar_open, self.compact.is_some(), self.viewport_w, side_w, vtab_w);
         // (at the right this is the old rule, `viewport_w >= preview_w + LIST_MIN + sidebar`; at the bottom the height decides)
-        let preview_bottom = self.preview_at_bottom(cx);
+        let preview_bottom = self.preview_at_bottom(cx) && !self.details_open;
         let side_used = if show_sidebar { side_w } else { 0. };
         // The content card keeps its outer margin on both sides when there is no sidebar.
         let left_inset = if !windows_theme && !compact && !show_sidebar { 8. } else { 0. };
@@ -13630,10 +13947,10 @@ impl Render for Workspace {
                                 .rounded(px(3.))
                                 .text_color(if enabled { p.text } else { p.text_tertiary })
                                 .when(enabled, |d| {
-                                    d.cursor_pointer().hover(|s| s.bg(p.hover)).active(|s| s.bg(p.pressed)).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                    d.cursor_pointer().hover(|s| s.bg(p.hover)).active(|s| s.bg(p.pressed)).on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                                         cx.stop_propagation();
                                         // (the pane the button is on is the one in front from now on: its list gets the keyboard too)
-                                        this.set_active_pane(is_right, cx);
+                                        this.set_active_pane(is_right, window, cx);
                                         view.update(cx, |v, cx| go(v, cx));
                                     }))
                                 })
@@ -13710,12 +14027,12 @@ impl Render for Workspace {
                         .when(side_by_side, |d| d.h_full())
                         .when(!side_by_side, |d| d.w_full())
                         .relative()
-                        .capture_any_mouse_down(cx.listener(move |this, _: &MouseDownEvent, _, cx| {
+                        .capture_any_mouse_down(cx.listener(move |this, _: &MouseDownEvent, window, cx| {
                             // (in the Open / Save dialog: a pick of the user's own from now on, see PickSession::touched)
                             if let Some(s) = this.picker() {
                                 s.touched.set(true);
                             }
-                            this.set_active_pane(is_right, cx)
+                            this.set_active_pane(is_right, window, cx)
                         }))
                         .when_some(path_strip, |d, strip| d.flex().flex_col().child(strip).child(div().flex_1().min_h_0().child(view.clone())))
                         .when(!has_strip, |d| d.child(view.clone()))
@@ -13765,7 +14082,7 @@ impl Render for Workspace {
         // copy, see device_preview.rs)
         let previewable = {
             let loc = self.active_tab().read(cx).location();
-            loc.path().is_some() || loc.cloud_address().is_some() || matches!(loc, Location::Search { .. } | Location::Shell { .. })
+            loc.path().is_some() || loc.cloud_address().is_some() || matches!(loc, Location::Search { .. } | Location::Shell { .. } | Location::Gallery)
         };
         let content_left_border_w = if windows_theme { 0. } else { CONTENT_BORDER_W };
         let content_right_inset_w = if !windows_theme && !compact { CONTENT_BORDER_W + CONTENT_CARD_RIGHT_MARGIN_W } else { 0. };
@@ -13791,7 +14108,9 @@ impl Render for Workspace {
             self.preview_w,
             main_row_width,
         );
-        let shelf_w = shelf_width(self.shelf_open, main_row_width, right_preview_width);
+        let details_shown = self.details_open && !compact && (shows_files || matches!(self.active_tab().read(cx).location(), Location::Home));
+        let details_width = if details_shown { (main_row_width * 0.42).min(288.) } else { 0. };
+        let shelf_w = shelf_width(self.shelf_open, main_row_width, right_preview_width + details_width);
         let shelf = shelf_w.map(|width| {
             div()
                 .w(px(width))
@@ -13924,6 +14243,12 @@ impl Render for Workspace {
         } else {
             None
         };
+        if !details_shown || self.active_tab().read(cx).renaming.is_none() {
+            let target = details_shown.then(|| self.details_target(cx)).flatten();
+            self.details_pane.update(cx, |details, cx| details.set_target(target, cx));
+        }
+        let details = details_shown.then(|| div().w(px(details_width)).h_full().flex_shrink_0().border_l_1()
+            .border_color(p.divider).child(self.details_pane.clone()));
         let bottom_pane = self.preview_bottom_pane(preview_dock::BottomFrame { bottom: preview_bottom, shown: pane_shown, stacked: preview_stacked, side_w: content_side_used, viewport_h }, &p, cx);
         // the file list's slot, and the row that holds it with the shelf and the preview pane (at the right, or under them)
         let list_slot = div()
@@ -13942,7 +14267,7 @@ impl Render for Workspace {
         let main_row: AnyElement = if preview_bottom {
             self.preview_bottom_row(list_slot, shelf, bottom_pane, cx)
         } else {
-            h_flex().flex_1().min_h_0().relative().child(list_slot).children(shelf).children(preview).into_any_element()
+            h_flex().flex_1().min_h_0().relative().child(list_slot).children(shelf).children(preview).children(details).into_any_element()
         };
 
         let mut menu = crate::fluent_menu::current(window, cx);
@@ -14054,6 +14379,7 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &TogglePreview, _, cx| {
                 this.toggle_preview(cx);
             }))
+            .on_action(cx.listener(|this, _: &ToggleDetailsPane, window, cx| this.toggle_details_pane(window, cx)))
             .on_action(cx.listener(|this, _: &DuplicateTab, window, cx| this.duplicate_tab(this.active, window, cx)))
             .on_action(cx.listener(|this, _: &CloseOtherTabs, window, cx| this.close_other_tabs(window, cx)))
             .on_action(cx.listener(|this, _: &CloseAllTabs, window, cx| this.close_all_tabs(window, cx)))
@@ -14137,7 +14463,7 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &GoRecycleBin, window, cx| this.navigate(Location::RecycleBin, window, cx)))
             .on_action(cx.listener(|this, _: &SwitchPane, window, cx| {
                 let r = !this.tabs[this.active].right_active;
-                this.set_active_pane(r, cx);
+                this.set_active_pane(r, window, cx);
                 this.focus_active(window, cx);
             }))
             .on_action(cx.listener(|this, _: &ViewDetails, _, cx| this.with_tab(cx, |v, cx| v.set_view_mode(ViewMode::Details, cx))))
@@ -14272,6 +14598,7 @@ impl Render for Workspace {
                             .when(left_inset > 0., |d| d.ml_2())
                             .when(!windows_theme && compact, |d| d.rounded_tl(px(10.)).border_l_1().border_t_1().border_color(p.border))
                             .children(content_commandbar)
+                            .children(search_options_content)
                             .children(filter_strip)
                             // (in the Open / Save dialog, a click in the list is the user's own pick: PickSession::touched)
                             .child(div().flex_1().min_h_0().flex().flex_col().when(self.picker.is_some(), |d| {
@@ -14380,6 +14707,7 @@ impl Render for Workspace {
                     .child(toolbar)
                     .children(bookmarks_bar)
                     .children(top_commandbar)
+                    .children(search_options_top)
                     .child(content_area)
                     .when(!windows_theme && !compact, |d| d.child(div().h(px(8.))));
                 match vertical_rail {
@@ -14509,6 +14837,26 @@ mod tests {
         assert_eq!(tab_center_pad(180., 12., 122., 34.), 10.);
         assert_eq!(tab_center_pad(180., 12., 134., 34.), 0.);
         assert_eq!(tab_center_pad(72., 12., 400., 34.), 0.);
+    }
+
+    #[test]
+    fn status_space_uses_the_most_specific_local_drive_root() {
+        use rf_win::drives::{Drive, DriveKind};
+
+        let drive = |root: &str, kind| Drive {
+            root: PathBuf::from(root), letter: 'C', label: String::new(),
+            kind, total: 1024, free: 512, fs: String::new(), external: false, no_media: false,
+        };
+        let drives = [
+            drive(r"C:\", DriveKind::Fixed),
+            drive(r"C:\Mount", DriveKind::Fixed),
+            drive(r"C:\Network", DriveKind::Network),
+        ];
+        let matched = |path| super::cached_local_drive(Path::new(path), &drives).map(|d| d.root.as_path());
+        assert_eq!(matched("c:/MOUNT/folder"), Some(Path::new(r"C:\Mount")));
+        assert_eq!(matched("c:/mounted"), Some(Path::new(r"C:\")));
+        assert_eq!(matched(r"C:\Network\folder"), None);
+        assert_eq!(matched(r"D:\folder"), None);
     }
 
     #[test]
@@ -14877,7 +15225,7 @@ mod launch_tests {
             parsing: r"::{20D04FE0-3AEA-1069-A2D8-08002B30309D}\\?\usb#vid_04e8&pid_6860#r58n#{6ac27878-a6fa-4155-ba85-f98f491d4f33}".into(),
             name: "Galaxy S24".into(),
         };
-        for loc in [Location::Path(PathBuf::from(r"C:\Kullanıcılar\Özer")), Location::RecycleBin, Location::Downloads, Location::Settings, phone] {
+        for loc in [Location::Path(PathBuf::from(r"C:\Kullanıcılar\Özer")), Location::RecycleBin, Location::Downloads, Location::Settings, Location::Gallery, phone] {
             assert_eq!(parse_launch(&super::session_text(&loc)).0, loc);
         }
         // places a session can't keep come back as Home

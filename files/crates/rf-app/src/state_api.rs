@@ -60,6 +60,7 @@ pub fn apply(on: bool, cx: &mut App) {
 fn kind_of(l: &Location) -> &'static str {
     match l {
         Location::Home => "home",
+        Location::Gallery => "gallery",
         Location::Path(_) => "folder",
         Location::RecycleBin => "recycle_bin",
         Location::Search { .. } => "search",
