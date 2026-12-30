@@ -68,7 +68,15 @@ pub struct KnownDirsHint {
 impl KnownDirsHint {
     /// The folders under their usual names in a user profile, for when the system was not asked.
     pub fn from_profile(home: &Path) -> Self {
-        let at = |name: &str| vec![home.join(name)];
+        let raw = home.to_string_lossy();
+        let posix = raw.starts_with('/') && !raw.starts_with("//");
+        let at = |name: &str| {
+            if posix {
+                vec![PathBuf::from(format!("{}/{name}", raw.trim_end_matches('/')))]
+            } else {
+                vec![home.join(name)]
+            }
+        };
         Self { downloads: at("Downloads"), pictures: at("Pictures"), videos: at("Videos"), music: at("Music"), documents: at("Documents") }
     }
 }

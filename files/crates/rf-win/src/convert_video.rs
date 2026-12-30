@@ -704,6 +704,7 @@ pub fn wav_header(rate: u32, channels: u32, data: u32) -> [u8; 44] {
 struct Frames {
     reader: IMFSourceReader,
     vidx: u32,
+    #[allow(dead_code)]
     info: VideoInfo,
     duration: u64,
     width: u32,

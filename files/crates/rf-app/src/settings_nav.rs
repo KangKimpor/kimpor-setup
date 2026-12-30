@@ -809,7 +809,11 @@ mod tests {
                 let cat = addr.split('/').next().unwrap();
                 let first = New::ALL.iter().copied().find(|p| p.address() == cat || p.address().starts_with(&format!("{cat}/"))).unwrap();
                 assert_eq!(page, first, "{old} named a category: {new} is to be its successor's first page");
-                assert_eq!(Place::sub(now), Place::cat(cat_of(now)), "{old} named a category: it opens that category's first page");
+                if on_this_system(now) {
+                    assert_eq!(Place::sub(now), Place::cat(cat_of(now)), "{old} named a category: it opens that category's first page");
+                } else {
+                    assert_eq!(Place::cat(cat_of(now)), Place { cat: cat_of(now), sub: None }, "{old} names a hidden category");
+                }
             } else {
                 assert!(holds(now, page), "{old}: what {now:?} holds does not go to {new}");
             }

@@ -448,7 +448,7 @@ mod tests {
         // a question that hangs costs one opening its limit; the next is told at once
         let limit = Duration::from_millis(200);
         let (free, stuck) = std::sync::mpsc::channel::<()>();
-        assert_eq!(super::call_desktops(limit, move || drop(stuck.recv_timeout(Duration::from_secs(30)))), None);
+        assert_eq!(super::call_desktops(limit, move || { let _ = stuck.recv_timeout(Duration::from_secs(30)); }), None);
         std::thread::sleep(Duration::from_millis(50));
         let asked = std::time::Instant::now();
         assert_eq!(super::call_desktops(limit, || 7), None);
@@ -546,7 +546,13 @@ mod tests {
 
     #[test]
     fn a_preview_job_does_not_wait_for_the_shell_thread() {
-        super::run(|_| std::thread::sleep(Duration::from_millis(1200)));
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        super::run(move |_| {
+            let _ = entered_tx.send(());
+            let _ = release_rx.recv_timeout(Duration::from_secs(10));
+        });
+        entered_rx.recv_timeout(Duration::from_secs(10)).expect("shell thread started blocker job");
         let (tx, rx) = std::sync::mpsc::channel();
         super::run_preview(move |owner| {
             let (mut kind, mut qualifier) = Default::default();
@@ -554,7 +560,9 @@ mod tests {
             let name = std::thread::current().name().map(str::to_string);
             let _ = tx.send((owner.0 as isize, apartment.ok(), name));
         });
-        let (owner, apartment, name) = rx.recv_timeout(Duration::from_millis(700)).expect("preview job ran while shell thread was busy");
+        let res = rx.recv_timeout(Duration::from_secs(5));
+        let _ = release_tx.send(());
+        let (owner, apartment, name) = res.expect("preview job ran while shell thread was busy");
         assert_ne!(owner, 0);
         use windows::Win32::System::Com::{APTTYPE_MAINSTA, APTTYPE_STA};
         assert!(apartment == Some(APTTYPE_STA) || apartment == Some(APTTYPE_MAINSTA), "{apartment:?}");

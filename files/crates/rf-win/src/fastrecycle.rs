@@ -17,7 +17,6 @@
 //! UTC), 4 bytes the path's length in UTF-16 units with its ending NUL, then the path in UTF-16 with that NUL.
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 use windows::Win32::Storage::FileSystem::{GetVolumeInformationW, MOVE_FILE_FLAGS, MoveFileExW};

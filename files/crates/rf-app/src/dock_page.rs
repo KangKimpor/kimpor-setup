@@ -89,6 +89,7 @@ impl Section {
 /// "rustyfiles as the Windows shell" was turned on: the Dock is the shell from the next sign-in, so its switch goes on too (issue 1085:
 /// the shell's host ran with the switch off, its parts off). The shell's own dock holds it on whatever the file says
 /// (`dock::parts::hold_on_as_shell`); this keeps the page saying the same.
+#[allow(dead_code)]
 pub fn switch_on_for_shell(cx: &mut App) {
     crate::settings::update(cx, |s| s.dock_enabled = true);
 }
@@ -2287,6 +2288,7 @@ pub(crate) fn mirror(p: &Palette, s: &Settings, field: &str) -> Option<(AnyEleme
 
 /// A switch entry's own setter and whether it can be used now (not held on by the shell, its needs met): the Overview's feature
 /// chips turn the hero switches on and off through it (design 4.10).
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn switch_of(s: &Settings, field: &str) -> Option<(bool, bool, fn(&mut Settings, bool))> {
     let e = entries().into_iter().find(|e| e.field == field)?;
     let Control::Switch(get, set) = e.control else { return None };

@@ -7,6 +7,21 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $profileName = if ($Fast) { 'fast' } else { 'release' }
+
+function Copy-BundleFile([string]$src, [string]$dst) {
+    try {
+        Copy-Item -LiteralPath $src -Destination $dst -Force
+    } catch [System.IO.IOException] {
+        if (-not (Test-Path -LiteralPath $dst)) { throw }
+        $old = "$dst.running-old"
+        if (Test-Path -LiteralPath $old) {
+            try { Remove-Item -LiteralPath $old -Force } catch { $old = "$dst.running-$(Get-Date -Format 'yyyyMMddHHmmss').old" }
+        }
+        Move-Item -LiteralPath $dst -Destination $old -Force
+        Copy-Item -LiteralPath $src -Destination $dst -Force
+    }
+}
+
 Push-Location $PSScriptRoot
 try {
     cargo build --locked --release --target $Target --target-dir target
@@ -24,16 +39,16 @@ try {
         Pop-Location
     }
     New-Item -ItemType Directory -Path dist -Force | Out-Null
-    Copy-Item -LiteralPath "target\$Target\release\kimpors-dock.exe" -Destination dist
-    Copy-Item -LiteralPath "files\target\$Target\$profileName\rustyfiles.exe" -Destination dist\kimpors-files.exe
+    Copy-BundleFile "target\$Target\release\kimpors-dock.exe" 'dist\kimpors-dock.exe'
+    Copy-BundleFile "files\target\$Target\$profileName\rustyfiles.exe" 'dist\kimpors-files.exe'
     $dialog = 'dist\kimpors_files_dialog.dll'
     if (-not $NoDialogs) {
-        Copy-Item -LiteralPath "files\target\$Target\$profileName\rustyfiles_dialog.dll" -Destination $dialog -Force
+        Copy-BundleFile "files\target\$Target\$profileName\rustyfiles_dialog.dll" $dialog
     } elseif (Test-Path -LiteralPath $dialog) {
         Remove-Item -LiteralPath $dialog -Force
     }
-    Copy-Item -LiteralPath files\LICENSE -Destination dist\LICENSE-rustyfiles.txt
-    Copy-Item -LiteralPath files\THIRD-PARTY-NOTICES.md -Destination dist
+    Copy-BundleFile 'files\LICENSE' 'dist\LICENSE-rustyfiles.txt'
+    Copy-BundleFile 'files\THIRD-PARTY-NOTICES.md' 'dist\THIRD-PARTY-NOTICES.md'
 } finally {
     Pop-Location
 }

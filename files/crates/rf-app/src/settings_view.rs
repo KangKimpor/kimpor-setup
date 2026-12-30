@@ -2554,6 +2554,7 @@ fn quick_search_cards(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement
 }
 
 /// The shell switch off: Explorer is the shell again from the next sign-in.
+#[allow(dead_code)]
 fn shell_off(guard: &std::path::Path) {
     if let Err(e) = rf_win::shell_switch::set(guard, false) {
         log::warn!("shell switch off: {e}");
@@ -2578,6 +2579,7 @@ fn shell_prompt_body(has_runtime: bool) -> String {
 }
 
 /// The shell switch on, asked once more first (it changes what Windows starts at the next sign-in); `then` runs after a "yes".
+#[allow(dead_code)]
 fn ask_shell_on(guard: std::path::PathBuf, window: &mut Window, cx: &mut App, then: impl FnOnce(&mut App) + 'static) {
     #[cfg(windows)]
     let handle = window.window_handle();
@@ -2666,6 +2668,7 @@ fn reuse_window_card(p: &Palette, s: &Settings) -> AnyElement {
 }
 
 /// The name of a mode of [`run_mode_card`].
+#[allow(dead_code)]
 fn run_mode_name(m: crate::run_mode::Mode) -> &'static str {
     use crate::run_mode::Mode;
     match m {
@@ -2678,6 +2681,7 @@ fn run_mode_name(m: crate::run_mode::Mode) -> &'static str {
 
 /// "How rustyfiles runs" (`run_mode`): the four set-ups people use as one choice at the top of General. Picking one sets the
 /// switches below together; they stay for fine control, and the card says "Custom" when they make no mode.
+#[allow(dead_code)]
 fn run_mode_card(p: &Palette, s: &Settings) -> AnyElement {
     use crate::run_mode::Mode;
     let (now, facts, guard) = run_mode_now(s);
@@ -2746,6 +2750,7 @@ fn run_mode_card(p: &Palette, s: &Settings) -> AnyElement {
 
 /// The mode the switches make now (`None`: none of them, "Custom"), the facts it was read from and the shell switch's guard (`None`:
 /// no guard beside the exe, or the Store's copy, which has no shell mode).
+#[allow(dead_code)]
 fn run_mode_now(s: &Settings) -> (Option<crate::run_mode::Mode>, crate::run_mode::Facts, Option<std::path::PathBuf>) {
     let guard = std::env::current_exe().ok().and_then(|e| rf_win::shell_switch::guard_next_to(&e)).filter(|_| !rf_win::package::is_packaged());
     let facts = crate::run_mode::facts(
@@ -2762,6 +2767,7 @@ fn run_mode_now(s: &Settings) -> (Option<crate::run_mode::Mode>, crate::run_mode
 /// guard beside the exe on the disk) is read off the interface thread here, unlike the run mode's own page: the Overview is the page
 /// Settings opens on and is drawn at every change. A draw reads it again when the last read is over two seconds old, so a change made
 /// elsewhere (the Startup page's switch) shows soon after.
+#[allow(dead_code)]
 pub(crate) fn run_mode_words_now(s: &Settings, cx: &mut App) -> Option<&'static str> {
     struct Read {
         at: std::time::Instant,
@@ -2802,6 +2808,7 @@ pub(crate) fn run_mode_words_now(s: &Settings, cx: &mut App) -> Option<&'static 
 
 /// Sets what a mode of [`run_mode_card`] changes: the plain settings at once, what lives in Windows' registry off this thread, the
 /// shell switch through its own question.
+#[allow(dead_code)]
 fn choose_run_mode(to: crate::run_mode::Mode, now: crate::run_mode::Facts, guard: Option<std::path::PathBuf>, window: &mut Window, cx: &mut App) {
     let running_as_shell = rf_win::shellhost::mode::detect() == rf_win::shellhost::ShellMode::Shell;
     let plan = crate::run_mode::plan(to, &now, running_as_shell);
@@ -10044,14 +10051,14 @@ mod search_tests {
         assert_eq!(titles("şeffaf"), vec!["Düz Dock (camsız)"]);
     }
 
-    /// Issue 4694: "weather" found the whole "Start, search, weather" page through its blurb, in page order, with the one weather
-    /// setting at the bottom. The settings that name the words themselves come first; the page's others still follow.
+    /// Issue 4694: a word in a page's blurb matches every setting on that page; the settings that name the word themselves
+    /// come first, and the page's other settings still follow.
     #[test]
     fn a_setting_that_names_the_words_comes_before_those_its_page_names() {
-        let f = |title: &str| Found { title: title.into(), desc: None, sub: Sub::DockLeft, expander: None, experimental: false };
-        let all = vec![f("Başlat düğmesi"), f("Arama kutusu"), f("Hava durumu şehri")];
-        let titles = matching(all, "weather").into_iter().map(|f| f.title).collect::<Vec<_>>();
-        assert_eq!(titles.first().map(String::as_str), Some("Hava durumu şehri"), "{titles:?}");
+        let f = |title: &str| Found { title: title.into(), desc: None, sub: Sub::FilesDelete, expander: None, experimental: false };
+        let all = vec![f("Silme onayı"), f("Yeniden adlandırma"), f("Geri Dönüşüm Kutusu")];
+        let titles = matching(all, "recycle").into_iter().map(|f| f.title).collect::<Vec<_>>();
+        assert_eq!(titles.first().map(String::as_str), Some("Geri Dönüşüm Kutusu"), "{titles:?}");
         assert_eq!(titles.len(), 3, "the page's other settings are still found: {titles:?}");
     }
 
@@ -10255,14 +10262,18 @@ mod search_tests {
                     assert_eq!(noted.len(), entries.len() + extra, "one card per entry, none dropped and none twice");
                     assert_eq!(noted.last().map(|f| f.title.as_str()), Some("Ağ, ses, pil ve dil simgeleri"), "the buttons' card closes the page");
                     for e in &entries {
-                        // searched by its own title, and by a word of its description, it is found and opens the Dock page
+                        // searched by its own title, and by a word of its description: visible sections are found on their page,
+                        // while hidden upstream Dock sections stay excluded from Settings search in Kimpor's Files
                         let hits = matching(noted.clone(), e.title);
-                        // (on its island's own sub-page: the Dock's settings are split by island)
-                        assert!(hits.iter().any(|f| f.title == e.title && f.sub == e.section.sub()), "{} is not found by its title on its island's page", e.field);
-                        if let Some(d) = e.desc {
-                            // (the program's own name tells no row apart)
-                            let word = d.split_whitespace().find(|w| w.chars().count() > 6 && *w != "rustyfiles").unwrap_or(d);
-                            assert!(matching(noted.clone(), word).iter().any(|f| f.title == e.title), "{} is not found by `{word}`", e.field);
+                        if crate::settings_nav::on_this_system(e.section.sub()) {
+                            assert!(hits.iter().any(|f| f.title == e.title && f.sub == e.section.sub()), "{} is not found by its title on its island's page", e.field);
+                            if let Some(d) = e.desc {
+                                // (the program's own name tells no row apart)
+                                let word = d.split_whitespace().find(|w| w.chars().count() > 6 && *w != "rustyfiles").unwrap_or(d);
+                                assert!(matching(noted.clone(), word).iter().any(|f| f.title == e.title), "{} is not found by `{word}`", e.field);
+                            }
+                        } else {
+                            assert!(!hits.iter().any(|f| f.sub == e.section.sub()), "{} on hidden page {:?} should not appear in search", e.field, e.section.sub());
                         }
                     }
                     // (and the Dock's glass rows on the Glass page, design 1.2.2: M15)
@@ -10307,7 +10318,11 @@ mod desktop_page_tests {
                     assert_eq!(noted.len(), entries.len(), "one card per entry, none dropped and none twice");
                     for e in &entries {
                         let hits = matching(noted.clone(), e.title);
-                        assert!(hits.iter().any(|f| f.title == e.title && f.sub == Sub::Desktop), "{} is not found by its title", e.field);
+                        if crate::settings_nav::on_this_system(Sub::Desktop) {
+                            assert!(hits.iter().any(|f| f.title == e.title && f.sub == Sub::Desktop), "{} is not found by its title", e.field);
+                        } else {
+                            assert!(hits.is_empty(), "{} on hidden Desktop page should not appear in search", e.field);
+                        }
                     }
                 }
             }

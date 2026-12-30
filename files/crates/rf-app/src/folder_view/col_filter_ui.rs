@@ -37,15 +37,16 @@ impl FolderView {
     /// The arrow in a column's header. It is accented while the column filters, and a click on it does not sort.
     pub(super) fn column_filter_button(&self, column: ColFilterKind, p: &Palette, cx: &mut Context<Self>) -> Stateful<Div> {
         let on = self.col_filters.is_active(column);
-        let id = match column {
-            ColFilterKind::Name => "filter-name",
-            ColFilterKind::Date => "filter-date",
-            ColFilterKind::Size => "filter-size",
-            ColFilterKind::Type => "filter-type",
+        let (id, label) = match column {
+            ColFilterKind::Name => ("filter-name", t!("Ad")),
+            ColFilterKind::Date => ("filter-date", t!("Değiştirilme tarihi")),
+            ColFilterKind::Size => ("filter-size", t!("Boyut")),
+            ColFilterKind::Type => ("filter-type", t!("Tür")),
         };
         h_flex()
             .id(id)
             .role(Role::Button)
+            .aria_label(format!("{}: {label}", t!("Filtrele")))
             .flex_shrink_0()
             .size(px(18.))
             .mr(px(4.))

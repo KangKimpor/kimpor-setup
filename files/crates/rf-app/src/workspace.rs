@@ -9349,7 +9349,7 @@ impl Workspace {
                         "preview" => (on("preview") || self.picker.is_none()).then(|| {
                             let preview = on("preview").then(|| toggle("cb-preview", L::PanelRight, t!("Önizleme bölmesi  (Alt+P)"), preview_open, true,
                                 crate::toolbar_layout::Look::Icon, cx, |this, _, cx| this.toggle_preview(cx)));
-                            let details = self.picker.is_none().then(|| toggle("cb-details", L::Info, t!("Ayrıntılar  (Alt+Shift+P)"), self.details_open, true,
+                            let details = self.picker.is_none().then(|| toggle("cb-details", L::Info, t!("Ayrıntılar bölmesi  (Alt+Shift+P)"), self.details_open, true,
                                 crate::toolbar_layout::Look::Icon, cx, Self::toggle_details_pane));
                             h_flex().child(sep()).children(preview).children(details).into_any_element()
                         }),

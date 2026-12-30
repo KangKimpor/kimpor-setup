@@ -101,11 +101,13 @@ pub fn plan(to: Mode, now: &Facts, running_as_shell: bool) -> Plan {
 }
 
 /// The facts of the plain settings (the rest live in Windows' registry and are read by the card).
+#[allow(dead_code)]
 pub fn facts(s: &crate::settings::Settings, default_fm: bool, start_with_windows: bool, shell: Option<bool>) -> Facts {
     Facts { default_fm, catch_explorer: s.catch_explorer_windows, background: s.run_in_background, start_with_windows, dock: s.dock_enabled, shell }
 }
 
 /// The plain settings of a plan put into `s` (the registry's part is the card's).
+#[allow(dead_code)]
 pub fn apply_settings(s: &mut crate::settings::Settings, plan: &Plan) {
     if let Some(v) = plan.catch_explorer {
         s.catch_explorer_windows = v;

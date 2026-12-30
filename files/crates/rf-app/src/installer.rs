@@ -769,6 +769,7 @@ pub fn donate_due(_s: &crate::settings::Settings) -> bool {
     false
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn donate_due_at(s: &crate::settings::Settings, now: i64) -> bool {
     if s.donate_never || star_due(s) || s.first_start_ms == 0 {
         return false;
@@ -782,11 +783,13 @@ fn donate_due_at(s: &crate::settings::Settings, now: i64) -> bool {
 
 /// An install from before this had a count of starts that stood still while it ran in the background (`count_window_from_none`
 /// has the reason): 2026-12-20, about when that was fixed.
+#[cfg_attr(not(test), allow(dead_code))]
 const COUNT_FIXED_MS: i64 = 1_797_724_800_000;
 
 /// The coffee strip for an install whose count stood still: it runs in the background, is two weeks old, was never shown the strip
 /// and could not reach the 40 starts. It gets the strip once without them (the user, 2026-12-19); after its answer the usual rule
 /// holds, with a count that moves again. An install made after the fix is not one of these.
+#[cfg_attr(not(test), allow(dead_code))]
 fn stuck_count_due(s: &crate::settings::Settings, now: i64) -> bool {
     s.donate_seen == 0 && s.run_in_background && s.first_start_ms < COUNT_FIXED_MS && now >= s.first_start_ms + 14 * DAY_MS
 }

@@ -9,7 +9,6 @@ use std::sync::Mutex;
 use rf_win::bench::AppKind;
 
 use crate::bench::{OpenTest, Results, Versus};
-use crate::t;
 
 /// Below this, "faster" / "less memory" is not worth saying.
 const MIN_RATIO: f64 = 1.3;
@@ -29,6 +28,7 @@ pub struct Facts {
     pub search: Option<(f64, u64)>,
 }
 
+#[allow(dead_code)]
 static FACTS: Mutex<Option<Facts>> = Mutex::new(None);
 
 /// Disabled in Kimpor's Files (upstream donation strip silenced).
@@ -38,12 +38,14 @@ fn ratio(slow: f64, fast: f64) -> Option<f64> {
     (fast > 0.0 && slow / fast >= MIN_RATIO).then_some(slow / fast)
 }
 
+#[allow(dead_code)]
 fn versus(v: &Option<Versus>) -> Option<f64> {
     let v = v.as_ref()?;
     ratio(v.windows_ms?, v.ours_ms?)
 }
 
 /// The comparisons a saved result supports.
+#[allow(dead_code)]
 pub fn facts(r: &Results) -> Facts {
     let mut f = Facts::default();
     // the biggest folder both rustyfiles and File Explorer opened
@@ -71,11 +73,13 @@ pub fn facts(r: &Results) -> Facts {
 }
 
 /// "1,6" / "1.6".
+#[allow(dead_code)]
 fn times(x: f64) -> String {
     let s = if x >= 10.0 { format!("{x:.0}") } else { format!("{x:.1}") };
     if crate::i18n::is_tr() { s.replace('.', ",") } else { s }
 }
 
+#[allow(dead_code)]
 fn thousands(n: u64) -> String {
     let s = n.to_string();
     let sep = if crate::i18n::is_tr() { '.' } else { ',' };
@@ -94,6 +98,7 @@ pub fn messages(_starts: u32) -> Vec<String> {
     Vec::new()
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn messages_for(_f: &Facts, _starts: u32) -> Vec<String> {
     Vec::new()
 }

@@ -134,9 +134,11 @@ pub struct Decision {
 
 /// How long after the first start a copy still counts as a new install (the record is empty on a new install too, and on a copy that
 /// is older than this page: only its first start tells them apart).
+#[cfg_attr(not(test), allow(dead_code))]
 const NEW_INSTALL_MS: i64 = 10 * 60 * 1000;
 
 /// Whether this copy started for the first time long ago, so an empty record means "updated from a version without this page".
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn is_existing_install(first_start_ms: i64, now_ms: i64) -> bool {
     first_start_ms > 0 && now_ms - first_start_ms > NEW_INSTALL_MS
 }

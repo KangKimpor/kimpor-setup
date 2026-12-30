@@ -7,7 +7,7 @@ pub const EN: &[(&str, &str)] = &[
     ("Tüm kullanıcılar için başlangıçta açılan programlar", "Startup programs for all users"),
     ("Uygulama verileri (dolaşan)", "Application data (roaming)"),
     ("Uygulama verileri (yerel)", "Application data (local)"),
-    ("Ayrıntılar  (Alt+Shift+P)", "Details  (Alt+Shift+P)"),
+    ("Ayrıntılar bölmesi  (Alt+Shift+P)", "Details pane  (Alt+Shift+P)"),
     ("Ayrıntılar bölmesini kapat", "Close Details pane"),
     ("Ayrıntıları görmek için bir öğe seçin.", "Select an item to see its details."),
     ("Oluşturulma tarihi", "Date created"),

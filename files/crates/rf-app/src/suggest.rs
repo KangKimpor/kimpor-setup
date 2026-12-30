@@ -111,6 +111,7 @@ fn same_day(a: i64, b: i64) -> bool {
     a > 0 && day(a) == day(b)
 }
 
+#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Invitation {
     Discord,
