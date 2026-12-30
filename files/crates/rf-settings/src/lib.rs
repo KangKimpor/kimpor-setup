@@ -2790,7 +2790,7 @@ impl Default for Settings {
             kimpor_dock_enabled: false,
             language: Lang::System,
             layout_direction: LayoutDirection::Auto,
-            default_view: DefaultView::Adaptive,
+            default_view: DefaultView::Grid,
             default_row_size: 1,
             default_grid_size: 2,
             show_hidden: false,
@@ -2980,7 +2980,7 @@ impl Default for Settings {
             tile_flip: false,
             props_size: None,
             app_icon: None,
-            backdrop: BackdropPref::Mica,
+            backdrop: BackdropPref::Acrylic,
             solid_cleartype: false,
             tint: None,
             background_image: None,
@@ -3832,6 +3832,8 @@ impl Settings {
             self.windows_file_explorer_theme = false;
             self.sidebar_tree = false;
             self.preview_open = false;
+            self.default_view = DefaultView::Grid;
+            self.backdrop = BackdropPref::Acrylic;
             self.finder_layout_migrated = true;
         }
         // older files: "restore_session = false" means "start with a new tab"
@@ -4050,9 +4052,10 @@ impl Settings {
 #[cfg(test)]
 #[test]
 fn finder_defaults_are_applied_once() {
-    let choices = "windows_file_explorer_theme = true\nsidebar_tree = true\npreview_open = true\n";
+    let choices = "windows_file_explorer_theme = true\nsidebar_tree = true\npreview_open = true\ndefault_view = \"details\"\nbackdrop = \"mica\"\n";
     let fresh = Settings::default();
     assert!(!fresh.windows_file_explorer_theme && !fresh.sidebar_tree && !fresh.preview_open);
+    assert_eq!((fresh.default_view, fresh.backdrop), (DefaultView::Grid, BackdropPref::Acrylic));
     let old = Settings::parse_lenient(choices).unwrap();
     let migrated = Settings::parse_migrated(choices).unwrap();
     let file = toml::from_str(choices).unwrap();
@@ -4064,8 +4067,10 @@ fn finder_defaults_are_applied_once() {
     let again = Settings::parse_migrated(&saved.to_string()).unwrap();
     assert!(again.finder_layout_migrated);
     assert!(!again.windows_file_explorer_theme && !again.sidebar_tree && !again.preview_open);
-    let opted_back_in = Settings::parse_migrated(&format!("finder_layout_migrated = true\n{choices}")).unwrap();
+    assert_eq!((again.default_view, again.backdrop), (DefaultView::Grid, BackdropPref::Acrylic));
+    let opted_back_in = Settings::parse_migrated(&format!("finder_layout_migrated = true\nadaptive_offered = true\n{choices}")).unwrap();
     assert!(opted_back_in.windows_file_explorer_theme && opted_back_in.sidebar_tree && opted_back_in.preview_open);
+    assert_eq!((opted_back_in.default_view, opted_back_in.backdrop), (DefaultView::Details, BackdropPref::Mica));
 }
 
 /// When 1.2.0, the first release that runs in the background by default, came out (Unix ms).

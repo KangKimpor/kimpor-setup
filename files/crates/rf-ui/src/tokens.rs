@@ -27,19 +27,20 @@ pub const BORDER: Pixels = px(1.);
 pub mod finder {
     use gpui::{Pixels, px};
 
-    pub const TOOLBAR: Pixels = px(52.);
-    pub const SIDEBAR_ROW: Pixels = px(28.);
-    pub const FILE_ROW: Pixels = px(26.);
-    pub const FOOTER_ROW: Pixels = px(26.);
-    pub const ROW_RADIUS: Pixels = super::radius::SMALL;
-    pub const CONTROL_RADIUS: Pixels = px(7.);
-    pub const GROUP_RADIUS: Pixels = px(10.);
+    pub const TOOLBAR: Pixels = px(56.);
+    pub const SIDEBAR_ROW: Pixels = px(32.);
+    pub const FILE_ROW: Pixels = px(30.);
+    pub const FOOTER_ROW: Pixels = px(30.);
+    pub const ROW_RADIUS: Pixels = px(9.);
+    pub const TILE_RADIUS: Pixels = px(12.);
+    pub const GROUP_RADIUS: Pixels = px(12.);
     pub const LABEL: Pixels = px(11.);
-    pub const TITLE: Pixels = px(15.);
+    pub const TITLE: Pixels = px(16.);
 
-    pub const fn control(dark: bool) -> f32 { if dark { 0.08 } else { 0.055 } }
+    pub const fn control(dark: bool) -> f32 { if dark { 0.05 } else { 0.38 } }
     pub const fn switch_off(dark: bool) -> f32 { if dark { 0.16 } else { 0.15 } }
-    pub const fn stripe(dark: bool) -> f32 { if dark { 0.035 } else { 0.03 } }
+    pub const fn edge(dark: bool) -> f32 { if dark { 0.20 } else { 0.85 } }
+    pub const fn pill(dark: bool) -> f32 { if dark { 0.045 } else { 0.42 } }
 }
 
 #[cfg(any(target_os = "linux", test))]
