@@ -323,7 +323,7 @@ impl Palette {
         let mut p = Self::for_appearance(crate::settings::theme_override(), || window.appearance());
         let explorer_look = crate::settings::windows_file_explorer_theme();
         if !explorer_look && !p.black {
-            p.apply_finder(crate::settings::materials_available() && window.is_window_active());
+            p.apply_finder(crate::settings::materials_available() && rf_win::accent::transparency_enabled() && window.is_window_active());
         }
         // Windows File Explorer mode follows Windows' own system accent when no custom override is set.
         if explorer_look && rf_win::accent::override_color().is_none()
@@ -616,6 +616,16 @@ impl Palette {
             surface: Surface::Window { background: self.titlebar_bg, text: self.text, hover: self.hover, pressed: self.pressed },
             labels: caption_labels(),
             height,
+            content: content.into_any_element(),
+        }
+    }
+
+    pub(crate) fn finder_title_bar(&self, height: Pixels, button_width: Pixels, content: impl IntoElement) -> rf_ui::title_bar::FinderTitleBar {
+        rf_ui::title_bar::FinderTitleBar {
+            surface: Surface::Window { background: self.content_bg, text: self.text, hover: self.finder_hover(), pressed: self.finder_control_strong() },
+            labels: caption_labels(),
+            height,
+            button_width,
             content: content.into_any_element(),
         }
     }

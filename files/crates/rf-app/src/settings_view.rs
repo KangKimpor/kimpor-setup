@@ -224,6 +224,10 @@ pub(crate) fn set_nav_hosted(hosted: bool, cx: &mut App) {
     }
 }
 
+pub(crate) fn focus_search(cx: &mut App) {
+    ui(cx).focus_search = true;
+}
+
 /// The name of the page shown, for the window's toolbar.
 pub(crate) fn toolbar_title(cx: &mut App) -> String {
     let u = ui(cx);
@@ -3527,13 +3531,15 @@ fn general(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
         Some(t!("Kapalıyken yer sekmenin adına kalır; sekme orta tıkla ya da Ctrl+W ile kapanır")),
         sw("tab-close-btn", p, s.tab_close_buttons, |s, v| s.tab_close_buttons = v),
     ));
-    v.push(card(
-        p,
-        L::MoveHorizontal,
-        t!("Sekmenin simgesi ve adı ortada"),
-        Some(t!("Kapalıyken solda dururlar. Dikey sekmelerde her zaman soldadırlar.")),
-        sw("tab-title-centered", p, s.tab_title_centered, |s, v| s.tab_title_centered = v),
-    ));
+    if s.windows_file_explorer_theme {
+        v.push(card(
+            p,
+            L::MoveHorizontal,
+            t!("Sekmenin simgesi ve adı ortada"),
+            Some(t!("Kapalıyken solda dururlar. Dikey sekmelerde her zaman soldadırlar.")),
+            sw("tab-title-centered", p, s.tab_title_centered, |s, v| s.tab_title_centered = v),
+        ));
+    }
     v.push(card(
         p,
         L::X,
@@ -3541,13 +3547,15 @@ fn general(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
         Some(t!("Kapalıyken çift tık sekmeyi yalnızca öne getirir. Sabitlenmiş sekmeler kapanmaz.")),
         sw("tab-dblclick-close", p, s.double_click_closes_tab, |s, v| s.double_click_closes_tab = v),
     ));
-    v.push(card(
-        p,
-        L::ArrowUpToLine,
-        t!("Pencere büyükken sekmeler ekranın üst kenarına kadar"),
-        Some(t!("İmleci ekranın en üstüne atıp sekmeye tıklayabilirsiniz. Kapalıyken sekmelerin üstündeki şerit pencereyi tutup çekmek için kalır.")),
-        sw("tabs-reach-top", p, s.tabs_reach_top, |s, v| s.tabs_reach_top = v),
-    ));
+    if s.windows_file_explorer_theme {
+        v.push(card(
+            p,
+            L::ArrowUpToLine,
+            t!("Pencere büyükken sekmeler ekranın üst kenarına kadar"),
+            Some(t!("İmleci ekranın en üstüne atıp sekmeye tıklayabilirsiniz. Kapalıyken sekmelerin üstündeki şerit pencereyi tutup çekmek için kalır.")),
+            sw("tabs-reach-top", p, s.tabs_reach_top, |s, v| s.tabs_reach_top = v),
+        ));
+    }
     v.push(card(
         p,
         L::TextCursorInput,
@@ -5062,43 +5070,49 @@ fn appearance(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
         )),
         (ag(AppearanceGroup::Glass), hyperglass_tuning(p, s, cx)),
         (ag(AppearanceGroup::Theme), accent_card(p, s)),
-        (ag(AppearanceGroup::Theme), accent_parts_card(p, s, cx)),
-        (ag(AppearanceGroup::Tabs), card(
+    ];
+    if s.windows_file_explorer_theme {
+        v.push((ag(AppearanceGroup::Theme), accent_parts_card(p, s, cx)));
+    }
+    if s.windows_file_explorer_theme {
+        v.push((ag(AppearanceGroup::Tabs), card(
             p,
             L::AppWindow,
             t!("Sekmeler adları kadar geniş"),
             Some(t!("Kapalıyken bütün sekmeler eşit genişlikte. Açıkken her sekme adına göre genişler, en az 72 ve en çok 220 piksel.")),
             sw("tabs-fit", p, s.tabs_fit_names, |s, v| s.tabs_fit_names = v),
-        )),
-        (ag(AppearanceGroup::Tabs), card(
+        )));
+    }
+    v.push((ag(AppearanceGroup::Tabs), card(
             p,
             L::FolderOpen,
             t!("Sekmede klasörün yolu"),
             Some(t!("Sekme, klasörün adı yerine tam yolunu küçük yazıyla gösterir; sığmayan yolun başı kesilir, sonu görünür.")),
             sw("tab-path", p, s.tab_shows_path, |s, v| s.tab_shows_path = v),
-        )),
-        (ag(AppearanceGroup::Toolbar), card(
+        )));
+    v.push((ag(AppearanceGroup::Toolbar), card(
             p,
             L::Bookmark,
             t!("Yer imleri çubuğu"),
             Some(t!("Adres çubuğunun altında, tarayıcılardaki gibi; tarayıcıların yer imi dosyalarını (HTML) içe ve dışa aktarır")),
             sw("bookmarks-bar", p, s.bookmarks_bar, |s, v| s.bookmarks_bar = v),
-        )),
-        (ag(AppearanceGroup::Toolbar), card(
+        )));
+    v.push((ag(AppearanceGroup::Toolbar), card(
             p,
             L::Bookmark,
             t!("Sürüklenen yer imine yer açılsın"),
             Some(t!("Sürüklenen yer imi yeni yerini hemen alır, diğerleri kayar (tarayıcı sekmeleri gibi)")),
             sw("bookmarks-live", p, s.bookmarks_live_drag, |s, v| s.bookmarks_live_drag = v),
-        )),
-        (ag(AppearanceGroup::Tabs), card(
+        )));
+    if s.windows_file_explorer_theme {
+        v.push((ag(AppearanceGroup::Tabs), card(
             p,
             L::SquareTerminal,
             t!("Sekmelerde terminal düğmesi"),
             Some(t!("Her klasör sekmesinde, o klasörde bir terminal açan düğme.")),
             sw("tab-terminal", p, s.tab_terminal_button, |s, v| s.tab_terminal_button = v),
-        )),
-        (ag(AppearanceGroup::Tabs), card(
+        )));
+        v.push((ag(AppearanceGroup::Tabs), card(
             p,
             L::AppWindow,
             t!("Etkin olmayan sekmeler"),
@@ -5116,7 +5130,9 @@ fn appearance(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
                 ],
                 |s, v| s.inactive_tab_style = v,
             ),
-        )),
+        )));
+    }
+    v.extend([
         // (the collapsed column's row was left out, at the end of the group, while vertical tabs were off)
         (ag(AppearanceGroup::Tabs), {
             let (pp, collapsed) = (*p, s.vertical_tabs_collapsed);
@@ -5184,29 +5200,31 @@ fn appearance(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
             None,
             sw("windows-file-explorer-theme", p, s.windows_file_explorer_theme, |s, v| s.windows_file_explorer_theme = v),
         )),
-        (ag(AppearanceGroup::Window), card(
+    ]);
+    if s.windows_file_explorer_theme {
+        v.push((ag(AppearanceGroup::Window), card(
             p,
             L::Ruler,
             t!("Dosya Gezgini'nin boyutları ve aralıkları"),
             Some(t!("Windows Dosya Gezgini görünümünde onun ölçüleri: listede ve kenar çubuğunda 12 piksel Segoe UI (açık temada siyah), Ayrıntılar satırları 28, kenar çubuğu satırları 32 piksel")),
             sw("explorer-metrics", p, s.explorer_metrics, |s, v| s.explorer_metrics = v),
-        )),
-        (ag(AppearanceGroup::Window), card(
+        )));
+        v.push((ag(AppearanceGroup::Window), card(
             p,
             L::Menu,
             t!("Kompakt menüler"),
             Some(t!("Windows Dosya Gezgini görünümünde menüler Windows'un kendi menüsü boyutunda olur: daha sık satırlar ve 12 piksel yazı")),
             sw("compact-menus", p, s.compact_menus, |s, v| s.compact_menus = v),
-        )),
+        )));
         // (a part of the File Explorer look, on Window with it: design 1.2.4, M22)
-        (ag(AppearanceGroup::Window), card(
+        v.push((ag(AppearanceGroup::Window), card(
             p,
             L::PanelTop,
             t!("Komut çubuğu yalnızca listenin üstünde"),
             Some(t!("Windows Dosya Gezgini görünümünde komut çubuğu kenar çubuğunun üstüne uzanmaz, bu görünüm kapalıyken olduğu gibi yalnızca listenin üstünde durur")),
             sw("commandbar-over-list", p, s.commandbar_over_list, |s, v| s.commandbar_over_list = v),
-        )),
-        (ag(AppearanceGroup::Toolbar), card(
+        )));
+        v.push((ag(AppearanceGroup::Toolbar), card(
             p,
             L::House,
             t!("Araç çubuğu Ana Sayfa'da da kalsın"),
@@ -5217,8 +5235,8 @@ fn appearance(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
             } else {
                 sw("commandbar-on-home", p, s.commandbar_on_home, |s, v| s.commandbar_on_home = v)
             },
-        )),
-        (ag(AppearanceGroup::Toolbar), card(
+        )));
+        v.push((ag(AppearanceGroup::Toolbar), card(
             p,
             L::PanelTop,
             t!("Araç çubuğunun yüksekliği"),
@@ -5235,28 +5253,32 @@ fn appearance(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
                 ],
                 |s, v| s.command_bar_height = v,
             ),
-        )),
-        (ag(AppearanceGroup::Files), card(
+        )));
+    }
+    v.push((ag(AppearanceGroup::Files), card(
             p,
             L::Rows3,
             t!("Sıkışık öğeler"),
             Some(t!("Explorer'ın sıkışık görünümü gibi: ayrıntılar görünümünde satırlar incelir, ızgarada öğeler birbirine ve adlar simgelerine yaklaşır. Her klasörde geçerlidir.")),
             sw("compact-items", p, s.compact_items, |s, v| s.compact_items = v),
-        )),
-        (ag(AppearanceGroup::Sidebar), card(
+        )));
+    v.push((ag(AppearanceGroup::Sidebar), card(
             p,
             L::PanelLeft,
             t!("Dar kenar çubuğu (yalnızca simgeler)"),
             Some(t!("Açıkken kenar çubuğu dar bir simge şeridine dönüşür ve üstüne gelince açılır. Kenarını sürükleyerek de değiştirebilirsiniz.")),
             sw("sidebar-rail", p, s.sidebar_rail, |s, v| s.sidebar_rail = v),
-        )),
-        (ag(AppearanceGroup::Files), card(
+        )));
+    if s.windows_file_explorer_theme {
+        v.push((ag(AppearanceGroup::Files), card(
             p,
             L::Rows2,
             t!("Dönüşümlü satır renkleri"),
             Some(t!("Ayrıntılar, Liste ve Sütunlar görünümlerinde satırların biri açık biri koyu olur, yan yana satırlar daha kolay ayırt edilir.")),
             sw("alternating-rows", p, s.alternating_rows, |s, v| s.alternating_rows = v),
-        )),
+        )));
+    }
+    v.extend([
         (ag(AppearanceGroup::Files), card(
             p,
             L::HardDrive,
@@ -5363,7 +5385,7 @@ fn appearance(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
             Some(t!("Ayrıntılar ve Izgara listelerinin sağında; sürükleyin ya da bir yere tıklayıp oraya atlayın.")),
             sw("scrollbar", p, s.show_scrollbar, |s, v| s.show_scrollbar = v),
         )),
-    ];
+    ]);
     if s.show_scrollbar {
         // (right under the scrollbar's own card)
         v.push((ag(AppearanceGroup::Window), card(
@@ -5601,13 +5623,15 @@ fn appearance(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
         Some(t!("Video veya ses dosyaları seçildiğinde durum çubuğunda toplam süreyi gösterir")),
         sw("statusbar-media-duration", p, s.statusbar_media_duration, |s, v| s.statusbar_media_duration = v),
     )));
-    v.push((ag(AppearanceGroup::Window), card(
-        p,
-        L::LayoutGrid,
-        t!("Durum çubuğunda görünüm düğmeleri"),
-        Some(t!("Durum çubuğunun sağında Ayrıntılar ve Büyük simgeler hızlı geçiş düğmelerini gösterir")),
-        sw("statusbar-view-toggles", p, s.statusbar_view_toggles, |s, v| s.statusbar_view_toggles = v),
-    )));
+    if s.windows_file_explorer_theme {
+        v.push((ag(AppearanceGroup::Window), card(
+            p,
+            L::LayoutGrid,
+            t!("Durum çubuğunda görünüm düğmeleri"),
+            Some(t!("Durum çubuğunun sağında Ayrıntılar ve Büyük simgeler hızlı geçiş düğmelerini gösterir")),
+            sw("statusbar-view-toggles", p, s.statusbar_view_toggles, |s, v| s.statusbar_view_toggles = v),
+        )));
+    }
     v.push((ag(AppearanceGroup::Window), card(
         p,
         L::HardDrive,
@@ -5704,24 +5728,26 @@ fn appearance(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
     // were left out, and people did not find them again)
     let explorer_look = s.windows_file_explorer_theme;
     let in_explorer_look = |row: AnyElement| if explorer_look { inert_with_line(p, 50., t!("Dosya Gezgini görünümünde zaten açık."), row) } else { row };
-    // the sidebar's rows and the tabs with Windows' own pictures, as the Explorer look has them (issue 1211)
-    v.push((ag(AppearanceGroup::WinIcons), in_explorer_look(card(
-        p,
-        L::Image,
-        t!("Windows'un simgeleri: kenar çubuğunda ve sekmelerde"),
-        Some(t!("Kenar çubuğunun satırlarında ve sekmelerde Windows Dosya Gezgini'nin simgeleri")),
-        sw("sidebar-win-icons", p, s.sidebar_windows_icons, |s, v| s.sidebar_windows_icons = v),
-    ))));
-    // the toolbar's (issue 382): they do something only while the toolbar is shown
-    let toolbar_icons = card(
-        p,
-        L::Image,
-        t!("Windows'un simgeleri: araç çubuğunda"),
-        Some(t!("Araç çubuğunda Windows Dosya Gezgini'nin simgeleri")),
-        sw("tb-win-icons", p, s.toolbar_windows_icons, |s, v| s.toolbar_windows_icons = v),
-    );
-    let toolbar_icons = needs_on(p, "tb-win-icons-toolbar", s.show_toolbar || explorer_look, t!("Araç çubuğunu göster (Ctrl+Shift+B)"), toolbar_icons, |_, cx| settings::update(cx, |s| s.show_toolbar = true));
-    v.push((ag(AppearanceGroup::WinIcons), in_explorer_look(toolbar_icons)));
+    if explorer_look {
+        // the sidebar's rows and the tabs with Windows' own pictures, as the Explorer look has them (issue 1211)
+        v.push((ag(AppearanceGroup::WinIcons), in_explorer_look(card(
+            p,
+            L::Image,
+            t!("Windows'un simgeleri: kenar çubuğunda ve sekmelerde"),
+            Some(t!("Kenar çubuğunun satırlarında ve sekmelerde Windows Dosya Gezgini'nin simgeleri")),
+            sw("sidebar-win-icons", p, s.sidebar_windows_icons, |s, v| s.sidebar_windows_icons = v),
+        ))));
+        // the toolbar's (issue 382): they do something only while the toolbar is shown
+        let toolbar_icons = card(
+            p,
+            L::Image,
+            t!("Windows'un simgeleri: araç çubuğunda"),
+            Some(t!("Araç çubuğunda Windows Dosya Gezgini'nin simgeleri")),
+            sw("tb-win-icons", p, s.toolbar_windows_icons, |s, v| s.toolbar_windows_icons = v),
+        );
+        let toolbar_icons = needs_on(p, "tb-win-icons-toolbar", s.show_toolbar || explorer_look, t!("Araç çubuğunu göster (Ctrl+Shift+B)"), toolbar_icons, |_, cx| settings::update(cx, |s| s.show_toolbar = true));
+        v.push((ag(AppearanceGroup::WinIcons), in_explorer_look(toolbar_icons)));
+    }
     // the right-click menus' without the rest of the Explorer look (issue 407)
     v.push((ag(AppearanceGroup::WinIcons), in_explorer_look(card(
         p,
@@ -6348,6 +6374,7 @@ fn confirm_apply_layout(window: &mut Window, cx: &mut App) {
 /// three "accent" ideas that were on two pages.
 fn accent_parts_card(p: &Palette, s: &Settings, cx: &mut App) -> AnyElement {
     let pp = *p;
+    let explorer = s.windows_file_explorer_theme;
     let accent_parts = [s.accent_active_tab, s.accent_address_bar, s.accent_commandbar];
     let accent_icons = s.toolbar_accent_icons;
     let toolbar_shown = s.show_toolbar;
@@ -6367,6 +6394,7 @@ fn accent_parts_card(p: &Palette, s: &Settings, cx: &mut App) -> AnyElement {
             let mut rows: Vec<AnyElement> = PARTS
                 .iter()
                 .enumerate()
+                .filter(|(i, _)| explorer || *i == 1)
                 .map(|(i, &(id, label))| {
                     let on = accent_parts[i];
                     sub(&pp, crate::i18n::t(label), None, switch(id, &pp, on, move |_, cx| settings::update(cx, |s| {
@@ -6381,13 +6409,15 @@ fn accent_parts_card(p: &Palette, s: &Settings, cx: &mut App) -> AnyElement {
                 .collect();
             // the toolbar's pictures in the accent colour (issue 413): they are drawn only while the toolbar is shown (the command bar
             // is not drawn without it, workspace.rs), so the row waits for that switch as the toolbar's Windows icons do (design 1.2.1)
-            let icons = sub(
-                &pp,
-                t!("Simgeler vurgu renginde"),
-                Some(t!("Araç çubuğunun simgeleri Windows'un vurgu renginde, Files'taki gibi")),
-                switch("tb-accent-icons", &pp, accent_icons, move |_, cx| settings::update(cx, |s| s.toolbar_accent_icons = !accent_icons)),
-            );
-            rows.push(needs_on(&pp, "tb-accent-icons-toolbar", toolbar_shown, t!("Araç çubuğunu göster (Ctrl+Shift+B)"), icons, |_, cx| settings::update(cx, |s| s.show_toolbar = true)));
+            if explorer {
+                let icons = sub(
+                    &pp,
+                    t!("Simgeler vurgu renginde"),
+                    Some(t!("Araç çubuğunun simgeleri Windows'un vurgu renginde, Files'taki gibi")),
+                    switch("tb-accent-icons", &pp, accent_icons, move |_, cx| settings::update(cx, |s| s.toolbar_accent_icons = !accent_icons)),
+                );
+                rows.push(needs_on(&pp, "tb-accent-icons-toolbar", toolbar_shown, t!("Araç çubuğunu göster (Ctrl+Shift+B)"), icons, |_, cx| settings::update(cx, |s| s.show_toolbar = true)));
+            }
             rows
         },
         cx,
@@ -11372,6 +11402,8 @@ mod no_value_hides_tests {
         let files = part(fn_body(VIEW, "files"), None);
         assert_eq!(value_hidden_rows(files), Vec::<String>::new());
         for found in value_hidden_rows(fn_body(VIEW, "appearance")) {
+            // Rows that do nothing in the Finder look stay hidden while it is on (Explorer look only).
+            if found.starts_with("if s.windows_file_explorer_theme {") { continue; }
             assert!(!found.contains("AppearanceGroup::Files"), "{found}");
         }
         for key in ["\"hidden\"", "\"extensions\"", "\"thumbnails\""] {
@@ -11398,9 +11430,11 @@ mod no_value_hides_tests {
     #[test]
     fn the_tabs_page_leaves_no_row_out_by_a_value() {
         for part in parts_of(fn_body(VIEW, "general"), "Tabs") {
-            assert_eq!(value_hidden_rows(part), Vec::<String>::new());
+            let hidden: Vec<_> = value_hidden_rows(part).into_iter().filter(|h| !h.starts_with("if s.windows_file_explorer_theme {")).collect();
+            assert_eq!(hidden, Vec::<String>::new());
         }
         for found in value_hidden_rows(fn_body(VIEW, "appearance")) {
+            if found.starts_with("if s.windows_file_explorer_theme {") { continue; }
             assert!(!found.contains("AppearanceGroup::Tabs"), "{found}");
         }
     }

@@ -113,6 +113,10 @@ impl Surface {
         }
     }
 
+    pub fn button_sized(self, button: WindowButton, labels: Labels, maximized: bool, side: Pixels, width: Pixels) -> Stateful<Div> {
+        self.button(button, labels, maximized, side).w(width)
+    }
+
     fn button(self, button: WindowButton, labels: Labels, maximized: bool, side: Pixels) -> Stateful<Div> {
         let (area, icon, name) = labels.control(button, maximized);
         let control = h_flex().id(button.id()).role(Role::Button)
@@ -188,6 +192,56 @@ impl RenderOnce for TitleBar {
         }
         let drag = h_flex().id("bar").h_full().flex_1().min_w_0()
             .pl(self.surface.drag_inset(start, window.is_fullscreen(), rem))
+            .window_control_area(WindowControlArea::Drag);
+        if let Some(layout) = layout {
+            bar = bar.children(buttons(layout.left));
+        }
+        #[cfg(target_os = "linux")]
+        let drag = if layout.is_some() && controls.window_menu {
+            drag.on_mouse_down(MouseButton::Right, |event, window, _| window.show_window_menu(event.position))
+        } else {
+            drag
+        };
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        let mut bar = movable(bar, window, cx);
+        bar = bar.child(drag.child(self.content));
+        if let Some(layout) = layout {
+            bar = bar.children(buttons(layout.right));
+        }
+        bar
+    }
+}
+
+/// A Finder-style window title bar: full-height caption buttons of `button_width` (so glyphs share the toolbar's exact
+/// centre line and Close still reaches the corner), zero bottom border, and zero leading drag inset so `content` sets its own grid.
+#[derive(IntoElement)]
+pub struct FinderTitleBar {
+    pub surface: Surface,
+    pub labels: Labels,
+    pub height: Pixels,
+    pub button_width: Pixels,
+    pub content: AnyElement,
+}
+
+impl RenderOnce for FinderTitleBar {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let rem = window.rem_size();
+        let (background, text, side) = match self.surface {
+            Surface::Window { background, text, .. } => (background, text, caption::ICON.to_pixels(rem)),
+            Surface::Overlay => (caption::OVERLAY, gpui::white(), caption::OVERLAY_ICON),
+        };
+        let layout = layout(window, cx);
+        let mut controls = window.window_controls();
+        controls.minimize &= window.is_minimizable();
+        controls.maximize &= window.is_resizable();
+        let maximized = window.is_maximized();
+        let bw = self.button_width;
+        let buttons = |group| {
+            visible(group, controls).map(move |b| self.surface.button_sized(b, self.labels, maximized, side, bw))
+        };
+        let mut bar = h_flex().id("title-bar").w_full().flex_shrink_0().h(self.height)
+            .bg(background).text_color(text);
+        let drag = h_flex().id("bar").h_full().flex_1().min_w_0()
             .window_control_area(WindowControlArea::Drag);
         if let Some(layout) = layout {
             bar = bar.children(buttons(layout.left));
