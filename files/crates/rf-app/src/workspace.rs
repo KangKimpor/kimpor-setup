@@ -8621,7 +8621,7 @@ impl Workspace {
 
     /// Navigation row: back / forward / up / refresh, the Omnibar (one box for path, search and
     /// commands, like Files) and the Status Center button.
-    fn render_toolbar(&mut self, available_width: f32, finder_mode: bool, sidebar_visible: bool, show_commands: bool, p: &Palette, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+    fn render_toolbar(&mut self, available_width: f32, finder_mode: bool, sidebar_visible: bool, show_commands: bool, settings_title: Option<String>, p: &Palette, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let popups_open = self.popups_open(cx);
         let explorer_look = cx.global::<crate::settings::Settings>().windows_file_explorer_theme;
         let has_settings_button = cx.global::<crate::settings::Settings>().toolbar_extra.iter().any(|k| k == "settings");
@@ -8788,7 +8788,7 @@ impl Workspace {
             }));
 
         if finder_mode {
-            return self.render_finder_toolbar(available_width, sidebar_visible, show_commands, None, p, window, cx, omnibar.into_any_element());
+            return self.render_finder_toolbar(available_width, sidebar_visible, show_commands, settings_title, p, window, cx, omnibar.into_any_element());
         }
 
         let nav_px = chrome.nav_button_px;
@@ -13723,6 +13723,15 @@ impl Render for Workspace {
         let side_w = if self.sidebar_rail { RAIL_W } else { self.sidebar_w };
         let show_sidebar = main_sidebar_visible(self.sidebar_open, self.compact.is_some(), self.viewport_w, side_w, vtab_w);
         let side_used = if show_sidebar { side_w } else { 0. };
+        let settings_hosted = finder_window && show_sidebar && !self.sidebar_rail && side_w >= 180.
+            && self.tabs[self.active].right.is_none()
+            && matches!(self.active_tab().read(cx).location(), Location::Settings);
+        crate::settings_view::set_nav_hosted(settings_hosted, cx);
+        let settings_sidebar = settings_hosted.then(|| {
+            self.sidebar_kb_rows.borrow_mut().clear();
+            crate::settings_view::render_sidebar(&p, window, cx, glass_on)
+        });
+        let settings_title = settings_hosted.then(|| crate::settings_view::toolbar_title(cx));
         let (titlebar, finder_tabs) = {
             let mut hp = p;
             if cx.global::<crate::settings::Settings>().accent_active_tab {
@@ -13741,7 +13750,7 @@ impl Render for Workspace {
             plus_claimed: self.plus_lens_claimed,
         };
         let toolbar_w = self.viewport_w - vtab_w - if finder_window { side_used } else { 0. };
-        let toolbar = self.render_toolbar(toolbar_w.max(0.), finder_window, show_sidebar, show_toolbar, &p, window, cx);
+        let toolbar = self.render_toolbar(toolbar_w.max(0.), finder_window, show_sidebar, show_toolbar, settings_title, &p, window, cx);
         let bookmarks_bar = self.render_bookmarks_bar(&p, window, cx);
         // the command bar acts on the tab's list: not in Settings, nor on Home's shelves…
         // (the Windows look keeps it on Home too by default, greyed out as Explorer's is: it went away and the page jumped up,
@@ -13783,11 +13792,11 @@ impl Render for Workspace {
         self.ensure_side_tree(window, cx);
         // (Settings → "tab_focus_cycle": the sidebar's places have the keyboard, and their row Up and Down came to wears a ring)
         self.sidebar_kb_ring = (cx.global::<crate::settings::Settings>().tab_focus_cycle && self.sidebar_focus.is_focused(window)).then_some(self.sidebar_kb);
-        let sidebar = show_sidebar.then(|| self.render_sidebar(&p, cx));
+        let sidebar = settings_sidebar.or_else(|| show_sidebar.then(|| self.render_sidebar(&p, cx).into_any_element()));
         let sidebar_top = (finder_window && show_sidebar).then(|| {
             h_flex().h(finder::TOOLBAR).flex_shrink_0().px_1()
                 .map(|d| if self.sidebar_rail { d.justify_center() } else { d.justify_end() })
-                .child(self.finder_sidebar_toggle(&p, cx))
+                .children((!settings_hosted).then(|| self.finder_sidebar_toggle(&p, cx)))
         });
         self.sidebar_lens = false;
         let plan = crate::glass::lens_plan(
@@ -14658,7 +14667,7 @@ impl Render for Workspace {
                             .when(finder_window && !glass_peek, |d| {
                                 (if gpui::layout_rtl() { d.border_l_1() } else { d.border_r_1() }).border_color(p.finder_edge())
                             })
-                            .when(finder_window, |d| d.bg(p.sidebar_bg))
+                            .when(finder_window, |d| d.w(px(side_w)).bg(p.sidebar_bg))
                             .child(v_flex().h_full().when(glass_peek, |d| d.opacity(0.)).children(sidebar_top).child(div().flex_1().min_h_0().child(s)))
                             .child(resize_handle("sidebar-resize", ResizeSidebar, false, gpui::layout_rtl()))
                             // on the rail, a pointer that RESTS opens the full sidebar over the content: a pointer only passing over

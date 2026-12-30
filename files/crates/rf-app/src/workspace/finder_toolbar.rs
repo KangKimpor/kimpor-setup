@@ -53,15 +53,18 @@ impl Workspace {
         let show_views = show_commands && can_sort_or_filter(&location) && inner_w >= if search_field { 490. } else { 375. };
 
         let navigation = capsule(p).id("finder-nav").px_0p5()
-            .child(button("finder-back", L::ChevronLeft, t!("Geri  (Alt+←)"), can_back, p)
+            .child(button("finder-back", L::ChevronLeft, t!("Geri  (Alt+←)"), can_back || settings, p)
                 .on_mouse_down(MouseButton::Right, cx.listener(|this, _, window, cx| this.show_history_menu(true, window, cx)))
-                .when(can_back, |d| d.on_click(cx.listener(|this, _, window, cx| this.nav_history(window, cx, |v, cx| v.back(cx))))))
+                .when(can_back || settings, |d| d.on_click(cx.listener(move |this, _, window, cx| {
+                    if can_back { this.nav_history(window, cx, |v, cx| v.back(cx)); }
+                    else { this.navigate(Location::Home, window, cx); }
+                }))))
             .child(div().w(px(1.)).h(px(16.)).bg(p.divider))
             .child(button("finder-forward", L::ChevronRight, t!("İleri  (Alt+→)"), can_fwd, p)
                 .on_mouse_down(MouseButton::Right, cx.listener(|this, _, window, cx| this.show_history_menu(false, window, cx)))
                 .when(can_fwd, |d| d.on_click(cx.listener(|this, _, window, cx| this.nav_history(window, cx, |v, cx| v.forward(cx))))));
 
-        let (address, search) = if address_field { (Some(omnibar), None) }
+        let (address, search) = if address_field && !settings { (Some(omnibar), None) }
             else if search_field && !settings { (None, Some(omnibar)) }
             else { (None, None) };
         let single_tab = self.tabs.len() == 1 && !self.tabs_vertical;
