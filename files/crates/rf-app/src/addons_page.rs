@@ -2485,10 +2485,10 @@ mod tests {
         for id in ["hyperdownload", "hypertask", "inalterm", "hypersnip", "hyperdrive", "battray", "rustyeq"] {
             assert_eq!(has_settings(id), super::PAGES.iter().any(|x| x.0 == id) && (id != "hyperdrive" || cfg!(windows)), "{id}");
         }
-        // (nothing is installed in a test: no add-on page is listed, and the store is)
+        // (the upstream add-on store and add-on pages are hidden in Kimpor's Files)
         for (_, sub) in super::PAGES {
             assert!(!on_this_system(sub));
         }
-        assert!(on_this_system(crate::settings_nav::Sub::Addons));
+        assert!(!on_this_system(crate::settings_nav::Sub::Addons));
     }
 }

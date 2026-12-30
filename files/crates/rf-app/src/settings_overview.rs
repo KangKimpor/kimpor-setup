@@ -35,12 +35,12 @@ const fn tile(id: &'static str, title: Option<&'static str>, home: Option<Sub>) 
 
 /// The twelve most asked file-manager settings for Kimpor's Files.
 pub(crate) const MOST_ASKED: [Tile; 12] = [
+    tile("kimpor_dock_enabled", Some("Kimpor's Dock"), None),
     tile("windows_file_explorer_theme", Some("Windows Dosya Gezgini gibi görünsün"), None),
     tile("preset:glass", Some("Cam"), Some(Sub::AppearanceGlass)),
     tile("sidebar_tree", Some("Klasör ağacı"), None),
     tile("preview_open", Some("Önizleme paneli"), None),
     tile("details_pane_open", Some("Ayrıntılar paneli"), None),
-    tile("address_autocomplete", Some("Adres çubuğunda akıllı tamamlama"), None),
     tile("folder_auto_templates", Some("Klasör türüne göre akıllı şablonlar"), None),
     tile("search_index", Some("Windows Arama dizini (dosya içerikleri, kind:, size:)"), None),
     tile("menu_show_all", Some("Tüm komutları göster"), None),
@@ -49,16 +49,15 @@ pub(crate) const MOST_ASKED: [Tile; 12] = [
     tile("show_gallery", Some("Kenar çubuğunda Galeri"), None),
 ];
 
-/// The features' hero switches as chips (design 4.10): the field (or `org:` the organizer's own file), the name, the icon.
-pub(crate) const FEATURES: [(&str, &str, L); 8] = [
+/// The core Kimpor's Files feature switches shown as chips on Overview.
+pub(crate) const FEATURES: [(&str, &str, L); 7] = [
+    ("kimpor_dock_enabled", "Kimpor's Dock", L::PanelBottom),
     ("windows_file_explorer_theme", "Dosya Gezgini görünümü", L::Folder),
     ("sidebar_tree", "Klasör ağacı", L::FolderTree),
     ("preview_open", "Önizleme paneli", L::PanelRight),
     ("details_pane_open", "Ayrıntılar paneli", L::Info),
-    ("directlook_enabled", "DirectLook", L::Eye),
-    ("quick_search", "HyperSearch", L::Search),
-    ("ferry_enabled", "Ferry", L::Send),
-    ("org:auto_enabled", "Dosya düzenleyici", L::WandSparkles),
+    ("dual_pane_new_tabs", "Çift bölme", L::Columns2),
+    ("show_gallery", "Galeri", L::Image),
 ];
 
 /// How many of the last changes are kept (design 6.8), and how many the page shows.
@@ -120,6 +119,7 @@ fn value_and_control(id: &'static str, p: &Palette, s: &Settings, cx: &mut App) 
     use crate::settings_view::{glass_preset_name, glass_preset_select, launch_window_choices, launch_window_control, sw};
     let _ = cx;
     match id {
+        "kimpor_dock_enabled" => (on_off(s.kimpor_dock_enabled).to_string(), Some(sw("ov-kimpor-dock", p, s.kimpor_dock_enabled, |s, v| s.kimpor_dock_enabled = v))),
         "windows_file_explorer_theme" => (on_off(s.windows_file_explorer_theme).to_string(), Some(sw("ov-explorer-theme", p, s.windows_file_explorer_theme, |s, v| s.windows_file_explorer_theme = v))),
         "preset:glass" => (glass_preset_name(crate::glass_preset::of(s)).to_string(), Some(glass_preset_select(p, s))),
         "sidebar_tree" => (on_off(s.sidebar_tree).to_string(), Some(sw("ov-sidebar-tree", p, s.sidebar_tree, |s, v| s.sidebar_tree = v))),
@@ -289,23 +289,23 @@ pub(crate) fn page(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
 
 /// A feature's state: on, and whether its switch can be used now.
 fn feature_state(id: &str, s: &Settings, cx: &mut App) -> (bool, bool) {
+    let _ = cx;
     match id {
+        "kimpor_dock_enabled" => (s.kimpor_dock_enabled, true),
         "windows_file_explorer_theme" => (s.windows_file_explorer_theme, true),
         "sidebar_tree" => (s.sidebar_tree, true),
         "preview_open" => (s.preview_open, true),
         "details_pane_open" => (s.details_pane_open, true),
-        "directlook_enabled" => (s.directlook_enabled, true),
-        "quick_search" => (s.quick_search, true),
-        "ferry_enabled" => (s.ferry_enabled, true),
-        "org:auto_enabled" => (crate::organizer::state(cx).file.auto_enabled, true),
+        "dual_pane_new_tabs" => (s.dual_pane_new_tabs, true),
+        "show_gallery" => (s.show_gallery, true),
         _ => (false, false),
     }
 }
 
-/// Turns a feature on or off through its hero switch's own path (DirectLook's wakes or ends its process, the organizer writes its
-/// own file).
+/// Turns a feature on or off through its hero switch's own path.
 fn set_feature(id: &'static str, on: bool, window: &mut Window, cx: &mut App) {
     match id {
+        "kimpor_dock_enabled" => settings::update(cx, |s| s.kimpor_dock_enabled = on),
         "windows_file_explorer_theme" => settings::update(cx, |s| s.windows_file_explorer_theme = on),
         "sidebar_tree" => settings::update(cx, |s| s.sidebar_tree = on),
         "preview_open" => settings::update(cx, |s| {
@@ -320,10 +320,8 @@ fn set_feature(id: &'static str, on: bool, window: &mut Window, cx: &mut App) {
                 s.preview_open = false;
             }
         }),
-        "directlook_enabled" => crate::settings_view::set_directlook(on, window, cx),
-        "quick_search" => settings::update(cx, |s| s.quick_search = on),
-        "ferry_enabled" => settings::update(cx, |s| s.ferry_enabled = on),
-        "org:auto_enabled" => crate::organizer::update(cx, |f| f.auto_enabled = on),
+        "dual_pane_new_tabs" => settings::update(cx, |s| s.dual_pane_new_tabs = on),
+        "show_gallery" => settings::update(cx, |s| s.show_gallery = on),
         _ => {}
     }
     window.refresh();

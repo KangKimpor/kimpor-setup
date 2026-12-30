@@ -242,14 +242,34 @@ pub fn cat_of(sub: Sub) -> Cat {
     info(sub).cat
 }
 
-/// Whether a sub-page has something on this system. Kimpor's Files runs alongside Kimpor's Dock, which already owns the taskbar,
-/// dock, top bar, launcher, and Alt+Tab, so upstream's Dock, Alt+Tab, and Desktop pages are hidden from navigation and search.
-/// An add-on's page is there only while the add-on is installed (design 1.10: the store's row says what it adds).
+/// Whether a sub-page is shown in Kimpor's Files. Upstream RustyFiles shell/dock/desktop pages, the upstream Add-on store,
+/// Velopack updater, non-bundled elevated helper, rustyfiles.com speed test, seasonal decor, and other unaligned upstream
+/// pages stay hidden so Settings stays focused on Kimpor's Files' actual features.
 pub fn on_this_system(sub: Sub) -> bool {
-    if crate::addons_page::id_of_page(sub).is_some() {
-        return crate::addons_page::has_page(sub);
-    }
-    !matches!(sub, Sub::DockGeneral | Sub::DockLook | Sub::DockLeft | Sub::DockMiddle | Sub::DockRight | Sub::DockAltTab | Sub::Desktop)
+    matches!(
+        sub,
+        Sub::Overview
+            | Sub::WindowsExplorer
+            | Sub::WindowsStartup
+            | Sub::AppearanceTheme
+            | Sub::AppearanceGlass
+            | Sub::AppearanceWindow
+            | Sub::AppearanceSidebar
+            | Sub::TabsOpening
+            | Sub::Tabs
+            | Sub::TwinPane
+            | Sub::FilesView
+            | Sub::FilesLayout
+            | Sub::FilesBehaviour
+            | Sub::FilesDelete
+            | Sub::ContextMenu
+            | Sub::Shortcuts
+            | Sub::FileSearch
+            | Sub::FilesPreview
+            | Sub::GeneralLanguage
+            | Sub::GeneralBackup
+            | Sub::About
+    )
 }
 
 /// A category's sub-pages that are ready, in order.
@@ -570,10 +590,9 @@ mod tests {
             let want = MOVED.iter().find(|m| m.0 == pair).map_or(i.sub, |m| m.1);
             assert_eq!(place_from_arg(&pair).place, Some(Place::sub(want)), "{:?}", i.sub);
         }
-        // every category has at least one sub-page that is ready (else it would be an empty entry in the list); Dock and desktop
-        // are hidden in Kimpor's Files because Kimpor's Dock owns the shell
+        // every category shown in Kimpor's Files has at least one sub-page that is ready; Shell and Addons are intentionally hidden
         for (cat, _, _) in CATS {
-            assert!(!subs(cat).is_empty() || matches!(cat, Cat::Tabs | Cat::ContextMenu | Cat::Shell), "{cat:?} has nothing ready");
+            assert!(!subs(cat).is_empty() || matches!(cat, Cat::Tabs | Cat::ContextMenu | Cat::Shell | Cat::Addons), "{cat:?} has nothing ready");
         }
     }
 
@@ -581,17 +600,17 @@ mod tests {
     fn the_dock_and_desktop_pages_are_hidden_in_kimpors_files() {
         let shell: Vec<Sub> = subs(Cat::Shell).iter().map(|i| i.sub).collect();
         assert!(shell.is_empty(), "Cat::Shell should be hidden: {shell:?}");
-        // (the Windows pages are a category of their own on every system: setting the default file manager works on Linux too)
+        let addons: Vec<Sub> = subs(Cat::Addons).iter().map(|i| i.sub).collect();
+        assert!(addons.is_empty(), "Cat::Addons should be hidden: {addons:?}");
         let windows: Vec<Sub> = subs(Cat::Windows).iter().map(|i| i.sub).collect();
-        assert_eq!(windows, [Sub::WindowsExplorer, Sub::WindowsStartup, Sub::WindowsDialogs]);
+        assert_eq!(windows, [Sub::WindowsExplorer, Sub::WindowsStartup]);
     }
 
-    /// Previews (design 1.7, M19): the preview pane from Files and DirectLook's pages, its two last ones as one; DirectLook's own
-    /// "Settings" and the old addresses still open its page.
+    /// Previews shows only the Preview pane in Kimpor's Files (DirectLook is hidden), while old addresses still resolve.
     #[test]
     fn previews_hold_the_pane_and_directlooks_pages() {
         let previews: Vec<Sub> = subs(Cat::Look).iter().map(|i| i.sub).collect();
-        assert_eq!(previews, [Sub::FilesPreview, Sub::LookWindow, Sub::LookContent]);
+        assert_eq!(previews, [Sub::FilesPreview]);
         assert!(!subs(Cat::Files).iter().any(|i| i.sub == Sub::FilesPreview));
         for (arg, sub) in [("preview", Sub::FilesPreview), ("files/preview", Sub::FilesPreview), ("directlook", Sub::LookWindow), ("directlook/files", Sub::LookContent), ("preview/content", Sub::LookContent)] {
             assert_eq!(place_from_arg(arg).place, Some(Place::sub(sub)), "--settings={arg}");
@@ -652,10 +671,12 @@ mod tests {
         assert_eq!(open("directlook"), Some(Place::sub(Sub::LookWindow)));
         // Edit panel in the control centre opens the page that holds its card (issue 3067)
         assert_eq!(open("shell/dockright"), Some(Place::sub(Sub::DockRight)));
-        // a sub-page of the old page's category holds what the old page had
+        // a sub-page of the old page's category holds what the old page had when that sub-page is shown on this system
         for page in [Page::General, Page::Appearance, Page::Advanced] {
             let old = from_old(page);
-            assert!(subs(old.cat).iter().any(|i| Some(i.sub) == old.sub));
+            if old.sub.is_some_and(on_this_system) {
+                assert!(subs(old.cat).iter().any(|i| Some(i.sub) == old.sub));
+            }
         }
     }
 
@@ -812,7 +833,10 @@ mod tests {
                 if on_this_system(now) {
                     assert_eq!(Place::sub(now), Place::cat(cat_of(now)), "{old} named a category: it opens that category's first page");
                 } else {
-                    assert_eq!(Place::cat(cat_of(now)), Place { cat: cat_of(now), sub: None }, "{old} names a hidden category");
+                    assert!(
+                        Place::cat(cat_of(now)).sub.is_none_or(on_this_system),
+                        "{old} category falls back to a visible page or None"
+                    );
                 }
             } else {
                 assert!(holds(now, page), "{old}: what {now:?} holds does not go to {new}");

@@ -7984,6 +7984,7 @@ fn ldropdown<T: Copy + PartialEq + 'static>(id: &'static str, p: &Palette, curre
 }
 
 /// What DirectLook's switch does (on wakes its process, off ends it), for the Overview's feature chip (design 4.10).
+#[allow(dead_code)]
 pub(crate) fn set_directlook(on: bool, window: &mut Window, cx: &mut App) {
     if on {
         directlook_on(window, cx);
@@ -9243,25 +9244,27 @@ fn download_update_now(cx: &mut App) {
     .detach();
 }
 
+const REPO_URL: &str = "https://github.com/KangKimpor/kimpor-setup";
 #[allow(dead_code)]
-const REPO_URL: &str = "https://github.com/KangKimpor/kimpors-dock";
+const SITE_URL: &str = "https://github.com/KangKimpor/kimpor-setup";
 #[allow(dead_code)]
-const SITE_URL: &str = "https://github.com/KangKimpor/kimpors-dock";
+pub(crate) const DISCORD_URL: &str = "https://github.com/KangKimpor/kimpor-setup";
 #[allow(dead_code)]
-pub(crate) const DISCORD_URL: &str = "https://discord.gg/rustyfiles";
+pub(crate) const SOURCEFORGE_REVIEW_URL: &str = "https://github.com/KangKimpor/kimpor-setup";
 #[allow(dead_code)]
-pub(crate) const SOURCEFORGE_REVIEW_URL: &str = "https://sourceforge.net/projects/rustyfiles/reviews/";
+pub(crate) const STORE_REVIEW_URL: &str = "https://github.com/KangKimpor/kimpor-setup";
 #[allow(dead_code)]
-pub(crate) const STORE_REVIEW_URL: &str = "ms-windows-store://review/?ProductId=9N240DPGLG00";
+const REDDIT_URL: &str = "https://github.com/KangKimpor/kimpor-setup";
 #[allow(dead_code)]
-const REDDIT_URL: &str = "https://www.reddit.com/r/rustyfilesapp/";
-const ISSUES_URL: &str = "https://github.com/KangKimpor/kimpors-dock/issues/new";
-const IDEAS_URL: &str = "https://github.com/KangKimpor/kimpors-dock/discussions";
+const ISSUES_URL: &str = "https://github.com/KangKimpor/kimpor-setup/issues/new";
+#[allow(dead_code)]
+const IDEAS_URL: &str = "https://github.com/KangKimpor/kimpor-setup/discussions";
 
 /// The bug form on GitHub with what a reporter rarely writes and we always ask for filled in: the version and build, and the
 /// setup around it (Windows build, architecture, scale, mode, material, language). Many reports waited for a "which version?"
 /// round trip (2026-12-23: 32 open issues lacked exactly this). The log and paths are left out on purpose: they name the person's
 /// folders, and nothing of them is sent without being seen; the person reads and edits every field before posting.
+#[allow(dead_code)]
 fn bug_report_url(window: &Window, cx: &App) -> String {
     let s = cx.global::<Settings>();
     // (the Dock page and its switch are Windows only; elsewhere rustyfiles is always the file manager)
@@ -9282,17 +9285,20 @@ fn bug_report_url(window: &Window, cx: &App) -> String {
 }
 
 /// "Windows 11, build 26300, x86_64, 150 %, shell mode, Glass, tr": one line, in English, as the form's other fields are. Pure.
+#[allow(dead_code)]
 fn setup_line(win11: bool, build: u32, arch: &str, scale_pct: u32, mode: &str, material: &str, lang: &str) -> String {
     format!("Windows {}, build {build}, {arch}, {scale_pct} %, {mode}, {material}, {lang}", if win11 { 11 } else { 10 })
 }
 
 /// The address of the bug form with its `version` and `windows` fields set (GitHub fills issue-form fields from query
 /// parameters named after their ids). Pure.
+#[allow(dead_code)]
 fn bug_report_url_with(version: &str, setup: &str) -> String {
     format!("{ISSUES_URL}?template=bug_report.yml&version={}&windows={}", query_value(version), query_value(setup))
 }
 
 /// Percent-encodes everything but unreserved URL characters, so spaces, "·" and "%" survive the trip. Pure.
+#[allow(dead_code)]
 fn query_value(v: &str) -> String {
     let mut out = String::with_capacity(v.len());
     for b in v.bytes() {
@@ -9304,7 +9310,8 @@ fn query_value(v: &str) -> String {
     }
     out
 }
-const RELEASES_URL: &str = "https://github.com/KangKimpor/kimpors-dock/releases";
+#[allow(dead_code)]
+const RELEASES_URL: &str = "https://github.com/KangKimpor/kimpor-setup/releases";
 
 /// The About page's top: the logo beside the name, also used on the speed test card, drawn once per
 /// theme at twice its size so it stays sharp up to 200 % scaling.
@@ -9333,7 +9340,6 @@ fn about_wordmark(p: &Palette) -> AnyElement {
 fn about(p: &Palette, cx: &mut App) -> Vec<AnyElement> {
     let ver = crate::installer::version_full();
     let version = format!("{} {ver}", t!("Sürüm:"));
-    let pp = *p;
     let s = cx.global::<Settings>().clone();
     let mut v = vec![
         about_wordmark(p),
@@ -9344,21 +9350,12 @@ fn about(p: &Palette, cx: &mut App) -> Vec<AnyElement> {
             Some(&version),
             button("copy-ver", p, t!("Kopyala"), move |_, cx| cx.write_to_clipboard(ClipboardItem::new_string(format!("Kimpor's Files {ver}")))),
         ),
-        section(p, "GitHub"),
-        link_row(p, "gh-issue", L::MessageSquare, t!("Hata bildir"), Some(t!("Sürüm ve sistem bilgileri forma eklenir; göndermeden önce görüp değiştirebilirsin.")), |window, cx| {
-            let url = bug_report_url(window, cx);
-            std::thread::spawn(move || {
-                let _ = rf_win::shell::open(std::path::Path::new(&url));
-            });
+        link_row(p, "about-open-settings", L::FolderOpen, t!("Kayıt ve ayar klasörünü aç"), settings::app_dir().map(|d| d.display().to_string()).as_deref(), |_, cx| {
+            if let Some(d) = settings::app_dir() {
+                crate::open_main_window_in_front(Some(rf_core::history::Location::Path(d)), cx);
+            }
         }),
-        link_row(p, "gh-idea", L::Sparkles, t!("Öneride bulun"), None, |_, _| open_url(IDEAS_URL)),
-        link_row(p, "gh-notes", L::ScrollText, t!("Sürüm notları"), None, |_, _| open_url(RELEASES_URL)),
-        div()
-            .px_1()
-            .text_xs()
-            .text_color(p.text_secondary)
-            .child(t!("Rust + GPUI ile yazılmış, hiç donmayan hafif dosya yöneticisi."))
-            .into_any_element(),
+        link_row(p, "gh-repo", L::ExternalLink, "GitHub", Some("github.com/KangKimpor/kimpor-setup"), |_, _| open_url(REPO_URL)),
         section(p, t!("Açık kaynak")),
         expander(
             "license-notices",
@@ -9379,53 +9376,6 @@ fn about(p: &Palette, cx: &mut App) -> Vec<AnyElement> {
                         div().px_4().py_1().whitespace_normal().text_sm().text_color(p.text)
                             .child(paragraph.trim().replace('\n', " ")).into_any_element()
                     }).collect::<Vec<_>>()
-                }).collect()
-            },
-            cx,
-        ),
-        link_row(
-            p,
-            "icons8-credit",
-            L::Image,
-            "Icons8",
-            Some("icons8.com"),
-            |_, _| open_url("https://icons8.com/icon/Ey9jEx96rxU0/undo"),
-        ),
-        expander(
-            "libs",
-            p,
-            L::Library,
-            t!("Üçüncü taraf kütüphaneler"),
-            None,
-            None,
-            move || {
-                [
-                    ("GPUI", "Apache-2.0"),
-                    ("Velopack", "MIT"),
-                    ("windows-rs", "MIT / Apache-2.0"),
-                    ("Lucide icons", "ISC"),
-                    ("zip, sevenz-rust2, tar, flate2, zstd", "MIT / Apache-2.0"),
-                    ("notify", "CC0 / Artistic-2.0"),
-                    ("chrono, serde, toml", "MIT / Apache-2.0"),
-                ]
-                .iter()
-                .map(|(n, l)| sub(&pp, n, Some(l), div().into_any_element()))
-                .collect()
-            },
-            cx,
-        ),
-        expander(
-            "emoji-license",
-            p,
-            L::ScrollText,
-            t!("Emoji verileri"),
-            Some("Unicode License v3"),
-            None,
-            || {
-                let notice = include_str!("../assets/emoji/unicode-license.txt");
-                notice.replace("\r\n", "\n").split("\n\n").map(|paragraph| {
-                    div().px_4().py_1().whitespace_normal().text_sm().text_color(p.text)
-                        .child(paragraph.trim().replace('\n', " ")).into_any_element()
                 }).collect()
             },
             cx,
@@ -10051,7 +10001,7 @@ mod search_tests {
     fn settings_are_found_by_every_word_of_the_query() {
         let f = |title: &str, desc: Option<&str>, sub: Sub| Found { title: title.into(), desc: desc.map(str::to_string), sub, expander: None, experimental: false };
         let all = vec![
-            f("Arşivleri klasör gibi aç", Some("ZIP, 7z ve tar dosyaları"), Sub::FilesArchives),
+            f("Arşivleri klasör gibi aç", Some("ZIP, 7z ve tar dosyaları"), Sub::FilesView),
             f("Önizleme paneli", None, Sub::FilesPreview),
             f("Önizleme paneli", None, Sub::FilesPreview),
             f("İlerleme çubuğu", None, Sub::AppearanceTheme),
@@ -10094,21 +10044,17 @@ mod search_tests {
     }
 
     /// Issue 3448: a setting is found by the name of the sub-page it lives on, although its own title and description never
-    /// spell that name ("HyperMouse" found nothing), and by the page's blurb words too.
+    /// spell that name, and by the page's blurb words too.
     #[test]
     fn settings_are_found_by_the_name_of_their_page() {
         let f = |title: &str, sub: Sub| Found { title: title.into(), desc: None, sub, expander: None, experimental: false };
-        let all = vec![f("İmleç hareket bulanıklığı", Sub::HyperMouse), f("Sallayınca imleci büyüt", Sub::HyperMouse), f("Akıcı kaydırma", Sub::Scrolling), f("Klavye kısayolları", Sub::Shortcuts)];
+        let all = vec![f("Koyu arka plan", Sub::AppearanceGlass), f("Bulanıklık şiddeti", Sub::AppearanceGlass), f("Sürücü harfleri", Sub::AppearanceSidebar), f("Klavye kısayolları", Sub::Shortcuts)];
         let titles = |q: &str| matching(all.clone(), q).into_iter().map(|f| f.title).collect::<Vec<_>>();
-        assert_eq!(titles("HyperMouse"), vec!["İmleç hareket bulanıklığı", "Sallayınca imleci büyüt"]);
-        assert_eq!(titles("hyper mouse"), vec!["İmleç hareket bulanıklığı", "Sallayınca imleci büyüt"]);
-        // the blurb of the page counts: its words find the page's settings
-        assert!(titles("sallayınca büyüyen").contains(&"İmleç hareket bulanıklığı".to_string()));
-        // "Mouse and touchpad" is the page's English name (M20): a setting on it is found by it and by "fare" in Turkish
-        assert_eq!(titles("fare ve dokunmatik yüzey"), vec!["Akıcı kaydırma"]);
-        assert!(titles("mouse").contains(&"Akıcı kaydırma".to_string()));
+        assert_eq!(titles("Cam ve saydamlık"), vec!["Koyu arka plan", "Bulanıklık şiddeti"]);
+        assert_eq!(titles("HyperGlass"), vec!["Koyu arka plan", "Bulanıklık şiddeti"]);
+        assert_eq!(titles("Kenar çubuğu"), vec!["Sürücü harfleri"]);
         // a page name does not pull in settings from other pages
-        assert!(!titles("HyperMouse").contains(&"Klavye kısayolları".to_string()));
+        assert!(!titles("HyperGlass").contains(&"Klavye kısayolları".to_string()));
     }
 
     /// Pull request 1103: "Klasöre taşı" is a new row of the item menu, so its switch is off by default, and the search finds it by
@@ -10907,7 +10853,7 @@ mod bug_report_tests {
         let setup = super::setup_line(true, 26300, "x86_64", 150, "shell mode", "Glass", "tr");
         assert_eq!(setup, "Windows 11, build 26300, x86_64, 150 %, shell mode, Glass, tr");
         let url = super::bug_report_url_with("1.3.4-beta.1 · e19b908 · 2026.12.23 05:10", &setup);
-        assert!(url.starts_with("https://github.com/KangKimpor/kimpors-dock/issues/new?template=bug_report.yml&version=1.3.4-beta.1%20%C2%B7%20e19b908"), "{url}");
+        assert!(url.starts_with("https://github.com/KangKimpor/kimpor-setup/issues/new?template=bug_report.yml&version=1.3.4-beta.1%20%C2%B7%20e19b908"), "{url}");
         assert!(url.contains("&windows=Windows%2011%2C%20build%2026300%2C%20x86_64%2C%20150%20%25%2C%20shell%20mode"), "{url}");
         assert!(!url.contains(' ') && !url.contains('·'), "everything is encoded: {url}");
         assert_eq!(super::query_value("a-b_c.d~e"), "a-b_c.d~e");

@@ -3665,7 +3665,7 @@ pub const EN: &[(&str, &str)] = &[
     ("Uzak depolar okunamadı", "Couldn't read the remotes"),
     // Settings: categories and sub-pages (settings_nav.rs)
     ("Dosyalar", "Files"),
-    ("Klavye ve fare", "Keyboard and mouse"),
+    ("Klavye ve fare", "Shortcuts"),
     ("Dock ve kabuk", "Dock and shell"),
     ("Dil ve bölge", "Language and region"),
     ("Arayüzün dili, tarih ve boyut biçimi", "The interface's language, date and size format"),
@@ -4109,7 +4109,7 @@ pub const EN: &[(&str, &str)] = &[
     ("Discord'da sorun", "Ask on Discord"),
     ("Windows ayarlarında: ‘{x}’", "In Windows' settings: ‘{x}’"),
     // the Windows category of the settings redesign (M14)
-    ("rustyfiles ve Windows", "Kimpor's Files and Windows"),
+    ("rustyfiles ve Windows", "Windows"),
     ("Dosya Gezgini'nin yerine", "Replace File Explorer"),
     ("Klasörler, Win+E ve Dosya Gezgini rustyfiles'ta açılsın ya da Explorer kalsın", "Open folders, Win+E and File Explorer in Kimpor's Files, or keep Explorer"),
     ("Açılış ve arka plan", "Startup and background"),
@@ -4195,7 +4195,7 @@ pub const EN: &[(&str, &str)] = &[
     ("Ayar dosyasında iki anahtar da açık: yalnızca kaydırma geçerli. Bir seçim yapınca düzelir.", "Both switches are on in the settings file: only scrolling applies. Choosing one sets it right."),
     ("Dosya listesinin üzerinde Ctrl basılıyken tekerleğin ne yapacağı. Düzeni değiştirirken Ctrl+Shift+tekerlek o düzenin boyutunu değiştirir.", "What the wheel does over the file list while Ctrl is held. With Changes the layout, Ctrl+Shift+wheel changes that layout's size."),
     // System, About and help (M21)
-    ("Hakkında ve yardım", "About and help"),
+    ("Hakkında ve yardım", "About"),
     ("Güncelleme denetimi, güncelleme kanalı, yenilikler", "Update check, update channel, what's new"),
     ("Yedekleme ve sıfırlama", "Backup and reset"),
     ("Ayarları dışa ve içe aktarma, ayar dosyası, tümünü sıfırlama", "Export and import settings, the settings file, reset all"),
