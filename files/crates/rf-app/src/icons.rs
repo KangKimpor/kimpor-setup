@@ -61,6 +61,9 @@ impl RowIcons {
     /// Opt this list/column view into plain Finder folder icons (excluded in Explorer, compact, and picker windows).
     pub fn with_finder(mut self, finder: bool) -> Self {
         self.finder = finder;
+        if finder {
+            self.side = px(20.);
+        }
         self
     }
 
