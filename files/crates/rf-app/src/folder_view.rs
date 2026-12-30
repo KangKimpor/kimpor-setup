@@ -3641,6 +3641,8 @@ impl FolderView {
             let Some(&ei) = self.visible.get(vi) else { break };
             let e = &self.entries[ei as usize];
             let selected = self.selected.contains(&ei);
+            let sel_above = selected && vi > 0 && self.visible.get(vi - 1).is_some_and(|prev| self.selected.contains(prev));
+            let sel_below = selected && self.visible.get(vi + 1).is_some_and(|next| self.selected.contains(next));
             let heat = heat_now.and_then(|now| entry_heat(e, now, p.dark));
             let picture = row_icons.render(&self.images, self.parent_of(ei), e, None, cx);
             let overlay = self.overlay_of(ei, row_icons.side, cx);
@@ -3700,7 +3702,14 @@ impl FolderView {
                     .px_2()
                     .gap_2()
                     .items_center()
-                    .rounded(if finder { FINDER_LIST_ROW_RADIUS } else { theme::RADIUS_SM })
+                    .when(!selected || !sel_above, |d| {
+                        let r = if finder { FINDER_LIST_ROW_RADIUS } else { theme::RADIUS_SM };
+                        d.rounded_tl(r).rounded_tr(r)
+                    })
+                    .when(!selected || !sel_below, |d| {
+                        let r = if finder { FINDER_LIST_ROW_RADIUS } else { theme::RADIUS_SM };
+                        d.rounded_bl(r).rounded_br(r)
+                    })
                     .text_size(list_text)
                     .relative()
                     .when(hand_cursor(cx.global::<crate::settings::Settings>().single_click, is_dir), |d| d.cursor_pointer())
@@ -9823,6 +9832,7 @@ impl FolderView {
         }
         let h = if self.view_mode == ViewMode::Details { self.row_h() } else { px(28.) };
         self.parent_row_h = h;
+        let finder = self.finder_mode(cx);
         let focused = self.parent_row_focused(cx);
         Some(
             h_flex()
@@ -9833,13 +9843,14 @@ impl FolderView {
                 .px(px(4.))
                 .gap_2()
                 .items_center()
-                .rounded(theme::RADIUS_SM)
+                .rounded(if finder { FINDER_LIST_ROW_RADIUS } else { theme::RADIUS_SM })
                 .text_size(crate::settings::list_text_px(window))
                 .text_color(p.text)
                 .cursor_pointer()
                 .aria_label("..")
-                .when(focused, |d| d.bg(p.selection).border_1().border_color(p.selection_border))
-                .when(!focused, |d| d.hover(|s| s.bg(p.hover)))
+                .when(focused && finder, |d| d.bg(p.finder_picked()))
+                .when(focused && !finder, |d| d.bg(p.selection).border_1().border_color(p.selection_border))
+                .when(!focused, |d| d.hover(|s| s.bg(if finder { p.finder_hover() } else { p.hover })))
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(|this, ev: &MouseDownEvent, window, cx| {
@@ -12511,12 +12522,12 @@ impl FolderView {
                 // the keyboard cursor during a Ctrl+arrow walk: an inner accent ring laid over the row, so it never shifts the row's
                 // content or pill (issue 276), and a stronger accent wash on a selected row (see `focus_ring`)
                 .when(is_cursor && self.focus_walk, |d| {
-                    d.when(selected, |d| d.bg(focus_walk_fill(&p))).child(focus_ring(&p, if finder { rf_ui::tokens::finder::ROW_RADIUS } else { theme::RADIUS_SM }))
+                    d.when(selected && !finder, |d| d.bg(focus_walk_fill(&p))).child(focus_ring(&p, if finder { rf_ui::tokens::finder::ROW_RADIUS } else { theme::RADIUS_SM }))
                 })
                 // the focused one of several outside a focus walk: quiet accent outline, an overlay as above (issue 276)
-                // (with Total Commander's keys the arrows walk too, so the ring above covers its cursor)
-                .when(!self.focus_walk && cursor_outline(is_cursor, selected, self.selected.len(), false, self.tc_on), |d| {
-                    d.child(div().absolute().inset_0().rounded(if finder { rf_ui::tokens::finder::ROW_RADIUS } else { theme::RADIUS_SM }).border_1().border_color(p.selection_border))
+                // (with Total Commander's keys the arrows walk too, so the ring above covers its cursor; Finder selection stays one flat block with no inner border)
+                .when(!finder && !self.focus_walk && cursor_outline(is_cursor, selected, self.selected.len(), false, self.tc_on), |d| {
+                    d.child(div().absolute().inset_0().rounded(theme::RADIUS_SM).border_1().border_color(p.selection_border))
                 })
                 .on_mouse_down(
                     MouseButton::Left,
