@@ -50,6 +50,25 @@ The user found the blue tinted chips with a blue outline cheap and asked to foll
 Radius: rows 7, list rows 6, tiles 9, groups 10, segmented control 8 outside and 6 inside, toolbar capsules fully round. The user's
 accent and themes still win. Pictures: `solid-dark.html`, `solid-light.html`.
 
+## Spacing: one grid, measured
+
+Steps of 4 px (2 inside a control). What belongs on a line is on it to the pixel; `solid-light.html` checks itself (207 checks).
+
+- **Left and right edge of the content: 20.** The back capsule, section titles and hairlines, list rows, the search bar, settings groups and the
+  path all start there, and end 20 before the right edge.
+- **Toolbar**: 56 high, every control 32 high and centred on one line with the sidebar's toggle and the glyphs of the caption buttons (these are
+  46 wide and as high as the toolbar). 8 between controls, 16 between the back capsule and the title, 12 before the caption buttons.
+- **Sidebar**: 220 wide, rows inset 10, their content inset another 10: icons and headings all start at 20, text at 46 (20 px icons: 48). 16 above a
+  heading, 6 under it, no gap between rows. Icon, text and count are centred on the row's middle.
+- **Icon view**: columns of 120, spread so that the first starts at 20 and the last ends 20 before the edge, 12 between rows. In a tile, all centred on
+  its middle: icon plate 88 × 74, picture 64 × 54 centred in it both ways, 4, name label 20 high with 7 at each side of the text, 1, count 14
+  high. A long name takes up to two lines, centred; the pictures of a row stay on one line whatever the names below do.
+- **Sections**: title 18 high, 8, hairline, 10, tiles; 20 before the next title.
+- **List view**: rows 28, 10 inside at both sides, header texts exactly above their column's text, picture 20, 9, name.
+- **Settings**: segmented control centred on the page, 16 between blocks, groups with 16 inside, rows at least 44 with 10 above and under, title and
+  control centred on the row's middle, all controls ending on one line at the right.
+- Bottom bar 30, tab track 32 with 2 inside. Icons are centred by their drawn shape, not their file's box.
+
 ## A. File window
 
 1. **Sidebar** runs the full height of the window, from the top edge, with a hairline at its right. Width 220. Its toggle is in
@@ -71,7 +90,7 @@ accent and themes still win. Pictures: `solid-dark.html`, `solid-light.html`.
    Pinned tabs keep their icon, in the two-tone set. Ctrl+T and "more" open a tab.
 4. **One bottom bar**, 30 high: the path left ("Local Disk (C:) › Users › Por"), clickable, drop targets as the crumbs were; "12 items,
    94.6 GB available" right. Ctrl+L, Alt+D and a click on the folder's name open the address field for typing.
-5. **Icon view** is the default. Tiles 112 wide: icon 68, name (medium), under a folder's name its number of items ("14 items").
+5. **Icon view** is the default. Tiles 120 wide: picture 64, name (medium), under a folder's name its number of items ("14 items").
    Counting happens in the background, for visible folders only, is cached until the folder changes, and never on network, cloud or
    removable places. Hover is `finder_hover` behind the icon; a hovered folder opens (`folder-open.svg`), its paper sliding up in about
    160 ms, at once with animations off. **Selection as in Finder**: `finder_picked` behind the icon only, and the name in a small
