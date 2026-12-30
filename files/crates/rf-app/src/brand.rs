@@ -13,6 +13,19 @@ pub const WORDMARK: &str = include_str!("../assets/rustyfiles-wordmark.svg");
 /// The small app mark SVG (used where a compact rustyfiles badge is needed, e.g. HyperSearch: issue 2295).
 pub const SMALL_LOGO: &str = include_str!("../assets/rustyfiles-small.svg");
 
+/// The Finder folder SVG used across the windows and on the About page.
+pub const FINDER_FOLDER_ICON: &str = include_str!("../assets/finder/folder.svg");
+
+/// The Finder folder SVG's width over its height.
+pub fn finder_folder_aspect() -> f32 {
+    view_box(FINDER_FOLDER_ICON).map(|(w, h)| w / h).unwrap_or(128.0 / 108.0)
+}
+
+/// The Finder folder icon drawn `height_px` pixels tall (device pixels), ready for GPUI.
+pub fn finder_folder_image(height_px: u32) -> Option<Arc<RenderImage>> {
+    render_svg_image(FINDER_FOLDER_ICON, height_px)
+}
+
 /// The ink the wordmark is made with (for a dark background).
 pub const WORDMARK_INK: &str = "#f2f0ec";
 
@@ -44,9 +57,9 @@ pub fn wordmark_nested(x: f32, y: f32, height: f32, ink: &str) -> String {
     body.replace(WORDMARK_INK, ink)
 }
 
-fn render_svg_image(svg: &str, height_px: u32) -> Option<Arc<RenderImage>> {
+pub fn svg_bytes_image(svg: &[u8], height_px: u32) -> Option<Arc<RenderImage>> {
     use resvg::{tiny_skia, usvg};
-    let tree = usvg::Tree::from_data(svg.as_bytes(), &usvg::Options::default()).ok()?;
+    let tree = usvg::Tree::from_data(svg, &usvg::Options::default()).ok()?;
     let size = tree.size();
     let scale = height_px.max(1) as f32 / size.height();
     let width = (size.width() * scale).ceil() as u32;
@@ -67,7 +80,12 @@ fn render_svg_image(svg: &str, height_px: u32) -> Option<Arc<RenderImage>> {
     Some(Arc::new(RenderImage::new(vec![image::Frame::new(buf)])))
 }
 
+fn render_svg_image(svg: &str, height_px: u32) -> Option<Arc<RenderImage>> {
+    svg_bytes_image(svg.as_bytes(), height_px)
+}
+
 /// The wordmark drawn `height_px` pixels tall (device pixels), "rusty" in `ink`, ready for GPUI: BGRA, straight alpha.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn wordmark_image(height_px: u32, ink: &str) -> Option<Arc<RenderImage>> {
     let svg = WORDMARK.replace(WORDMARK_INK, ink);
     render_svg_image(&svg, height_px)

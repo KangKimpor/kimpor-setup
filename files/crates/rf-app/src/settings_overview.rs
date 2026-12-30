@@ -9,12 +9,12 @@
 use std::cell::RefCell;
 
 use gpui::{App, AnyElement, InteractiveElement as _, IntoElement, ParentElement, SharedString, StatefulInteractiveElement as _, Styled, Window, div, px};
-use rf_ui::tokens::{icon, space, typography};
+use rf_ui::tokens::icon;
 use rf_ui::{FluentBuilder as _, Icon, IconName as L, h_flex, v_flex};
 
 use crate::settings::{self, Settings};
 use crate::settings_nav::{Place, Sub};
-use crate::settings_view::{button, mark_found, open_place, path_text, shell};
+use crate::settings_view::{button, group_box, mark_found, open_place, path_text, settings_capsule_fill, settings_glass_edge, settings_pill_fill};
 use crate::t;
 use crate::theme::{self, Palette};
 
@@ -33,10 +33,9 @@ const fn tile(id: &'static str, title: Option<&'static str>, home: Option<Sub>) 
     Tile { id, title, home }
 }
 
-/// The twelve most asked file-manager settings for Kimpor's Files.
-pub(crate) const MOST_ASKED: [Tile; 12] = [
+/// The most asked file-manager settings for Kimpor's Files.
+pub(crate) const MOST_ASKED: [Tile; 11] = [
     tile("kimpor_dock_enabled", Some("Kimpor's Dock"), None),
-    tile("windows_file_explorer_theme", Some("Windows Dosya Gezgini gibi görünsün"), None),
     tile("preset:glass", Some("Cam"), Some(Sub::AppearanceGlass)),
     tile("sidebar_tree", Some("Klasör ağacı"), None),
     tile("preview_open", Some("Önizleme paneli"), None),
@@ -50,9 +49,8 @@ pub(crate) const MOST_ASKED: [Tile; 12] = [
 ];
 
 /// The core Kimpor's Files feature switches shown as chips on Overview.
-pub(crate) const FEATURES: [(&str, &str, L); 7] = [
+pub(crate) const FEATURES: [(&str, &str, L); 6] = [
     ("kimpor_dock_enabled", "Kimpor's Dock", L::PanelBottom),
-    ("windows_file_explorer_theme", "Dosya Gezgini görünümü", L::Folder),
     ("sidebar_tree", "Klasör ağacı", L::FolderTree),
     ("preview_open", "Önizleme paneli", L::PanelRight),
     ("details_pane_open", "Ayrıntılar paneli", L::Info),
@@ -171,58 +169,62 @@ pub(crate) fn go_button(p: &Palette, id: (&'static str, usize), sub: Sub, mark: 
         .into_any_element()
 }
 
-/// A row of the page: title, a line under it, what stands at the right.
+/// A row inside an Overview glass group: title, optional 11 px secondary line, controls on the right.
 fn row(p: &Palette, title: String, line: String, right: Vec<AnyElement>) -> AnyElement {
-    shell(p)
+    h_flex()
+        .min_h(px(42.))
+        .px(px(14.))
+        .py(px(8.))
+        .gap_3()
+        .items_center()
         .child(
-            h_flex()
-                .min_h(px(56.))
-                .pl_4()
-                .pr_2()
-                .py_2()
-                .gap_3()
-                .items_center()
-                .child(
-                    v_flex()
-                        .flex_1()
-                        .min_w_0()
-                        .child(div().text_sm().whitespace_normal().child(title))
-                        .when(!line.is_empty(), |d| d.child(typography::CAPTION.apply(div()).whitespace_normal().text_color(p.text_secondary).child(line))),
-                )
-                .children(right),
+            v_flex()
+                .flex_1()
+                .min_w_0()
+                .gap(px(2.))
+                .child(div().text_size(px(13.)).text_color(p.text).whitespace_normal().child(title))
+                .when(!line.is_empty(), |d| d.child(div().text_size(px(11.)).whitespace_normal().text_color(p.text_secondary).child(line))),
         )
+        .children(right)
         .into_any_element()
 }
 
 fn heading(p: &Palette, title: &str) -> AnyElement {
-    typography::LABEL.apply(div()).pt_5().pb(space::XS).text_color(p.text).child(title.to_string()).into_any_element()
+    div()
+        .pt(px(14.))
+        .pb(px(8.))
+        .pl(px(2.))
+        .text_size(px(13.))
+        .font_weight(gpui::FontWeight::SEMIBOLD)
+        .text_color(p.text)
+        .child(title.to_string())
+        .into_any_element()
 }
 
-/// The Overview's rows (its title and line are drawn by `settings_view::render`; the search box is at the top of the list of pages,
-/// above them only when that list is a strip of icons).
+/// The Overview's rows (its title is shown in the toolbar; the search box sits at the top of the sidebar).
 pub(crate) fn page(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
     let mut out = Vec::new();
-    // Most asked: two columns, one in a narrow pane (design 4.10)
+    // Most asked: one translucent rounded glass group with hairlines.
     out.push(heading(p, t!("En çok sorulanlar")));
-    let cols = if crate::settings_view::content_width(cx) < 720. { 1 } else { 2 };
     let targets = drawn(s, |d| d.tiles.clone());
     let tiles: Vec<AnyElement> = MOST_ASKED
         .iter()
         .zip(targets)
         .enumerate()
         .filter_map(|(i, (t, (sub, title, mark)))| {
-            // (a home this system leaves out: the Dock's tiles on Linux)
             if !crate::settings_nav::on_this_system(sub) {
                 return None;
             }
-            let (value, control) = value_and_control(t.id, p, s, cx);
+            let (_value, control) = value_and_control(t.id, p, s, cx);
             let mut right: Vec<AnyElement> = control.into_iter().map(|c| div().flex_shrink_0().child(c).into_any_element()).collect();
             right.push(go_button(p, ("ov-go", i), sub, mark));
-            Some(row(p, title, value, right))
+            Some(row(p, title, String::new(), right))
         })
         .collect();
-    out.push(div().grid().grid_cols(cols).gap_2().children(tiles).into_any_element());
-    // Features: the hero switches as chips
+    if !tiles.is_empty() {
+        out.push(group_box(p, tiles));
+    }
+    // Features: the hero switches as glass chips
     out.push(heading(p, t!("Ana özellikler")));
     out.push(h_flex().flex_wrap().gap_2().children(FEATURES.iter().enumerate().map(|(i, &(id, name, ic))| feature_chip(p, s, i, id, name, ic, cx))).into_any_element());
     // Recently changed, with Undo; then how many settings differ from their defaults
@@ -239,49 +241,61 @@ pub(crate) fn page(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
         })
         .take(RECENT_SHOWN)
         .collect();
+    let mut recent_group: Vec<AnyElement> = Vec::new();
     if shown.is_empty() {
-        out.push(typography::BODY.apply(div()).px_1().text_color(p.text_secondary).child(t!("Henüz bir ayar değiştirilmedi.")).into_any_element());
+        recent_group.push(
+            h_flex()
+                .min_h(px(42.))
+                .px(px(14.))
+                .items_center()
+                .text_size(px(13.))
+                .text_color(p.text_secondary)
+                .child(t!("Henüz bir ayar değiştirilmedi."))
+                .into_any_element(),
+        );
     }
     for (i, sub, title, words, old, at) in shown {
         let field = s.settings_recent[i].0.clone();
-        // (time, old value and Undo, design 4.6; a value no short word says, a list or a text, is left out as the reset's list does)
         let was = words.map(|w| format!(" · {}", t!("Önceki değer: {v}").replace("{v}", &w))).unwrap_or_default();
         let line = format!("{}{was} · {}", rf_core::format::datetime(at), path_text(sub));
         let undo = button(("ov-undo", i), p, t!("Geri al"), move |window, cx| {
             let was = crate::settings_risky::win_key_on(cx);
             undo(&field, &old, cx);
-            // (an undo that turns the Windows key back on asks as its switch does, design 4.9)
             crate::settings_risky::ask_if_win_key_turned_on(was, window, cx);
         });
-        out.push(row(p, title.clone(), line, vec![undo, go_button(p, ("ov-recent", i), sub, Some(title))]));
+        recent_group.push(row(p, title.clone(), line, vec![undo, go_button(p, ("ov-recent", i), sub, Some(title))]));
     }
     let changed = drawn(s, |d| d.differ);
     if changed > 0 {
-        // (the Changed view, design 4.6, M29: grouped by page, each with its own reset; the reset-all stays on Backup and reset)
         let title = t!("Varsayılandan farklı ayarlar: {n}").replace("{n}", &changed.to_string());
-        let pp = *p;
+        let pill_fill = settings_pill_fill(p);
         let open = div()
             .id(("ov-changed", 0usize))
             .flex_shrink_0()
             .p_1()
             .rounded(theme::RADIUS_SM)
             .cursor_pointer()
-            .hover(move |d| d.bg(pp.pressed))
+            .hover(move |d| d.bg(pill_fill))
             .child(Icon::new(L::ChevronRight).size(icon::SM).text_color(p.text_secondary))
             .on_click(|_, window, cx| {
                 crate::settings_view::set_filter(Some(crate::settings_changed::Filter::Changed), None, cx);
                 window.refresh();
             })
             .into_any_element();
-        out.push(row(p, title, t!("Her biri şimdiki değeri, varsayılanı ve kendi sıfırlamasıyla").to_string(), vec![open]));
+        recent_group.push(row(p, title, t!("Her biri şimdiki değeri, varsayılanı ve kendi sıfırlamasıyla").to_string(), vec![open]));
     }
+    out.push(group_box(p, recent_group));
     // New in this version (left out while the table is empty)
     if !NEW_IN.is_empty() {
         out.push(heading(p, t!("Bu sürümde yeni")));
+        let mut new_group = Vec::new();
         for (i, (field, _)) in NEW_IN.iter().enumerate() {
             if let Some((sub, Some(title))) = crate::settings_view::row_of_id(field) {
-                out.push(row(p, title.clone(), path_text(sub), vec![go_button(p, ("ov-new", i), sub, Some(title))]));
+                new_group.push(row(p, title.clone(), path_text(sub), vec![go_button(p, ("ov-new", i), sub, Some(title))]));
             }
+        }
+        if !new_group.is_empty() {
+            out.push(group_box(p, new_group));
         }
     }
     out
@@ -329,21 +343,21 @@ fn set_feature(id: &'static str, on: bool, window: &mut Window, cx: &mut App) {
 
 fn feature_chip(p: &Palette, s: &Settings, i: usize, id: &'static str, name: &'static str, ic: L, cx: &mut App) -> AnyElement {
     let (on, usable) = feature_state(id, s, cx);
-    let pp = *p;
+    let hover_bg = settings_pill_fill(p);
     let label: SharedString = format!("{}: {}", crate::i18n::t(name), on_off(on)).into();
     h_flex()
         .id(("ov-feature", i))
-        .h(px(32.))
-        .px_3()
-        .gap_2()
+        .h(px(30.))
+        .px(px(12.))
+        .gap(px(6.))
         .items_center()
         .rounded_full()
         .border_1()
-        .border_color(if on { p.accent } else { p.border })
-        .when(on, |d| d.bg(p.accent.opacity(0.14)))
+        .border_color(if on { p.accent } else { settings_glass_edge(p) })
+        .bg(if on { p.accent.opacity(0.14) } else { settings_capsule_fill(p) })
         .child(Icon::new(ic).size(icon::SM).text_color(if on { p.accent } else { p.text_secondary }))
-        .child(div().text_sm().child(label))
-        .when(usable, |d| d.cursor_pointer().hover(move |st| st.bg(pp.pressed)).on_click(move |_, window, cx| set_feature(id, !on, window, cx)))
+        .child(div().text_xs().text_color(p.text).child(label))
+        .when(usable, |d| d.cursor_pointer().hover(move |st| st.bg(hover_bg)).on_click(move |_, window, cx| set_feature(id, !on, window, cx)))
         .when(!usable, |d| d.opacity(0.55))
         .into_any_element()
 }
@@ -524,7 +538,9 @@ mod tests {
             assert_eq!(Some(sub), crate::settings_reset::sub_of_field(t.id), "{}: the tile goes to another page than its home", t.id);
             assert!(t.title.is_some() || crate::settings_view::row_of_id(t.id).is_some_and(|r| r.1.is_some()), "{}: no title", t.id);
         }
-        assert_eq!(MOST_ASKED.len(), 12);
+        assert_eq!(MOST_ASKED.len(), 11);
+        assert!(!MOST_ASKED.iter().any(|t| t.id == "windows_file_explorer_theme"), "Explorer look is not promoted on Overview");
+        assert!(!FEATURES.iter().any(|f| f.0 == "windows_file_explorer_theme"), "Explorer look is not a quick chip on Overview");
         for (id, ..) in FEATURES.iter().filter(|f| !f.0.starts_with("org:")) {
             let place = place_of(id).unwrap_or_else(|| panic!("{id} is no setting"));
             assert_ne!(place.role, Role::Bookkeeping, "{id}");

@@ -108,34 +108,40 @@ fn popup_moved_for(key: &SharedString, owner: AnyWindowHandle, field: Bounds<Pix
 
 /// The field. `choices` is asked when it is clicked.
 pub fn select_box(id: impl Into<SharedString>, p: &Palette, label: impl Into<SharedString>, choices: impl Fn(&App) -> Vec<Choice> + 'static) -> AnyElement {
-    select_box_h(id, p, label, 32., choices)
+    select_box_h(id, p, label, 28., choices)
+}
+
+/// Compact capsule pop-up button for Settings rows (hugs short labels instead of forcing [`MIN_W`]).
+pub fn select_box_compact(id: impl Into<SharedString>, p: &Palette, label: impl Into<SharedString>, choices: impl Fn(&App) -> Vec<Choice> + 'static) -> AnyElement {
+    field(id, p, label, 28., false, COMPACT_MIN_W, choices)
 }
 
 /// [`select_box`] at a given height (to line up with other controls in a row).
 pub fn select_box_h(id: impl Into<SharedString>, p: &Palette, label: impl Into<SharedString>, height: f32, choices: impl Fn(&App) -> Vec<Choice> + 'static) -> AnyElement {
-    field(id, p, label, height, false, choices)
+    field(id, p, label, height, false, MIN_W, choices)
 }
 
 /// [`select_box_h`] as wide as the box it is put in, for a column of a row that has a width of its own. The field's usual smallest
 /// width ([`MIN_W`]) is wider than a narrow column: there the field stood out of its column and over what was beside it (issue 12, a
 /// user's picture of the rule editor: "Extension" lay over "is one of").
 pub fn select_box_fill(id: impl Into<SharedString>, p: &Palette, label: impl Into<SharedString>, height: f32, choices: impl Fn(&App) -> Vec<Choice> + 'static) -> AnyElement {
-    field(id, p, label, height, true, choices)
+    field(id, p, label, height, true, MIN_W, choices)
 }
 
 /// The smallest and the largest width of a field that sizes itself.
 pub const MIN_W: f32 = 180.0;
-const MAX_W: f32 = 320.0;
+const COMPACT_MIN_W: f32 = 108.0;
+const MAX_W: f32 = 300.0;
 
-fn field(id: impl Into<SharedString>, p: &Palette, label: impl Into<SharedString>, height: f32, fill: bool, choices: impl Fn(&App) -> Vec<Choice> + 'static) -> AnyElement {
+fn field(id: impl Into<SharedString>, p: &Palette, label: impl Into<SharedString>, height: f32, fill: bool, min_w: f32, choices: impl Fn(&App) -> Vec<Choice> + 'static) -> AnyElement {
     let key: SharedString = id.into();
     let bounds = Rc::new(Cell::new(Bounds::<Pixels>::default()));
     let seen = bounds.clone();
-    let base = h_flex().id(ElementId::Name(key.clone())).relative().h(px(height)).gap_2().items_center().text_sm().cursor_pointer()
+    let base = h_flex().id(ElementId::Name(key.clone())).relative().h(px(height)).gap(px(6.)).items_center().text_sm().cursor_pointer()
         // Tab reaches the field, Enter / Space opens it
         .tab_index(0);
-    let base = if fill { base.w_full().min_w_0() } else { base.min_w(px(MIN_W)).max_w(px(MAX_W)) };
-    // over glass: a capsule with a chevron-down, a wash of white or black and no border; otherwise the bordered field
+    let base = if fill { base.w_full().min_w_0() } else { base.min_w(px(min_w)).max_w(px(MAX_W)) };
+    // over glass: a capsule with a chevron-down, a wash of white or black and no border; otherwise a quiet glass capsule pop-up button
     let (field, chevron) = if p.liquid {
         let dark = p.dark;
         (
@@ -143,7 +149,21 @@ fn field(id: impl Into<SharedString>, p: &Palette, label: impl Into<SharedString
             L::ChevronDown,
         )
     } else {
-        (base.px_3().rounded(theme::RADIUS_SM).bg(p.hover).border_1().border_color(p.border).hover(|s| s.border_color(p.text_tertiary)), L::ChevronsUpDown)
+        let glass_light = !p.dark && p.content_bg.a < 0.99;
+        let (fill_bg, hover_bg, edge): (Hsla, Hsla, Hsla) = if p.dark {
+            (rgba(0xffffff0d).into(), rgba(0xffffff1a).into(), rgba(0xffffff33).into())
+        } else if glass_light {
+            (rgba(0xffffff61).into(), rgba(0xffffff99).into(), rgba(0xffffffd9).into())
+        } else {
+            (rgba(0x0000000a).into(), rgba(0x00000014).into(), rgba(0x0000001a).into())
+        };
+        let d = base.px(px(12.)).rounded_full().bg(fill_bg).border_1().border_color(edge).hover(move |s| s.bg(hover_bg));
+        let d = if !p.dark {
+            d.shadow(vec![BoxShadow { color: rgba(0x00000014).into(), offset: point(px(0.), px(1.)), blur_radius: px(2.), spread_radius: px(0.), inset: false }])
+        } else {
+            d
+        };
+        (d, L::ChevronsUpDown)
     };
     let key_seen = key.clone();
     field
