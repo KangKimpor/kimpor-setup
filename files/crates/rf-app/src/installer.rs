@@ -924,6 +924,14 @@ fn first_start_question(dialogs: bool, window: &mut gpui::Window, cx: &mut gpui:
 
 #[cfg(test)]
 mod tests {
+    /// Files showed 1.3.4, the version of the project it was forked from: Files and the Dock share this repository's version.
+    #[test]
+    fn files_has_the_version_of_the_dock() {
+        let dock = include_str!("../../../../Cargo.toml");
+        let version = dock.lines().find_map(|l| l.strip_prefix("version = \"")).and_then(|v| v.strip_suffix('"'));
+        assert_eq!(version, Some(env!("CARGO_PKG_VERSION")));
+    }
+
     /// The restart into an update ends the process without closing a window, so the open tabs are saved by the one way in the
     /// interface has (issue 3684). No button may start the restart by itself again.
     #[test]

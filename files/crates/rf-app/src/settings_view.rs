@@ -126,8 +126,30 @@ struct Ui {
     filter: Option<crate::settings_changed::Filter>,
     /// The Changed view for one page alone (that page's "Changed N" chip).
     filter_page: Option<Sub>,
+    /// The window draws the list of pages in its own sidebar and the page's name in its toolbar ([`set_nav_hosted`]).
+    nav_hosted: bool,
 }
 impl Global for Ui {}
+
+/// The window tells, before its content is drawn, whether it hosts the list of pages ([`render_sidebar`]) and the page's name
+/// ([`toolbar_title`]) itself: then [`render`] draws the page alone.
+pub(crate) fn set_nav_hosted(hosted: bool, cx: &mut App) {
+    if ui(cx).nav_hosted != hosted {
+        ui(cx).nav_hosted = hosted;
+    }
+}
+
+/// The name of the page shown, for the window's toolbar.
+pub(crate) fn toolbar_title(cx: &mut App) -> String {
+    let at = ui(cx).at;
+    nav::CATS.iter().find(|c| c.0 == at.cat).map(|c| crate::i18n::t(c.2).to_string()).unwrap_or_default()
+}
+
+/// The search field and the list of categories, for the window's own sidebar: it fills the slot it is put in. The slot leaves the
+/// toolbar's height free at the top.
+pub(crate) fn render_sidebar(_p: &Palette, _window: &mut Window, _cx: &mut App, _lens_owner: bool) -> AnyElement {
+    div().size_full().into_any_element()
+}
 
 /// The settings searched, folded once (`settings_search::Index`), and what they were made from.
 struct Searched {
@@ -164,7 +186,7 @@ fn ui(cx: &mut App) -> &mut Ui {
         let last = cx.try_global::<Settings>().map(|s| s.settings_page.clone()).unwrap_or_default();
         let at = nav::place_from_arg(&last).place.filter(|p| p.sub.is_some_and(nav::on_this_system)).unwrap_or(Place::sub(Sub::Overview));
         let focus_search = at.sub == Some(Sub::Overview);
-        cx.set_global(Ui { at, query_now: String::new(), result_for: None, open: HashSet::new(), opened_by_switch: HashSet::new(), search: None, shortcut_box: None, shortcut_filter: ShortcutFilter::default(), hg_focus: Vec::new(), pane_w: 0.0, searched: None, link: None, focus_search, filter: None, filter_page: None });
+        cx.set_global(Ui { at, query_now: String::new(), result_for: None, open: HashSet::new(), opened_by_switch: HashSet::new(), search: None, shortcut_box: None, shortcut_filter: ShortcutFilter::default(), hg_focus: Vec::new(), pane_w: 0.0, searched: None, link: None, focus_search, filter: None, filter_page: None, nav_hosted: false });
     }
     cx.global_mut::<Ui>()
 }

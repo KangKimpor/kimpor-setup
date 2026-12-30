@@ -1554,8 +1554,8 @@ pub(crate) fn link_of(field: &str) -> Option<String> {
 /// The last version whose search results still say "Renamed from …" for the names this redesign changed (two versions after the
 /// one it ships in), and the last whose pages still say "Moved here from …" (one version). Set by the lead when the branch merges:
 /// the old names stay search words after that (`settings_search::OLD_NAMES`), only the lines go.
-pub(crate) const RENAMED_UNTIL: &str = "1.3.6";
-pub(crate) const MOVED_UNTIL: &str = "1.3.5";
+pub(crate) const RENAMED_UNTIL: &str = "0.1.0";
+pub(crate) const MOVED_UNTIL: &str = "0.1.0";
 
 /// Whether a trail is still shown in version `now`: its release numbers are at most `until`'s (a beta of a version counts as that
 /// version; a number that cannot be read shows the trail, which is the harmless side).
@@ -1900,7 +1900,8 @@ pub(crate) mod tests {
             assert!(subs.insert(*sub), "{sub:?} twice");
             assert!(en.contains(old), "{old} has no English");
         }
-        crate::dock_page::while_turkish(|| assert!(moved_line(crate::settings_nav::Sub::DockLeft).unwrap().contains("Dock: sol ada")));
+        // (the moves are older than this repository's versions: no page says so any more)
+        assert!(moved_line(crate::settings_nav::Sub::DockLeft).is_none());
         assert!(moved_line(crate::settings_nav::Sub::Overview).is_none());
     }
 }
