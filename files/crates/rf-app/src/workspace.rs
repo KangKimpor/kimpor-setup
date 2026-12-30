@@ -8657,7 +8657,7 @@ impl Workspace {
         } else if finder_mode {
             div().into_any_element()
         } else {
-            self.render_breadcrumb(&loc, p, window, cx).into_any_element()
+            self.render_breadcrumb(&loc, false, p, window, cx).into_any_element()
         };
         let focused = self.editing_address || searching;
         let chip = active_query.map(|q| {
@@ -9553,11 +9553,11 @@ impl Workspace {
             .into_any_element()
     }
 
-    fn render_breadcrumb(&mut self, loc: &Location, p: &Palette, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    fn render_breadcrumb(&mut self, loc: &Location, footer: bool, p: &Palette, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let drop_bg = p.selection;
         // (the row fills the box; its own width, measured as it is laid out, is the room the segments have)
         let room = self.crumb_room.clone();
-        let mut row = h_flex().flex_1().min_w_0().relative().gap_0p5().items_center().text_sm().overflow_hidden().child(
+        let mut row = h_flex().flex_1().min_w_0().relative().gap_0p5().items_center().map(|d| if footer { d.text_size(finder::LABEL).text_color(p.text_secondary) } else { d.text_sm() }).overflow_hidden().child(
             canvas(
                 move |bounds, window, _| {
                     let w = f32::from(bounds.size.width);
@@ -9595,7 +9595,7 @@ impl Workspace {
         // was cut (issue 895).
         let measured = self.crumb_room.get();
         let budget = if measured > 0. { measured } else { self.viewport_w - 260. - 4. * 36. - 9. * 36. - 90. };
-        let sm = px(f32::from(window.rem_size()) * 0.875);
+        let sm = if footer { finder::LABEL } else { px(f32::from(window.rem_size()) * 0.875) };
         let font = window.text_style().font();
         let ts = window.text_system();
         let est = |l: &str| {
@@ -9610,7 +9610,7 @@ impl Workspace {
         }
         let n = crumbs.len();
         let windows_theme = cx.global::<crate::settings::Settings>().windows_file_explorer_theme;
-        let home_icon = div()
+        let home_icon = (!footer).then(|| div()
             .id("crumb-home")
             .role(Role::Button)
             .aria_label(crate::i18n::td(&Location::Home.title()).to_string())
@@ -9629,8 +9629,8 @@ impl Workspace {
             .on_click(cx.listener(|this, _, window, cx| {
                 cx.stop_propagation();
                 this.navigate(Location::Home, window, cx);
-            }));
-        row = row.child(home_icon);
+            })));
+        row = row.children(home_icon);
         let chevron = |id: (&'static str, usize), dir: Option<PathBuf>, p: &Palette, cx: &mut Context<Self>| {
             let cloud = loc.cloud_address().is_some();
             div()
@@ -9686,7 +9686,9 @@ impl Workspace {
                     );
                 }
             }
-            row = row.child(chevron(("crumb-chev", i), prev_dir.clone(), p, cx));
+            if !footer || i > 0 {
+                row = row.child(chevron(("crumb-chev", i), prev_dir.clone(), p, cx));
+            }
             prev_dir = target.path().map(Path::to_path_buf);
             let last = i + 1 == n;
             let opens_drives = drive_picker::path_click_opens_drives(drive_menu, self.editing_address, i, target.path().is_some_and(drive_picker::is_drive_path));
@@ -9710,7 +9712,8 @@ impl Workspace {
                     .px_1p5()
                     .rounded(theme::RADIUS_SM)
                     .whitespace_nowrap()
-                    .when(last, |d| d.font_weight(if windows_theme { FontWeight::MEDIUM } else { FontWeight::SEMIBOLD }))
+                    .when(footer && last, |d| d.min_w_0().truncate())
+                    .when(!footer && last, |d| d.font_weight(if windows_theme { FontWeight::MEDIUM } else { FontWeight::SEMIBOLD }))
                     .when(!last, |d| d.text_color(p.text_secondary))
                     .hover(|s| s.bg(p.hover).text_color(p.text))
                     .child(crate::rtl::display_text(&label))
@@ -9774,7 +9777,7 @@ impl Workspace {
                     }),
             );
         }
-        if let Some(d) = last_dir {
+        if let Some(d) = last_dir.filter(|_| !footer) {
             row = row.child(chevron(("crumb-chev", 999), Some(d), p, cx));
         }
         row
@@ -11467,7 +11470,7 @@ impl Workspace {
             .into_any_element()
     }
 
-    fn render_statusbar(&mut self, p: &Palette, strip_bar_w: Option<f32>, window: AnyWindowHandle, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    fn render_statusbar(&mut self, p: &Palette, finder_path: Option<AnyElement>, show_status: bool, strip_bar_w: Option<f32>, window: AnyWindowHandle, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let in_folder = {
             let loc = self.active_tab().read(cx).location();
             // (a search started on Home has no folder, and its results had no count, issue 5208)
@@ -11508,12 +11511,20 @@ impl Workspace {
                     .on_click(move |_, _, _| open_in_ide(dir.clone(), ide.clone()))
             })
         };
+        let finder_footer = finder_path.is_some();
         let mut left = h_flex().gap_3();
+        let mut summary = None;
         let mut busy = false;
         let mut has_dur = false;
         if in_folder {
-            left = left.child(crate::i18n::items(count));
-            if sel > 0 {
+            if finder_footer {
+                summary = Some(if sel == 0 { crate::i18n::items(count) } else {
+                    t!("{total} öğeden {selected} seçili").replace("{total}", &count.to_string()).replace("{selected}", &sel.to_string())
+                });
+            } else {
+                left = left.child(crate::i18n::items(count));
+            }
+            if sel > 0 && (!finder_footer || sel_dur.is_some()) {
                 let (s, dur_shown) = format_selection_status(sel, sel_size, has_dir, sel_dur);
                 has_dur = dur_shown;
                 left = left.child(div().text_color(p.text).child(s));
@@ -11556,9 +11567,15 @@ impl Workspace {
         let perf = prefs.show_perf_info;
         let free = prefs.statusbar_free_space.then(|| {
             let path = tab.location().path()?;
-            cached_local_drive(path, &self.places.read(cx).drives).map(|drive| free_space_text(drive.free))
+            cached_local_drive(path, &self.places.read(cx).drives).map(|drive| {
+                if finder_footer { t!("{size} kullanılabilir").replace("{size}", &format::size(drive.free)) } else { free_space_text(drive.free) }
+            })
         }).flatten();
-        let views = (in_folder && prefs.statusbar_view_toggles).then(|| {
+        let summary = match (summary, free.as_ref()) {
+            (Some(summary), Some(free)) => Some(format!("{summary}, {free}")),
+            (summary, _) => summary,
+        };
+        let views = (in_folder && prefs.statusbar_view_toggles && !finder_footer).then(|| {
             let colors = p.toggle_colors(p.text_secondary);
             let button = |id, name: &'static str, glyph, selected, action: Box<dyn Action>| {
                 colors.button(id, name, selected, true, Some(Icon::new(glyph).size(icon::XS).into_any_element()),
@@ -11586,19 +11603,20 @@ impl Workspace {
             crate::transfer_view::strip(&self.ops, p, rf_core::transfer::strip_room(bar_w - right_controls, held), window, cx)
         });
         h_flex()
-            .h(px(28.))
+            .h(if finder_footer { finder::FOOTER_ROW } else { px(28.) })
             .flex_shrink_0()
             .px_3()
             .items_center()
             .justify_between()
             .border_t_1()
             .border_color(p.divider)
-            .text_xs()
+            .map(|d| if finder_footer { d.text_size(finder::LABEL).gap_2() } else { d.text_xs() })
             .text_color(p.text_secondary)
-            .child(left)
+            .children(finder_path.map(|path| div().flex().flex_1().min_w_0().overflow_hidden().child(path)))
+            .when(show_status, |d| d.child(left))
             // a running operation's progress (Settings → Aktarım ilerlemesi → Durum çubuğu)
             .children(strip)
-            .child(
+            .when(show_status, |d| d.child(
                 h_flex()
                     .gap_3()
                     .items_center()
@@ -11681,9 +11699,10 @@ impl Workspace {
                     }))
                     .children(ms.filter(|_| in_folder && perf).map(|ms| format!("{ms} ms")))
                     .children(perf.then(|| render_backend_badge(p)))
-                    .children(free.map(|text| div().flex_shrink_0().whitespace_nowrap().child(text)))
+                    .children(free.filter(|_| !finder_footer).map(|text| div().flex_shrink_0().whitespace_nowrap().child(text)))
+                    .children(summary.map(|text| div().whitespace_nowrap().child(text)))
                     .children(views),
-            )
+            ))
     }
 }
 
@@ -13880,9 +13899,14 @@ impl Render for Workspace {
         // (the status bar is the content panel's: the window less the sidebar when it is shown, and the panel's margin)
         let strip_bar_w = (surface == crate::transfer_view::Surface::Strip).then(|| (f32::from(window.viewport_size().width) - content_side_used - 10.0).max(0.0));
         let cards = (surface == crate::transfer_view::Surface::Card)
-            .then(|| crate::transfer_view::cards(&self.ops, &p, if show_statusbar { 44.0 } else { 12.0 }, handle, cx))
+            .then(|| crate::transfer_view::cards(&self.ops, &p, if finder_window && shows_files { 42.0 } else if show_statusbar { 44.0 } else { 12.0 }, handle, cx))
             .flatten();
-        let status = self.render_statusbar(&p, strip_bar_w, handle, cx);
+        let finder_path = (finder_window && shows_files).then(|| {
+            let loc = self.active_tab().read(cx).location().clone();
+            self.render_breadcrumb(&loc, true, &p, window, cx).into_any_element()
+        });
+        let show_footer = show_statusbar || finder_path.is_some();
+        let status = self.render_statusbar(&p, finder_path, show_statusbar, strip_bar_w, handle, cx);
         let picker_footer = self.picker.clone().map(|pk| crate::picker::footer(self, &pk, &p, window, cx));
         let star_strip = (self.picker.is_none() && crate::installer::star_due(cx.global::<crate::settings::Settings>())).then(|| {
             let action = |id: &'static str, label: &'static str, star: bool| {
@@ -14730,7 +14754,7 @@ impl Render for Workspace {
                             .children(tip_strip)
                             .children(star_strip)
                             .children(donate_strip)
-                            .when(show_statusbar, |d| d.child(status))
+                            .when(show_footer, |d| d.child(status))
                             .children(picker_footer)
                             // Windows' own Open / Save keys in rustyfiles' dialog (issue 389): Alt+S saves, Alt+O opens (a folder dialog
                             // takes either), Alt+N goes to the name box; from the list or from the box

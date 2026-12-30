@@ -26,6 +26,8 @@ pub const EN: &[(&str, &str)] = &[
     ("Alt klasörler", "Subfolders"),
     ("Büyük önizleme resimleri", "Large thumbnails"),
     ("{size} boş", "{size} free"),
+    ("{size} kullanılabilir", "{size} available"),
+    ("{total} öğeden {selected} seçili", "{selected} of {total} selected"),
     ("Yürütülebilir dosyalar", "Executables"),
     ("Ses dosyaları", "Audio"),
     ("Herhangi biri", "Any"),
