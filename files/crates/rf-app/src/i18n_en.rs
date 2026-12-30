@@ -4379,6 +4379,12 @@ pub const EN: &[(&str, &str)] = &[
     ("Özel düzeni olmayan Resimler, İndirilenler, Müzik ve Videolar klasörlerine uygun görünümü uygular", "Automatically applies matching layouts to Pictures, Downloads, Music and Videos folders without a saved custom layout"),
     ("Kenar çubuğunda Galeri", "Gallery in the sidebar"),
     ("Fotoğrafları kronolojik olarak gezmek için kenar çubuğunda Galeri bölümünü gösterir", "Shows a Gallery entry in the sidebar for chronological photo browsing"),
+    ("öğe tekil", "item"),
+    ("Önceki 7 gün", "Previous 7 Days"),
+    ("Önceki 30 gün", "Previous 30 Days"),
+    ("Bugün saat", "Today at"),
+    ("Dün saat", "Yesterday at"),
+    ("saat", "at"),
 ];
 
 

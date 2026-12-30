@@ -3,7 +3,8 @@
 //! Doto for the big numbers; `assets/fonts`, SIL OFL 1.1). The speed test card is drawn with them, and the About page shows the
 //! wordmark at its top. The fonts are read only by the card's SVG renderer, never loaded into the interface.
 
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, OnceLock};
 
 use gpui::RenderImage;
 
@@ -16,14 +17,90 @@ pub const SMALL_LOGO: &str = include_str!("../assets/rustyfiles-small.svg");
 /// The Finder folder SVG used across the windows and on the About page.
 pub const FINDER_FOLDER_ICON: &str = include_str!("../assets/finder/folder.svg");
 
+/// The open Finder folder SVG shown on hover and while dragging files over a folder.
+pub const FINDER_FOLDER_OPEN_ICON: &str = include_str!("../assets/finder/folder-open.svg");
+
+const FINDER_CACHE_LIMIT: usize = 64;
+
+const FINDER_FOLDER_BACK_SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 108"><defs><linearGradient id="b" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#5b80ec"/><stop offset="1" stop-color="#3c5ccb"/></linearGradient></defs><path fill="url(#b)" d="M4 20C4 9.500 10 4 20 4h19c7 0 10.500 1.800 15 5l3.500 2.500c3.300 2.300 6 3 11 3H108c10.500 0 16 5.500 16 16V60H4Z"/></svg>"##;
+
+const FINDER_FOLDER_PAPER_SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 108"><defs><linearGradient id="p" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#fff"/><stop offset="1" stop-color="#ccd3e6"/></linearGradient></defs><g transform="rotate(-3 64 40)"><rect x="13" y="7" width="100" height="60" rx="8" fill="url(#p)"/></g></svg>"##;
+
+const FINDER_FOLDER_FRONT_CLOSED_SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 108"><defs><linearGradient id="f" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#86a4ff"/><stop offset=".5" stop-color="#7797fd"/><stop offset="1" stop-color="#668af8"/></linearGradient></defs><path fill="url(#f)" d="M4 42c0-10.500 5.500-16 16-16h88c10.500 0 16 5.500 16 16V88c0 11.500-6.500 18-18 18H22C10.500 106 4 99.500 4 88Z"/><path fill="none" stroke="#a9beff" stroke-opacity=".75" stroke-width="1.600" d="M5 43c0-10.500 5-16.200 15-16.200h88c10 0 15 5.700 15 16.200"/><path fill="none" stroke="#4f74ee" stroke-opacity=".35" stroke-width="3" d="M5.500 86c0 11.500 6 18.500 17 18.500h83c11 0 17-7 17-18.500"/></svg>"##;
+
+const FINDER_FOLDER_FRONT_OPEN_SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 108"><defs><linearGradient id="f" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#86a4ff"/><stop offset=".5" stop-color="#7797fd"/><stop offset="1" stop-color="#668af8"/></linearGradient></defs><g fill-opacity=".94"><path fill="url(#f)" d="M4 54c0-10.500 5.500-16 16-16h88c10.500 0 16 5.500 16 16V88c0 11.500-6.500 18-18 18H22C10.500 106 4 99.500 4 88Z"/><path fill="none" stroke="#a9beff" stroke-opacity=".75" stroke-width="1.600" d="M5 55c0-10.500 5-16.200 15-16.200h88c10 0 15 5.700 15 16.200"/><path fill="none" stroke="#4f74ee" stroke-opacity=".35" stroke-width="3" d="M5.500 86c0 11.500 6 18.500 17 18.500h83c11 0 17-7 17-18.500"/></g></svg>"##;
+
+/// Pre-rasterised layers for animating the Finder folder's paper sliding up without per-frame SVG rasterisation.
+#[derive(Clone)]
+pub struct FinderFolderLayers {
+    pub back: Arc<RenderImage>,
+    pub paper: Arc<RenderImage>,
+    pub front_closed: Arc<RenderImage>,
+    pub front_open: Arc<RenderImage>,
+}
+
 /// The Finder folder SVG's width over its height.
 pub fn finder_folder_aspect() -> f32 {
     view_box(FINDER_FOLDER_ICON).map(|(w, h)| w / h).unwrap_or(128.0 / 108.0)
 }
 
-/// The Finder folder icon drawn `height_px` pixels tall (device pixels), ready for GPUI.
+/// Device-pixel height for a Finder folder drawn `logical_w` logical pixels wide at window `scale`.
+pub fn finder_folder_height_px(logical_w: f32, scale: f32) -> u32 {
+    let aspect = finder_folder_aspect();
+    ((logical_w / aspect) * scale).ceil().max(1.0) as u32
+}
+
+fn cached_svg(
+    slot: &OnceLock<Mutex<HashMap<u32, Arc<RenderImage>>>>,
+    svg: &str,
+    height_px: u32,
+) -> Option<Arc<RenderImage>> {
+    let h = height_px.max(1);
+    let cache = slot.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(hit) = cache.lock().unwrap().get(&h).cloned() {
+        return Some(hit);
+    }
+    let img = render_svg_image(svg, h)?;
+    let mut map = cache.lock().unwrap();
+    if map.len() >= FINDER_CACHE_LIMIT {
+        map.clear();
+    }
+    map.insert(h, img.clone());
+    Some(img)
+}
+
+/// The Finder folder icon drawn `height_px` pixels tall (device pixels), cached per height.
 pub fn finder_folder_image(height_px: u32) -> Option<Arc<RenderImage>> {
-    render_svg_image(FINDER_FOLDER_ICON, height_px)
+    static CACHE: OnceLock<Mutex<HashMap<u32, Arc<RenderImage>>>> = OnceLock::new();
+    cached_svg(&CACHE, FINDER_FOLDER_ICON, height_px)
+}
+
+/// The open Finder folder icon drawn `height_px` pixels tall (device pixels), cached per height.
+pub fn finder_folder_open_image(height_px: u32) -> Option<Arc<RenderImage>> {
+    static CACHE: OnceLock<Mutex<HashMap<u32, Arc<RenderImage>>>> = OnceLock::new();
+    cached_svg(&CACHE, FINDER_FOLDER_OPEN_ICON, height_px)
+}
+
+/// The separated Finder folder layers at `height_px` (device pixels), cached per height for smooth animation.
+pub fn finder_folder_layers(height_px: u32) -> Option<FinderFolderLayers> {
+    static CACHE: OnceLock<Mutex<HashMap<u32, FinderFolderLayers>>> = OnceLock::new();
+    let h = height_px.max(1);
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(hit) = cache.lock().unwrap().get(&h).cloned() {
+        return Some(hit);
+    }
+    let layers = FinderFolderLayers {
+        back: render_svg_image(FINDER_FOLDER_BACK_SVG, h)?,
+        paper: render_svg_image(FINDER_FOLDER_PAPER_SVG, h)?,
+        front_closed: render_svg_image(FINDER_FOLDER_FRONT_CLOSED_SVG, h)?,
+        front_open: render_svg_image(FINDER_FOLDER_FRONT_OPEN_SVG, h)?,
+    };
+    let mut map = cache.lock().unwrap();
+    if map.len() >= FINDER_CACHE_LIMIT {
+        map.clear();
+    }
+    map.insert(h, layers.clone());
+    Some(layers)
 }
 
 /// The ink the wordmark is made with (for a dark background).
@@ -117,5 +194,30 @@ mod tests {
         for f in super::FONTS {
             assert!(f.len() > 10_000 && (f.starts_with(b"OTTO") || f.starts_with(&[0, 1, 0, 0])));
         }
+    }
+
+    #[test]
+    fn finder_folder_icons_and_layers_are_cached_per_size_and_scale() {
+        let h1 = super::finder_folder_height_px(68.0, 1.0);
+        let h125 = super::finder_folder_height_px(68.0, 1.25);
+        let h150 = super::finder_folder_height_px(68.0, 1.5);
+        assert!(h1 < h125 && h125 < h150, "heights should grow with display scale: {h1}, {h125}, {h150}");
+
+        let a = super::finder_folder_image(h125).expect("closed folder");
+        let b = super::finder_folder_image(h125).expect("closed folder cached");
+        assert!(std::sync::Arc::ptr_eq(&a, &b), "same device height must reuse cached RenderImage");
+        assert_eq!(a.size(0).height.0 as u32, h125);
+
+        let open_a = super::finder_folder_open_image(h125).expect("open folder");
+        let open_b = super::finder_folder_open_image(h125).expect("open folder cached");
+        assert!(std::sync::Arc::ptr_eq(&open_a, &open_b));
+        assert_eq!(open_a.size(0).height.0 as u32, h125);
+
+        let l1 = super::finder_folder_layers(h125).expect("layers");
+        let l2 = super::finder_folder_layers(h125).expect("layers cached");
+        assert!(std::sync::Arc::ptr_eq(&l1.back, &l2.back));
+        assert!(std::sync::Arc::ptr_eq(&l1.paper, &l2.paper));
+        assert!(std::sync::Arc::ptr_eq(&l1.front_closed, &l2.front_closed));
+        assert!(std::sync::Arc::ptr_eq(&l1.front_open, &l2.front_open));
     }
 }

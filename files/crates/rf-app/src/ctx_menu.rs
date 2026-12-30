@@ -723,6 +723,10 @@ impl FolderView {
                 .checked(out),
             );
         }
+        if single_dir && !in_archive {
+            let d = target_dir.clone();
+            v.push(Item::action(t!("Boyutu hesapla"), icon(L::HardDrive), act(me, move |v, _, cx| v.measure_by_hand(d.clone(), cx))));
+        }
         if single_dir && show_flatten && !in_archive {
             let d = target_dir.clone();
             v.push(Item::action(t!("Klasörü düzleştir"), icon(L::FolderTree), act(me, move |v, w, cx| v.flatten_folder(d.clone(), w, cx))));

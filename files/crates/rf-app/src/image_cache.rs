@@ -118,6 +118,11 @@ pub fn ui_px(px: u32) -> u32 {
     ((px * s + 99) / 100).max(px)
 }
 
+/// The current UI display scale factor (1.0 = 100%, 1.25 = 125%, 1.5 = 150%, ...).
+pub fn ui_scale() -> f32 {
+    UI_SCALE.load(std::sync::atomic::Ordering::Relaxed) as f32 / 100.0
+}
+
 /// The size a list row asks its icon at: the screen's pixels of the 16 px it is drawn at. Windows has a drawing of its own for each
 /// size, and Windows 10's folder at 32 px is a narrow one seen from the side, which came out blurred when a row shrank it to 16 (issue 2317).
 pub fn row_icon_px() -> u32 {
@@ -231,6 +236,10 @@ static NAMES_ICON_BUSY: OnceLock<Mutex<HashSet<(PathBuf, u32)>>> = OnceLock::new
 /// Cached per-generation check for whether a pinned/sidebar folder has a user-chosen `desktop.ini` icon.
 static CUSTOM_ICON_DONE: OnceLock<Mutex<HashMap<(PathBuf, u32), bool>>> = OnceLock::new();
 static CUSTOM_ICON_BUSY: OnceLock<Mutex<HashSet<(PathBuf, u32)>>> = OnceLock::new();
+/// Cached per-generation check for whether a folder's `desktop.ini` names any icon at all
+/// (including Windows' built-in known-folder icons like Downloads/Pictures/Music).
+static ANY_INI_ICON_DONE: OnceLock<Mutex<HashMap<FolderCheckKey, bool>>> = OnceLock::new();
+static ANY_INI_ICON_BUSY: OnceLock<Mutex<HashSet<FolderCheckKey>>> = OnceLock::new();
 /// Cached check for whether a `.ts` file is an MPEG transport stream (issue 2237).
 type TsCheckKey = (PathBuf, i64, u64);
 static TS_CHECK_DONE: OnceLock<Mutex<HashMap<TsCheckKey, bool>>> = OnceLock::new();
@@ -804,6 +813,75 @@ impl ImageCache {
             .flatten()
     }
 
+    /// True when `e` is a plain folder that should use the periwinkle Finder SVG (`assets/finder/folder.svg`)
+    /// rather than a theme icon, freedesktop icon pack icon, user-chosen icon/colour, or known folder icon.
+    pub fn plain_finder_folder(&mut self, dir: &Path, e: &Entry, cx: &mut Context<Self>) -> bool {
+        if !e.is_dir() {
+            return false;
+        }
+        let has_theme_icon = crate::themes::icon_file(true, crate::icons::icon_ext(e), shell_own_picture(e)).is_some();
+        let has_pack = matches!(crate::settings::icon_theme(), crate::settings::IconThemePref::Freedesktop)
+            && !crate::settings::icon_theme_pack().is_empty();
+        if has_theme_icon || has_pack {
+            return false;
+        }
+        if rf_win::sftp::is_sftp(dir) || rf_win::ftp::is_remote(dir) {
+            return is_plain_finder_folder(e, false, false, false);
+        }
+        let path = dir.join(&*e.name);
+        if folder_icon_given(&path) {
+            return false;
+        }
+        let has_ini_icon = if folder_has_own_icon(e.attrs) {
+            self.folder_has_any_ini_icon_async(path, e.modified_ms, e.attrs, cx)
+        } else {
+            false
+        };
+        is_plain_finder_folder(e, has_theme_icon, has_pack, has_ini_icon)
+    }
+
+    /// Checks on a background thread whether a folder's `desktop.ini` names any icon resource
+    /// (custom user icon, OneDrive folder colour, or Windows known-folder icon).
+    /// Returns `true` while pending so special folders never flash as plain folders.
+    fn folder_has_any_ini_icon_async(&mut self, path: PathBuf, modified_ms: i64, attrs: u32, cx: &mut Context<Self>) -> bool {
+        if !folder_has_own_icon(attrs) {
+            return false;
+        }
+        let generation = FOLDER_ICON_GEN.load(std::sync::atomic::Ordering::Relaxed);
+        let key: FolderCheckKey = (path.clone(), modified_ms, attrs, generation);
+        let done = ANY_INI_ICON_DONE.get_or_init(|| Mutex::new(HashMap::new()));
+        if let Some(found) = done.lock().unwrap().get(&key) {
+            return *found;
+        }
+        let busy = ANY_INI_ICON_BUSY.get_or_init(|| Mutex::new(HashSet::new()));
+        let started = {
+            let mut map = busy.lock().unwrap();
+            if map.len() >= FOLDER_CHECK_LIMIT {
+                map.clear();
+            }
+            map.insert(key.clone())
+        };
+        if started {
+            let task = cx.background_spawn(async move { folder_has_any_ini_icon_on_disk(&path) });
+            let busy_key = key.clone();
+            cx.spawn(async move |this, cx| {
+                let found = task.await;
+                let _ = this.update(cx, |_, cx| {
+                    let map = ANY_INI_ICON_DONE.get_or_init(|| Mutex::new(HashMap::new()));
+                    let mut map = map.lock().unwrap();
+                    if map.len() >= FOLDER_CHECK_LIMIT {
+                        map.clear();
+                    }
+                    map.insert(key, found);
+                    ANY_INI_ICON_BUSY.get_or_init(|| Mutex::new(HashSet::new())).lock().unwrap().remove(&busy_key);
+                    cx.notify();
+                });
+            })
+            .detach();
+        }
+        true
+    }
+
     /// `desktop.ini` is only read on a worker. Until it lands, prefer the pack: a real custom icon flips the row back
     /// on the redraw. The generation is part of the key, so F5/Properties re-checks.
     fn folder_check_async(&mut self, path: PathBuf, modified_ms: i64, attrs: u32, cx: &mut Context<Self>) -> bool {
@@ -1370,6 +1448,19 @@ fn folder_has_custom_icon_on_disk(path: &Path) -> bool {
     marked && rf_win::folder_custom::folder_icon_info(path).is_some_and(|info| folder_icon_shows_on_pin(&info, path))
 }
 
+pub(crate) fn is_plain_finder_folder(
+    e: &Entry,
+    has_theme_icon: bool,
+    has_pack_icon: bool,
+    has_custom_or_known_icon: bool,
+) -> bool {
+    e.is_dir() && !has_theme_icon && !has_pack_icon && !has_custom_or_known_icon
+}
+
+fn folder_has_any_ini_icon_on_disk(path: &Path) -> bool {
+    rf_win::folder_custom::folder_icon_info(path).is_some()
+}
+
 pub(crate) fn folder_path_keeps_shell_icon(path: &Path, modified_ms: i64, attrs: u32) -> bool {
     if !folder_has_own_icon(attrs) {
         return false;
@@ -1756,5 +1847,17 @@ mod tests {
         assert!(super::onedrive_folder_colour(8) && super::onedrive_folder_colour(67));
         assert!(!super::onedrive_folder_colour(7) && !super::onedrive_folder_colour(0), "the stamps");
         assert!(!super::onedrive_folder_colour(68), "the Microsoft 365 logo");
+    }
+
+    #[test]
+    fn plain_finder_folder_skips_theme_pack_and_custom_or_known_icons() {
+        use rf_core::{Entry, EntryKind};
+        let dir = Entry::new("Projects", EntryKind::Dir, 0, 0, 0, 0);
+        let file = Entry::new("notes.txt", EntryKind::File, 12, 0, 0, 0);
+        assert!(super::is_plain_finder_folder(&dir, false, false, false));
+        assert!(!super::is_plain_finder_folder(&file, false, false, false));
+        assert!(!super::is_plain_finder_folder(&dir, true, false, false), "theme folder icon wins");
+        assert!(!super::is_plain_finder_folder(&dir, false, true, false), "icon pack wins");
+        assert!(!super::is_plain_finder_folder(&dir, false, false, true), "desktop.ini / known folder icon wins");
     }
 }
