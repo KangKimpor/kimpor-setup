@@ -393,12 +393,14 @@ impl Palette {
     }
 }
 
+#[allow(dead_code)]
 impl Palette {
     fn apply_finder(&mut self, material: bool) {
         let translucent = material && !crate::settings::solid_backdrop();
-        self.window_bg = if translucent { transparent_black() } else { hex(if self.dark { 0x222223 } else { 0xF2F4F6 }) };
-        self.content_bg = hexa(if self.dark { 0x222223 } else { 0xF2F4F6 }, if !translucent { 1. } else if self.dark { 0.78 } else { 0.76 });
-        self.sidebar_bg = hexa(if self.dark { 0x121212 } else { 0xECF1F5 }, if !translucent { 1. } else if self.dark { 0.80 } else { 0.66 });
+        // Apple's rule for materials: glass is for the sidebar, what floats over content; the content itself is solid.
+        self.window_bg = if translucent { transparent_black() } else { hex(if self.dark { 0x1E1E1F } else { 0xFFFFFF }) };
+        self.content_bg = hex(if self.dark { 0x1E1E1F } else { 0xFFFFFF });
+        self.sidebar_bg = hexa(if self.dark { 0x262628 } else { 0xEEF0F3 }, if translucent { 0.80 } else { 1. });
         self.text.a = if self.dark { 0.92 } else { 0.86 };
         self.text_secondary.a = if self.dark { 0.62 } else { 0.60 };
         self.text_tertiary.a = if self.dark { 0.45 } else { 0.50 };
@@ -409,25 +411,43 @@ impl Palette {
         }
     }
 
-    #[allow(dead_code)]
-    pub fn finder_control(&self) -> Hsla {
-        hexa(0xFFFFFF, finder::control(self.dark))
-    }
+    /// A control at rest: a toolbar capsule, a search field, a push or pop-up button. Solid, without an outline.
+    pub fn finder_control(&self) -> Hsla { hex(if self.dark { 0x38383B } else { 0xEEEEF0 }) }
 
-    #[allow(dead_code)]
+    /// The same control pressed or, on a settings group, at rest.
+    pub fn finder_control_strong(&self) -> Hsla { hex(if self.dark { 0x4A4A4E } else { 0xE0E0E3 }) }
+
+    /// What the segments of a segmented control or the tabs lie in.
+    pub fn finder_track(&self) -> Hsla { hex(if self.dark { 0x2F2F32 } else { 0xE6E6E9 }) }
+
+    /// The chosen segment, tab or search scope: a raised solid grey (dark) or white (light), never a tint of the accent.
+    pub fn finder_segment(&self) -> Hsla { hex(if self.dark { 0x626267 } else { 0xFFFFFF }) }
+
     pub fn finder_group(&self) -> Hsla {
-        if self.custom_card || self.black { self.card_bg }
-        else { hexa(0xFFFFFF, if self.dark { 0.05 } else { 0.45 }) }
+        if self.custom_card || self.black { self.card_bg } else { hex(if self.dark { 0x29292B } else { 0xF5F5F7 }) }
     }
 
-    #[allow(dead_code)]
-    pub fn finder_segment(&self) -> Hsla {
-        hexa(0xFFFFFF, if self.dark { 0.16 } else { 0.85 })
+    /// Hairlines, and the only line a surface has at its edge.
+    pub fn finder_edge(&self) -> Hsla { hex(if self.dark { 0x343436 } else { 0xE3E3E6 }) }
+
+    /// Under the pointer, on content.
+    pub fn finder_hover(&self) -> Hsla { hex(if self.dark { 0x2B2B2D } else { 0xF1F1F3 }) }
+
+    /// Behind the picture of a selected item in the icon view.
+    pub fn finder_picked(&self) -> Hsla { hex(if self.dark { 0x3F3F43 } else { 0xDCDCE0 }) }
+
+    /// Every other row of the list view.
+    pub fn finder_stripe(&self) -> Hsla { hex(if self.dark { 0x242426 } else { 0xF6F6F8 }) }
+
+    /// The selected row of the sidebar. The one see-through fill: the sidebar is glass.
+    pub fn finder_pill(&self) -> Hsla {
+        if self.dark { hexa(0xFFFFFF, finder::pill(true)) } else { hexa(0x000000, finder::pill(false)) }
     }
 
-    pub fn finder_edge(&self) -> Hsla { hexa(0xFFFFFF, finder::edge(self.dark)) }
-
-    pub fn finder_pill(&self) -> Hsla { hexa(0xFFFFFF, finder::pill(self.dark)) }
+    /// A selection that has the focus, and the text on it: the full accent, deep enough for white text.
+    pub fn finder_selection(&self) -> (Hsla, Hsla) {
+        if rf_win::accent::override_color().is_some() { (self.accent, self.accent_text) } else { (hex(0x0A6CF0), hex(0xFFFFFF)) }
+    }
 
     /// The palette of a window that is MATTE whatever material the user chose: its own plain colour as the window's surface, the
     /// one the "Solid" material has. For the Open / Save window: it opens over another program's window, and a see-through material showed that program

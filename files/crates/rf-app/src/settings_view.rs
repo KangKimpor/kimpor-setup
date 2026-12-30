@@ -136,81 +136,17 @@ impl Global for Ui {}
 
 // ---------------------------------------------------------------- Finder Settings glass tokens
 
-pub(crate) const SETTINGS_ROW_RADIUS: Pixels = px(9.);
-pub(crate) const SETTINGS_GROUP_RADIUS: Pixels = px(12.);
+pub(crate) const SETTINGS_ROW_RADIUS: Pixels = px(7.);
+pub(crate) const SETTINGS_GROUP_RADIUS: Pixels = px(10.);
 
-fn is_glass_light(p: &Palette) -> bool {
-    !p.dark && (p.liquid || p.content_bg.a < 0.99)
-}
-
-pub(crate) fn settings_glass_edge(p: &Palette) -> Hsla {
-    if p.dark {
-        rgba(0xffffff33).into()
-    } else if is_glass_light(p) {
-        rgba(0xffffffd9).into()
-    } else {
-        rgba(0x0000001a).into()
-    }
-}
-
-pub(crate) fn settings_group_edge(p: &Palette) -> Hsla {
-    // Half strength of the glass edge.
-    if p.dark {
-        rgba(0xffffff1a).into()
-    } else if is_glass_light(p) {
-        rgba(0xffffff6c).into()
-    } else {
-        rgba(0x00000014).into()
-    }
-}
-
-pub(crate) fn settings_group_bg(p: &Palette) -> Hsla {
-    if p.dark {
-        rgba(0xffffff0d).into()
-    } else if is_glass_light(p) {
-        rgba(0xffffff73).into()
-    } else {
-        rgba(0x00000008).into()
-    }
-}
-
-pub(crate) fn settings_hairline(p: &Palette) -> Hsla {
-    if p.dark { rgba(0xffffff1a).into() } else { rgba(0x0000001a).into() }
-}
-
-pub(crate) fn settings_pill_fill(p: &Palette) -> Hsla {
-    if p.dark {
-        rgba(0xffffff0b).into()
-    } else if is_glass_light(p) {
-        rgba(0xffffff6b).into()
-    } else {
-        rgba(0x0000000c).into()
-    }
-}
-
-pub(crate) fn settings_capsule_fill(p: &Palette) -> Hsla {
-    if p.dark {
-        rgba(0xffffff0d).into()
-    } else if is_glass_light(p) {
-        rgba(0xffffff61).into()
-    } else {
-        rgba(0x0000000a).into()
-    }
-}
-
-pub(crate) fn settings_segment_bg(p: &Palette) -> Hsla {
-    if p.dark {
-        rgba(0xffffff29).into()
-    } else if is_glass_light(p) {
-        rgba(0xffffffd9).into()
-    } else {
-        rgb(0xffffff).into()
-    }
-}
-
-pub(crate) fn settings_switch_off(p: &Palette) -> Hsla {
-    if p.dark { rgba(0xffffff29).into() } else { rgba(0x00000026).into() }
-}
+pub(crate) fn settings_glass_edge(p: &Palette) -> Hsla { p.finder_edge() }
+pub(crate) fn settings_group_edge(p: &Palette) -> Hsla { p.finder_group() }
+pub(crate) fn settings_group_bg(p: &Palette) -> Hsla { p.finder_group() }
+pub(crate) fn settings_hairline(p: &Palette) -> Hsla { p.finder_edge() }
+pub(crate) fn settings_pill_fill(p: &Palette) -> Hsla { p.finder_pill() }
+pub(crate) fn settings_capsule_fill(p: &Palette) -> Hsla { p.finder_control_strong() }
+pub(crate) fn settings_segment_bg(p: &Palette) -> Hsla { p.finder_segment() }
+pub(crate) fn settings_switch_off(p: &Palette) -> Hsla { rgb(if p.dark { 0x4a4a4e } else { 0xd5d5d9 }).into() }
 
 fn light_glass_shadow(p: &Palette) -> Option<Vec<BoxShadow>> {
     (!p.dark).then(|| {
