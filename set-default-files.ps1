@@ -173,7 +173,14 @@ function Update-DockPin([string]$filesExe, [switch]$Restore) {
     $replaced = $false
     foreach ($line in $raw) {
         if (-not $Restore) {
-            if ($line -match '^pin=.*\\File Explorer\.lnk$' -or $line -ieq "pin=$filesExe") {
+            if ($line.StartsWith('files=')) {
+                $cur = $line.Substring(6)
+                if (Test-FilesExecutable $cur) {
+                    $lines.Add("files=$filesExe")
+                    continue
+                }
+            }
+            if ($line -match '^pin=.*\\File Explorer\.lnk$' -or $line -ieq "pin=$filesExe" -or ($line.StartsWith('pin=') -and (Test-FilesExecutable $line.Substring(4)))) {
                 if (-not $replaced) {
                     $lines.Add("pin=$filesExe")
                     $replaced = $true
@@ -182,7 +189,7 @@ function Update-DockPin([string]$filesExe, [switch]$Restore) {
             }
             $lines.Add($line)
         } else {
-            if ($line -ieq "pin=$filesExe") {
+            if ($line -ieq "pin=$filesExe" -or ($line.StartsWith('pin=') -and (Test-FilesExecutable $line.Substring(4)))) {
                 if (-not $replaced -and (Test-Path -LiteralPath $explorerLnk)) {
                     $lines.Add("pin=$explorerLnk")
                     $replaced = $true
@@ -203,6 +210,32 @@ function Update-DockPin([string]$filesExe, [switch]$Restore) {
     [System.IO.File]::WriteAllLines($cfgPath, $lines, $utf8NoBom)
 }
 
+function Update-UserShortcuts([string]$oldExe, [string]$newExe) {
+    $dirs = @(
+        (Join-Path $env:APPDATA 'Microsoft\Internet Explorer\Quick Launch\User Pinned\TaskBar'),
+        (Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs'),
+        [Environment]::GetFolderPath('Desktop')
+    )
+    $shell = New-Object -ComObject WScript.Shell
+    try {
+        foreach ($d in $dirs) {
+            if (-not $d -or -not (Test-Path -LiteralPath $d)) { continue }
+            foreach ($file in Get-ChildItem -LiteralPath $d -Filter '*.lnk' -Recurse -ErrorAction SilentlyContinue) {
+                try {
+                    $lnk = $shell.CreateShortcut($file.FullName)
+                    if ($lnk.TargetPath -ieq $oldExe) {
+                        $lnk.TargetPath = $newExe
+                        $lnk.WorkingDirectory = Split-Path -Parent $newExe
+                        $lnk.Save()
+                    }
+                } catch {}
+            }
+        }
+    } finally {
+        [Runtime.InteropServices.Marshal]::FinalReleaseComObject($shell) | Out-Null
+    }
+}
+
 function Copy-FileWithRetry([string]$src, [string]$dst) {
     $deadline = [DateTime]::UtcNow.AddSeconds(5)
     while ($true) {
@@ -218,7 +251,8 @@ function Copy-FileWithRetry([string]$src, [string]$dst) {
 
 $InstallDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($InstallDir)
 $dockInstalled = Join-Path $InstallDir 'kimpors-dock.exe'
-$filesInstalled = Join-Path $InstallDir 'kimpors-files.exe'
+$filesInstalled = Join-Path $InstallDir 'kimporfiles.exe'
+$legacyFilesInstalled = Join-Path $InstallDir 'kimpors-files.exe'
 
 if ($RestoreExplorer) {
     $dockWasRunning = Stop-InstalledDock $dockInstalled
@@ -262,8 +296,8 @@ if ((-not (Test-Path -LiteralPath $bundleDock -PathType Leaf)) -or (-not (Test-P
 }
 
 # Never force-kill an active Kimpor's Files window that might have in-progress file operations.
-$runningFiles = @(Get-Process -Name 'kimpors-files' -ErrorAction SilentlyContinue | Where-Object {
-    try { $_.Path -ieq $filesInstalled } catch { $false }
+$runningFiles = @(Get-Process -Name 'kimporfiles', 'kimpors-files' -ErrorAction SilentlyContinue | Where-Object {
+    try { $_.Path -ieq $filesInstalled -or $_.Path -ieq $legacyFilesInstalled } catch { $false }
 })
 if ($runningFiles.Count -gt 0) {
     foreach ($p in $runningFiles) { $p.CloseMainWindow() | Out-Null }
@@ -273,7 +307,7 @@ if ($runningFiles.Count -gt 0) {
         Start-Sleep -Milliseconds 100
     }
     if (@($runningFiles | Where-Object { -not $_.HasExited }).Count -gt 0) {
-        throw "Kimpor's Files is still running ($filesInstalled). Close its windows and re-run."
+        throw "Kimpor's Files is still running in $InstallDir. Close its windows and re-run."
     }
 }
 
@@ -282,6 +316,11 @@ $dockWasRunning = Stop-InstalledDock $dockInstalled
 try {
     Copy-FileWithRetry $bundleDock $dockInstalled
     Copy-FileWithRetry $distFiles $filesInstalled
+    foreach ($stale in @($legacyFilesInstalled, (Join-Path $InstallDir 'LICENSE-rustyfiles.txt'))) {
+        if (Test-Path -LiteralPath $stale) {
+            Remove-Item -LiteralPath $stale -Force -ErrorAction SilentlyContinue
+        }
+    }
     $sourceDir = Join-Path $PSScriptRoot 'files'
     foreach ($extra in @('LICENSE', 'THIRD-PARTY-NOTICES.md')) {
         Copy-FileWithRetry (Join-Path $sourceDir $extra) (Join-Path $InstallDir $extra)
@@ -378,9 +417,24 @@ try {
     }
     Set-RegValue $hkcu "$softwareRel\RegisteredApplications" $appName $capsRel
 
+    $runRel = 'Software\Microsoft\Windows\CurrentVersion\Run'
+    $runVal = [string](Get-RegValue $hkcu $runRel $appName)
+    $runExe = Get-CommandProgram $runVal
+    if ($runExe -and (Test-FilesExecutable $runExe)) {
+        $tail = if ($runVal.Trim().StartsWith('"')) {
+            $idx = $runVal.IndexOf('"', $runVal.IndexOf('"') + 1)
+            if ($idx -ge 0) { $runVal.Substring($idx + 1) } else { '' }
+        } else {
+            $parts = $runVal.Trim() -split ' ', 2
+            if ($parts.Count -gt 1) { ' ' + $parts[1] } else { '' }
+        }
+        Set-RegValue $hkcu $runRel $appName "`"$filesInstalled`"$tail"
+    }
+
+    Update-UserShortcuts $legacyFilesInstalled $filesInstalled
     Update-DockPin -filesExe $filesInstalled
 } finally {
-    if (Test-Path -LiteralPath $dockInstalled) {
+    if ($dockWasRunning -and (Test-Path -LiteralPath $dockInstalled)) {
         Start-Process -FilePath $dockInstalled
     }
 }
