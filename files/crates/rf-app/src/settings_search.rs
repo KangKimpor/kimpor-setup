@@ -479,10 +479,10 @@ pub(crate) const WORDS: &[(&str, &str)] = &[
 /// says "Renamed from …" (for two versions after a rename, 4.14). A name the setting still has is no news and is not said.
 const OLD_NAMES: &[(&str, &[&str])] = &[
     ("Güncelleme kanalı", &["Take beta versions too"]),
-    ("Programların tepsi simgeleri Dock'ta", &["Let rustyfiles collect tray icons too"]),
-    ("Alt+Tab rustyfiles'ın pencere değiştiricisini açsın", &["Alt+Tab opens rustyfiles' window switcher (experimental)"]),
+    ("Programların tepsi simgeleri Dock'ta", &["Let Kimpor's Files collect tray icons too"]),
+    ("Alt+Tab rustyfiles'ın pencere değiştiricisini açsın", &["Alt+Tab opens Kimpor's Files' window switcher (experimental)"]),
     ("Explorer pencereleri rustyfiles'a taşınsın", &["Catch Explorer windows", "Explorer windows other programs open", "Folder windows opened in File Explorer", "Explorer'da açılan klasör pencereleri"]),
-    ("Klasörler, Win+E ve Dosya Gezgini rustyfiles'ta açılsın", &["Make rustyfiles the default file manager", "Default file manager (experimental)", "Folders and Win+E open in rustyfiles", "Set as default file manager", "Varsayılan dosya yöneticisi olarak ayarla"]),
+    ("Klasörler, Win+E ve Dosya Gezgini rustyfiles'ta açılsın", &["Make Kimpor's Files the default file manager", "Default file manager (experimental)", "Folders and Win+E open in Kimpor's Files", "Set as default file manager", "Varsayılan dosya yöneticisi olarak ayarla"]),
     ("Win+V ile rustyfiles pano geçmişini aç", &["Own clipboard history (experimental)"]),
     ("rustyfiles masaüstü (duvar kâğıdı ve simgeler)", &["Use Windows' own desktop", "Windows'un kendi masaüstünü kullan"]),
     ("Hareketli duvar kâğıtlarıyla çalış (Wallpaper Engine, Lively)", &["Live wallpaper apps", "Canlı duvar kâğıdı uygulamaları"]),

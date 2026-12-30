@@ -442,6 +442,12 @@ fn description(id: &str) -> Option<&'static str> {
     }
 }
 
+fn rebrand_addon_text(text: String) -> String {
+    text.replace("RustyFiles", "Kimpor's Files")
+        .replace("Rustyfiles", "Kimpor's Files")
+        .replace("rustyfiles", "Kimpor's Files")
+}
+
 /// What the add-on does, at length: our own words for our own add-ons (in the user's language), else the list's.
 fn details(info: &AddonInfo) -> Option<String> {
     let own = match info.id.as_str() {
@@ -451,7 +457,7 @@ fn details(info: &AddonInfo) -> Option<String> {
         "inalterm" => Some(t!("Bir terminal: panelleri bölünebilir, yanında bir dosya ağacı vardır; HyperGlass zeminini ve Zed temalarını kullanır.")),
         _ => None,
     };
-    own.map(str::to_string).or_else(|| info.description.clone()).or_else(|| info.summary.clone()).filter(|t| !t.trim().is_empty())
+    own.map(str::to_string).or_else(|| info.description.clone()).or_else(|| info.summary.clone()).filter(|t| !t.trim().is_empty()).map(rebrand_addon_text)
 }
 
 /// How the add-on is used once it is installed: our own words for our own add-ons, else the list's.
@@ -463,12 +469,12 @@ fn usage(info: &AddonInfo) -> Option<String> {
         "inalterm" => Some(t!("Aç düğmesiyle ya da Başlat menüsünden başlatılır. Kuruluyken rustyfiles'ın terminal seçiminde de yer alır: \"Terminalde aç\" komutu klasörü inalterm'de açabilir.")),
         _ => None,
     };
-    own.map(str::to_string).or_else(|| info.usage.clone()).filter(|t| !t.trim().is_empty())
+    own.map(str::to_string).or_else(|| info.usage.clone()).filter(|t| !t.trim().is_empty()).map(rebrand_addon_text)
 }
 
 /// The row's one line: our own words for our own add-ons, else the list's.
 fn summary(info: &AddonInfo) -> String {
-    description(&info.id).map(str::to_string).or_else(|| info.summary.clone()).unwrap_or_default()
+    rebrand_addon_text(description(&info.id).map(str::to_string).or_else(|| info.summary.clone()).unwrap_or_default())
 }
 
 /// A screenshot of an add-on, read in the background the first time its row is opened: the web first, then the copy kept on disk.
@@ -1914,7 +1920,7 @@ fn theme_card(info: &ThemeInfo, p: &Palette, cx: &mut App) -> AnyElement {
                 .child(div().text_base().font_weight(FontWeight::SEMIBOLD).text_color(p.text).child(info.name.clone()))
                 .child(pills),
         )
-        .child(div().flex_1().text_xs().text_color(p.text_secondary).child(info.description.clone()))
+        .child(div().flex_1().text_xs().text_color(p.text_secondary).child(rebrand_addon_text(info.description.clone())))
         .child(div().text_xs().text_color(p.text_tertiary).child(format!("v{}", info.version)))
         .children(error.map(|e| div().text_xs().text_color(p.danger).child(e)))
         .child(footer)

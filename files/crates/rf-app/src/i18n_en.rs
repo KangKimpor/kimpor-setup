@@ -971,7 +971,7 @@ pub const EN: &[(&str, &str)] = &[
     ("Yılbaşı süsleri açık: Dock'ta kar, arama kutularında buz. Ayarlar › Genel › Sezonsal'dan kapatabilirsin.", "New Year's decorations are on: snow on the Dock, ice on the search fields. You can turn them off in Settings › General › Seasonal."),
     (
         "rustyfiles artık pencere kapanınca arka planda hazır bekliyor, böylece klasörler birkaç kat hızlı açılıyor. Bildirim alanında simgesi durur.",
-        "rustyfiles now stays ready in the background when its window closes, so folders open several times faster. Its icon stays in the notification area.",
+        "Kimpor's Files now stays ready in the background when its window closes, so folders open several times faster. Its icon stays in the notification area.",
     ),
     ("Hareketli bir duvar kâğıdı programı çalıştığı için “Hareketli duvar kâğıtlarıyla çalış” açıldı: duvar kâğıdı simgelerin arkasında görünür.", "A live wallpaper program is running, so “Work with live wallpapers” was turned on: the wallpaper shows behind the icons."),
     ("Yılbaşı gibi dönemlerin süsleri", "Decorations for seasons like the New Year"),
@@ -2647,7 +2647,7 @@ pub const EN: &[(&str, &str)] = &[
     ("Dosya türlerine göre programlar", "Programs by file type"),
     (
         "Bir dosya türü için kendi program listenizi yapın: listedeki ilk program o türü çift tıklamada açar, hepsi sağ tık menüsündeki \"Birlikte aç\"ın başında durur. Programlar yollarıyla verilir; Windows'un tanımadığı bir program da olabilir. Bu listelere yalnızca rustyfiles uyar, Windows'un varsayılan programları değişmez.",
-        "Make your own list of programs for a file type: the first program in the list opens that type on a double click, and all of them stand at the top of \"Open with\" in the right-click menu. Programs are given by their paths, so a program Windows does not know works too. Only rustyfiles follows these lists; Windows' default programs do not change.",
+        "Make your own list of programs for a file type: the first program in the list opens that type on a double click, and all of them stand at the top of \"Open with\" in the right-click menu. Programs are given by their paths, so a program Windows does not know works too. Only Kimpor's Files follows these lists; Windows' default programs do not change.",
     ),
     ("Yeni tür", "New type"),
     ("Henüz liste yok", "No lists yet"),
