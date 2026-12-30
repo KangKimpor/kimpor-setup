@@ -5070,8 +5070,10 @@ fn appearance(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
         )),
         (ag(AppearanceGroup::Glass), hyperglass_tuning(p, s, cx)),
         (ag(AppearanceGroup::Theme), accent_card(p, s)),
-        (ag(AppearanceGroup::Theme), accent_parts_card(p, s, cx)),
     ];
+    if s.windows_file_explorer_theme {
+        v.push((ag(AppearanceGroup::Theme), accent_parts_card(p, s, cx)));
+    }
     if s.windows_file_explorer_theme {
         v.push((ag(AppearanceGroup::Tabs), card(
             p,

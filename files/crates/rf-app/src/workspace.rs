@@ -6515,8 +6515,8 @@ impl Workspace {
             .pl(px(control_margin))
             .overflow_x_scroll()
             .track_scroll(&self.tab_scroll)
-            .when(finder_tabs, |d| d.flex_1().h(px(32.)).items_center().px(px(1.))
-                .rounded_full().border_1().border_color(p.divider).bg(p.finder_control()))
+            .when(finder_tabs, |d| d.flex_1().h(px(32.)).items_center().px(px(2.))
+                .rounded_full().bg(p.finder_track()))
             // Keep TitleBar's WindowControlArea::Drag from making tabs HTCAPTION on Windows (which skips SetCapture and breaks tab drag-out).
             .occlude();
         if should_scroll_active_tab(self.tab_scrolled_to, self.active, self.tab_strip_w, tab_strip_w) {
@@ -6667,8 +6667,8 @@ impl Workspace {
             if finder_tabs {
                 tab_paint.bg = None;
                 tab_paint.border = None;
-                tab_paint.hover_bg = p.finder_pill();
-                tab_paint.divider = show_divider.then_some((1., p.divider));
+                tab_paint.hover_bg = p.finder_hover();
+                tab_paint.divider = show_divider.then_some((1., p.finder_edge()));
             }
             // Finder-like tab strip keeps a subtle hairline between inactive tabs when no explicit inactive style is chosen.
             if !finder_tabs && !windows_theme && inactive_tab_style == InactiveTabStyle::Off && show_divider {
@@ -6720,12 +6720,12 @@ impl Workspace {
                     .text_sm()
                     .when(finder_tabs, |d| d.relative().h(px(28.)).rounded_full().mb(px(0.)).gap(px(4.))
                         .px(px(10.)).text_size(px(12.5)).font_weight(FontWeight::MEDIUM)
-                        .border_1().border_color(transparent_black()))
+                        .when(!active, |d| d.active(|s| s.bg(p.finder_control_strong()))))
                     // while the tab moves (tabs open or close beside it, the window is resized) the scene paints the fill itself: the
                     // engine's lens would trail the tab (see glass::LensPhase)
                     .when(active && (tab_lens.is_none() || crate::glass::lens_phase(self.glass_hwnd, crate::glass::SLOT_TAB) != crate::glass::LensPhase::Rest), |d| {
                         d.bg(if finder_tabs { p.finder_segment() } else { p.tab_active })
-                            .when(finder_tabs, |d| d.border_color(p.finder_edge()))
+                            .when(finder_tabs && !p.dark, |d| d.shadow_sm())
                             .when(!finder_tabs && !windows_theme && tab_lens.is_none(), |d| {
                                 d.border_1()
                                     .border_color(p.border)
@@ -7009,7 +7009,9 @@ impl Workspace {
             // (level with the tabs and the tab actions button in both looks: issue 168)
             .mb(px(2.))
             .when(finder_tabs, |d| d.size(px(32.)).rounded_full().mb(px(0.)).ml(px(0.))
-                .bg(p.finder_control()).border_1().border_color(p.divider))
+                .bg(p.finder_control())
+                .hover(|s| s.bg(p.finder_control_strong()))
+                .active(|s| s.bg(p.finder_control_strong())))
             .flex()
             .items_center()
             .justify_center()
@@ -8761,10 +8763,9 @@ impl Workspace {
             .rounded(if finder_mode { px(99.) } else { theme::RADIUS })
             .bg({
                 let base = if finder_mode { p.finder_control() } else { p.address_bar_fill() };
-                if cx.global::<crate::settings::Settings>().accent_address_bar { theme::wash(base, p.accent, theme::accent_wash_amount(p)) } else { base }
+                if !finder_mode && cx.global::<crate::settings::Settings>().accent_address_bar { theme::wash(base, p.accent, theme::accent_wash_amount(p)) } else { base }
             })
-            .border_1()
-            .border_color(if focused { p.accent } else if finder_mode { p.finder_edge() } else { p.border })
+            .when(!finder_mode, |d| d.border_1().border_color(if focused { p.accent } else { p.border }))
             .relative()
             // the New Year's frost (seasonal.rs)
             .when(crate::seasonal::on(cx), |d| d.child(crate::seasonal::frost(f32::from(theme::RADIUS), p.dark)))
@@ -10193,10 +10194,9 @@ impl Workspace {
                 if metrics { d.text_size(px(12. * text_scale)) } else { d.text_size(px(14. * text_scale)).line_height(px((20. * text_scale).round())) }
             })
             .relative()
-            .when(finder, |d| d.border_1().border_color(transparent_black()).font_weight(FontWeight::MEDIUM))
+            .when(finder, |d| d.font_weight(FontWeight::MEDIUM))
             .when(fluent, |d| {
                 d.bg(if finder { p.finder_pill() } else { p.selection })
-                    .when(finder, |d| d.border_color(p.finder_edge()))
                     .when(windows_theme, |d| d.child(theme::selection_pill(p)))
                     .when(!windows_theme, |d| d.font_weight(FontWeight::MEDIUM))
             })
@@ -10206,7 +10206,7 @@ impl Workspace {
                 d.child(crate::glass::lens_stand_in(p.dark, if extra_compact { row_h } else { 32. }))
             })
             .when_some(lens_key, |d, key| d.child(crate::glass::lens_probe(crate::glass::SLOT_SIDEBAR, key)))
-            .when(!active, |d| d.hover(|s| if finder { s.bg(p.finder_pill()).border_color(p.finder_edge()) } else { s.bg(p.hover) }))
+            .when(!active, |d| d.hover(|s| if finder { s.bg(p.finder_pill().opacity(0.6)) } else { s.bg(p.hover) }))
             .child(
                 div()
                     .relative()
@@ -11654,7 +11654,7 @@ impl Workspace {
             .items_center()
             .justify_between()
             .border_t_1()
-            .border_color(p.divider)
+            .border_color(if finder_footer { p.finder_edge() } else { p.divider })
             .map(|d| if finder_footer { d.text_size(finder::LABEL).gap_2() } else { d.text_xs() })
             .text_color(p.text_secondary)
             .children(finder_path.map(|path| div().flex().flex_1().min_w_0().overflow_hidden().child(path)))

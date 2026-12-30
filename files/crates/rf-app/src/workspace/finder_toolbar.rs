@@ -15,26 +15,30 @@ fn menu_action(label: &'static str, glyph: L, action: impl Action + Clone, enabl
 }
 
 fn capsule(p: &Palette) -> Stateful<Div> {
-    h_flex().id("capsule").h(px(32.)).flex_shrink_0().rounded_full().bg(p.finder_control()).border_1().border_color(p.finder_edge()).occlude()
+    h_flex().id("capsule").h(px(32.)).flex_shrink_0().rounded_full().bg(p.finder_control()).occlude()
 }
 
 fn button(id: impl Into<ElementId>, glyph: L, name: &'static str, enabled: bool, p: &Palette) -> Stateful<Div> {
+    let strong = p.finder_control_strong();
     div().id(id).role(Role::Button).aria_label(name).aria_disabled(!enabled)
         .flex().items_center().justify_center().flex_shrink_0()
         .h(px(28.)).w(px(32.)).rounded_full()
         .text_color(if enabled { p.text_secondary } else { p.text_tertiary })
-        .when(enabled, |d| d.cursor_pointer().hover(|style| style.bg(p.finder_pill()).text_color(p.text)))
+        .when(enabled, |d| d.cursor_pointer().hover(move |style| style.bg(strong).text_color(p.text)).active(move |style| style.bg(strong)))
         .tooltip(move |_, cx| rf_ui::tooltip::label(name, cx))
         .child(Icon::new(glyph).size(icon::SM))
 }
 
 fn round_button(id: impl Into<ElementId>, glyph: L, name: &'static str, p: &Palette) -> Stateful<Div> {
+    let strong = p.finder_control_strong();
     div().id(id).role(Role::Button).aria_label(name)
         .flex().items_center().justify_center().flex_shrink_0()
         .size(px(32.)).rounded_full()
-        .bg(p.finder_control()).border_1().border_color(p.finder_edge())
+        .bg(p.finder_control())
         .text_color(p.text_secondary)
-        .cursor_pointer().hover(|style| style.bg(p.finder_pill()).text_color(p.text))
+        .cursor_pointer()
+        .hover(move |style| style.bg(strong).text_color(p.text))
+        .active(move |style| style.bg(strong))
         .tooltip(move |_, cx| rf_ui::tooltip::label(name, cx))
         .occlude()
         .child(Icon::new(glyph).size(icon::SM))
@@ -72,7 +76,7 @@ impl Workspace {
                     if can_back { this.nav_history(window, cx, |v, cx| v.back(cx)); }
                     else { this.navigate(Location::Home, window, cx); }
                 }))))
-            .child(div().w(px(1.)).h(px(16.)).bg(p.divider))
+            .child(div().w(px(1.)).h(px(16.)).bg(p.finder_edge()))
             .child(button("finder-forward", L::ChevronRight, t!("İleri  (Alt+→)"), can_fwd, p)
                 .on_mouse_down(MouseButton::Right, cx.listener(|this, _, window, cx| this.show_history_menu(false, window, cx)))
                 .when(can_fwd, |d| d.on_click(cx.listener(|this, _, window, cx| this.nav_history(window, cx, |v, cx| v.forward(cx))))));
@@ -99,13 +103,22 @@ impl Workspace {
             })
             .child(title);
         let views = (show_views && !settings).then(|| {
-            capsule(p).id("finder-views").px_0p5().children(VIEWS.into_iter().enumerate().map(|(ix, (label, glyph, mode, style))| {
-                let selected = mode == layout_now.0 && (mode != ViewMode::Grid || style == layout_now.1);
-                button(("finder-view", ix), glyph, crate::i18n::t(label), true, p)
-                    .aria_toggled(if selected { Toggled::True } else { Toggled::False })
-                    .when(selected, |d| d.bg(p.finder_segment()).text_color(p.text).when(!p.dark, |d| d.shadow_sm()))
-                    .on_click(cx.listener(move |this, _, _, cx| this.with_tab(cx, |view, cx| view.set_layout(mode, style, cx))))
-            }))
+            let (track, seg, hover_bg, strong) = (p.finder_track(), p.finder_segment(), p.finder_hover(), p.finder_control_strong());
+            h_flex().id("finder-views").h(px(32.)).flex_shrink_0().rounded_full().bg(track).px_0p5().occlude()
+                .children(VIEWS.into_iter().enumerate().map(|(ix, (label, glyph, mode, style))| {
+                    let selected = mode == layout_now.0 && (mode != ViewMode::Grid || style == layout_now.1);
+                    let name = crate::i18n::t(label);
+                    div().id(("finder-view", ix)).role(Role::Button).aria_label(name)
+                        .aria_toggled(if selected { Toggled::True } else { Toggled::False })
+                        .flex().items_center().justify_center().flex_shrink_0()
+                        .h(px(28.)).w(px(32.)).rounded_full().cursor_pointer()
+                        .text_color(if selected { p.text } else { p.text_secondary })
+                        .when(selected, |d| d.bg(seg).when(!p.dark, |d| d.shadow_sm()))
+                        .when(!selected, |d| d.hover(move |s| s.bg(hover_bg).text_color(p.text)).active(move |s| s.bg(strong)))
+                        .tooltip(move |_, cx| rf_ui::tooltip::label(name, cx))
+                        .child(Icon::new(glyph).size(icon::SM))
+                        .on_click(cx.listener(move |this, _, _, cx| this.with_tab(cx, |view, cx| view.set_layout(mode, style, cx))))
+                }))
         });
 
         let ops_visible = {
