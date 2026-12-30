@@ -49,7 +49,13 @@ Without transparency effects, with the Black theme or when the system gives no b
    else the command bar had (new, cut, copy, paste, rename, delete, share, tags, sort, group, filter, preview, terminal…), a round
    search button that opens into a field, the Windows caption buttons in the corner. Empty toolbar space drags the window.
    When narrow, the views move into "more".
-3. **Tabs** show as a thin row under the toolbar only with two or more tabs. Ctrl+T and "more" open one.
+3. **Tabs** show only with two or more tabs; one tab is just the folder's name in the toolbar. The tab bar is a row of 42 under the
+   toolbar: one capsule track (32 high, capsule fill, hairline edge) across the content, a round "+" button of 32 at its right.
+   The tabs share the track equally, each a capsule inside it (28 high): the selected one has the selected-segment fill, the
+   glass edge and semibold text, a hovered one the pill fill, a hairline stands between two plain ones. Names 12.5 px, centred
+   in the tab, **no folder icon and no terminal button** (both stay in the menus). The close button is at the left end, 18 px round, on
+   the selected and the hovered tab only; its room is taken from the name only then, and a name that fits never moves.
+   Pinned tabs keep their icon, in the two-tone set. Ctrl+T and "more" open a tab.
 4. **One bottom bar**, 30 high: the path left ("Local Disk (C:) › Users › Por"), clickable, drop targets as the crumbs were; "12 items,
    94.6 GB available" right. Ctrl+L, Alt+D and a click on the folder's name open the address field for typing.
 5. **Icon view** is the default. Tiles 112 wide: icon 68, name (medium), under a folder's name its number of items ("14 items").
