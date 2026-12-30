@@ -13,8 +13,21 @@ pub const WORDMARK: &str = include_str!("../assets/rustyfiles-wordmark.svg");
 /// The small app mark SVG (used where a compact rustyfiles badge is needed, e.g. HyperSearch: issue 2295).
 pub const SMALL_LOGO: &str = include_str!("../assets/rustyfiles-small.svg");
 
-/// The app icon SVG (the blue folder with a K), shown at 96 px on the About page.
+/// The app icon SVG (the blue folder with a K).
 pub const APP_ICON: &str = include_str!("../assets/rustyfiles.svg");
+
+/// The Finder folder SVG used across the windows and on the About page.
+pub const FINDER_FOLDER_ICON: &str = include_str!("../assets/finder/folder.svg");
+
+/// The Finder folder SVG's width over its height.
+pub fn finder_folder_aspect() -> f32 {
+    view_box(FINDER_FOLDER_ICON).map(|(w, h)| w / h).unwrap_or(128.0 / 108.0)
+}
+
+/// The Finder folder icon drawn `height_px` pixels tall (device pixels), ready for GPUI.
+pub fn finder_folder_image(height_px: u32) -> Option<Arc<RenderImage>> {
+    render_svg_image(FINDER_FOLDER_ICON, height_px)
+}
 
 /// The ink the wordmark is made with (for a dark background).
 pub const WORDMARK_INK: &str = "#f2f0ec";

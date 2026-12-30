@@ -2343,9 +2343,15 @@ fn link_row(p: &Palette, id: &'static str, icon: L, title: &str, desc: Option<&s
 
 // ---------------------------------------------------------------- page
 
+thread_local! {
+    /// Window scale factor at the current render pass, for rasterising About's folder icon sharply.
+    static RENDER_SCALE: std::cell::Cell<f32> = const { std::cell::Cell::new(1.0) };
+}
+
 /// `lens_owner`: this page owns the window's settings lens (see `FolderView::lens_owner`); only then is the selected entry glass.
 pub fn render(p: &Palette, window: &mut Window, cx: &mut App, lens_owner: bool, scroll: &ScrollHandle) -> AnyElement {
     use rf_ui::input::InputState;
+    RENDER_SCALE.with(|c| c.set(window.scale_factor()));
     mark_link(p, window, cx);
     // (which add-ons have a page: read again off this thread when one was installed or removed)
     crate::addons_page::watch_pages(cx);
@@ -2433,9 +2439,10 @@ pub fn render(p: &Palette, window: &mut Window, cx: &mut App, lens_owner: bool, 
                         b.extend(related_rows(p, sub));
                         b
                     }));
-                    // every sub-page carries its own reset (issue 2143); a page with nothing of its own (tags, organizer,
-                    // speed) still gets it, and the confirmation says there is nothing to do
-                    body.push(reset_card(p, sub));
+                    // Every sub-page carries a quiet right-aligned reset button (B6), except About (B5).
+                    if sub != Sub::About {
+                        body.push(reset_card(p, sub));
+                    }
                 }
                 (title, body)
             }
@@ -2631,17 +2638,14 @@ fn related_rows(p: &Palette, sub: Sub) -> Vec<AnyElement> {
     out
 }
 
-/// "Reset this page to default" (issue 2143): one card at the end of a sub-page, and the "reset all" on the backup page.
-/// The confirmation names what resets and what stays; the reset itself goes through `settings::update`, so the file, the
-/// dock process, DirectLook and the icon caches follow the usual path and everything the option allows applies at once.
+/// Quiet right-aligned "Reset this page" button at the end of a page (spec B6, issue 2143).
 fn reset_card(p: &Palette, sub: Sub) -> AnyElement {
-    card(
-        p,
-        L::RotateCcw,
-        t!("Bu sayfayı varsayılanlara döndür"),
-        Some(t!("Bu sayfadaki ayarlar ilk kurulduğundaki değerlerine döner; diğer sayfaların ayarları ve dil aynen kalır. Etiketleriniz, sık kullanılanlarınız ve açık sekmeleriniz de kalır.")),
-        button("reset-page", p, t!("Sıfırla…"), move |window, cx| confirm_reset(sub, window, cx)),
-    )
+    h_flex()
+        .w_full()
+        .justify_end()
+        .pt(px(8.))
+        .child(button("reset-page", p, t!("Bu sayfayı varsayılanlara döndür"), move |window, cx| confirm_reset(sub, window, cx)))
+        .into_any_element()
 }
 
 /// The reset-all card (issue 2143), on the backup page next to export and import.
@@ -9743,50 +9747,111 @@ fn query_value(v: &str) -> String {
 #[allow(dead_code)]
 const RELEASES_URL: &str = "https://github.com/KangKimpor/kimpor-setup/releases";
 
-/// The About page's top: the logo beside the name, also used on the speed test card, drawn once per
-/// theme at twice its size so it stays sharp up to 200 % scaling.
-fn about_wordmark(p: &Palette) -> AnyElement {
-    use std::sync::{Arc, Mutex};
-    static DRAWN: Mutex<[Option<Arc<gpui::RenderImage>>; 2]> = Mutex::new([None, None]);
-    const HEIGHT: f32 = 44.0;
-    let ink = if p.dark { crate::brand::WORDMARK_INK } else { "#1b1a1f" };
+/// Formats a unix timestamp as "30 Dec 2026" for the About page.
+fn about_build_date(raw: &str) -> String {
+    use chrono::Datelike as _;
+    let Some(secs) = raw.parse::<i64>().ok() else { return String::new() };
+    let Some(dt) = chrono::DateTime::from_timestamp(secs, 0) else { return String::new() };
+    let local = dt.with_timezone(&chrono::Local);
+    format!("{} {}", local.day(), local.format("%b %Y"))
+}
+
+/// The About page's top: the Finder folder icon at 96 px centred, name 24 px semibold, "Version 0.2.0" under it.
+fn about_hero(p: &Palette, ver: &str) -> AnyElement {
+    use std::sync::{Arc, Mutex, OnceLock};
+    const WIDTH: f32 = 96.0;
+    let aspect = crate::brand::finder_folder_aspect();
+    let height = WIDTH / aspect;
+    let scale = RENDER_SCALE.with(|c| c.get()).max(1.0);
+    let target_px = (height * scale).round().max(1.0) as u32;
+    static DRAWN: OnceLock<Mutex<HashMap<u32, Option<Arc<gpui::RenderImage>>>>> = OnceLock::new();
     let image = {
-        let mut drawn = DRAWN.lock().unwrap_or_else(|e| e.into_inner());
-        let slot = &mut drawn[p.dark as usize];
-        if slot.is_none() {
-            *slot = crate::brand::wordmark_image((HEIGHT * 2.0) as u32, ink);
+        let cache = DRAWN.get_or_init(|| Mutex::new(HashMap::new()));
+        let mut map = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(hit) = map.get(&target_px) {
+            hit.clone()
+        } else {
+            let img = crate::brand::finder_folder_image(target_px);
+            map.insert(target_px, img.clone());
+            img
         }
-        slot.clone()
     };
-    let Some(image) = image else { return div().into_any_element() };
-    div()
-        .px_1()
-        .pt_2()
-        .pb_3()
-        .child(gpui::img(image).h(px(HEIGHT)).w(px(HEIGHT * crate::brand::wordmark_aspect())))
+    let subtitle = format!("{} {ver}", t!("Sürüm"));
+    v_flex()
+        .w_full()
+        .items_center()
+        .pt(px(14.))
+        .pb(px(18.))
+        .children(image.map(|img| gpui::img(img).w(px(WIDTH)).h(px(height))))
+        .child(div().mt(px(10.)).text_size(px(24.)).font_weight(FontWeight::SEMIBOLD).text_color(p.text).child("Kimpor's Files"))
+        .child(div().mt(px(2.)).text_size(px(13.)).text_color(p.text_secondary).child(subtitle))
+        .into_any_element()
+}
+
+fn about_info_row(p: &Palette, label: &str, value: String) -> AnyElement {
+    shell(p)
+        .child(
+            h_flex()
+                .min_h(px(42.))
+                .px(px(14.))
+                .gap(px(10.))
+                .items_center()
+                .child(div().text_size(px(13.)).text_color(p.text).child(label.to_string()))
+                .child(div().ml_auto().text_size(px(13.)).text_color(p.text_secondary).child(value)),
+        )
         .into_any_element()
 }
 
 fn about(p: &Palette, cx: &mut App) -> Vec<AnyElement> {
-    let ver = crate::installer::version_full();
-    let version = format!("{} {ver}", t!("Sürüm:"));
+    let ver = crate::installer::version();
+    let commit = env!("RUSTYFILES_COMMIT");
+    let date = about_build_date(env!("RUSTYFILES_BUILT"));
+    let copy_text = if date.is_empty() {
+        format!("Kimpor's Files {ver} ({commit})")
+    } else {
+        format!("Kimpor's Files {ver} ({commit}, {date})")
+    };
     let s = cx.global::<Settings>().clone();
+    let pill_fill = settings_pill_fill(p);
     let mut v = vec![
-        about_wordmark(p),
-        card(
-            p,
-            L::FolderOpen,
-            "Kimpor's Files",
-            Some(&version),
-            button("copy-ver", p, t!("Kopyala"), move |_, cx| cx.write_to_clipboard(ClipboardItem::new_string(format!("Kimpor's Files {ver}")))),
-        ),
-        link_row(p, "about-open-settings", L::FolderOpen, t!("Kayıt ve ayar klasörünü aç"), settings::app_dir().map(|d| d.display().to_string()).as_deref(), |_, cx| {
+        about_hero(p, &ver),
+        about_info_row(p, t!("Sürüm"), ver.clone()),
+        about_info_row(p, t!("Yapı"), commit.to_string()),
+        about_info_row(p, t!("Tarih"), date.clone()),
+        shell(p)
+            .child(
+                h_flex()
+                    .min_h(px(42.))
+                    .px(px(14.))
+                    .items_center()
+                    .justify_end()
+                    .child(button("copy-ver", p, t!("Kopyala"), move |_, cx| cx.write_to_clipboard(ClipboardItem::new_string(copy_text.clone())))),
+            )
+            .into_any_element(),
+        // Small gap between the two info groups via an empty break element.
+        div().h(px(4.)).into_any_element(),
+        link_row(p, "about-open-settings", L::FolderOpen, t!("Kayıt ve ayar klasörünü aç"), None, |_, cx| {
             if let Some(d) = settings::app_dir() {
                 crate::open_main_window_in_front(Some(rf_core::history::Location::Path(d)), cx);
             }
         }),
-        link_row(p, "gh-repo", L::ExternalLink, "GitHub", Some("github.com/KangKimpor/kimpor-setup"), |_, _| open_url(REPO_URL)),
-        section(p, t!("Açık kaynak")),
+        shell(p)
+            .id("gh-repo")
+            .rounded(SETTINGS_ROW_RADIUS)
+            .cursor_pointer()
+            .hover(move |st| st.bg(pill_fill))
+            .on_click(|_, _, _| open_url(REPO_URL))
+            .child(
+                h_flex()
+                    .min_h(px(42.))
+                    .px(px(14.))
+                    .gap(px(8.))
+                    .items_center()
+                    .child(div().text_size(px(13.)).text_color(p.text).child("GitHub"))
+                    .child(div().ml_auto().text_size(px(13.)).text_color(p.text_secondary).child("KangKimpor/kimpor-setup"))
+                    .child(Icon::new(L::ChevronRight).size(icon::SM).text_color(p.text_secondary)),
+            )
+            .into_any_element(),
         expander(
             "license-notices",
             p,
@@ -9803,7 +9868,7 @@ fn about(p: &Palette, cx: &mut App) -> Vec<AnyElement> {
                 ];
                 LICENSES.into_iter().flat_map(|notice| {
                     notice.replace("\r\n", "\n").split("\n\n").map(|paragraph| {
-                        div().px_4().py_1().whitespace_normal().text_sm().text_color(p.text)
+                        div().px(px(14.)).py_1().whitespace_normal().text_size(px(12.)).text_color(p.text_secondary)
                             .child(paragraph.trim().replace('\n', " ")).into_any_element()
                     }).collect::<Vec<_>>()
                 }).collect()
