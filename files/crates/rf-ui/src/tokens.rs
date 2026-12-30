@@ -24,6 +24,24 @@ pub mod space {
 
 pub const BORDER: Pixels = px(1.);
 
+pub mod finder {
+    use gpui::{Pixels, px};
+
+    pub const TOOLBAR: Pixels = px(52.);
+    pub const SIDEBAR_ROW: Pixels = px(28.);
+    pub const FILE_ROW: Pixels = px(26.);
+    pub const FOOTER_ROW: Pixels = px(26.);
+    pub const ROW_RADIUS: Pixels = super::radius::SMALL;
+    pub const CONTROL_RADIUS: Pixels = px(7.);
+    pub const GROUP_RADIUS: Pixels = px(10.);
+    pub const LABEL: Pixels = px(11.);
+    pub const TITLE: Pixels = px(15.);
+
+    pub const fn control(dark: bool) -> f32 { if dark { 0.08 } else { 0.055 } }
+    pub const fn switch_off(dark: bool) -> f32 { if dark { 0.16 } else { 0.15 } }
+    pub const fn stripe(dark: bool) -> f32 { if dark { 0.035 } else { 0.03 } }
+}
+
 #[cfg(any(target_os = "linux", test))]
 pub(crate) mod frame {
     use gpui::{BoxShadow, Pixels, hsla, px};

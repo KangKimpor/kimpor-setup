@@ -1499,6 +1499,8 @@ pub struct Settings {
     pub tip_answered_ms: i64,
     /// The one-time move from "details" to "adaptive" (0.3.3) has been made.
     pub adaptive_offered: bool,
+    /// The window was switched to the new Finder layout once.
+    pub finder_layout_migrated: bool,
     /// The one-time turn of "run in the background" to on for a file from before 1.2.0 (`migrate`) has been looked at.
     pub background_offered: bool,
     /// The one-time turn of `dock_minimize_flight` to on for an install from before it was the default (`migrate`) has been looked at.
@@ -2792,7 +2794,7 @@ impl Default for Settings {
             default_row_size: 1,
             default_grid_size: 2,
             show_hidden: false,
-            preview_open: true,
+            preview_open: false,
             picker_preview_open: true,
             picker_sidebar_rail: true,
             picker_see_through: false,
@@ -2889,6 +2891,7 @@ impl Default for Settings {
             tips_waiting: Vec::new(),
             tip_answered_ms: 0,
             adaptive_offered: false,
+            finder_layout_migrated: false,
             background_offered: false,
             flight_offered: false,
             background_notice_due: false,
@@ -2950,7 +2953,7 @@ impl Default for Settings {
             animations: AnimPref::System,
             selection_fade_ms: default_selection_fade_ms(),
             folder_animations: FolderAnimPref::Off,
-            windows_file_explorer_theme: true,
+            windows_file_explorer_theme: false,
             menu_material: MenuMaterial::default(),
             compact_window: false,
             explorer_metrics: true,
@@ -3131,7 +3134,7 @@ impl Default for Settings {
             sidebar_drive_free: false,
             sidebar_eject_button: true,
             sidebar_network_drives_apart: false,
-            sidebar_tree: true,
+            sidebar_tree: false,
             sidebar_tree_follow: true,
             address_commands: true,
             address_real_names: false,
@@ -3825,6 +3828,12 @@ impl Settings {
 
     /// Brings settings written by older versions up to date.
     pub fn migrate(&mut self) {
+        if !self.finder_layout_migrated {
+            self.windows_file_explorer_theme = false;
+            self.sidebar_tree = false;
+            self.preview_open = false;
+            self.finder_layout_migrated = true;
+        }
         // older files: "restore_session = false" means "start with a new tab"
         if !self.restore_session && self.startup == StartupPref::Continue {
             self.startup = StartupPref::NewTab;
@@ -4036,6 +4045,27 @@ impl Settings {
         // next one carries the same changes again)
         crate::merge::save_tracked(&BASELINE, &p, mine, || toml::Table::try_from(Settings::default()).unwrap_or_default());
     }
+}
+
+#[cfg(test)]
+#[test]
+fn finder_defaults_are_applied_once() {
+    let choices = "windows_file_explorer_theme = true\nsidebar_tree = true\npreview_open = true\n";
+    let fresh = Settings::default();
+    assert!(!fresh.windows_file_explorer_theme && !fresh.sidebar_tree && !fresh.preview_open);
+    let old = Settings::parse_lenient(choices).unwrap();
+    let migrated = Settings::parse_migrated(choices).unwrap();
+    let file = toml::from_str(choices).unwrap();
+    let crate::merge::Plan::Write(saved) = crate::merge::plan(
+        &toml::Table::try_from(&old).unwrap(),
+        &toml::Table::try_from(&migrated).unwrap(),
+        crate::merge::FileState::Table(file),
+    ) else { panic!("the migration must be saved") };
+    let again = Settings::parse_migrated(&saved.to_string()).unwrap();
+    assert!(again.finder_layout_migrated);
+    assert!(!again.windows_file_explorer_theme && !again.sidebar_tree && !again.preview_open);
+    let opted_back_in = Settings::parse_migrated(&format!("finder_layout_migrated = true\n{choices}")).unwrap();
+    assert!(opted_back_in.windows_file_explorer_theme && opted_back_in.sidebar_tree && opted_back_in.preview_open);
 }
 
 /// When 1.2.0, the first release that runs in the background by default, came out (Unix ms).

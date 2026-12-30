@@ -6,6 +6,7 @@ use rf_ui::FluentBuilder as _;
 use rf_ui::look::{Look, Popup};
 use rf_ui::title_bar::{Labels, Surface, TitleBar};
 use rf_ui::tokens::popup as popup_colours;
+use rf_ui::tokens::finder;
 
 #[derive(Clone, Copy)]
 #[allow(dead_code)]
@@ -271,7 +272,7 @@ impl Palette {
     /// The shade of every other row with Settings → "Alternating row colors": a faint wash of the text color, so it shows on any
     /// theme, light, dark or the user's own.
     pub fn stripe(&self) -> Hsla {
-        Hsla { a: if self.dark { 0.035 } else { 0.03 }, ..self.text }
+        Hsla { a: finder::stripe(self.dark), ..self.text }
     }
 
     /// `hover` over a striped row: the same step darker (or lighter) than the stripe as `hover` is over a plain row.
@@ -321,6 +322,9 @@ impl Palette {
     pub fn for_window(window: &Window) -> Self {
         let mut p = Self::for_appearance(crate::settings::theme_override(), || window.appearance());
         let explorer_look = crate::settings::windows_file_explorer_theme();
+        if !explorer_look && !p.black {
+            p.apply_finder();
+        }
         // Windows File Explorer mode follows Windows' own system accent when no custom override is set.
         if explorer_look && rf_win::accent::override_color().is_none()
             && let Some(a) = system_accent()
@@ -390,6 +394,36 @@ impl Palette {
 }
 
 impl Palette {
+    fn apply_finder(&mut self) {
+        self.content_bg = hex(if self.dark { 0x1E1E20 } else { 0xFFFFFF });
+        self.sidebar_bg = hex(if self.dark { 0x2A2A2D } else { 0xE9E9EC });
+        self.text.a = if self.dark { 0.92 } else { 0.86 };
+        self.text_secondary.a = if self.dark { 0.58 } else { 0.52 };
+        self.text_tertiary.a = if self.dark { 0.38 } else { 0.35 };
+        self.border.a = 0.09;
+        self.divider.a = 0.09;
+        if rf_win::accent::override_color().is_none() {
+            self.accent = hex(if self.dark { 0x0A84FF } else { 0x007AFF });
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn finder_control(&self) -> Hsla {
+        Hsla { a: finder::control(self.dark), ..self.text }
+    }
+
+    #[allow(dead_code)]
+    pub fn finder_group(&self) -> Hsla {
+        if self.custom_card || self.black { self.card_bg }
+        else if self.dark { hex(0x2A2A2D) }
+        else { hex(0xF5F5F7) }
+    }
+
+    #[allow(dead_code)]
+    pub fn finder_segment(&self) -> Hsla {
+        if self.dark { Hsla { a: 0.16, ..self.text } } else { white() }
+    }
+
     /// The palette of a window that is MATTE whatever material the user chose: its own plain colour as the window's surface, the
     /// one the "Solid" material has. For the Open / Save window: it opens over another program's window, and a see-through material showed that program
     /// and the desktop through the file list.
