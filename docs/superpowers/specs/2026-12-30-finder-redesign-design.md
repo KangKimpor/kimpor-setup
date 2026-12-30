@@ -55,7 +55,8 @@ Radius: rows 6, controls 7, groups 10. The user's own accent colour and themes s
 ## B. Settings
 
 1. A Settings tab replaces the file sidebar: only one sidebar is on the screen. It has the search field, then the
-   categories: 28 high, a white glyph on a 20 px coloured rounded square, the selected row solid accent, white text.
+   categories: 28 high, with 20 px full-colour icons (`rf-app/assets/settings`: solid white glyph on a gradient tile), the
+   selected row solid accent with white text.
 2. The page is one centred column, at most 720 wide, with back/forward and the page's name in the toolbar. Sub-pages
    are rows with a chevron, or a segmented control where there are few.
 3. Rows stand together in **one rounded group per section**: 42 high at least, a hairline between them starting at
