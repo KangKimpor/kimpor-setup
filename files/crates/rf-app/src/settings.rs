@@ -765,17 +765,17 @@ mod tests {
 
     #[test]
     fn details_moves_to_adaptive_once() {
-        // a file from before the move: details becomes adaptive
-        let mut s = super::Settings::parse_lenient("default_view = \"details\"\n").unwrap();
+        // a file from before the move (already past the Finder layout migration): details becomes adaptive
+        let mut s = super::Settings::parse_lenient("default_view = \"details\"\nfinder_layout_migrated = true\n").unwrap();
         s.migrate();
         assert_eq!(s.default_view, super::DefaultView::Adaptive);
         assert!(s.adaptive_offered);
         // chosen afterwards: stays
-        let mut s = super::Settings::parse_lenient("default_view = \"details\"\nadaptive_offered = true\n").unwrap();
+        let mut s = super::Settings::parse_lenient("default_view = \"details\"\nadaptive_offered = true\nfinder_layout_migrated = true\n").unwrap();
         s.migrate();
         assert_eq!(s.default_view, super::DefaultView::Details);
         // grid was a real choice
-        let mut s = super::Settings::parse_lenient("default_view = \"grid\"\n").unwrap();
+        let mut s = super::Settings::parse_lenient("default_view = \"grid\"\nfinder_layout_migrated = true\n").unwrap();
         s.migrate();
         assert_eq!(s.default_view, super::DefaultView::Grid);
     }
@@ -1070,8 +1070,8 @@ mod lenient_tests {
     }
 
     #[test]
-    fn windows_file_explorer_theme_defaults_on_and_round_trips() {
-        assert!(Settings::default().windows_file_explorer_theme);
+    fn windows_file_explorer_theme_defaults_off_and_round_trips() {
+        assert!(!Settings::default().windows_file_explorer_theme);
         assert_eq!(Settings::default().sidebar_width, DEFAULT_SIDEBAR_WIDTH);
         assert_eq!(Settings::default().explorer_sidebar_width, None);
         assert_eq!(Settings::default().sidebar_width_for_explorer_look(), DEFAULT_EXPLORER_SIDEBAR_WIDTH);
@@ -1079,13 +1079,13 @@ mod lenient_tests {
             Settings { sidebar_width: 420., ..Default::default() }.sidebar_width_for_explorer_look(),
             420.
         );
-        assert!(Settings::parse_lenient("theme = \"dark\"\n").unwrap().windows_file_explorer_theme, "older settings files omit the new option");
+        assert!(!Settings::parse_lenient("theme = \"dark\"\n").unwrap().windows_file_explorer_theme, "older settings files omit the new option");
 
-        let disabled = Settings { windows_file_explorer_theme: false, explorer_sidebar_width: Some(410.), ..Default::default() };
-        let text = toml::to_string_pretty(&disabled).unwrap();
-        assert!(text.contains("windows_file_explorer_theme = false"));
+        let enabled = Settings { windows_file_explorer_theme: true, explorer_sidebar_width: Some(410.), ..Default::default() };
+        let text = toml::to_string_pretty(&enabled).unwrap();
+        assert!(text.contains("windows_file_explorer_theme = true"));
         let back = Settings::parse_lenient(&text).unwrap();
-        assert!(!back.windows_file_explorer_theme);
+        assert!(back.windows_file_explorer_theme);
         assert_eq!(back.explorer_sidebar_width, Some(410.));
         assert_eq!(back.sidebar_width_for_explorer_look(), 410.);
     }
@@ -1139,8 +1139,8 @@ yeni_alan = 3").unwrap();
         assert_eq!(back.backdrop, BackdropPref::Glass);
         // through the loader the app uses
         assert_eq!(Settings::parse_lenient(&text).unwrap().backdrop, BackdropPref::Glass);
-        // the default stays Mica
-        assert_eq!(Settings::default().backdrop, BackdropPref::Mica);
+        // the default is Acrylic (Finder redesign)
+        assert_eq!(Settings::default().backdrop, BackdropPref::Acrylic);
     }
 
     #[test]
@@ -1216,7 +1216,7 @@ hg_tint = 101
 show_hidden = true
 theme = \"dark\"
 ").unwrap();
-        assert_eq!(s.backdrop, BackdropPref::Mica);
+        assert_eq!(s.backdrop, BackdropPref::Acrylic);
         assert!(s.show_hidden);
         assert_eq!(s.theme, super::ThemePref::Dark);
     }

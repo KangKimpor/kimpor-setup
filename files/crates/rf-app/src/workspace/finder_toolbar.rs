@@ -28,6 +28,18 @@ fn button(id: impl Into<ElementId>, glyph: L, name: &'static str, enabled: bool,
         .child(Icon::new(glyph).size(icon::SM))
 }
 
+fn round_button(id: impl Into<ElementId>, glyph: L, name: &'static str, p: &Palette) -> Stateful<Div> {
+    div().id(id).role(Role::Button).aria_label(name)
+        .flex().items_center().justify_center().flex_shrink_0()
+        .size(px(32.)).rounded_full()
+        .bg(p.finder_control()).border_1().border_color(p.finder_edge())
+        .text_color(p.text_secondary)
+        .cursor_pointer().hover(|style| style.bg(p.finder_pill()).text_color(p.text))
+        .tooltip(move |_, cx| rf_ui::tooltip::label(name, cx))
+        .occlude()
+        .child(Icon::new(glyph).size(icon::SM))
+}
+
 impl Workspace {
     pub(super) fn render_finder_toolbar(
         &mut self,
@@ -52,8 +64,9 @@ impl Workspace {
         let settings = settings_title.is_some();
         let show_views = show_commands && can_sort_or_filter(&location) && inner_w >= if search_field { 490. } else { 375. };
 
+        let back_label = if settings && !can_back { t!("Dosyalara dön") } else { t!("Geri  (Alt+←)") };
         let navigation = capsule(p).id("finder-nav").px_0p5()
-            .child(button("finder-back", L::ChevronLeft, t!("Geri  (Alt+←)"), can_back || settings, p)
+            .child(button("finder-back", L::ChevronLeft, back_label, can_back || settings, p)
                 .on_mouse_down(MouseButton::Right, cx.listener(|this, _, window, cx| this.show_history_menu(true, window, cx)))
                 .when(can_back || settings, |d| d.on_click(cx.listener(move |this, _, window, cx| {
                     if can_back { this.nav_history(window, cx, |v, cx| v.back(cx)); }
@@ -99,22 +112,20 @@ impl Workspace {
             let ops = self.ops.read(cx);
             ops.open || ops.running() > 0 || ops.needs_attention()
         };
-        let body = h_flex().id("finder-toolbar").w_full().h_full().min_w_0().gap(px(10.)).pr_2().items_center()
+        let body = h_flex().id("finder-toolbar").w_full().h_full().min_w_0().gap(px(10.)).pl(px(14.)).pr_2().items_center()
             .when(!sidebar_visible && !settings, |d| d.child(div().id("finder-sidebar-control").occlude().child(self.finder_sidebar_toggle(p, cx))))
             .child(navigation)
             .when(address.is_none(), |d| d.child(title_button))
             .children(address.map(|address| div().id("finder-address").flex_1().min_w_0().occlude().child(address)))
             .child(div().flex_1().min_w_0())
             .children(views)
-            .when(!settings, |d| d.child(capsule(p).id("finder-more-capsule")
-                .child(button("finder-more", L::Ellipsis, t!("Diğer"), true, p)
-                    .on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| {
-                        this.finder_more(point(ev.position().x, finder::TOOLBAR - px(2.)), show_views, window, cx);
-                    })))))
-            .children(search.map(|search| div().id("finder-search-edit").w(px((inner_w * 0.42).clamp(110., 245.))).min_w_0().occlude().child(search)))
-            .when(!search_field && !settings, |d| d.child(capsule(p).id("finder-search-capsule")
-                .child(button("finder-search", L::Search, t!("Ara  (Ctrl+F)"), true, p)
-                    .on_click(cx.listener(|this, _, window, cx| this.enter_search(window, cx))))))
+            .when(!settings, |d| d.child(round_button("finder-more", L::Ellipsis, t!("Diğer"), p)
+                .on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| {
+                    this.finder_more(point(ev.position().x, finder::TOOLBAR - px(2.)), show_views, window, cx);
+                }))))
+            .children(search.map(|search| div().id("finder-search-edit").w(px((inner_w * 0.42).clamp(110., 330.))).min_w_0().occlude().child(search)))
+            .when(!search_field && !settings, |d| d.child(round_button("finder-search", L::Search, t!("Ara  (Ctrl+F)"), p)
+                .on_click(cx.listener(|this, _, window, cx| this.enter_search(window, cx)))))
             .when(ops_visible && !settings, |d| d.child(div().id("finder-operations").occlude().child(crate::status_center::render_button(&self.ops, p, cx))));
         p.title_bar(finder::TOOLBAR, body).into_any_element()
     }
@@ -187,23 +198,32 @@ impl Workspace {
             let dual = self.tabs[self.active].right.is_some();
             let shelf = self.shelf_open;
             let layout = view.clone();
-            let modes = (!show_views).then(|| VIEWS.into_iter().map(|(label, glyph, mode, style)| {
-                let layout = layout.clone();
-                let active = layout.read(cx);
-                Item::action(crate::i18n::t(label), MenuIcon::Lucide(glyph), {
+            let view_menu_item = if show_views {
+                Item::action(crate::i18n::tx("Görünüm", "View"), MenuIcon::Lucide(L::LayoutGrid), move |w, cx| {
                     let layout = layout.clone();
-                    move |_, cx| layout.update(cx, |v, cx| v.set_layout(mode, style, cx))
-                }).checked(active.view_mode == mode && (mode != ViewMode::Grid || active.grid_style == style))
-            }).collect::<Vec<_>>()).unwrap_or_default();
-            let mut view_items = modes;
-            view_items.push(Item::action(t!("Görünüm"), MenuIcon::Lucide(L::LayoutGrid), move |w, cx| {
-                let layout = layout.clone();
-                w.defer(cx, move |w, cx| layout.update(cx, |v, cx| v.show_bar_menu(BarMenu::View { dual, shelf }, pos, w, cx)));
-            }));
+                    w.defer(cx, move |w, cx| layout.update(cx, |v, cx| v.show_bar_menu(BarMenu::View { dual, shelf }, pos, w, cx)));
+                })
+            } else {
+                let mut view_items: Vec<Item> = VIEWS.into_iter().map(|(label, glyph, mode, style)| {
+                    let layout = layout.clone();
+                    let active = layout.read(cx);
+                    Item::action(crate::i18n::t(label), MenuIcon::Lucide(glyph), {
+                        let layout = layout.clone();
+                        move |_, cx| layout.update(cx, |v, cx| v.set_layout(mode, style, cx))
+                    }).checked(active.view_mode == mode && (mode != ViewMode::Grid || active.grid_style == style))
+                }).collect();
+                view_items.push(Item::Separator);
+                view_items.push(Item::action(crate::i18n::tx("Görünüm", "View"), MenuIcon::Lucide(L::LayoutGrid), move |w, cx| {
+                    let layout = layout.clone();
+                    w.defer(cx, move |w, cx| layout.update(cx, |v, cx| v.show_bar_menu(BarMenu::View { dual, shelf }, pos, w, cx)));
+                }));
+                Item::sub(crate::i18n::tx("Görünüm", "View"), MenuIcon::Lucide(L::LayoutGrid), view_items)
+            };
             items.extend([
-                Item::sub(t!("Görünüm"), MenuIcon::Lucide(L::LayoutGrid), view_items),
+                view_menu_item,
                 menu_action(t!("Filtrele"), L::ListFilter, ToggleFilter, filter).checked(self.filter_bar),
                 menu_action(t!("Önizleme paneli"), L::PanelRight, TogglePreview, true).checked(self.preview_open).hint("Alt+P"),
+                menu_action(t!("Ayrıntılar bölmesi"), L::Info, ToggleDetailsPane, true).checked(self.details_open).hint("Alt+Shift+P"),
                 menu_action(t!("Gizli öğeleri göster"), L::Eye, ToggleHidden, writable).checked(view.read(cx).filter.show_hidden),
                 menu_action(t!("Çift panel"), L::Columns2, ToggleDualPane, true).checked(dual),
                 menu_action(t!("Raf"), L::Inbox, ToggleShelf, true).checked(shelf),
@@ -241,10 +261,14 @@ impl Workspace {
                     let view = view.clone();
                     move |_, cx| view.update(cx, |v, cx| if v.selected.is_empty() { v.folder_properties(cx) } else { v.properties(cx) })
                 }).enabled(writable && !cloud),
-                Item::action(t!("Tüm grupları genişlet"), MenuIcon::Lucide(L::ChevronsDownUp), {
-                    let view = view.clone();
-                    move |_, cx| view.update(cx, |v, cx| v.toggle_all_groups(cx))
-                }).enabled(view.read(cx).has_groups()),
+                Item::action(
+                    if view.read(cx).all_groups_folded() { t!("Tüm grupları genişlet") } else { t!("Tüm grupları daralt") },
+                    MenuIcon::Lucide(if view.read(cx).all_groups_folded() { L::ChevronsUpDown } else { L::ChevronsDownUp }),
+                    {
+                        let view = view.clone();
+                        move |_, cx| view.update(cx, |v, cx| v.toggle_all_groups(cx))
+                    },
+                ).enabled(view.read(cx).has_groups()).hint("Ctrl+Shift+G"),
             ]);
             let commands = cx.global::<crate::settings::Settings>().toolbar_commands.clone();
             if !commands.is_empty() {

@@ -134,9 +134,38 @@ pub fn apps_use_dark() -> bool {
     dark_from_value(theme_value("AppsUseLightTheme"))
 }
 
+/// What Windows' "Transparency effects" value means: 0 is off, anything else (including missing) is on.
+pub fn transparency_from_value(enabled: Option<u32>) -> bool {
+    enabled != Some(0)
+}
+
+/// Whether Windows transparency effects are turned on. Cached briefly so frame paints do not hit the registry.
+pub fn transparency_enabled() -> bool {
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::time::{SystemTime, UNIX_EPOCH};
+    static LAST_SECS: AtomicU64 = AtomicU64::new(0);
+    static ENABLED: AtomicBool = AtomicBool::new(true);
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    let prev = LAST_SECS.load(Ordering::Relaxed);
+    if now == 0 || now.saturating_sub(prev) >= 2 {
+        let on = transparency_from_value(theme_value("EnableTransparency"));
+        ENABLED.store(on, Ordering::Relaxed);
+        LAST_SECS.store(now, Ordering::Relaxed);
+        return on;
+    }
+    ENABLED.load(Ordering::Relaxed)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn transparency_defaults_on_and_respects_zero() {
+        assert!(transparency_from_value(None));
+        assert!(transparency_from_value(Some(1)));
+        assert!(!transparency_from_value(Some(0)));
+    }
 
     #[test]
     fn a_colour_is_read_as_the_user_writes_it() {

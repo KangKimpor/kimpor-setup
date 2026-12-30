@@ -323,7 +323,7 @@ impl Palette {
         let mut p = Self::for_appearance(crate::settings::theme_override(), || window.appearance());
         let explorer_look = crate::settings::windows_file_explorer_theme();
         if !explorer_look && !p.black {
-            p.apply_finder(crate::settings::materials_available() && window.is_window_active());
+            p.apply_finder(crate::settings::materials_available() && rf_win::accent::transparency_enabled() && window.is_window_active());
         }
         // Windows File Explorer mode follows Windows' own system accent when no custom override is set.
         if explorer_look && rf_win::accent::override_color().is_none()
