@@ -43,6 +43,8 @@ mod gallery;
 mod file_age;
 /// The folded groups of the folders left lately, for Back and Up.
 mod fold_memory;
+/// Background item counting for visible folders in Finder icon view.
+mod item_count;
 /// Columns for any Windows property (the "Diğer sütunlar…" columns).
 pub(crate) mod prop_cols;
 /// The file list and input methods: Chinese, Japanese and Korean names typed in it.
@@ -466,6 +468,123 @@ fn relative_day_in(ms: i64, ctx: &DayCtx) -> (u32, &'static str) {
     }
 }
 
+/// The date sections for Finder mode (`GroupBy::Modified`): Today, Yesterday, Previous 7 Days,
+/// Previous 30 Days, then calendar months, newest first. Future and Unknown match Explorer.
+fn finder_date_group(ms: i64, ctx: &DayCtx) -> (u32, std::borrow::Cow<'static, str>) {
+    use chrono::Datelike;
+    use std::borrow::Cow::{Borrowed, Owned};
+    let Some(t) = ctx.local(ms) else {
+        return (u32::MAX, Borrowed("Bilinmiyor"));
+    };
+    let day = t.date();
+    let days = (ctx.today - day).num_days();
+    match days {
+        d if d < 0 => (0, Borrowed("Gelecekte")),
+        0 => (1, Borrowed("Bugün")),
+        1 => (2, Borrowed("Dün")),
+        2..=7 => (3, Borrowed("Önceki 7 gün")),
+        8..=30 => (4, Borrowed("Önceki 30 gün")),
+        _ => {
+            let y = t.year().clamp(0, 9999) as u32;
+            let m = t.month();
+            let rank = 5 + (10_000 - y) * 12 + (12 - m);
+            let label = format!("{} {y}", crate::i18n::t(MONTHS[(m as usize - 1).min(11)]));
+            (rank, Owned(label))
+        }
+    }
+}
+
+/// Finder-style list view timestamp: `"Today at 18:47"`, `"Yesterday at 21:10"`, `"30 Jun 2026 at 08:39"`.
+fn finder_datetime_at(ms: i64, now: chrono::DateTime<chrono::Local>) -> String {
+    use chrono::{Datelike, TimeZone};
+    if ms == 0 {
+        return String::new();
+    }
+    let chrono::LocalResult::Single(dt) = chrono::Local.timestamp_millis_opt(ms) else {
+        return String::new();
+    };
+    let today = now.date_naive();
+    let day = dt.date_naive();
+    let days = (today - day).num_days();
+    let time = dt.format("%H:%M");
+    match days {
+        0 => format!("{} {time}", crate::t!("Bugün saat")),
+        1 => format!("{} {time}", crate::t!("Dün saat")),
+        _ => {
+            let month_full = crate::i18n::t(MONTHS[(dt.month() as usize - 1).min(11)]);
+            let month_short: String = month_full.chars().take(3).collect();
+            format!("{} {month_short} {} {} {time}", dt.day(), dt.year(), crate::t!("saat"))
+        }
+    }
+}
+
+fn finder_datetime(ms: i64) -> String {
+    finder_datetime_at(ms, chrono::Local::now())
+}
+
+/// List view date formatting: Finder format when in Finder mode and the user left Date format at its default.
+fn item_datetime(ms: i64, finder: bool, date_format: rf_settings::DatePref) -> String {
+    if finder && date_format == rf_settings::DatePref::Application {
+        finder_datetime(ms)
+    } else {
+        format::datetime(ms)
+    }
+}
+
+/// List view kind label: `"Folder"` for folders in Finder mode, otherwise the usual type label.
+fn item_kind_label(e: &rf_core::Entry, finder: bool) -> String {
+    if finder && e.is_dir() {
+        crate::t!("Klasör").to_string()
+    } else {
+        icons::type_label(e)
+    }
+}
+
+/// Item count colour from the Finder redesign spec (`#7F9DFF` dark, `#3458C8` light).
+fn finder_count_color(dark: bool) -> Hsla {
+    if dark { rgb(0x7F9DFF).into() } else { rgb(0x3458C8).into() }
+}
+
+/// Selected pill fill in Finder mode: the window's accent at 22% so selection stands apart from hover.
+fn finder_selection_bg(p: &Palette) -> Hsla {
+    let mut c = p.accent;
+    c.a = 0.22;
+    c
+}
+
+/// Duration of the Finder folder hover-open paper slide animation.
+const FOLDER_OPEN_ANIM: Duration = Duration::from_millis(160);
+
+/// Pure animation curve helper: returns `(progress_0_to_1, still_running)`.
+fn folder_anim_step(from: f32, to: f32, elapsed: Duration, animations_on: bool) -> (f32, bool) {
+    if !animations_on || (from - to).abs() < 0.001 {
+        return (to, false);
+    }
+    let raw = (elapsed.as_secs_f32() / FOLDER_OPEN_ANIM.as_secs_f32()).clamp(0.0, 1.0);
+    if raw >= 1.0 {
+        return (to, false);
+    }
+    let eased = 1.0 - (1.0 - raw).powi(3);
+    (from + (to - from) * eased, true)
+}
+
+/// Apply Downloads' default Finder grouping (by date, newest first) when no user layout is saved.
+fn downloads_default_layout(base: crate::layouts::FolderLayout, finder: bool, is_downloads: bool) -> crate::layouts::FolderLayout {
+    if finder && is_downloads {
+        crate::layouts::FolderLayout {
+            sort: rf_core::SortKey::Modified,
+            desc: true,
+            group: GroupBy::Modified.index(),
+            then: SortThen::NONE,
+            sort_property: None,
+            group_property: None,
+            ..base
+        }
+    } else {
+        base
+    }
+}
+
 /// The calendar year, month and day of a time, for Group by Year, Month and Day.
 fn calendar_parts(ctx: &DayCtx, ms: i64) -> Option<(u32, u32, u32)> {
     use chrono::Datelike;
@@ -547,6 +666,10 @@ struct GridCellCtx {
     heat_now: Option<i64>,
     /// A screen reader is connected: only then do the cells make what it announces after the name (see `a11y_item_description`).
     a11y: bool,
+    /// Finder look is active for this pane (not Explorer, not compact, not Open/Save picker).
+    finder: bool,
+    /// Window display scale factor for sharp SVG folder icons at 125% / 150% / etc.
+    scale: f32,
 }
 
 /// The shaded box behind every other line of the List with Settings → "Alternating row colors", as high as the tiles of the line.
@@ -804,11 +927,16 @@ impl GroupTable<'_> {
 }
 
 /// The group (an index into `table`) of an entry for the keys the entry alone gives.
-fn group_id<'a>(g: GroupBy, e: &'a Entry, ctx: &DayCtx, table: &mut GroupTable<'a>) -> u32 {
+fn group_id<'a>(g: GroupBy, e: &'a Entry, ctx: &DayCtx, table: &mut GroupTable<'a>, finder_dates: bool) -> u32 {
     use std::borrow::Cow::{Borrowed, Owned};
     let day = |table: &mut GroupTable<'a>, ms| {
-        let (rank, label) = relative_day_in(ms, ctx);
-        table.id(rank, true, || Borrowed(label))
+        if finder_dates && g == GroupBy::Modified {
+            let (rank, label) = finder_date_group(ms, ctx);
+            table.id(rank, true, || label)
+        } else {
+            let (rank, label) = relative_day_in(ms, ctx);
+            table.id(rank, true, || Borrowed(label))
+        }
     };
     match g {
         GroupBy::None | GroupBy::Tag | GroupBy::Folder | GroupBy::Property => table.id(0, true, || Borrowed("")),
@@ -1010,8 +1138,19 @@ pub enum FolderEvent {
 /// What a screen reader says after an item's name: what it is, its size and when it changed ("JPEG image, 2.1 MB, 3/12/2026").
 /// `dir_size` is a folder's measured size, when there is one; a folder with none says nothing of size.
 fn a11y_item_description(e: &rf_core::Entry, dir_size: Option<&str>) -> String {
+    a11y_item_description_with_count(e, dir_size, None, false, rf_settings::DatePref::Application)
+}
+
+fn a11y_item_description_with_count(
+    e: &rf_core::Entry,
+    dir_size: Option<&str>,
+    item_count: Option<&str>,
+    finder: bool,
+    date_format: rf_settings::DatePref,
+) -> String {
     let size = if e.is_dir() { dir_size.map(str::to_string) } else { Some(format::size(e.size)) };
-    join_description(&[Some(icons::type_label(e)), size, Some(format::datetime(e.modified_ms))])
+    let count = if e.is_dir() { item_count.map(str::to_string) } else { None };
+    join_description(&[Some(item_kind_label(e, finder)), count, size, Some(item_datetime(e.modified_ms, finder, date_format))])
 }
 
 /// The parts that are there and not empty, joined with commas.
@@ -1510,13 +1649,21 @@ fn compute_view(entries: &[Entry], filter: impl Into<Narrow>, sort: SortSpec, th
 /// `sort_ext`). Without the ranks the view is sorted by name and says so in its `spec` (it is
 /// then not taken for the view of the wanted sort).
 fn compute_view_ranked(entries: &[Entry], filter: impl Into<Narrow>, sort: SortSpec, then: SortThen, group: GroupBy, extra: Extra, ranks: Option<&[u32]>) -> View {
+    compute_view_ranked_mode(entries, filter, sort, then, group, extra, ranks, false)
+}
+
+fn compute_view_ranked_mode(entries: &[Entry], filter: impl Into<Narrow>, sort: SortSpec, then: SortThen, group: GroupBy, extra: Extra, ranks: Option<&[u32]>, finder_dates: bool) -> View {
     let mut all: Vec<u32> = (0..entries.len() as u32).collect();
     let sort = if sort.key.needs_ranks() && ranks.is_none() { SortSpec { key: SortKey::Name, ..sort } } else { sort };
     match ranks {
         Some(r) => sort.sort_indices_ranked(entries, r, &mut all),
         None => sort.sort_indices_then(&then, entries, &mut all),
     }
-    view_from_sorted(entries, Arc::new(all), filter, sort, then, group, extra)
+    view_from_sorted_mode(entries, Arc::new(all), filter, sort, then, group, extra, finder_dates)
+}
+
+fn finder_dates_default() -> bool {
+    !crate::settings::windows_file_explorer_theme() && !crate::settings::compact_window()
 }
 
 /// A folder's entries after the watcher's changes (see `apply_patch`).
@@ -1635,6 +1782,10 @@ type Extra<'a> = Option<&'a dyn Fn(u32) -> (u32, String)>;
 /// [`compute_view`] from entries already in sort order: filtering only (typing in the filter
 /// box of a 100,000-file folder costs a pass over the names, not a sort per keystroke).
 fn view_from_sorted(entries: &[Entry], sorted: Arc<Vec<u32>>, filter: impl Into<Narrow>, sort: SortSpec, then: SortThen, group: GroupBy, extra: Extra) -> View {
+    view_from_sorted_mode(entries, sorted, filter, sort, then, group, extra, false)
+}
+
+fn view_from_sorted_mode(entries: &[Entry], sorted: Arc<Vec<u32>>, filter: impl Into<Narrow>, sort: SortSpec, then: SortThen, group: GroupBy, extra: Extra, finder_dates: bool) -> View {
     let narrow: Narrow = filter.into();
     let mut v: Vec<u32> = narrow.indices(entries, &sorted);
     let mut rows = Vec::new();
@@ -1656,7 +1807,7 @@ fn view_from_sorted(entries: &[Entry], sorted: Arc<Vec<u32>>, filter: impl Into<
                     let (rank, label) = f(i);
                     table.id(rank, false, || label.into())
                 }
-                _ => group_id(group, &entries[i as usize], &ctx, &mut table),
+                _ => group_id(group, &entries[i as usize], &ctx, &mut table, finder_dates),
             })
             .collect();
         // The groups in their order (sorting the few groups, not the entries); groups that compare equal take the same place.
@@ -2509,6 +2660,15 @@ pub struct FolderView {
     search_chips: Option<(SearchMatcher, usize)>,
     /// The layout this tab had before a folder's kind (or the Gallery) laid it out without saving that; put back on leaving.
     layout_before_auto: Option<crate::layouts::FolderLayout>,
+    /// Bounded background item-count cache for visible folders in Finder icon view.
+    item_counts: item_count::ItemCountCache,
+    item_count_polling: bool,
+    /// Currently hovered tile index (`vi`) in grid views for Finder folder-open animation.
+    hovered_tile_vi: Option<usize>,
+    /// Folder path currently having files dragged over it (opens the Finder folder too).
+    drag_hover_dir: Option<PathBuf>,
+    /// Active hover/drag folder-open animations: `path -> (from, to, start)`.
+    folder_open_anims: HashMap<PathBuf, (f32, f32, Instant)>,
 }
 
 /// Cached selection aggregate `(count, total_size, has_dir)` keyed by `(selection_gen, entries_gen)`.
@@ -2983,6 +3143,11 @@ impl FolderView {
             selection_gen: 0,
             selection_summary_cache: SelectionSummaryCache::default(),
             col_filters: ColumnFilters::default(),
+            item_counts: item_count::ItemCountCache::new(),
+            item_count_polling: false,
+            hovered_tile_vi: None,
+            drag_hover_dir: None,
+            folder_open_anims: HashMap::new(),
             col_filters_at: None,
             search_chips: None,
             layout_before_auto: None,
@@ -3439,10 +3604,11 @@ impl FolderView {
         let list_text = crate::settings::list_text_px(window);
         let hover_select = cx.global::<crate::settings::Settings>().select_on_hover;
         let ext = ExtDisplay::from_settings(cx.global::<crate::settings::Settings>());
-        let alternating = cx.global::<crate::settings::Settings>().alternating_rows;
+        let finder = self.finder_mode(cx);
+        let alternating = cx.global::<crate::settings::Settings>().alternating_rows && !finder;
         let heat_now = cx.global::<crate::settings::Settings>().heatmap.then(now_ms);
         let p = Palette::for_window(window);
-        let row_icons = icons::RowIcons::new(cx.global::<crate::settings::Settings>(), p.dark, px(COL_ROW_H));
+        let row_icons = icons::RowIcons::new(cx.global::<crate::settings::Settings>(), p.dark, px(COL_ROW_H)).with_finder(finder);
         // Settings › "Colour file names by type" (issue 2324)
         let name_colors = crate::themes::name_colors(cx.global::<crate::settings::Settings>().file_type_colors, p.dark);
         let compare_marks = self.compare_marks(cx);
@@ -3511,16 +3677,24 @@ impl FolderView {
                     .px_2()
                     .gap_2()
                     .items_center()
-                    .rounded(theme::RADIUS_SM)
+                    .rounded(if finder { rf_ui::tokens::finder::ROW_RADIUS } else { theme::RADIUS_SM })
                     .text_size(list_text)
                     .relative()
                     .when(hand_cursor(cx.global::<crate::settings::Settings>().single_click, is_dir), |d| d.cursor_pointer())
-                    .when(selected, |d| d.bg(theme::selected_item(&p, cx)).child(theme::selection_pill(&p)))
+                    .when(finder && selected, |d| d.bg(finder_selection_bg(&p)).border_1().border_color(p.finder_edge()))
+                    .when(finder && !selected, |d| d.border_1().border_color(transparent_black()))
+                    .when(!finder && selected, |d| d.bg(theme::selected_item(&p, cx)).child(theme::selection_pill(&p)))
                     // Settings → "Alternating row colors", as in Details
                     .when(!selected && alternating && vi % 2 == 1, |d| d.bg(p.stripe()))
                     // the "Recent changes heatmap" (Sort and group menu), as in Details
                     .when_some(heat.filter(|_| !selected), |d, h| d.bg(h))
-                    .when(!selected, |d| d.hover(|s| s.bg(if alternating { p.stripe_hover() } else { p.hover })))
+                    .when(!selected, |d| {
+                        if finder {
+                            d.hover(|s| s.bg(p.finder_pill()).border_color(p.finder_edge()))
+                        } else {
+                            d.hover(|s| s.bg(if alternating { p.stripe_hover() } else { p.hover }))
+                        }
+                    })
                     .child(div().flex_shrink_0().relative().on_mouse_down(MouseButton::Left, cx.listener(|this, _: &MouseDownEvent, _, _| this.icon_hit = true)).child(download_marked(link_marked(
                         faded(picture, dim, row_icons.side),
                         row_icons.side,
@@ -3892,6 +4066,8 @@ impl FolderView {
         // (a customised folder's icon may have changed without its time or attributes: ask for those again; a phone's pictures
         // are kept by keys of their own, which this does not move)
         crate::image_cache::refresh_folder_icons();
+        self.item_counts.clear();
+        self.item_count_polling = false;
         if let Some(p) = self.location().path() {
             rf_win::thumbs::refresh_pictures_of(p);
         }
@@ -4195,6 +4371,11 @@ impl FolderView {
             self.collapsed = folded;
         }
         self.images.update(cx, |c, _| c.cancel_pending());
+        self.item_counts.cancel_pending();
+        self.item_count_polling = false;
+        self.hovered_tile_vi = None;
+        self.drag_hover_dir = None;
+        self.folder_open_anims.clear();
         self.git = None;
         self.git_commits = None;
         self.refresh_git(cx);
@@ -5715,8 +5896,9 @@ impl FolderView {
         self.view_job += 1;
         let (job, entries_gen) = (self.view_job, self.entries_gen);
         let (entries, filter, sort, then, group) = (self.entries.clone(), self.narrow(), self.sort, self.sort_then, self.group);
+        let finder_dates = finder_dates_default() && !self.picking;
         self.view_task = Some(cx.spawn(async move |this, cx| {
-            let view = cx.background_spawn(async move { compute_view(&entries, &filter, sort, then, group, None) }).await;
+            let view = cx.background_spawn(async move { compute_view_ranked_mode(&entries, &filter, sort, then, group, None, None, finder_dates) }).await;
             let _ = this.update(cx, |v, cx| {
                 // (something newer made a view meanwhile: this one is old)
                 if v.view_job != job {
@@ -5755,16 +5937,17 @@ impl FolderView {
             };
             let extra: Extra = if group.needs_extra() { Some(&key) } else { None };
             let narrow = self.narrow();
+            let finder_dates = finder_dates_default() && !self.picking;
             match &self.sorted_cache {
                 _ if self.gallery_months() => gallery::view(&self.entries, narrow, self.sort, self.sort_then),
                 // the same entries in the same order: only the filter or grouping changed
                 Some((sort, generation, sorted)) if *sort == self.sort && *generation == self.entries_gen && sorted.len() == self.entries.len() => {
-                    view_from_sorted(&self.entries, sorted.clone(), &narrow, self.sort, self.sort_then, self.group, extra)
+                    view_from_sorted_mode(&self.entries, sorted.clone(), &narrow, self.sort, self.sort_then, self.group, extra, finder_dates)
                 }
                 _ => {
                     // (ranks for a sort by tag or path; None for every other key)
                     let ranks = self.sortx_ranks();
-                    compute_view_ranked(&self.entries, &narrow, self.sort, self.sort_then, self.group, extra, ranks.as_deref().map(|r| r.as_slice()))
+                    compute_view_ranked_mode(&self.entries, &narrow, self.sort, self.sort_then, self.group, extra, ranks.as_deref().map(|r| r.as_slice()), finder_dates)
                 }
             }
         };
@@ -6345,6 +6528,30 @@ enum KnownKind {
 fn folder_layout_for(p: &Path, s: &crate::settings::Settings, cx: &mut App) -> (crate::layouts::FolderLayout, bool) {
     match crate::layouts::get(p, cx) {
             Some(l) => (l, false),
+            // Finder look: Downloads defaults to Icon view grouped by date (newest first) unless the user saved a layout.
+            None if !s.windows_file_explorer_theme && !s.compact_window && known_kind(p) == Some(KnownKind::Downloads) => {
+                let base = crate::layouts::FolderLayout {
+                    view: match s.default_view {
+                        crate::settings::DefaultView::Grid | crate::settings::DefaultView::Adaptive => 1,
+                        crate::settings::DefaultView::Columns => 2,
+                        crate::settings::DefaultView::List => 4,
+                        crate::settings::DefaultView::Cards => 3,
+                        _ => 0,
+                    },
+                    sort: s.default_sort,
+                    desc: s.default_sort_desc,
+                    dirs_first: folder_order(s, true).0,
+                    files_first: folder_order(s, true).1,
+                    row_size: s.default_row_size.min(ROW_SIZES.len() as u8 - 1),
+                    grid_size: s.default_grid_size.min(GRID_SIZES.len() as u8 - 1),
+                    group: crate::settings_view::group_ix(&s.default_group) as u8,
+                    then: SortThen::from_list(s.default_sort, &s.default_sort_then),
+                    sort_property: None,
+                    group_property: None,
+                    photo_group_off: false,
+                };
+                (downloads_default_layout(base, true, true), false)
+            }
             // Adaptive, like Explorer's folder types: known folders open directly in their template layout before listing
             // so there is no post-list relayout flash (content-based templates still run once listed).
             None if s.default_view == crate::settings::DefaultView::Adaptive && s.folder_auto_templates && detect_template(p, &[], known_dirs()) != FolderTemplate::General => {
@@ -7068,48 +7275,182 @@ impl FolderView {
         cx.notify();
     }
 
-    fn grid_tile_w(&self) -> Pixels {
+    /// True when this pane renders in the Finder glass look (matches `Workspace::finder_window`).
+    fn finder_mode(&self, cx: &App) -> bool {
+        let prefs = cx.global::<crate::settings::Settings>();
+        !prefs.windows_file_explorer_theme && !prefs.compact_window && !self.picking
+    }
+
+    fn grid_gap_x(&self, finder: bool) -> Pixels {
+        if finder && self.grid_style == GridStyle::Tiles { FINDER_GRID_GAP_X } else { GRID_GAP }
+    }
+
+    /// True if `path` sits on a network, removable, or optical drive (skip background item counting).
+    fn is_nonlocal_drive(&self, path: &Path, cx: &App) -> bool {
+        if rf_win::ftp::is_remote(path) || rf_win::sftp::is_sftp(path) || rf_win::drives::is_network_path(path) {
+            return true;
+        }
+        let s = path.to_string_lossy();
+        let letter = s.strip_prefix(r"\\?\").unwrap_or(&s).chars().next();
+        let Some(letter) = letter else { return false };
+        if !s.strip_prefix(r"\\?\").unwrap_or(&s).as_bytes().get(1).is_some_and(|&b| b == b':') {
+            return false;
+        }
+        self.places.read(cx).drives.iter().any(|d| {
+            d.letter.eq_ignore_ascii_case(&letter)
+                && matches!(
+                    d.kind,
+                    rf_win::DriveKind::Network | rf_win::DriveKind::Removable | rf_win::DriveKind::Optical
+                )
+        })
+    }
+
+    /// Look up or enqueue a background item count for a visible folder in Finder icon view.
+    fn visible_folder_count(&mut self, path: &Path, e: &Entry, cx: &mut Context<Self>) -> Option<usize> {
+        if !item_count::can_count_folder(path, e, self.is_nonlocal_drive(path, cx)) {
+            return None;
+        }
+        let key = item_count::CountKey::new(
+            path.to_path_buf(),
+            e.modified_ms,
+            self.filter.show_hidden,
+            self.filter.show_system,
+            self.filter.dot_hidden,
+        );
+        match self.item_counts.request(key) {
+            Some(item_count::CountState::Count(n)) => Some(n),
+            Some(item_count::CountState::Unavailable) => None,
+            None => {
+                self.pump_item_counts(cx);
+                None
+            }
+        }
+    }
+
+    fn pump_item_counts(&mut self, cx: &mut Context<Self>) {
+        if self.item_count_polling {
+            return;
+        }
+        let batch = self.item_counts.drain_ready();
+        if batch.is_empty() {
+            return;
+        }
+        self.item_count_polling = true;
+        let current_gen = self.item_counts.generation_token();
+        let cancel = self.cancel.clone();
+        for (key, epoch) in batch {
+            let current_gen = current_gen.clone();
+            let cancel = cancel.clone();
+            let task = cx.background_spawn(async move {
+                let res = item_count::count_visible_children(&key, epoch, &current_gen, Some(&cancel));
+                (key, epoch, res)
+            });
+            cx.spawn(async move |this, cx| {
+                let (key, epoch, res) = task.await;
+                let _ = this.update(cx, |v, cx| {
+                    v.item_count_polling = false;
+                    if let Some(state) = res {
+                        if v.item_counts.finish(key, state, epoch) {
+                            cx.notify();
+                        }
+                    }
+                    v.pump_item_counts(cx);
+                });
+            })
+            .detach();
+        }
+    }
+
+    /// Compute the 0.0..=1.0 open progress for a Finder folder icon and schedule the next frame if animating.
+    fn folder_open_progress(&mut self, path: &Path, target_open: bool, window: &mut Window) -> f32 {
+        let target = if target_open { 1.0 } else { 0.0 };
+        let animations_on = crate::settings::animations();
+        if !animations_on {
+            self.folder_open_anims.remove(path);
+            return target;
+        }
+        let now = Instant::now();
+        let (from, to, start) = match self.folder_open_anims.get(path).copied() {
+            Some((f, t, s)) if (t - target).abs() < 0.001 => (f, t, s),
+            Some((f, t, s)) => {
+                let (cur, _) = folder_anim_step(f, t, now.saturating_duration_since(s), true);
+                let next = (cur, target, now);
+                self.folder_open_anims.insert(path.to_path_buf(), next);
+                next
+            }
+            None if target_open => {
+                let next = (0.0, 1.0, now);
+                self.folder_open_anims.insert(path.to_path_buf(), next);
+                next
+            }
+            None => return 0.0,
+        };
+        let (progress, running) = folder_anim_step(from, to, now.saturating_duration_since(start), true);
+        if running {
+            window.request_animation_frame();
+        } else if !target_open {
+            self.folder_open_anims.remove(path);
+        }
+        progress
+    }
+
+    fn grid_tile_w_mode(&self, finder: bool) -> Pixels {
         match self.grid_style {
-            GridStyle::Tiles => px(GRID_SIZES[self.grid_size as usize].0),
+            GridStyle::Tiles => px(grid_size_entry(finder, self.grid_size as usize).0),
             GridStyle::Cards => px(300.),
             GridStyle::List => px(self.list_tile_w),
             // (what is not a picture is drawn as the Grid's smallest tile)
             GridStyle::Photos => px(photos::OTHER_W),
         }
     }
+    fn grid_tile_w(&self) -> Pixels {
+        self.grid_tile_w_mode(finder_dates_default() && !self.picking)
+    }
     /// The width a tile of the Grid or the Cards is drawn with: the chosen size's, or with Settings › "Tiles fill the row" an equal
     /// share of the row, so that no empty strip is left at the right until one more tile fits (issue 3845).
     fn grid_cell_w(&self, cx: &App) -> Pixels {
-        let w = self.grid_tile_w();
+        let finder = self.finder_mode(cx);
+        let w = self.grid_tile_w_mode(finder);
         let fill = matches!(self.grid_style, GridStyle::Tiles | GridStyle::Cards) && cx.global::<crate::settings::Settings>().grid_fill_width;
-        if fill { px(filled_tile_w(f32::from(w), f32::from(self.content_width) - 12., self.grid_cols.max(1), f32::from(GRID_GAP))) } else { w }
+        let gap = f32::from(self.grid_gap_x(finder));
+        if fill { px(filled_tile_w(f32::from(w), f32::from(self.content_width) - 12., self.grid_cols.max(1), gap)) } else { w }
     }
     /// How many tiles the Grid puts in a row at the width the list has now.
-    fn grid_cols_now(&self) -> usize {
-        (((self.content_width - px(12.)) / (self.grid_tile_w() + GRID_GAP)).floor() as usize).max(1)
+    fn grid_cols_now_mode(&self, finder: bool) -> usize {
+        let gap = self.grid_gap_x(finder);
+        (((self.content_width - px(12.) + gap) / (self.grid_tile_w_mode(finder) + gap)).floor() as usize).max(1)
     }
-    fn grid_row_h(&self) -> Pixels {
+    fn grid_cols_now(&self) -> usize {
+        self.grid_cols_now_mode(finder_dates_default() && !self.picking)
+    }
+    fn grid_row_h_mode(&self, finder: bool) -> Pixels {
         match self.grid_style {
             GridStyle::Photos => px(photos::OTHER_PITCH),
             // (the size line under the name, when it is on, is one more line of the name's height: issue 841)
             GridStyle::Tiles => px(tile_row_h(
-                GRID_SIZES[self.grid_size as usize].1 - if crate::settings::compact_items() { COMPACT_TILE_SAVE } else { 0. },
+                grid_size_entry(finder, self.grid_size as usize).1 - if crate::settings::compact_items() { COMPACT_TILE_SAVE } else { 0. },
                 extra_name_lines() + usize::from(crate::settings::tile_size_line()),
                 self.name_line,
             )),
             GridStyle::Cards => px(CARD_ROW_H),
             // (Settings › Compact spacing: lower lines, as Details' rows are; it did not touch the List, a Discord report)
-            GridStyle::List => px(if crate::settings::compact_items() { LIST_ROW_COMPACT } else { LIST_ROW }),
+            GridStyle::List => px(if finder { f32::from(rf_ui::tokens::finder::FILE_ROW) } else if crate::settings::compact_items() { LIST_ROW_COMPACT } else { LIST_ROW }),
         }
     }
-    fn grid_thumb_px(&self) -> u32 {
+    fn grid_row_h(&self) -> Pixels {
+        self.grid_row_h_mode(finder_dates_default() && !self.picking)
+    }
+    fn grid_thumb_px_mode(&self, finder: bool) -> u32 {
         match self.grid_style {
-            GridStyle::Tiles => GRID_SIZES[self.grid_size as usize].2,
+            GridStyle::Tiles => grid_size_entry(finder, self.grid_size as usize).2,
             GridStyle::Cards => 96,
             GridStyle::List => 32,
             // (a picture's own thumbnail is asked for at its row's size, `photo_cell`; this is for the tiles of the others)
             GridStyle::Photos => GRID_SIZES[0].2,
         }
+    }
+    fn grid_thumb_px(&self) -> u32 {
+        self.grid_thumb_px_mode(finder_dates_default() && !self.picking)
     }
 
     /// The details list's empty strip on its right, for this list's width (see [`details_gutter`]).
@@ -7118,6 +7459,9 @@ impl FolderView {
     }
 
     pub fn row_h(&self) -> Pixels {
+        if finder_dates_default() && !self.picking {
+            return rf_ui::tokens::finder::FILE_ROW;
+        }
         let sizes = if crate::settings::compact_items() {
             &COMPACT_ROW_SIZES
         } else if crate::settings::explorer_metrics() {
@@ -7324,10 +7668,12 @@ impl FolderView {
             compare_marks: self.compare_marks(cx),
             heat_now: cx.global::<crate::settings::Settings>().heatmap.then(now_ms),
             a11y: window.is_a11y_active(),
+            finder: self.finder_mode(cx),
+            scale: window.scale_factor(),
         };
         // Settings → "Alternating row colors": every other line across all the columns, under them, from the left padding to the
         // last column's end or the view's right edge
-        let alternating = cx.global::<crate::settings::Settings>().alternating_rows;
+        let alternating = cx.global::<crate::settings::Settings>().alternating_rows && !g.finder;
         let stripe_w = px(total.max(width) - 2. * LIST_PAD_LEFT);
         let stripes: Vec<Div> = (1..rows.min(count))
             .step_by(2)
@@ -7542,6 +7888,30 @@ impl FolderView {
     fn grid_header(&self, label: &SharedString, n: usize, row: usize, height: Pixels, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
         let key = label.to_string();
         let p = *p;
+        let finder = self.finder_mode(cx);
+        if finder {
+            return h_flex()
+                .id(("ggrp", row))
+                .w_full()
+                .h(height)
+                .px_2()
+                .pt(px(8.))
+                .pb(px(6.))
+                .gap(px(6.))
+                .items_center()
+                .text_size(px(13.5))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(p.text_secondary)
+                .border_b_1()
+                .border_color(p.divider)
+                .cursor_pointer()
+                .hover(|s| s.text_color(p.text))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(cx.listener(move |this, _, _, cx| this.select_group(&key, cx)))
+                .child(self.group_arrow(label, cx))
+                .child(crate::i18n::td(label))
+                .into_any_element();
+        }
         h_flex()
             .id(("ggrp", row))
             .w_full()
@@ -7589,6 +7959,8 @@ impl FolderView {
             compare_marks: self.compare_marks(cx),
             heat_now: cx.global::<crate::settings::Settings>().heatmap.then(now_ms),
             a11y: window.is_a11y_active(),
+            finder: self.finder_mode(cx),
+            scale,
         };
         for u in range {
             if u >= layout.total {
@@ -7645,19 +8017,23 @@ impl FolderView {
             }
         }
         let hover_select = cx.global::<crate::settings::Settings>().select_on_hover;
-        let alternating = cx.global::<crate::settings::Settings>().alternating_rows;
+        let finder = self.finder_mode(cx);
+        let alternating = cx.global::<crate::settings::Settings>().alternating_rows && !finder;
         let p = Palette::for_window(window);
         let cols = self.grid_cols.max(1);
-        let (tile_w, row_h, thumb_px) = (self.grid_cell_w(cx), self.grid_row_h(), self.grid_thumb_px());
+        let (tile_w, row_h, thumb_px) = (self.grid_cell_w(cx), self.grid_row_h_mode(finder), self.grid_thumb_px_mode(finder));
         let style = self.grid_style;
         let visual_px = match style {
+            GridStyle::Tiles if finder => px(thumb_px as f32),
             GridStyle::Tiles | GridStyle::Photos => px(thumb_px as f32 * TILE_VISUAL),
             GridStyle::Cards => px(60.),
             GridStyle::List => px(20.),
         };
+        let gap_x = self.grid_gap_x(finder);
+        let scale = window.scale_factor();
         // the picture is asked for at the screen's pixels: at 150 % and more the tile shows more pixels than the size step's own,
         // and a folder (Windows' own picture of it) came out blurred (issue 253)
-        let thumb_px = picture_px(thumb_px, visual_px, window.scale_factor());
+        let thumb_px = picture_px(thumb_px, visual_px, scale);
         let ext = ExtDisplay::from_settings(cx.global::<crate::settings::Settings>());
         let renamed = self.renamed.clone();
         let units = self.grid_grouped().then(|| self.grid_units_now());
@@ -7667,7 +8043,7 @@ impl FolderView {
         let mut out = Vec::with_capacity(range.len());
         let (_, slice_h) = self.grid_slices();
         let compare_marks = self.compare_marks(cx);
-        let mut g = GridCellCtx { hover_select, p, tile_w, row_h, thumb_px, style, visual_px, ext, renamed, hover: p.hover, compare_marks, heat_now: cx.global::<crate::settings::Settings>().heatmap.then(now_ms), a11y: window.is_a11y_active() };
+        let mut g = GridCellCtx { hover_select, p, tile_w, row_h, thumb_px, style, visual_px, ext, renamed, hover: p.hover, compare_marks, heat_now: cx.global::<crate::settings::Settings>().heatmap.then(now_ms), a11y: window.is_a11y_active(), finder, scale };
         // the row of tiles (by its first tile) that the lines above have drawn already
         let mut drawn = None;
         for row in range {
@@ -7698,8 +8074,8 @@ impl FolderView {
             let mut r = h_flex()
                 .relative()
                 .w_full()
-                .h(self.grid_row_h())
-                .gap(GRID_GAP)
+                .h(row_h)
+                .gap(gap_x)
                 .items_start()
                 .when(striped, |d| d.child(list_stripe(&p, row_h).top_0().left_0().right_0()));
             for c in 0..len {
@@ -7716,17 +8092,27 @@ impl FolderView {
 
     /// One tile of the grid, in any of its looks, for the visible index `vi` (`part`: the slice of its row in the grouped Grid).
     fn grid_cell(&mut self, vi: usize, part: Option<usize>, g: &GridCellCtx, window: &mut Window, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
-        let GridCellCtx { p, tile_w, thumb_px, style, visual_px, ext: ext_display, .. } = *g;
+        let GridCellCtx { p, tile_w, thumb_px, style, visual_px, ext: ext_display, finder, scale, .. } = *g;
         let list_text = crate::settings::list_text_px(window);
         let renamed = &g.renamed;
         let &ei = self.visible.get(vi)?;
+        let item_path = self.path_of(ei);
+        let is_dir_entry = self.entries[ei as usize].is_dir();
+        // Finder icon view: count direct visible children on a background thread for visible folders only.
+        let finder_count_label: Option<String> = (finder && style == GridStyle::Tiles && is_dir_entry)
+            .then(|| {
+                let path = item_path.as_ref()?;
+                let e_clone = self.entries[ei as usize].clone();
+                self.visible_folder_count(path, &e_clone, cx).map(item_count::format_count)
+            })
+            .flatten();
         // a folder's size on its card, as the Size column has it (issue 568): measured with Settings › "Calculate folder sizes",
         // otherwise only one measured already
         // (a folder's size for a card, and for a tile with the size line on)
         let card_dir_size: Option<String> = ((style == GridStyle::Cards || (style == GridStyle::Tiles && crate::settings::tile_size_line()))
-            && self.entries[ei as usize].is_dir()
+            && is_dir_entry
             && !self.location().path().is_some_and(crate::archive_view::is_browsable_path))
-        .then(|| self.path_of(ei))
+        .then(|| item_path.clone())
         .flatten()
         .and_then(|path| {
             let calc = self.folder_sizes_here(cx) || cx.global::<crate::settings::Settings>().folder_sizes_everything;
@@ -7735,10 +8121,53 @@ impl FolderView {
         });
         let e = &self.entries[ei as usize];
         let selected = self.selected.contains(&ei);
-        let parent = self.parent_of(ei);
-        let cat = parent.map_or_else(|| icons::category(e), |d| self.images.update(cx, |c, cx| c.entry_category(d, e, cx)));
+        let parent = self.parent_of(ei).map(Path::to_path_buf);
+        let cat = parent.as_deref().map_or_else(|| icons::category(e), |d| self.images.update(cx, |c, cx| c.entry_category(d, e, cx)));
         // (hidden, a cloud file not on this PC, or cut: issue 201)
-        let dim = e.is_hidden() || e.is_cloud_placeholder() || (crate::cut_marks::any() && self.path_of(ei).is_some_and(|p| crate::cut_marks::is_cut(&p)));
+        let dim = e.is_hidden() || e.is_cloud_placeholder() || (crate::cut_marks::any() && item_path.as_ref().is_some_and(|p| crate::cut_marks::is_cut(p)));
+        // Plain folders in Finder look use `assets/finder/folder.svg` and animate open on hover/drag-over.
+        let use_finder_folder = finder
+            && is_dir_entry
+            && parent.as_deref().is_none_or(|d| self.images.update(cx, |c, cx| c.plain_finder_folder(d, e, cx)));
+        let finder_folder_visual: Option<AnyElement> = if use_finder_folder {
+            let logical_w = f32::from(visual_px);
+            let aspect = crate::brand::finder_folder_aspect();
+            let logical_h = logical_w / aspect;
+            let h_px = crate::brand::finder_folder_height_px(logical_w, scale);
+            let hovered = self.hovered_tile_vi == Some(vi)
+                || self.grid_hover.is_some_and(|(h, _)| h == vi)
+                || (self.drag_hover_dir.is_some() && item_path.as_ref() == self.drag_hover_dir.as_ref());
+            let progress = match item_path.clone() {
+                Some(path) if style != GridStyle::List => self.folder_open_progress(&path, hovered, window),
+                _ => 0.0,
+            };
+            if progress <= 0.001 {
+                crate::brand::finder_folder_image(h_px).map(|im| {
+                    img(im).w(px(logical_w)).h(px(logical_h)).flex_shrink_0().object_fit(ObjectFit::Contain).into_any_element()
+                })
+            } else if progress >= 0.999 {
+                crate::brand::finder_folder_open_image(h_px).map(|im| {
+                    img(im).w(px(logical_w)).h(px(logical_h)).flex_shrink_0().object_fit(ObjectFit::Contain).into_any_element()
+                })
+            } else {
+                crate::brand::finder_folder_layers(h_px).map(|layers| {
+                    let paper_drop = (1.0 - progress) * (14.0 / 108.0) * logical_h;
+                    div()
+                        .relative()
+                        .w(px(logical_w))
+                        .h(px(logical_h))
+                        .flex_shrink_0()
+                        .child(img(layers.back).absolute().inset_0().size_full().object_fit(ObjectFit::Contain))
+                        .child(img(layers.paper).absolute().left_0().top(px(paper_drop)).w(px(logical_w)).h(px(logical_h)).object_fit(ObjectFit::Contain))
+                        .child(img(layers.front_closed).absolute().inset_0().size_full().opacity(1.0 - progress).object_fit(ObjectFit::Contain))
+                        .child(img(layers.front_open).absolute().inset_0().size_full().opacity(progress).object_fit(ObjectFit::Contain))
+                        .into_any_element()
+                })
+            }
+        } else {
+            None
+        };
+        let e = &self.entries[ei as usize];
         // Settings → "Show thumbnails" off (or, for the List layout alone, its "in the List layout too"): the file type's icon
         // instead of a preview
         let thumbs_on = {
@@ -7746,17 +8175,21 @@ impl FolderView {
             s.thumbnails_for(e.is_dir()) && (style != GridStyle::List || s.list_thumbnails)
         };
         // the pixels the picture's box has on this screen: a picture that comes bigger is made to fit them (issue 253)
-        let box_px = (f32::from(visual_px) * window.scale_factor()).ceil() as u32;
-        let thumb = parent.and_then(|d| {
-            self.images.update(cx, |c, cx| {
-                if thumbs_on {
-                    c.thumbnail_fit(d, e, thumb_px, box_px, cx)
-                } else {
-                    // (the tile's own size: the 32 px list icon stretched over a tile was blurred, issue 253)
-                    c.icon_sized(d, e, thumb_px, cx)
-                }
+        let box_px = (f32::from(visual_px) * scale).ceil() as u32;
+        let thumb = if finder_folder_visual.is_some() {
+            None
+        } else {
+            parent.as_deref().and_then(|d| {
+                self.images.update(cx, |c, cx| {
+                    if thumbs_on {
+                        c.thumbnail_fit(d, e, thumb_px, box_px, cx)
+                    } else {
+                        // (the tile's own size: the 32 px list icon stretched over a tile was blurred, issue 253)
+                        c.icon_sized(d, e, thumb_px, cx)
+                    }
+                })
             })
-        });
+        };
         // an item of a shell folder with no file on disk (a phone's, through Windows' portable devices): the shell's own picture of it
         // by its parsing name, a photo's or a video's thumbnail as Explorer shows it (issue 1192: only the type's icon was drawn)
         let thumb = thumb.or_else(|| {
@@ -7771,9 +8204,9 @@ impl FolderView {
         // Settings › "Windows' icons while pictures load": until the tile's own picture comes, Windows' icon for the type (one for
         // every plain folder, one per file type) instead of ours
         // (an item with no folder, a phone's, has no Windows icon to wait for: ours stays, issue 5740)
-        let placeholder = thumb.is_none() && parent.is_some() && cx.global::<crate::settings::Settings>().windows_placeholder_icons.applies(e.is_dir());
+        let placeholder = finder_folder_visual.is_none() && thumb.is_none() && parent.is_some() && cx.global::<crate::settings::Settings>().windows_placeholder_icons.applies(e.is_dir());
         let thumb = if placeholder {
-            parent.and_then(|d| self.images.update(cx, |c, cx| c.windows_icon(d, e, thumb_px, cx)))
+            parent.as_deref().and_then(|d| self.images.update(cx, |c, cx| c.windows_icon(d, e, thumb_px, cx)))
         } else {
             thumb
         };
@@ -7786,28 +8219,31 @@ impl FolderView {
         if style == GridStyle::Photos && !e.is_dir() && matches!(cat, Category::Image | Category::Video) {
             return Some(self.photo_cell(vi, ei, part, thumb, placeholder, cat, dim, g, cx));
         }
-        let is_thumb = !placeholder && icons::has_thumbnail(e);
+        let is_thumb = finder_folder_visual.is_none() && !placeholder && icons::has_thumbnail(e);
         // a tagged item keeps the color of its first tag as a dot on its icon's corner (the sidebar tree and the Details list have
         // it too: issue 1011)
         let tag_dot = self.path_of(ei).and_then(|p| crate::tags::first_color(&p, cx));
         // (and the picture's own drawn size inside the square box: the corner play mark sits on the picture, not on the box)
-        let (visual, drawn_px, pic): (AnyElement, Pixels, (Pixels, Pixels)) = match thumb {
-            Some(im) => {
-                // The picture's own proportions, fitted to the square box by hand: a portrait picture (a phone's video) kept the box's
-                // width and took its height from its proportions, out of the tile, whatever `ObjectFit::Contain` was asked for.
-                let size = im.size(0);
-                let (iw, ih) = ((size.width.0 as f32).max(1.0), (size.height.0 as f32).max(1.0));
-                let (fw, fh) = if iw >= ih { (visual_px, visual_px * (ih / iw)) } else { (visual_px * (iw / ih), visual_px) };
-                // an animated pack icon needs an element id: GPUI keeps the frame it is on in that element's state
-                let animated = im.frame_count() > 1;
-                let pic = img(im).w(fw).h(fh).flex_shrink_0().object_fit(ObjectFit::Contain).when(is_thumb, |i| i.rounded(px(4.)));
-                let pic = if animated { pic.id(("anim-icon", ei as usize)).into_any_element() } else { pic.into_any_element() };
-                (pic, visual_px, (fw, fh))
-            }
-            None => {
-                let side = visual_px * icon::TILE_FALLBACK;
-                (icons::loading_icon(side, p.dark, (!placeholder).then_some(cat)), side, (visual_px, visual_px))
-            }
+        let (visual, drawn_px, pic): (AnyElement, Pixels, (Pixels, Pixels)) = match finder_folder_visual {
+            Some(el) => (el, visual_px, (visual_px, px(f32::from(visual_px) / crate::brand::finder_folder_aspect()))),
+            None => match thumb {
+                Some(im) => {
+                    // The picture's own proportions, fitted to the square box by hand: a portrait picture (a phone's video) kept the box's
+                    // width and took its height from its proportions, out of the tile, whatever `ObjectFit::Contain` was asked for.
+                    let size = im.size(0);
+                    let (iw, ih) = ((size.width.0 as f32).max(1.0), (size.height.0 as f32).max(1.0));
+                    let (fw, fh) = if iw >= ih { (visual_px, visual_px * (ih / iw)) } else { (visual_px * (iw / ih), visual_px) };
+                    // an animated pack icon needs an element id: GPUI keeps the frame it is on in that element's state
+                    let animated = im.frame_count() > 1;
+                    let pic = img(im).w(fw).h(fh).flex_shrink_0().object_fit(ObjectFit::Contain).when(is_thumb, |i| i.rounded(px(4.)));
+                    let pic = if animated { pic.id(("anim-icon", ei as usize)).into_any_element() } else { pic.into_any_element() };
+                    (pic, visual_px, (fw, fh))
+                }
+                None => {
+                    let side = visual_px * icon::TILE_FALLBACK;
+                    (icons::loading_icon(side, p.dark, (!placeholder).then_some(cat)), side, (visual_px, visual_px))
+                }
+            },
         };
         let visual = faded(visual, dim, drawn_px);
         // a video's thumbnail looked like a picture's: a small play mark in its corner (issue 452)
@@ -7999,6 +8435,7 @@ impl FolderView {
             None => div()
                 .w_full()
                 .text_size(list_text)
+                .when(finder && style == GridStyle::Tiles, |d| d.font_weight(FontWeight::MEDIUM))
                 .line_height(px(self.name_line))
                 .text_center()
                 .line_clamp(2 + extra_name_lines())
@@ -8012,17 +8449,22 @@ impl FolderView {
                 .into_any_element(),
         };
         let facts = (style == GridStyle::Cards).then(|| {
-            let mut f = vec![icons::type_label(e).to_string()];
+            let mut f = vec![item_kind_label(e, finder)];
             if !e.is_dir() {
                 f.push(format::size(e.size));
             } else if let Some(size) = card_dir_size.clone() {
                 f.push(size);
             }
-            f.push(format::datetime(e.modified_ms));
+            f.push(item_datetime(e.modified_ms, finder, cx.global::<crate::settings::Settings>().date_format));
             f
         });
+        // Finder icon view: show item count under folder name in the spec's count colour (`#7F9DFF` dark / `#3458C8` light).
+        let count_line = (finder && style == GridStyle::Tiles && !renaming_here)
+            .then_some(finder_count_label.as_ref())
+            .flatten()
+            .map(|s| div().w_full().text_size(px(11.)).line_height(px(14.)).text_center().text_color(finder_count_color(p.dark)).whitespace_nowrap().overflow_hidden().text_ellipsis().child(s.clone()));
         // Settings › "Size under the name" (discussion 529): a file's size, a folder's when it is known
-        let size_line = (style == GridStyle::Tiles && !renaming_here && crate::settings::tile_size_line())
+        let size_line = (style == GridStyle::Tiles && !renaming_here && count_line.is_none() && crate::settings::tile_size_line())
             .then(|| if e.is_dir() { card_dir_size.clone() } else { Some(format::size(e.size)) })
             .flatten()
             .map(|s| div().w_full().text_xs().line_height(px(self.name_line)).text_center().text_color(p.text_tertiary).whitespace_nowrap().child(s));
@@ -8085,6 +8527,15 @@ impl FolderView {
                 v_flex().px_1().py(px(2.)).items_center().child(div().size(visual_px).relative().flex().items_center().justify_center().child(visual).when_some(tag_dot, |d, c| d.child(crate::tags::corner_dot(c, p.card_bg)))).child(beside_name(label, mark)).children(size_line)
             }
             // (Photos has no tile of this kind: its pictures are `photo_cell`s, what is not a picture is drawn as Tiles)
+            GridStyle::Tiles | GridStyle::Photos if finder && style == GridStyle::Tiles => v_flex()
+                .pt(px(10.))
+                .px(px(6.))
+                .pb(px(8.))
+                .items_center()
+                .child(div().size(visual_px).relative().flex().items_center().justify_center().child(visual).when_some(tag_dot, |d, c| d.child(crate::tags::corner_dot(c, p.card_bg))))
+                .child(div().w_full().mt(px(7.)).child(beside_name(label, mark)))
+                .children(count_line)
+                .children(size_line),
             GridStyle::Tiles | GridStyle::Photos => v_flex()
                 .p_1()
                 .gap_1()
@@ -8132,7 +8583,8 @@ impl FolderView {
                 .children(mark),
         }
         };
-        let a11y = (name_text.to_string(), g.a11y.then(|| a11y_item_description(e, card_dir_size.as_deref())));
+        let date_fmt = cx.global::<crate::settings::Settings>().date_format;
+        let a11y = (name_text.to_string(), g.a11y.then(|| a11y_item_description_with_count(e, card_dir_size.as_deref(), finder_count_label.as_deref(), finder, date_fmt)));
         Some(self.finish_cell(base, vi, ei, part, g, corner_check, false, renaming_here, a11y, cx))
     }
 
@@ -8214,10 +8666,17 @@ impl FolderView {
     /// What every tile of the grid shares once its inside is made (`base`): its box, selection look, mouse and drag handling.
     #[allow(clippy::too_many_arguments)]
     fn finish_cell(&self, base: Div, vi: usize, ei: u32, part: Option<usize>, g: &GridCellCtx, corner_check: Option<Stateful<Div>>, mark_in_corner: bool, renaming_here: bool, a11y: (String, Option<String>), cx: &mut Context<Self>) -> Stateful<Div> {
-        let GridCellCtx { hover_select, p, tile_w, row_h, hover, .. } = *g;
+        let GridCellCtx { hover_select, p, tile_w, row_h, hover, finder, style, .. } = *g;
         let e = &self.entries[ei as usize];
         let selected = self.selected.contains(&ei);
         let is_cursor = self.cursor == Some(vi);
+        let pill_radius = if finder {
+            if style == GridStyle::List { rf_ui::tokens::finder::ROW_RADIUS } else { rf_ui::tokens::finder::TILE_RADIUS }
+        } else {
+            theme::RADIUS
+        };
+        let sel_bg = if finder { finder_selection_bg(&p) } else { theme::selected_item(&p, cx) };
+        let sel_border = if finder { p.finder_edge() } else { p.selection_border };
         // the mark of a compared split tab (Shift+F2) on a Photos picture: in the top right corner, as the checkbox is in the top left
         // one (the picture is the whole cell; the other tiles have it beside the name)
         let compare_mark = mark_in_corner.then(|| g.compare_marks.as_ref().and_then(|m| self.compare_mark_of(m, ei)).map(|m| compare::badge(m, vi))).flatten();
@@ -8235,21 +8694,33 @@ impl FolderView {
             .h(row_h - px(4.))
             .when_some(corner_check, |d, c| d.relative().child(div().absolute().top(px(5.)).left(px(5.)).child(c)))
             .when_some(compare_mark, |d, m| d.relative().child(div().absolute().top(px(5.)).right(px(5.)).child(m)))
-            .rounded(theme::RADIUS)
+            .rounded(pill_radius)
             // tiles: quiet fill + a thin accent outline (a pill would read as a crop)
             // (while it is renamed the text box's frame is the only one: two frames, one inside the other, discussion 610)
-            .when(selected && !renaming_here, |d| d.bg(theme::selected_item(&p, cx)).border_1().border_color(p.selection_border))
-            .when(selected && renaming_here, |d| d.bg(theme::selected_item(&p, cx)).border_1().border_color(transparent_black()))
+            .when(selected && !renaming_here, |d| d.bg(sel_bg).border_1().border_color(sel_border))
+            .when(selected && renaming_here, |d| d.bg(sel_bg).border_1().border_color(transparent_black()))
             .when(!selected, |d| d.border_1().border_color(transparent_black()))
             // the keyboard cursor during a Ctrl+arrow walk: an inner accent ring, and a stronger accent wash on a selected item (see
             // `focus_ring`); laid inside the tile, so nothing in it moves
             .when(is_cursor && self.focus_walk && !renaming_here, |d| {
-                d.when(selected, |d| d.bg(focus_walk_fill(&p))).relative().child(focus_ring(&p, theme::RADIUS))
+                d.when(selected, |d| d.bg(focus_walk_fill(&p))).relative().child(focus_ring(&p, pill_radius))
             })
             // the "Recent changes heatmap" (Sort and group menu): the tile's whole box, under the hover
             .when_some(g.heat_now.filter(|_| !selected).and_then(|now| entry_heat(e, now, p.dark)), |d, h| d.bg(h))
-            .when(!selected && part.is_none(), |d| d.hover(|s| s.bg(hover)))
-            .when(!selected && part.is_some() && self.grid_hover.is_some_and(|(h, _)| h == vi), |d| d.bg(hover))
+            .when(!selected && part.is_none(), |d| {
+                if finder {
+                    d.hover(|s| s.bg(p.finder_pill()).border_color(p.finder_edge()))
+                } else {
+                    d.hover(|s| s.bg(hover))
+                }
+            })
+            .when(!selected && part.is_some() && self.grid_hover.is_some_and(|(h, _)| h == vi), |d| {
+                if finder {
+                    d.bg(p.finder_pill()).border_color(p.finder_edge())
+                } else {
+                    d.bg(hover)
+                }
+            })
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, ev: &MouseDownEvent, window, cx| this.on_row_mouse_down(vi, ev, window, cx)),
@@ -8676,6 +9147,15 @@ impl FolderView {
     /// in, and "select on hover" hears only the tile's own coming and going.
     fn cell_hover(&mut self, vi: usize, on: bool, sliced: bool, hover_select: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.flip_hover(vi, on, window, cx);
+        let prev_hover = self.hovered_tile_vi;
+        if on {
+            self.hovered_tile_vi = Some(vi);
+        } else if self.hovered_tile_vi == Some(vi) {
+            self.hovered_tile_vi = None;
+        }
+        if prev_hover != self.hovered_tile_vi && self.finder_mode(cx) {
+            cx.notify();
+        }
         if !sliced {
             self.item_hover(vi, on, window, cx);
             if hover_select {
@@ -9068,8 +9548,11 @@ impl FolderView {
                 }
                 ViewMode::Grid => {
                     let (pt, pl) = (8.0, 6.0);
-                    let cw = f32::from(self.grid_cell_w(cx) + GRID_GAP);
-                    let rh = f32::from(self.grid_row_h());
+                    let finder = self.finder_mode(cx);
+                    let tile_w = f32::from(self.grid_cell_w(cx));
+                    let gap_x = f32::from(self.grid_gap_x(finder));
+                    let cw = tile_w + gap_x;
+                    let rh = f32::from(self.grid_row_h_mode(finder));
                     let cols = self.grid_cols.max(1);
                     // the list's own pitch for its lines, as Details takes it (issue 5105)
                     let contents_h = self.scroll.0.borrow().last_item_size.map(|s| f32::from(s.contents.height));
@@ -9117,17 +9600,8 @@ impl FolderView {
                         }
                     } else if y1 >= pt && x1 >= pl {
                         let rh = marquee_pitch(contents_h, n.div_ceil(cols) + self.tail, rh);
-                        let r0 = ((y0 - pt).max(0.0) / rh) as usize;
-                        let r1 = ((y1 - pt) / rh) as usize;
-                        let c0 = ((x0 - pl).max(0.0) / cw) as usize;
-                        let c1 = (((x1 - pl) / cw) as usize).min(cols - 1);
-                        for r in r0..=r1 {
-                            for c in c0..=c1 {
-                                let vi = r * cols + c;
-                                if vi < n {
-                                    sel.insert(self.visible[vi]);
-                                }
-                            }
+                        for vi in finder_marquee_hit(x0, y0, x1, y1, tile_w, gap_x, rh, cols, n, pl, pt) {
+                            sel.insert(self.visible[vi]);
                         }
                     }
                 }
@@ -9656,7 +10130,7 @@ impl FolderView {
     }
 
     /// The "Calculate size" link of a folder: the disk is walked, whatever Everything said, network drives included.
-    fn measure_by_hand(&mut self, dir: PathBuf, cx: &mut Context<Self>) {
+    pub(crate) fn measure_by_hand(&mut self, dir: PathBuf, cx: &mut Context<Self>) {
         self.size_walk_only.insert(dir.clone());
         self.folder_sizes.remove(&dir);
         self.folder_size(dir, cx);
@@ -11117,12 +11591,13 @@ impl FolderView {
             };
             d
         };
+        let finder = self.finder_mode(cx);
         h_flex()
-            .h(px(if cx.global::<crate::settings::Settings>().windows_file_explorer_theme { 32. } else { 30. }))
+            .h(if finder { rf_ui::tokens::finder::FILE_ROW } else { px(if cx.global::<crate::settings::Settings>().windows_file_explorer_theme { 32. } else { 30. }) })
             .pl(px(10.))
             .pr(px(10. + self.gutter()))
             .overflow_hidden()
-            .text_xs()
+            .map(|d| if finder { d.text_size(rf_ui::tokens::finder::LABEL) } else { d.text_xs() })
             .border_b_1()
             .border_color(p.divider)
             .on_drag_move(cx.listener(|this, e: &DragMoveEvent<ColumnResize>, _, cx| {
@@ -11483,7 +11958,10 @@ impl FolderView {
         let list_text = crate::settings::list_text_px(window);
         let search_mode = self.is_search();
         let prefs = cx.global::<crate::settings::Settings>();
-        let row_icons = icons::RowIcons::new(prefs, p.dark, self.row_h());
+        let finder = self.finder_mode(cx);
+        let date_format = prefs.date_format;
+        let row_h = if finder { rf_ui::tokens::finder::FILE_ROW } else { self.row_h() };
+        let row_icons = icons::RowIcons::new(prefs, p.dark, row_h).with_finder(finder);
         let ext = ExtDisplay::from_settings(prefs);
         // Settings › "Colour file names by type" (issue 2324)
         let name_colors = crate::themes::name_colors(prefs.file_type_colors, p.dark);
@@ -11495,7 +11973,7 @@ impl FolderView {
         if self.marquee.is_none() {
             self.name_targets.clear();
         }
-        let alternating = prefs.alternating_rows;
+        let alternating = prefs.alternating_rows && !finder;
         let size_step = prefs.size_column_unit.step();
         let single_click = prefs.single_click;
         // (see render_col_rows)
@@ -11519,7 +11997,6 @@ impl FolderView {
         let name_w = self.name_fixed(cx);
         let h_off = self.h_off;
         let grouped = self.grouped();
-        let row_h = self.row_h();
         // The age badge is a small box of one width for every age (as One Commander has it), a few pixels shorter than the row,
         // wide enough for "10 min" with the edge it has on glass.
         let age_badge_h = (f32::from(row_h) - 4.).min(22.);
@@ -11538,28 +12015,52 @@ impl FolderView {
                     Some(Row::Item(vi)) => vi,
                     Some(Row::Header(label, n)) => {
                         let key = label.to_string();
-                        out.push(
-                            h_flex()
-                                .id(("grp", r))
-                                .w_full()
-                                .h(row_h)
-                                .px_2()
-                                .pt_2()
-                                .gap_2()
-                                .items_center()
-                                .text_xs()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(p.text_secondary)
-                                .cursor_pointer()
-                                .hover(|s| s.text_color(p.text))
-                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                                .on_click(cx.listener(move |this, _, _, cx| this.select_group(&key, cx)))
-                                .child(self.group_arrow(&label, cx))
-                                .child(crate::i18n::td(&label))
-                                .child(div().text_color(p.text_tertiary).child(format!("{n}")))
-                                .child(div().flex_1().h(px(1.)).bg(p.divider))
-                                .into_any_element(),
-                        );
+                        if finder {
+                            out.push(
+                                h_flex()
+                                    .id(("grp", r))
+                                    .w_full()
+                                    .h(row_h)
+                                    .px_2()
+                                    .gap(px(6.))
+                                    .items_center()
+                                    .text_size(px(13.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(p.text_secondary)
+                                    .border_b_1()
+                                    .border_color(p.divider)
+                                    .cursor_pointer()
+                                    .hover(|s| s.text_color(p.text))
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                    .on_click(cx.listener(move |this, _, _, cx| this.select_group(&key, cx)))
+                                    .child(self.group_arrow(&label, cx))
+                                    .child(crate::i18n::td(&label))
+                                    .into_any_element(),
+                            );
+                        } else {
+                            out.push(
+                                h_flex()
+                                    .id(("grp", r))
+                                    .w_full()
+                                    .h(row_h)
+                                    .px_2()
+                                    .pt_2()
+                                    .gap_2()
+                                    .items_center()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(p.text_secondary)
+                                    .cursor_pointer()
+                                    .hover(|s| s.text_color(p.text))
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                    .on_click(cx.listener(move |this, _, _, cx| this.select_group(&key, cx)))
+                                    .child(self.group_arrow(&label, cx))
+                                    .child(crate::i18n::td(&label))
+                                    .child(div().text_color(p.text_tertiary).child(format!("{n}")))
+                                    .child(div().flex_1().h(px(1.)).bg(p.divider))
+                                    .into_any_element(),
+                            );
+                        }
                         continue;
                     }
                     None => break,
@@ -11805,13 +12306,16 @@ impl FolderView {
                 .px(px(4.))
                 // only the ends of a run of selected rows are rounded; the rows between them are square so the fill is one block
                 // (a row that is not selected keeps its rounded hover and stripes)
-                .when(!selected || !sel_above, |d| d.rounded_tl(theme::RADIUS_SM).rounded_tr(theme::RADIUS_SM))
-                .when(!selected || !sel_below, |d| d.rounded_bl(theme::RADIUS_SM).rounded_br(theme::RADIUS_SM))
+                .when(finder, |d| d.rounded(rf_ui::tokens::finder::ROW_RADIUS))
+                .when(!finder && (!selected || !sel_above), |d| d.rounded_tl(theme::RADIUS_SM).rounded_tr(theme::RADIUS_SM))
+                .when(!finder && (!selected || !sel_below), |d| d.rounded_bl(theme::RADIUS_SM).rounded_br(theme::RADIUS_SM))
                 .items_center()
                 .text_size(list_text)
                 .relative()
                 .when(!names_only && hand, |d| d.cursor_pointer())
-                .when(selected, |d| d.bg(theme::selected_item(&p, cx)).child(theme::selection_pill_joined(&p, sel_above, sel_below)))
+                .when(finder && selected, |d| d.bg(finder_selection_bg(&p)).border_1().border_color(p.finder_edge()))
+                .when(finder && !selected, |d| d.border_1().border_color(transparent_black()))
+                .when(!finder && selected, |d| d.bg(theme::selected_item(&p, cx)).child(theme::selection_pill_joined(&p, sel_above, sel_below)))
                 // Settings → "Alternating row colors": by the visible index, which counts the rows as they are drawn (folded groups'
                 // rows are not in it), so the shading does not move when the list scrolls
                 // (any hovered row takes the stripe's hover: the plain hover was the stripe's own shade, a hovered plain row looked
@@ -11819,16 +12323,22 @@ impl FolderView {
                 .when(!selected && alternating && vi % 2 == 1, |d| d.bg(p.stripe()))
                 // the "Recent changes heatmap" (Sort and group menu): over the stripe, under the hover
                 .when_some(heat.filter(|_| !selected), |d, h| d.bg(h))
-                .when(!selected, |d| d.hover(|s| s.bg(if alternating { p.stripe_hover() } else { p.hover })))
+                .when(!selected, |d| {
+                    if finder {
+                        d.hover(|s| s.bg(p.finder_pill()).border_color(p.finder_edge()))
+                    } else {
+                        d.hover(|s| s.bg(if alternating { p.stripe_hover() } else { p.hover }))
+                    }
+                })
                 // the keyboard cursor during a Ctrl+arrow walk: an inner accent ring laid over the row, so it never shifts the row's
                 // content or pill (issue 276), and a stronger accent wash on a selected row (see `focus_ring`)
                 .when(is_cursor && self.focus_walk, |d| {
-                    d.when(selected, |d| d.bg(focus_walk_fill(&p))).child(focus_ring(&p, theme::RADIUS_SM))
+                    d.when(selected, |d| d.bg(focus_walk_fill(&p))).child(focus_ring(&p, if finder { rf_ui::tokens::finder::ROW_RADIUS } else { theme::RADIUS_SM }))
                 })
                 // the focused one of several outside a focus walk: quiet accent outline, an overlay as above (issue 276)
                 // (with Total Commander's keys the arrows walk too, so the ring above covers its cursor)
                 .when(!self.focus_walk && cursor_outline(is_cursor, selected, self.selected.len(), false, self.tc_on), |d| {
-                    d.child(div().absolute().inset_0().rounded(theme::RADIUS_SM).border_1().border_color(p.selection_border))
+                    d.child(div().absolute().inset_0().rounded(if finder { rf_ui::tokens::finder::ROW_RADIUS } else { theme::RADIUS_SM }).border_1().border_color(p.selection_border))
                 })
                 .on_mouse_down(
                     MouseButton::Left,
@@ -11960,7 +12470,7 @@ impl FolderView {
                         .whitespace_nowrap()
                         .overflow_hidden()
                         .text_ellipsis()
-                        .child(Self::held_text(format::datetime(e.modified_ms), cx))
+                        .child(Self::held_text(item_datetime(e.modified_ms, finder, date_format), cx))
                         .into_any_element()
                     })));
                     cells.extend(show_created.then(|| (ColKey::Created, {
@@ -11973,7 +12483,7 @@ impl FolderView {
                         .whitespace_nowrap()
                         .overflow_hidden()
                         .text_ellipsis()
-                        .child(Self::held_text(format::datetime(e.created_ms), cx))
+                        .child(Self::held_text(item_datetime(e.created_ms, finder, date_format), cx))
                         .into_any_element()
                     })));
                     cells.extend(show_type.then(|| (ColKey::Kind,
@@ -11987,7 +12497,7 @@ impl FolderView {
                         .overflow_hidden()
                         .text_ellipsis()
                         .child(Self::held_text(
-                            if search_mode { self.parent_of(ei).map(|d| d.to_string_lossy().into_owned()).unwrap_or_default() } else { icons::type_label(e) },
+                            if search_mode { self.parent_of(ei).map(|d| d.to_string_lossy().into_owned()).unwrap_or_default() } else { item_kind_label(e, finder) },
                             cx,
                         ))
                         .into_any_element(),
@@ -11995,6 +12505,8 @@ impl FolderView {
                     if show_size {
                     let cell = div().w(px(cw[3])).flex_shrink_0().px_2().flex().justify_end().whitespace_nowrap().overflow_hidden();
                     let cell = match calc_link {
+                        // Finder look: show "--" for unmeasured folders; "Calculate size" stays in the context menu.
+                        Some(_) if finder => cell.text_color(p.text_secondary).text_ellipsis().child(Self::held_text("--", cx)),
                         // "Boyutu hesapla": measures just this folder (doesn't select the row)
                         Some(dir) => cell.child(
                             div()
@@ -15069,6 +15581,7 @@ fn static_column(
 }
 
 const GRID_GAP: Pixels = px(4.);
+const FINDER_GRID_GAP_X: Pixels = px(10.);
 /// The List filled column by column: room above its rows and left of its first column.
 const LIST_PAD_TOP: f32 = 8.;
 const LIST_PAD_LEFT: f32 = 6.;
@@ -15123,6 +15636,57 @@ const LIST_WIDTHS: [f32; 4] = [180., 240., 320., 420.];
 /// Grid sizes (Ctrl+= / Ctrl+-): tile width, row height, thumbnail pixels. A row is high enough for the picture and two whole lines
 /// of the name (see `tile_name_room`).
 pub(crate) const GRID_SIZES: [(f32, f32, u32); 8] = [(76., 102., 64), (92., 114., 80), (124., 150., 128), (172., 204., 192), (236., 276., 272), (412., 456., 512), (604., 648., 768), (796., 848., 1024)];
+/// Finder icon view size steps: index 2 (the default) has 112 px wide tiles and 68 px icons, matching the spec mock.
+pub(crate) const FINDER_GRID_SIZES: [(f32, f32, u32); 8] = [(76., 100., 44), (94., 118., 56), (112., 136., 68), (144., 170., 96), (196., 226., 144), (300., 338., 240), (460., 502., 384), (640., 686., 544)];
+
+fn grid_size_entry(finder: bool, index: usize) -> (f32, f32, u32) {
+    let table = if finder { &FINDER_GRID_SIZES } else { &GRID_SIZES };
+    table[index.min(table.len() - 1)]
+}
+
+/// Rubber-band hit test for a uniform grid of tiles (matching rendered `tile_w`, horizontal `gap_x`, and `row_h`).
+fn finder_marquee_hit(
+    x0: f32,
+    y0: f32,
+    x1: f32,
+    y1: f32,
+    tile_w: f32,
+    gap_x: f32,
+    row_h: f32,
+    cols: usize,
+    n: usize,
+    pad_left: f32,
+    pad_top: f32,
+) -> Vec<usize> {
+    let mut hits = Vec::new();
+    if cols == 0 || n == 0 || tile_w <= 0.0 || row_h <= 0.0 {
+        return hits;
+    }
+    let pitch_x = tile_w + gap_x;
+    let r0 = ((y0 - pad_top).max(0.0) / row_h) as usize;
+    let r1 = ((y1 - pad_top).max(0.0) / row_h) as usize;
+    let c0 = ((x0 - pad_left).max(0.0) / pitch_x) as usize;
+    let c1 = (((x1 - pad_left).max(0.0) / pitch_x) as usize).min(cols - 1);
+    for r in r0..=r1 {
+        let ty0 = pad_top + r as f32 * row_h;
+        let ty1 = ty0 + row_h - 4.0;
+        if y1 < ty0 || y0 > ty1 {
+            continue;
+        }
+        for c in c0..=c1 {
+            let tx0 = pad_left + c as f32 * pitch_x;
+            let tx1 = tx0 + tile_w;
+            if x1 < tx0 || x0 > tx1 {
+                continue;
+            }
+            let vi = r * cols + c;
+            if vi < n {
+                hits.push(vi);
+            }
+        }
+    }
+    hits
+}
 /// The height of one line of a tile's name. It is set on the label instead of left to the toolkit's default (1.618 of the text size,
 /// 19.4 px): two such lines were higher than the room under the picture, and the second one was cut in half at the tile's edge
 /// with "Compact items" on (a Discord report).
@@ -17414,6 +17978,7 @@ fn file_drop_target(row: Stateful<Div>, target: PathBuf, is_dir: bool, p: &Palet
     let (color, border) = (p.selection, p.accent);
     let hover_target = target.clone();
     let slot = spring.as_ref().map(|v| crate::spring_load::Slot::List(v.entity_id()));
+    let drop_spring = spring.clone();
     row.drag_over::<ExternalPaths>(move |s, paths, _, cx| {
         if valid_item_drop(paths.paths(), &hover_target, is_dir) {
             let bg = match slot {
@@ -17427,7 +17992,7 @@ fn file_drop_target(row: Stateful<Div>, target: PathBuf, is_dir: bool, p: &Palet
             s
         }
     })
-    .on_drag_move::<ExternalPaths>({
+        .on_drag_move::<ExternalPaths>({
         let target = target.clone();
         move |ev, window, cx| {
             let inside = ev.bounds.contains(&ev.event.position);
@@ -17438,6 +18003,18 @@ fn file_drop_target(row: Stateful<Div>, target: PathBuf, is_dir: bool, p: &Palet
                         let _ = view.update(cx, |v, cx| v.navigate(Location::Path(dir.clone()), cx));
                     }
                 };
+                let drag_dir = target.clone();
+                let _ = view.update(cx, |v, cx| {
+                    if inside {
+                        if v.drag_hover_dir.as_ref() != Some(&drag_dir) {
+                            v.drag_hover_dir = Some(drag_dir);
+                            cx.notify();
+                        }
+                    } else if v.drag_hover_dir.as_ref() == Some(&drag_dir) {
+                        v.drag_hover_dir = None;
+                        cx.notify();
+                    }
+                });
                 crate::spring_load::hover(crate::spring_load::Slot::List(view.entity_id()), &target, ev, inside, window, cx, &open);
             }
             if !inside {
@@ -17459,6 +18036,13 @@ fn file_drop_target(row: Stateful<Div>, target: PathBuf, is_dir: bool, p: &Palet
         }
     })
     .on_drop(move |paths: &ExternalPaths, window, cx| {
+        if let Some(view) = &drop_spring {
+            let _ = view.update(cx, |v, cx| {
+                if v.drag_hover_dir.take().is_some() {
+                    cx.notify();
+                }
+            });
+        }
         if !valid_item_drop(paths.paths(), &target, is_dir) {
             return;
         }
@@ -18597,6 +19181,127 @@ mod search_narrow_tests {
         assert_eq!(narrow.indices(&entries, &[3, 2, 1, 0]), [0]);
         let narrow = Narrow { filter: Filter { query: "kind:picture".into(), ..Default::default() }, cols: ColumnFilters::default() };
         assert_eq!(narrow.indices(&entries, &[3, 2, 1, 0]), [3, 2, 0]);
+    }
+
+    #[test]
+    fn finder_date_groups_split_at_midnight_seven_thirty_and_months() {
+        use chrono::TimeZone;
+        let at = |y: i32, m: u32, d: u32, h: u32, min: u32| {
+            chrono::Local.with_ymd_and_hms(y, m, d, h, min, 0).single().unwrap()
+        };
+        let now = at(2026, 12, 30, 14, 0);
+        let ctx = super::DayCtx::new(now);
+        let g = |dt: chrono::DateTime<chrono::Local>| super::finder_date_group(dt.timestamp_millis(), &ctx);
+
+        // Today vs Yesterday boundary right at local midnight.
+        let today_start = at(2026, 12, 30, 0, 0);
+        let yesterday_end = at(2026, 12, 29, 23, 59);
+        assert_eq!(g(today_start).1.as_ref(), "Bugün");
+        assert_eq!(g(yesterday_end).1.as_ref(), "Dün");
+        assert!(g(today_start).0 < g(yesterday_end).0);
+
+        // Previous 7 Days (days 2..=7) and Previous 30 Days (days 8..=30).
+        let d2 = at(2026, 12, 28, 23, 59);
+        let d7 = at(2026, 12, 23, 0, 1);
+        let d8 = at(2026, 12, 22, 23, 59);
+        let d30 = at(2026, 11, 30, 0, 1);
+        assert_eq!(g(d2).1.as_ref(), "Önceki 7 gün");
+        assert_eq!(g(d7).1.as_ref(), "Önceki 7 gün");
+        assert_eq!(g(d8).1.as_ref(), "Önceki 30 gün");
+        assert_eq!(g(d30).1.as_ref(), "Önceki 30 gün");
+
+        // Older than 30 days groups by month, newest first, across year boundary.
+        let nov_2026 = at(2026, 11, 29, 12, 0);
+        let oct_2026 = at(2026, 10, 15, 12, 0);
+        let dec_2025 = at(2025, 12, 31, 23, 59);
+        assert_eq!(g(nov_2026).1.as_ref(), "Kasım 2026");
+        assert_eq!(g(oct_2026).1.as_ref(), "Ekim 2026");
+        assert_eq!(g(dec_2025).1.as_ref(), "Aralık 2025");
+        assert!(g(d30).0 < g(nov_2026).0);
+        assert!(g(nov_2026).0 < g(oct_2026).0);
+        assert!(g(oct_2026).0 < g(dec_2025).0);
+
+        // Unknown timestamp sorts last.
+        assert_eq!(super::finder_date_group(0, &ctx).1.as_ref(), "Bilinmiyor");
+        assert!(g(dec_2025).0 < super::finder_date_group(0, &ctx).0);
+    }
+
+    #[test]
+    fn downloads_defaults_to_date_grouping_only_without_user_choice() {
+        let base = crate::layouts::FolderLayout {
+            view: 1,
+            sort: rf_core::SortKey::Name,
+            desc: false,
+            dirs_first: true,
+            files_first: false,
+            row_size: 1,
+            grid_size: 2,
+            group: super::GroupBy::None.index(),
+            then: rf_core::SortThen::NONE,
+            sort_property: None,
+            group_property: None,
+            photo_group_off: false,
+        };
+        let dl = super::downloads_default_layout(base.clone(), true, true);
+        assert_eq!(dl.view, 1, "stays icon view");
+        assert_eq!(dl.sort, rf_core::SortKey::Modified);
+        assert!(dl.desc);
+        assert_eq!(dl.group, super::GroupBy::Modified.index());
+
+        let other = super::downloads_default_layout(base.clone(), true, false);
+        assert_eq!(other.group, super::GroupBy::None.index(), "other folders stay ungrouped");
+
+        let explorer = super::downloads_default_layout(base, false, true);
+        assert_eq!(explorer.group, super::GroupBy::None.index(), "Explorer look unchanged");
+    }
+
+    #[test]
+    fn finder_marquee_hit_test_follows_tile_width_and_gap() {
+        // 112 wide tiles, 10 px horizontal gap, 136 row height, 4 cols, 6 items.
+        let hit = |x0, y0, x1, y1| super::finder_marquee_hit(x0, y0, x1, y1, 112.0, 10.0, 136.0, 4, 6, 6.0, 8.0);
+        // Inside first tile (x: 6..118, y: 8..140)
+        assert_eq!(hit(20.0, 20.0, 40.0, 40.0), vec![0]);
+        // Inside horizontal gap between tile 0 and tile 1 (x: 119..127)
+        assert_eq!(hit(119.0, 20.0, 127.0, 40.0), Vec::<usize>::new());
+        // Inside second tile (x: 128..240)
+        assert_eq!(hit(130.0, 20.0, 160.0, 40.0), vec![1]);
+        // Spanning first two tiles across two rows (items 0, 1, 4, 5)
+        assert_eq!(hit(20.0, 20.0, 160.0, 180.0), vec![0, 1, 4, 5]);
+        // Right side of row 1 has no items (items stop at index 5)
+        assert_eq!(hit(280.0, 160.0, 400.0, 200.0), Vec::<usize>::new());
+        // Default Finder icon size step is 112 wide, 68 icon.
+        let (w, _h, icon) = super::grid_size_entry(true, super::DEFAULT_GRID_SIZE as usize);
+        assert_eq!((w, icon), (112.0, 68));
+    }
+
+    #[test]
+    fn finder_folder_hover_animation_respects_animations_toggle() {
+        let (p0, r0) = super::folder_anim_step(0.0, 1.0, std::time::Duration::from_millis(0), true);
+        assert_eq!(p0, 0.0);
+        assert!(r0);
+        let (pmid, rmid) = super::folder_anim_step(0.0, 1.0, std::time::Duration::from_millis(80), true);
+        assert!(pmid > 0.5 && pmid < 1.0 && rmid);
+        let (pend, rend) = super::folder_anim_step(0.0, 1.0, std::time::Duration::from_millis(160), true);
+        assert_eq!(pend, 1.0);
+        assert!(!rend);
+        // Animations off snaps immediately.
+        let (poff, roff) = super::folder_anim_step(0.0, 1.0, std::time::Duration::from_millis(0), false);
+        assert_eq!(poff, 1.0);
+        assert!(!roff);
+    }
+
+    #[test]
+    fn finder_datetime_formats_today_yesterday_and_older() {
+        use chrono::TimeZone;
+        let at = |y: i32, m: u32, d: u32, h: u32, min: u32| {
+            chrono::Local.with_ymd_and_hms(y, m, d, h, min, 0).single().unwrap()
+        };
+        let now = at(2026, 12, 30, 20, 0);
+        assert_eq!(super::finder_datetime_at(0, now), "");
+        assert!(super::finder_datetime_at(at(2026, 12, 30, 18, 47).timestamp_millis(), now).ends_with("18:47"));
+        assert!(super::finder_datetime_at(at(2026, 12, 29, 21, 10).timestamp_millis(), now).ends_with("21:10"));
+        let older = super::finder_datetime_at(at(2026, 6, 30, 8, 39).timestamp_millis(), now);
+        assert!(older.starts_with("30 ") && older.contains("2026") && older.ends_with("08:39"), "{older}");
     }
 }
 

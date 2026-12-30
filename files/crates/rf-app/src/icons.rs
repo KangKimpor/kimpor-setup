@@ -4,7 +4,7 @@
 use crate::t;
 use crate::image_cache::ImageCache;
 use crate::settings::{PlaceholderIconsPref, Settings};
-use gpui::{AnyElement, App, Entity, InteractiveElement, IntoElement, Pixels, Styled, img, px};
+use gpui::{AnyElement, App, Entity, InteractiveElement, IntoElement, Pixels, Styled, StyledImage, img, px};
 #[cfg(windows)]
 use gpui::{ParentElement, div};
 use rf_core::Entry;
@@ -22,6 +22,7 @@ pub struct RowIcons {
     dark: bool,
     /// The square the icons are drawn in (see [`row_icon_side`]).
     pub side: Pixels,
+    finder: bool,
 }
 
 /// How wide the icon of a list row is, `row_h` the row's height: 16 px, and with a larger "Text size" as much larger as the text is
@@ -54,7 +55,13 @@ mod row_icon_tests {
 impl RowIcons {
     pub fn new(settings: &Settings, dark: bool, row_h: Pixels) -> Self {
         // (only a folder's row shows what is in it; a file's is its icon either way)
-        Self { previews: settings.thumbnails_for(true), windows: settings.windows_placeholder_icons, dark, side: row_icon_side(row_h) }
+        Self { previews: settings.thumbnails_for(true), windows: settings.windows_placeholder_icons, dark, side: row_icon_side(row_h), finder: false }
+    }
+
+    /// Opt this list/column view into plain Finder folder icons (excluded in Explorer, compact, and picker windows).
+    pub fn with_finder(mut self, finder: bool) -> Self {
+        self.finder = finder;
+        self
     }
 
     fn fallback(&self, is_dir: bool, classify: impl FnOnce() -> Category) -> Option<Category> {
@@ -62,6 +69,28 @@ impl RowIcons {
     }
 
     pub fn render(&self, images: &Entity<ImageCache>, dir: Option<&Path>, e: &Entry, animated_row: Option<usize>, cx: &mut App) -> AnyElement {
+        if self.finder && e.is_dir() {
+            let plain = match dir {
+                Some(d) => images.update(cx, |cache, cx| cache.plain_finder_folder(d, e, cx)),
+                None => true,
+            };
+            if plain {
+                let scale = crate::image_cache::ui_scale();
+                let logical_w = f32::from(self.side);
+                let h_px = crate::brand::finder_folder_height_px(logical_w, scale);
+                if let Some(im) = crate::brand::finder_folder_image(h_px) {
+                    let h = px(logical_w / crate::brand::finder_folder_aspect());
+                    return div()
+                        .size(self.side)
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(img(im).w(self.side).h(h).object_fit(gpui::ObjectFit::Contain))
+                        .into_any_element();
+                }
+            }
+        }
         let Some(dir) = dir else {
             // (no folder to ask Windows about, a phone's items: nothing is on its way, so ours is drawn whatever "Windows' icons
             // while pictures load" says; issue 5740: every row of a phone's folder was blank)
@@ -420,7 +449,7 @@ mod category_tests {
             (P::Files, Some(Category::Folder), None),
             (P::All, None, None),
         ] {
-            let rows = RowIcons { previews: true, windows, dark: false, side: gpui::px(16.) };
+            let rows = RowIcons { previews: true, windows, dark: false, side: gpui::px(16.), finder: false };
             assert_eq!(rows.fallback(true, || folder.expect("unexpected folder lookup")), folder);
             assert_eq!(rows.fallback(false, || file.expect("unexpected file probe")), file);
         }
