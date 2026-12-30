@@ -268,6 +268,7 @@ impl Workspace {
             menu_action(t!("Üst klasör  (Alt+↑)"), L::ArrowUp, GoUp, view.read(cx).location().parent().is_some()),
             menu_action(t!("Yenile  (F5)"), L::RotateCw, Refresh, true),
             menu_action(t!("Adres"), L::FolderOpen, FocusAddress, true).hint("Ctrl+L"),
+            menu_action(t!("Sekmeler"), L::Layers, SearchTabs, true).hint("Ctrl+Shift+A"),
             menu_action(t!("Komut paleti  (Ctrl+Shift+P)"), L::SquareChevronRight, ToggleCommandPalette, true),
             menu_action(t!("Kenar çubuğu"), L::PanelLeft, ToggleSidebar, true).checked(self.sidebar_open),
             menu_action(t!("Yer imleri çubuğu"), L::Bookmark, ToggleBookmarksBar, true).checked(cx.global::<crate::settings::Settings>().bookmarks_bar),
