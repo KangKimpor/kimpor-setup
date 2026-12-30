@@ -19,7 +19,7 @@ use gpui_platform_windows::hybrid;
 use crate::gpui_platform_windows::hybrid;
 
 use crate::fluent_menu::{self, Item, Menu, MenuIcon};
-use crate::select_box::{Choice, select_box};
+use crate::select_box::{Choice, select_box_compact as select_box};
 use crate::i18n::Lang;
 use crate::settings::{
     self, AnimPref, BackdropPref, ClickPref, DatePref, DefaultView, DeletePref, DialogPlacement, FolderAnimPref, IconThemePref, IdePref, InactiveTabStyle, PlaceholderIconsPref,
@@ -128,8 +128,157 @@ struct Ui {
     filter_page: Option<Sub>,
     /// The window draws the list of pages in its own sidebar and the page's name in its toolbar ([`set_nav_hosted`]).
     nav_hosted: bool,
+    /// Cached per-category search hit counts matching `counts_key`, so `render_sidebar` and `render` share them.
+    counts_key: Option<(String, Option<crate::settings_changed::Filter>, Option<Sub>, Lang)>,
+    search_counts: Option<HashMap<nav::Cat, usize>>,
 }
 impl Global for Ui {}
+
+// ---------------------------------------------------------------- Finder Settings glass tokens
+
+pub(crate) const SETTINGS_ROW_RADIUS: Pixels = px(9.);
+pub(crate) const SETTINGS_GROUP_RADIUS: Pixels = px(12.);
+
+fn is_glass_light(p: &Palette) -> bool {
+    !p.dark && (p.liquid || p.content_bg.a < 0.99)
+}
+
+pub(crate) fn settings_glass_edge(p: &Palette) -> Hsla {
+    if p.dark {
+        rgba(0xffffff33).into()
+    } else if is_glass_light(p) {
+        rgba(0xffffffd9).into()
+    } else {
+        rgba(0x0000001a).into()
+    }
+}
+
+pub(crate) fn settings_group_edge(p: &Palette) -> Hsla {
+    // Half strength of the glass edge.
+    if p.dark {
+        rgba(0xffffff1a).into()
+    } else if is_glass_light(p) {
+        rgba(0xffffff6c).into()
+    } else {
+        rgba(0x00000014).into()
+    }
+}
+
+pub(crate) fn settings_group_bg(p: &Palette) -> Hsla {
+    if p.dark {
+        rgba(0xffffff0d).into()
+    } else if is_glass_light(p) {
+        rgba(0xffffff73).into()
+    } else {
+        rgba(0x00000008).into()
+    }
+}
+
+pub(crate) fn settings_hairline(p: &Palette) -> Hsla {
+    if p.dark { rgba(0xffffff1a).into() } else { rgba(0x0000001a).into() }
+}
+
+pub(crate) fn settings_pill_fill(p: &Palette) -> Hsla {
+    if p.dark {
+        rgba(0xffffff0b).into()
+    } else if is_glass_light(p) {
+        rgba(0xffffff6b).into()
+    } else {
+        rgba(0x0000000c).into()
+    }
+}
+
+pub(crate) fn settings_capsule_fill(p: &Palette) -> Hsla {
+    if p.dark {
+        rgba(0xffffff0d).into()
+    } else if is_glass_light(p) {
+        rgba(0xffffff61).into()
+    } else {
+        rgba(0x0000000a).into()
+    }
+}
+
+pub(crate) fn settings_segment_bg(p: &Palette) -> Hsla {
+    if p.dark {
+        rgba(0xffffff29).into()
+    } else if is_glass_light(p) {
+        rgba(0xffffffd9).into()
+    } else {
+        rgb(0xffffff).into()
+    }
+}
+
+pub(crate) fn settings_switch_off(p: &Palette) -> Hsla {
+    if p.dark { rgba(0xffffff29).into() } else { rgba(0x00000026).into() }
+}
+
+fn light_glass_shadow(p: &Palette) -> Option<Vec<BoxShadow>> {
+    (!p.dark).then(|| {
+        vec![BoxShadow {
+            color: rgba(0x00000018).into(),
+            offset: point(px(0.), px(1.)),
+            blur_radius: px(2.5),
+            spread_radius: px(0.),
+            inset: false,
+        }]
+    })
+}
+
+fn settings_count_color(p: &Palette) -> Hsla {
+    if p.dark { rgb(0x7f9dff).into() } else { rgb(0x3458c8).into() }
+}
+
+/// Helper to wrap a slice of rows in a single translucent glass settings group with hairlines between them.
+pub(crate) fn group_box(p: &Palette, rows: Vec<AnyElement>) -> AnyElement {
+    let hairline = settings_hairline(p);
+    let mut box_el = v_flex()
+        .w_full()
+        .rounded(SETTINGS_GROUP_RADIUS)
+        .bg(settings_group_bg(p))
+        .border_1()
+        .border_color(settings_group_edge(p))
+        .overflow_hidden();
+    for (i, row) in rows.into_iter().enumerate() {
+        if i > 0 {
+            box_el = box_el.child(div().mx(px(14.)).h(px(1.)).bg(hairline));
+        }
+        box_el = box_el.child(row);
+    }
+    box_el.into_any_element()
+}
+
+// ---------------------------------------------------------------- category icons (full colour SVGs)
+
+fn cat_icon_bytes(cat: Cat) -> &'static [u8] {
+    match cat {
+        Cat::Overview => include_bytes!("../assets/settings/overview.svg"),
+        Cat::Windows => include_bytes!("../assets/settings/windows.svg"),
+        Cat::Appearance => include_bytes!("../assets/settings/appearance.svg"),
+        Cat::Tabs => include_bytes!("../assets/settings/tabs.svg"),
+        Cat::Files => include_bytes!("../assets/settings/files.svg"),
+        Cat::ContextMenu => include_bytes!("../assets/settings/context-menu.svg"),
+        Cat::Input => include_bytes!("../assets/settings/input.svg"),
+        Cat::Search => include_bytes!("../assets/settings/search.svg"),
+        Cat::Look => include_bytes!("../assets/settings/previews.svg"),
+        Cat::Advanced => include_bytes!("../assets/settings/system.svg"),
+        Cat::About => include_bytes!("../assets/settings/about.svg"),
+        Cat::Shell | Cat::Addons => include_bytes!("../assets/settings/system.svg"),
+    }
+}
+
+fn cat_icon_image(cat: Cat, scale_factor: f32) -> Option<std::sync::Arc<gpui::RenderImage>> {
+    use std::sync::{Arc, Mutex, OnceLock};
+    let size_px = (20.0 * scale_factor).round().max(1.0) as u32;
+    static CACHE: OnceLock<Mutex<HashMap<(Cat, u32), Option<Arc<gpui::RenderImage>>>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut map = cache.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(hit) = map.get(&(cat, size_px)) {
+        return hit.clone();
+    }
+    let img = crate::brand::svg_bytes_image(cat_icon_bytes(cat), size_px);
+    map.insert((cat, size_px), img.clone());
+    img
+}
 
 /// The window tells, before its content is drawn, whether it hosts the list of pages ([`render_sidebar`]) and the page's name
 /// ([`toolbar_title`]) itself: then [`render`] draws the page alone.
@@ -141,14 +290,203 @@ pub(crate) fn set_nav_hosted(hosted: bool, cx: &mut App) {
 
 /// The name of the page shown, for the window's toolbar.
 pub(crate) fn toolbar_title(cx: &mut App) -> String {
-    let at = ui(cx).at;
-    nav::CATS.iter().find(|c| c.0 == at.cat).map(|c| crate::i18n::t(c.2).to_string()).unwrap_or_default()
+    let u = ui(cx);
+    let page_shown = shows_page(&u.query_now, u.result_for.as_deref()) && !(u.query_now.is_empty() && u.filter.is_some());
+    if !page_shown {
+        let searchable = crate::settings_search::is_searchable(&u.query_now);
+        return match u.filter {
+            Some(f) if !searchable => f.heading_on(u.filter_page),
+            _ => t!("Arama sonuçları").to_string(),
+        };
+    }
+    nav::CATS.iter().find(|c| c.0 == u.at.cat).map(|c| crate::i18n::t(c.2).to_string()).unwrap_or_default()
+}
+
+fn ensure_search(window: &mut Window, cx: &mut App) -> Entity<rf_ui::input::InputState> {
+    use rf_ui::input::InputState;
+    let search = match ui(cx).search.clone() {
+        Some(e) => e,
+        None => {
+            let e = cx.new(|cx| InputState::new(window, cx).placeholder(t!("Ayarlarda ara")));
+            cx.observe(&e, |_, cx| cx.refresh_windows()).detach();
+            cx.subscribe(&e, |_, ev: &rf_ui::input::InputEvent, cx| {
+                if shows_results_again(ev) {
+                    show_results(cx);
+                    cx.refresh_windows();
+                }
+            })
+            .detach();
+            ui(cx).search = Some(e.clone());
+            e
+        }
+    };
+    if std::mem::take(&mut ui(cx).focus_search) {
+        search.update(cx, |st, cx| st.focus(window, cx));
+    }
+    search
+}
+
+fn update_query_state(search: &Entity<rf_ui::input::InputState>, cx: &mut App) -> (String, bool, bool, Option<crate::settings_changed::Filter>, Option<Sub>) {
+    let query = search.read(cx).value().trim().to_string();
+    let (filter, filter_page, result_for) = {
+        let u = ui(cx);
+        let rf = result_for_now(&query, u.result_for.as_deref());
+        u.result_for = rf.clone();
+        u.query_now = query.clone();
+        (u.filter, u.filter_page, rf)
+    };
+    let page_shown = shows_page(&query, result_for.as_deref()) && !(query.is_empty() && filter.is_some());
+    let searchable = crate::settings_search::is_searchable(&query);
+    (query, page_shown, searchable, filter, filter_page)
+}
+
+fn counts_from_results(found: &[(Found, crate::settings_search::Hit)]) -> HashMap<nav::Cat, usize> {
+    let mut m = HashMap::new();
+    for (f, _) in found {
+        *m.entry(nav::cat_of(f.sub)).or_insert(0) += 1;
+    }
+    m
+}
+
+fn compute_search_results(
+    p: &Palette,
+    s: &Settings,
+    query: &str,
+    searchable: bool,
+    filter: Option<crate::settings_changed::Filter>,
+    filter_page: Option<Sub>,
+    cx: &mut App,
+) -> (Vec<Found>, Vec<(Found, crate::settings_search::Hit)>) {
+    let all = collect(p, s, cx);
+    let found = if searchable {
+        ranked_kept(&all, query, cx)
+    } else {
+        kept(&all).into_iter().enumerate().map(|(i, f)| (f, crate::settings_search::Hit::listed(i))).collect()
+    };
+    let found = match filter {
+        Some(f) => {
+            let titled = crate::settings_changed::titled(f, s, filter_page);
+            found.into_iter().filter(|(x, _)| crate::settings_changed::keeps(f, x.sub, &x.title, x.experimental || experimental_sub(x.sub), titled.as_ref())).collect()
+        }
+        None => found,
+    };
+    (all, found)
 }
 
 /// The search field and the list of categories, for the window's own sidebar: it fills the slot it is put in. The slot leaves the
 /// toolbar's height free at the top.
-pub(crate) fn render_sidebar(_p: &Palette, _window: &mut Window, _cx: &mut App, _lens_owner: bool) -> AnyElement {
-    div().size_full().into_any_element()
+pub(crate) fn render_sidebar(p: &Palette, window: &mut Window, cx: &mut App, _lens_owner: bool) -> AnyElement {
+    let search = ensure_search(window, cx);
+    let (query, page_shown, searchable, filter, filter_page) = update_query_state(&search, cx);
+    let hosted = ui(cx).nav_hosted;
+    let strip = !hosted && nav_is_strip(ui(cx).pane_w);
+    let at = ui(cx).at;
+    let key = (query.clone(), filter, filter_page, crate::i18n::active());
+    let counts: Option<HashMap<nav::Cat, usize>> = if !page_shown && (searchable || filter.is_some()) {
+        if ui(cx).counts_key.as_ref() == Some(&key) {
+            ui(cx).search_counts.clone()
+        } else {
+            let s = cx.global::<Settings>().clone();
+            let (_, found) = compute_search_results(p, &s, &query, searchable, filter, filter_page, cx);
+            let m = counts_from_results(&found);
+            let u = ui(cx);
+            u.counts_key = Some(key);
+            u.search_counts = Some(m.clone());
+            Some(m)
+        }
+    } else {
+        None
+    };
+    let scale = window.scale_factor();
+    let cats: Vec<_> = nav::CATS.iter().copied().filter(|c| !nav::subs(c.0).is_empty()).collect();
+    let mut nav = v_flex()
+        .id("settings-nav")
+        .when(hosted, |d| d.size_full())
+        // No opaque background of its own: the window's washes show through.
+        .when(!hosted, |d| d.w(px(if strip { NAV_STRIP_W } else { NAV_W })).flex_shrink_0().h_full().border_r_1().border_color(settings_glass_edge(p)))
+        .overflow_y_scroll()
+        .px(px(12.))
+        .pt(px(if hosted { 4. } else { 12. }))
+        .pb(px(12.));
+    if !strip {
+        let search_box = crate::text_menu::input(&search)
+            .prefix(Icon::new(L::Search).size(px(14.)).text_color(p.text_tertiary))
+            .clear_button(t!("Temizle"))
+            .filled(px(30.), settings_capsule_fill(p))
+            .rounded_full()
+            .border_1()
+            .border_color(settings_glass_edge(p))
+            .when_some(light_glass_shadow(p), |d, sh| d.shadow(sh))
+            .w_full()
+            .flex_shrink_0()
+            .mb(px(10.));
+        nav = nav.child(search_box);
+    }
+    let pill_fill = settings_pill_fill(p);
+    let glass_edge = settings_glass_edge(p);
+    let count_ink = settings_count_color(p);
+    for (i, (cat, _icon, label)) in cats.into_iter().enumerate() {
+        let selected = cat == at.cat;
+        let hits = counts.as_ref().map(|c| c.get(&cat).copied().unwrap_or(0));
+        let dim = !selected && hits == Some(0);
+        let img = cat_icon_image(cat, scale);
+        let row = h_flex()
+            .id(("set-nav", i))
+            .h(px(32.))
+            .flex_shrink_0()
+            .gap(px(10.))
+            .items_center()
+            .rounded(SETTINGS_ROW_RADIUS)
+            .border_1()
+            .text_sm()
+            .font_weight(FontWeight::MEDIUM)
+            .cursor_pointer()
+            .when(!strip, |d| d.px(px(11.)))
+            .when(strip, |d| d.justify_center())
+            .when(selected, |d| d.bg(pill_fill).border_color(glass_edge).text_color(p.text))
+            .when(!selected, |d| d.border_color(transparent_black()).hover(move |st| st.bg(pill_fill).border_color(glass_edge)))
+            .when(strip, |d| d.tooltip(move |_, cx| rf_ui::tooltip::label(crate::i18n::t(label), cx)))
+            .children(img.map(|image| gpui::img(image).size(px(20.)).flex_shrink_0()))
+            .when(selected, |d| d.when_some(light_glass_shadow(p), |d, sh| d.shadow(sh)))
+            .when(!strip, |d| {
+                d.child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis()
+                        .when(dim, |d| d.text_color(p.text_tertiary))
+                        .when(!dim, |d| d.text_color(p.text))
+                        .child(crate::i18n::t(label)),
+                )
+                .when_some(hits.filter(|n| *n > 0), |d, n| {
+                    d.child(
+                        div()
+                            .flex_shrink_0()
+                            .whitespace_nowrap()
+                            .text_size(px(11.))
+                            .text_color(count_ink)
+                            .child(n.to_string()),
+                    )
+                })
+            })
+            .on_click({
+                let search = search.clone();
+                let place = Place::cat(cat);
+                move |_, window, cx| {
+                    open_place(place, cx);
+                    let u = ui(cx);
+                    u.result_for = None;
+                    u.counts_key = None;
+                    u.search_counts = None;
+                    search.update(cx, |s, cx| s.set_value("", window, cx));
+                    window.refresh();
+                }
+            });
+        nav = nav.child(div().flex_shrink_0().pb(px(1.)).child(row));
+    }
+    nav.into_any_element()
 }
 
 /// The settings searched, folded once (`settings_search::Index`), and what they were made from.
@@ -163,8 +501,8 @@ struct Searched {
 
 /// The pane's width under which the list of pages is a strip of icons, and the widths of the list in its two forms.
 const NAV_STRIP_BELOW: f32 = 640.0;
-const NAV_W: f32 = 232.0;
-const NAV_STRIP_W: f32 = 60.0;
+const NAV_W: f32 = 220.0;
+const NAV_STRIP_W: f32 = 56.0;
 
 /// Where the search box is drawn: (at the top of the list of pages, in the page). It stands at the top of the list on every page,
 /// so that moving between pages does not move it (the owner, 2026-12-25: on the Overview it was the page's own, and it jumped out of
@@ -186,7 +524,7 @@ fn ui(cx: &mut App) -> &mut Ui {
         let last = cx.try_global::<Settings>().map(|s| s.settings_page.clone()).unwrap_or_default();
         let at = nav::place_from_arg(&last).place.filter(|p| p.sub.is_some_and(nav::on_this_system)).unwrap_or(Place::sub(Sub::Overview));
         let focus_search = at.sub == Some(Sub::Overview);
-        cx.set_global(Ui { at, query_now: String::new(), result_for: None, open: HashSet::new(), opened_by_switch: HashSet::new(), search: None, shortcut_box: None, shortcut_filter: ShortcutFilter::default(), hg_focus: Vec::new(), pane_w: 0.0, searched: None, link: None, focus_search, filter: None, filter_page: None, nav_hosted: false });
+        cx.set_global(Ui { at, query_now: String::new(), result_for: None, open: HashSet::new(), opened_by_switch: HashSet::new(), search: None, shortcut_box: None, shortcut_filter: ShortcutFilter::default(), hg_focus: Vec::new(), pane_w: 0.0, searched: None, link: None, focus_search, filter: None, filter_page: None, nav_hosted: false, counts_key: None, search_counts: None });
     }
     cx.global_mut::<Ui>()
 }
@@ -375,9 +713,13 @@ impl RenderOnce for Description {
 
 /// Warnings and search results stay whole. Short descriptions need no measurement state.
 fn desc_view(p: &Palette, title: SharedString, desc: SharedString) -> AnyElement {
-    let text = typography::CAPTION.apply(div()).text_color(p.text_secondary).whitespace_normal();
+    let text = if in_settings_page() {
+        div().text_size(px(11.)).text_color(p.text_secondary).whitespace_normal()
+    } else {
+        typography::CAPTION.apply(div()).text_color(p.text_secondary).whitespace_normal()
+    };
     if let Some(cut) = desc_cut(&desc).filter(|_| !never_cut(&title)) {
-        text.child(Description { title, desc, cut, link: p.text }).into_any_element()
+        text.child(Description { title, desc, cut, link: p.accent }).into_any_element()
     } else {
         text.child(rf_ui::selection::SelectableText::new(title, desc)).into_any_element()
     }
@@ -404,7 +746,8 @@ pub(crate) fn found_mark<E: Styled + ParentElement>(title: &str, p: &Palette, ro
     };
     // the wash over the row (not its own background: the rows under it keep theirs): steady with animations off, else pulsing; one
     // animation per pick, so a pick made while another runs starts the pulse over
-    let wash = div().absolute().inset_0().rounded(theme::RADIUS);
+    let r = if in_settings_page() { SETTINGS_ROW_RADIUS } else { theme::RADIUS };
+    let wash = div().absolute().inset_0().rounded(r);
     let wash = if crate::settings::animations() {
         let accent = p.accent;
         wash.with_animation(
@@ -419,7 +762,7 @@ pub(crate) fn found_mark<E: Styled + ParentElement>(title: &str, p: &Palette, ro
     } else {
         wash.bg(p.accent.opacity(FIND_PEAK)).into_any_element()
     };
-    row.relative().rounded(theme::RADIUS).child(wash).child(
+    row.relative().rounded(r).child(wash).child(
         canvas(
             |_, _, _| (),
             |bounds, _, window, _| {
@@ -519,11 +862,6 @@ fn matching(all: Vec<Found>, query: &str) -> Vec<Found> {
     ranked(&all, query).into_iter().map(|(f, _)| f).collect()
 }
 
-/// The small count after a category's name in the list while results are shown.
-fn count_pill(p: &Palette, n: usize) -> Div {
-    div().flex_shrink_0().whitespace_nowrap().px(px(6.)).py(px(1.)).rounded_full().bg(p.selection).text_size(px(10.)).text_color(p.text_secondary).child(n.to_string())
-}
-
 /// A text with the query's words in semibold (no colour: colour stays for links and the accent, design 3.7).
 fn marked_text(text: &str, query: &str) -> StyledText {
     let bold = HighlightStyle { font_weight: Some(FontWeight::SEMIBOLD), ..Default::default() };
@@ -556,6 +894,7 @@ fn result_rows(p: &Palette, found: Vec<(Found, crate::settings_search::Hit)>, qu
             rows.push(section(p, t!("Kısmen eşleşenler")));
         }
         rows.push(typography::CAPTION.apply(div()).pt_2().px_1().text_color(p.text_secondary).child(path_text(g.key)).into_any_element());
+        let pill_fill = settings_pill_fill(p);
         for &i in &g.rows {
             let (f, hit) = &found[i];
             let why = match &hit.why {
@@ -569,24 +908,25 @@ fn result_rows(p: &Palette, found: Vec<(Found, crate::settings_search::Hit)>, qu
             rows.push(
                 shell(p)
                     .id(("set-found", i))
+                    .rounded(SETTINGS_ROW_RADIUS)
                     .cursor_pointer()
-                    .hover(|s| s.bg(p.pressed))
+                    .hover(move |s| s.bg(pill_fill))
                     .on_click(move |_, window, cx| open_found(&target, &q, window, cx))
                     .child(
                         h_flex()
-                            .min_h(px(52.))
-                            .px_4()
-                            .py_2()
-                            .gap_4()
+                            .min_h(px(42.))
+                            .px(px(14.))
+                            .py(px(8.))
+                            .gap_3()
                             .items_center()
                             .child(
                                 v_flex()
                                     .flex_1()
                                     .min_w_0()
-                                    .gap_0p5()
-                                    .child(div().min_w_0().whitespace_normal().text_sm().child(marked_text(&f.title, query)))
-                                    .children(f.desc.as_deref().map(|d| div().min_w_0().whitespace_normal().text_xs().text_color(p.text_secondary).child(marked_text(d, query))))
-                                    .children(why.map(|w| div().min_w_0().whitespace_normal().text_xs().italic().text_color(p.text_secondary).child(w))),
+                                    .gap(px(2.))
+                                    .child(div().min_w_0().whitespace_normal().text_size(px(13.)).text_color(p.text).child(marked_text(&f.title, query)))
+                                    .children(f.desc.as_deref().map(|d| div().min_w_0().whitespace_normal().text_size(px(11.)).text_color(p.text_secondary).child(marked_text(d, query))))
+                                    .children(why.map(|w| div().min_w_0().whitespace_normal().text_size(px(11.)).italic().text_color(p.text_secondary).child(w))),
                             )
                             .child(Icon::new(L::ChevronRight).size(icon::SM).text_color(p.text_secondary)),
                     )
@@ -623,22 +963,24 @@ fn no_results(p: &Palette, all: &[Found], query: &str) -> Vec<AnyElement> {
     let near = crate::settings_search::nearest(&docs, query, 3);
     if !near.is_empty() {
         rows.push(typography::CAPTION.apply(div()).px_1().text_color(p.text_secondary).child(t!("Bunu mu demek istediniz?")).into_any_element());
+        let pill_fill = settings_pill_fill(p);
         for (n, i) in near.into_iter().enumerate() {
             let (target, q) = ((*all[i]).clone(), query.to_string());
             rows.push(
                 shell(p)
                     .id(("set-near", n))
+                    .rounded(SETTINGS_ROW_RADIUS)
                     .cursor_pointer()
-                    .hover(|s| s.bg(p.pressed))
+                    .hover(move |s| s.bg(pill_fill))
                     .on_click(move |_, window, cx| open_found(&target, &q, window, cx))
                     .child(
                         h_flex()
-                            .min_h(px(44.))
-                            .px_4()
-                            .gap_4()
+                            .min_h(px(42.))
+                            .px(px(14.))
+                            .gap_3()
                             .items_center()
-                            .child(div().flex_1().min_w_0().whitespace_normal().text_sm().child(all[i].title.clone()))
-                            .child(div().flex_shrink_0().text_xs().text_color(p.text_secondary).child(path_text(all[i].sub))),
+                            .child(div().flex_1().min_w_0().whitespace_normal().text_size(px(13.)).text_color(p.text).child(all[i].title.clone()))
+                            .child(div().flex_shrink_0().text_size(px(11.)).text_color(p.text_secondary).child(path_text(all[i].sub))),
                     )
                     .into_any_element(),
             );
@@ -1051,45 +1393,39 @@ pub fn go_up(cx: &mut App) -> bool {
 
 // ---------------------------------------------------------------- controls
 
-/// A Windows 11 switch with its state word ("Açık"/"Kapalı") on the left. Over glass the track and the thumb are the liquid ones
-/// (`liquid::switch_track`); the word and the click are the same.
+/// macOS-style switch: 36 x 21, accent when on, translucent track when off.
 pub(crate) fn switch(id: impl Into<ElementId>, p: &Palette, on: bool, toggle: impl Fn(&mut Window, &mut App) + 'static) -> AnyElement {
     let id: ElementId = id.into();
-    let track: AnyElement = if p.liquid {
-        crate::liquid::switch_track(id, p, on, false, toggle)
-    } else {
-        let knob = if on { p.accent_text } else { p.text_secondary };
-        h_flex()
-            .id(id)
-            .w(px(40.))
-            .h(px(20.))
-            .px(px(3.))
-            .items_center()
-            .rounded_full()
-            .border_1()
-            // Tab reaches the switch, Enter / Space flips it
-            .tab_index(0)
-            .when(on, |d| d.bg(p.accent).border_color(p.accent).justify_end())
-            .when(!on, |d| d.border_color(p.text_secondary).hover(|s| s.bg(p.hover)))
-            .child(div().size(px(12.)).rounded_full().bg(knob))
-            .on_click(move |_, window, cx| toggle(window, cx))
-            .into_any_element()
-    };
+    let track_bg = if on { p.accent } else { settings_switch_off(p) };
+    let thumb = div()
+        .size(px(17.))
+        .rounded_full()
+        .bg(rgb(0xffffff))
+        .shadow(vec![BoxShadow {
+            color: rgba(0x0000004d).into(),
+            offset: point(px(0.), px(1.)),
+            blur_radius: px(2.),
+            spread_radius: px(0.),
+            inset: false,
+        }]);
     h_flex()
-        .gap_3()
+        .id(id)
+        .role(Role::Button)
+        .aria_toggled(if on { Toggled::True } else { Toggled::False })
+        .w(px(36.))
+        .h(px(21.))
+        .px(px(2.))
+        .flex_shrink_0()
         .items_center()
-        // (the box is as wide as the longer of the two words: if it changed with the switch, the words beside the control would wrap
-        // anew and the row would jump. The other word is there for its width only: unseen, and no height)
-        .child(
-            v_flex()
-                .items_end()
-                .text_sm()
-                .text_color(p.text_secondary)
-                .whitespace_nowrap()
-                .child(if on { t!("Açık") } else { t!("Kapalı") })
-                .child(div().h(px(0.)).overflow_hidden().invisible().child(if on { t!("Kapalı") } else { t!("Açık") })),
-        )
-        .child(track)
+        .rounded_full()
+        .bg(track_bg)
+        .cursor_pointer()
+        // Tab reaches the switch, Enter / Space flips it
+        .tab_index(0)
+        .when(on, |d| d.justify_end())
+        .when(!on, |d| d.justify_start())
+        .child(thumb)
+        .on_click(move |_, window, cx| toggle(window, cx))
         .into_any_element()
 }
 
@@ -1237,22 +1573,25 @@ fn icon_variant_dropdown(p: &Palette) -> Option<AnyElement> {
 }
 
 pub(crate) fn button(id: impl Into<ElementId>, p: &Palette, label: impl Into<SharedString>, run: impl Fn(&mut Window, &mut App) + 'static) -> AnyElement {
+    let hover_bg = settings_segment_bg(p);
     div()
         .id(id)
-        .h(px(32.))
-        .px_4()
+        .h(px(28.))
+        .px(px(12.))
         .flex()
         .items_center()
-        .rounded(theme::RADIUS_SM)
-        .bg(p.hover)
+        .rounded_full()
+        .bg(settings_capsule_fill(p))
         .border_1()
-        .border_color(p.border)
+        .border_color(settings_glass_edge(p))
         .text_sm()
+        .text_color(p.text)
         .cursor_pointer()
         // Tab reaches the button, Enter / Space presses it
         .tab_index(0)
-        .hover(|s| s.bg(p.pressed))
+        .hover(move |s| s.bg(hover_bg))
         .active(|s| s.opacity(0.8))
+        .when_some(light_glass_shadow(p), |d, sh| d.shadow(sh))
         .child(label.into())
         .on_click(move |_, window, cx| run(window, cx))
         .into_any_element()
@@ -1261,9 +1600,10 @@ pub(crate) fn button(id: impl Into<ElementId>, p: &Palette, label: impl Into<Sha
 pub(crate) fn icon_button(id: impl Into<ElementId>, p: &Palette, icon: L, tip: impl Into<SharedString>, run: impl Fn(&mut Window, &mut App) + 'static) -> AnyElement {
     let tip: SharedString = tip.into();
     let dark = p.dark;
+    let hover_bg = settings_segment_bg(p);
     let base = div()
         .id(id)
-        .size(px(32.))
+        .size(px(28.))
         .flex()
         .items_center()
         .justify_center()
@@ -1275,11 +1615,11 @@ pub(crate) fn icon_button(id: impl Into<ElementId>, p: &Palette, icon: L, tip: i
             .bg(crate::liquid::dropdown_fill(dark, false))
             .hover(move |s| s.bg(crate::liquid::dropdown_fill(dark, true)))
     } else {
-        base.rounded(theme::RADIUS_SM)
-            .bg(p.hover)
+        base.rounded_full()
+            .bg(settings_capsule_fill(p))
             .border_1()
-            .border_color(p.border)
-            .hover(|s| s.bg(p.pressed))
+            .border_color(settings_glass_edge(p))
+            .hover(move |s| s.bg(hover_bg))
     };
     styled
         .tooltip(move |_, cx| rf_ui::tooltip::text(&tip, cx))
@@ -1308,51 +1648,270 @@ pub(crate) fn card_body(p: &Palette, icon: L, title: SharedString, desc: Option<
     card_body_marked(p, icon, title, false, desc, control)
 }
 
+// ---------------------------------------------------------------- row grouping inside Settings
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RowKind {
+    Break,
+    Groupable,
+    Heading,
+    Empty,
+}
+
+thread_local! {
+    /// True while building elements for the Settings page (not external callers like ferry/addons/layout_panel).
+    static IN_SETTINGS_PAGE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Set by `GroupTag::request_layout` during `GroupedList`'s per-child layout pass.
+    static GROUP_MARK: std::cell::Cell<RowKind> = const { std::cell::Cell::new(RowKind::Break) };
+}
+
+fn in_settings_page() -> bool {
+    IN_SETTINGS_PAGE.with(|c| c.get())
+}
+
+fn with_settings_page<T>(f: impl FnOnce() -> T) -> T {
+    let prev = IN_SETTINGS_PAGE.with(|c| c.replace(true));
+    let out = f();
+    IN_SETTINGS_PAGE.with(|c| c.set(prev));
+    out
+}
+
+/// Zero-size marker element embedded in `shell`, `section`, and `group_heading` so `GroupedList`
+/// recognises groupable rows and headings even after `appearance()` reorders or `page_parts()` slices.
+struct GroupTag(RowKind);
+
+impl Element for GroupTag {
+    type RequestLayoutState = ();
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(&mut self, _: Option<&GlobalElementId>, _: Option<&InspectorElementId>, window: &mut Window, cx: &mut App) -> (LayoutId, ()) {
+        let kind = self.0;
+        GROUP_MARK.with(|m| {
+            if m.get() == RowKind::Break {
+                m.set(kind);
+            }
+        });
+        let id = window.request_layout(Style { size: Size::default(), ..Default::default() }, [], cx);
+        (id, ())
+    }
+
+    fn prepaint(&mut self, _: Option<&GlobalElementId>, _: Option<&InspectorElementId>, _: Bounds<Pixels>, _: &mut (), _: &mut Window, _: &mut App) {}
+
+    fn paint(&mut self, _: Option<&GlobalElementId>, _: Option<&InspectorElementId>, _: Bounds<Pixels>, _: &mut (), _: &mut (), _: &mut Window, _: &mut App) {}
+}
+
+/// Vertical column of Settings elements that wraps consecutive `RowKind::Groupable` rows into
+/// a single translucent rounded glass group with hairline dividers between rows.
+struct GroupedList {
+    group_bg: Hsla,
+    group_edge: Hsla,
+    hairline: Hsla,
+    children: Vec<AnyElement>,
+}
+
+impl GroupedList {
+    fn new(p: &Palette, children: Vec<AnyElement>) -> Self {
+        Self { group_bg: settings_group_bg(p), group_edge: settings_group_edge(p), hairline: settings_hairline(p), children }
+    }
+}
+
+struct GroupedLayoutState {
+    kinds: Vec<RowKind>,
+    row_ids: Vec<LayoutId>,
+}
+
+impl Element for GroupedList {
+    type RequestLayoutState = GroupedLayoutState;
+    type PrepaintState = Vec<Bounds<Pixels>>;
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(&mut self, _: Option<&GlobalElementId>, _: Option<&InspectorElementId>, window: &mut Window, cx: &mut App) -> (LayoutId, GroupedLayoutState) {
+        let mut kinds = Vec::with_capacity(self.children.len());
+        let mut raw_ids = Vec::with_capacity(self.children.len());
+        for child in &mut self.children {
+            GROUP_MARK.with(|m| m.set(RowKind::Break));
+            let id = child.request_layout(window, cx);
+            kinds.push(GROUP_MARK.with(|m| m.get()));
+            raw_ids.push(id);
+        }
+        let mut row_ids = Vec::with_capacity(self.children.len());
+        let mut prev: Option<RowKind> = None;
+        for (&raw_id, &kind) in raw_ids.iter().zip(kinds.iter()) {
+            let gap = if kind == RowKind::Empty {
+                px(0.)
+            } else {
+                match (prev, kind) {
+                    (None, _) => px(0.),
+                    (Some(RowKind::Groupable), RowKind::Groupable) => px(0.),
+                    (Some(RowKind::Heading), RowKind::Groupable) => px(0.),
+                    (Some(RowKind::Heading), RowKind::Heading) => px(0.),
+                    (Some(_), RowKind::Heading) => px(14.),
+                    _ => px(12.),
+                }
+            };
+            if kind != RowKind::Empty {
+                prev = Some(kind);
+            }
+            let wrap_id = window.request_layout(
+                Style {
+                    display: Display::Flex,
+                    flex_direction: FlexDirection::Column,
+                    size: Size { width: relative(1.).into(), height: Length::Auto },
+                    margin: Edges { top: gap.into(), right: px(0.).into(), bottom: px(0.).into(), left: px(0.).into() },
+                    ..Default::default()
+                },
+                [raw_id],
+                cx,
+            );
+            row_ids.push(wrap_id);
+        }
+        let container_id = window.request_layout(
+            Style {
+                display: Display::Flex,
+                flex_direction: FlexDirection::Column,
+                size: Size { width: relative(1.).into(), height: Length::Auto },
+                ..Default::default()
+            },
+            row_ids.iter().copied(),
+            cx,
+        );
+        (container_id, GroupedLayoutState { kinds, row_ids })
+    }
+
+    fn prepaint(&mut self, _: Option<&GlobalElementId>, _: Option<&InspectorElementId>, _: Bounds<Pixels>, state: &mut GroupedLayoutState, window: &mut Window, cx: &mut App) -> Vec<Bounds<Pixels>> {
+        let bounds: Vec<Bounds<Pixels>> = state.row_ids.iter().map(|id| window.layout_bounds(*id)).collect();
+        for child in &mut self.children {
+            child.prepaint(window, cx);
+        }
+        bounds
+    }
+
+    fn paint(&mut self, _: Option<&GlobalElementId>, _: Option<&InspectorElementId>, bounds: Bounds<Pixels>, state: &mut GroupedLayoutState, child_bounds: &mut Vec<Bounds<Pixels>>, window: &mut Window, cx: &mut App) {
+        let left = bounds.left();
+        let right = bounds.right();
+        let width = (right - left).max(px(0.));
+        // Collect contiguous runs of RowKind::Groupable (skipping RowKind::Empty inside a run).
+        let mut run: Vec<usize> = Vec::new();
+        let flush = |run: &mut Vec<usize>, window: &mut Window, group_bg: Hsla, group_edge: Hsla, hairline: Hsla| {
+            let visible: Vec<usize> = run.iter().copied().filter(|&i| child_bounds[i].size.height > px(0.)).collect();
+            run.clear();
+            if let (Some(&first), Some(&last)) = (visible.first(), visible.last()) {
+                let top = child_bounds[first].top();
+                let bottom = child_bounds[last].bottom();
+                if bottom > top {
+                    window.paint_quad(gpui::quad(
+                        Bounds::from_corners(point(left, top), point(right, bottom)),
+                        Corners::all(SETTINGS_GROUP_RADIUS),
+                        group_bg,
+                        Edges::all(px(1.)),
+                        group_edge,
+                        BorderStyle::default(),
+                    ));
+                    for &idx in visible.iter().skip(1) {
+                        window.paint_quad(gpui::fill(
+                            Bounds::new(point(left + px(14.), child_bounds[idx].top()), size((width - px(28.)).max(px(0.)), px(1.))),
+                            hairline,
+                        ));
+                    }
+                }
+            }
+        };
+        for (i, &kind) in state.kinds.iter().enumerate() {
+            match kind {
+                RowKind::Groupable => run.push(i),
+                RowKind::Empty => {}
+                RowKind::Break | RowKind::Heading => flush(&mut run, window, self.group_bg, self.group_edge, self.hairline),
+            }
+        }
+        flush(&mut run, window, self.group_bg, self.group_edge, self.hairline);
+        for child in &mut self.children {
+            child.paint(window, cx);
+        }
+    }
+}
+
 /// [`card_body`], with the "Experimental" pill after the title when `experimental` (an add-on that says so in `addons.json`).
 pub(crate) fn card_body_marked(p: &Palette, icon: L, title: SharedString, experimental: bool, desc: Option<SharedString>, control: Option<AnyElement>) -> Div {
     note_setting_marked(&title, desc.as_deref(), experimental);
     let marked = title.clone();
-    let row = h_flex()
-        .min_h(px(64.))
-        .px(space::LG)
-        .py(space::MD)
-        .gap_x(space::LG)
-        .gap_y(space::SM)
-        .items_center()
-        .flex_wrap()
+    let grouped = in_settings_page();
+    let words = v_flex()
+        .flex_1()
+        .min_w(px(WORDS_MIN))
+        .gap(px(2.))
         .child(
-            // (the picture and the words stay together: it is the control that wraps)
             h_flex()
-                .flex_1()
-                .min_w(px(WORDS_MIN + 34.))
-                .gap(space::LG)
+                .gap_2()
                 .items_center()
-                .child(Icon::new(icon).size(icon::LG).text_color(p.text))
                 .child(
-                    v_flex()
-                        .flex_1()
+                    div()
+                        .when(grouped, |d| d.text_size(px(13.)))
+                        .when(!grouped, |d| d.text_size(typography::BODY.size))
+                        .when(!crate::i18n::active().is_rtl(), |d| d.flex_1())
                         .min_w_0()
-                        .gap(space::XXS)
-                        .child(
-                            h_flex()
-                                .gap_2()
-                                .items_center()
-                                // (the title wraps inside the words' room: a long one, as the dock's ignored-apps row has, otherwise
-                                // stands on one line under the control and off the card, issue 3554)
-                                .child(typography::BODY.apply(div()).when(!crate::i18n::active().is_rtl(), |d| d.flex_1()).min_w_0().whitespace_normal().child(title.clone()))
-                                // (a setting the running version added or renamed, design 4.3, M31: the Overview lists them)
-                                .when(crate::settings_overview::is_new_title(&title), |r| r.child(div().flex_shrink_0().size(px(6.)).rounded_full().bg(p.accent)))
-                                .when(experimental, |r| r.child(experimental_pill(p))),
-                        )
-                        .children(desc.map(|d| desc_view(p, title.clone(), d))),
-                ),
+                        .whitespace_normal()
+                        .text_color(p.text)
+                        .child(title.clone()),
+                )
+                .when(crate::settings_overview::is_new_title(&title), |r| r.child(div().flex_shrink_0().size(px(6.)).rounded_full().bg(p.accent)))
+                .when(experimental, |r| r.child(experimental_pill(p))),
         )
-        .children(control.map(beside));
+        .children(desc.map(|d| desc_view(p, title.clone(), d)));
+    let row = if grouped {
+        h_flex()
+            .min_h(px(42.))
+            .px(px(14.))
+            .py(px(8.))
+            .gap_x(px(12.))
+            .gap_y(px(4.))
+            .items_center()
+            .flex_wrap()
+            .child(words)
+            .children(control.map(beside))
+    } else {
+        h_flex()
+            .min_h(px(64.))
+            .px(space::LG)
+            .py(space::MD)
+            .gap_x(space::LG)
+            .gap_y(space::SM)
+            .items_center()
+            .flex_wrap()
+            .child(
+                h_flex()
+                    .flex_1()
+                    .min_w(px(WORDS_MIN + 34.))
+                    .gap(space::LG)
+                    .items_center()
+                    .child(Icon::new(icon).size(icon::LG).text_color(p.text))
+                    .child(words),
+            )
+            .children(control.map(beside))
+    };
     found_mark(&marked, p, row)
 }
 
 pub(crate) fn shell(p: &Palette) -> Div {
-    v_flex().w_full().rounded(theme::RADIUS).bg(p.hover).border(tokens::BORDER).border_color(p.border)
+    if in_settings_page() {
+        v_flex().w_full().child(GroupTag(RowKind::Groupable))
+    } else {
+        v_flex().w_full().rounded(theme::RADIUS).bg(p.hover).border(tokens::BORDER).border_color(p.border)
+    }
 }
 
 /// One setting row.
@@ -1476,28 +2035,40 @@ fn expander(key: &'static str, p: &Palette, icon: L, title: &str, desc: Option<&
     let body = expander_head(key, p, icon, title, desc, control, open);
     // (a search looks inside closed expanders too)
     let kids = if open || collecting() { Some(expander_kids(key, children)) } else { None };
-    shell(p).child(body).when_some(kids.filter(|_| open), |d, kids| d.child(div().h(px(1.)).bg(p.divider)).child(v_flex().py_1().children(kids))).into_any_element()
+    let grouped = in_settings_page();
+    let div_color = if grouped { settings_hairline(p) } else { p.divider };
+    shell(p)
+        .child(body)
+        .when_some(kids.filter(|_| open), |d, kids| {
+            let mut inner = v_flex().w_full();
+            for kid in kids {
+                inner = inner.child(div().when(grouped, |d| d.mx(px(14.))).h(px(1.)).bg(div_color)).child(kid);
+            }
+            d.child(inner)
+        })
+        .into_any_element()
 }
 
 /// The header of an expander: its row, with the control (if any) and the chevron at the right.
 fn expander_head(key: &'static str, p: &Palette, icon: L, title: &str, desc: Option<&str>, control: Option<AnyElement>, open: bool) -> Stateful<Div> {
+    let grouped = in_settings_page();
     let chevron = div()
         .id(SharedString::from(format!("exp-chev-{key}")))
-        .size(px(28.))
+        .size(px(24.))
         .flex()
         .items_center()
         .justify_center()
-        .rounded(theme::RADIUS_SM)
-        .child(Icon::new(if open { L::ChevronUp } else { L::ChevronDown }).size(icon::SM));
+        .child(Icon::new(if open { L::ChevronUp } else { L::ChevronDown }).size(icon::SM).text_color(p.text_secondary));
     // The whole header opens and closes the card, as Windows 11's own Settings do (issue 392: only the small arrow did). A control
     // in the header (a switch, a list) keeps its press to itself, or using it would also open or close the card.
     let control = control.map(|c| div().on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation()).child(c));
     let header_control = h_flex().gap_2().items_center().children(control).child(chevron).into_any_element();
+    let hover_bg = if grouped { settings_pill_fill(p) } else { p.pressed };
     div()
         .id(SharedString::from(format!("exp-head-{key}")))
-        .rounded(theme::RADIUS)
+        .rounded(if grouped { SETTINGS_ROW_RADIUS } else { theme::RADIUS })
         .cursor_pointer()
-        .hover(|s| s.bg(p.pressed))
+        .hover(move |s| s.bg(hover_bg))
         .on_click(move |_, window, cx| {
             let u = ui(cx);
             if !u.open.remove(key) {
@@ -1657,31 +2228,40 @@ pub(crate) fn need_expander(
     if !open {
         return shell(p).child(body).into_any_element();
     }
+    let grouped = in_settings_page();
+    let indent = if grouped { 28. } else { 56. };
     let mut rows = Vec::with_capacity(kids.len() + 1);
     if !met && kids.iter().any(|k| k.needs_parent) {
-        rows.push(turn_on_line(p, SharedString::from(format!("exp-on-{key}")), 56., line, label, turn_on));
+        rows.push(turn_on_line(p, SharedString::from(format!("exp-on-{key}")), indent, line, label, turn_on));
     }
     rows.extend(kids.into_iter().map(|k| if !met && k.needs_parent { inert_row(k.row) } else { k.row }));
-    shell(p).child(body).child(div().h(px(1.)).bg(p.divider)).child(v_flex().py_1().children(rows)).into_any_element()
+    let div_color = if grouped { settings_hairline(p) } else { p.divider };
+    let mut inner = v_flex().w_full();
+    for row in rows {
+        inner = inner.child(div().when(grouped, |d| d.mx(px(14.))).h(px(1.)).bg(div_color)).child(row);
+    }
+    shell(p).child(body).child(inner).into_any_element()
 }
 
-/// A child row inside an expander (no icon, indented like Files).
+/// A child row inside an expander (no icon, indented).
 pub(crate) fn sub(p: &Palette, title: &str, desc: Option<&str>, control: AnyElement) -> AnyElement {
     note_setting(title, desc);
+    let grouped = in_settings_page();
     let row = h_flex()
-        .min_h(px(48.))
-        .pl(px(56.))
-        .pr_4()
-        .py_2()
-        .gap_x_4()
-        .gap_y_2()
+        .min_h(px(if grouped { 42. } else { 48. }))
+        .pl(px(if grouped { 28. } else { 56. }))
+        .pr(px(if grouped { 14. } else { 16. }))
+        .py(px(if grouped { 8. } else { 8. }))
+        .gap_x(px(12.))
+        .gap_y(px(4.))
         .items_center()
         .flex_wrap()
         .child(
             v_flex()
                 .flex_1()
                 .min_w(px(WORDS_MIN))
-                .child(div().min_w_0().whitespace_normal().text_sm().child(title.to_string()))
+                .gap(px(2.))
+                .child(div().min_w_0().whitespace_normal().text_size(px(13.)).text_color(p.text).child(title.to_string()))
                 .children(desc.map(|d| desc_view(p, SharedString::new(title), SharedString::new(d)))),
         )
         .child(beside(control));
@@ -1761,36 +2341,55 @@ fn toolbar_icon_of(key: &str) -> L {
 pub(crate) fn section(p: &Palette, title: &str) -> AnyElement {
     // (the sub-page's own title says it already)
     if CURRENT_PART.with(|c| c.get()).is_some_and(|sub| heading_repeats(title, crate::i18n::t(nav::info(sub).shown_name()))) {
-        return div().into_any_element();
+        return div().when(in_settings_page(), |d| d.child(GroupTag(RowKind::Empty))).into_any_element();
     }
     group_heading(p, title)
 }
 
 /// A group's heading, drawn whatever the page is called ([`section`] leaves out one that repeats the page's name).
 fn group_heading(p: &Palette, title: &str) -> AnyElement {
-    typography::LABEL.apply(div()).pt_5().pb(space::XS).text_color(p.text).child(title.to_string()).into_any_element()
+    div()
+        .when(in_settings_page(), |d| d.child(GroupTag(RowKind::Heading)))
+        .pt(px(6.))
+        .pb(px(8.))
+        .pl(px(2.))
+        .text_size(px(13.))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(p.text)
+        .child(title.to_string())
+        .into_any_element()
 }
 
 fn link_row(p: &Palette, id: &'static str, icon: L, title: &str, desc: Option<&str>, run: impl Fn(&mut Window, &mut App) + 'static) -> AnyElement {
+    let grouped = in_settings_page();
+    let hover_bg = if grouped { settings_pill_fill(p) } else { p.pressed };
     shell(p)
         .id(id)
-        .hover(|s| s.bg(p.pressed))
+        .cursor_pointer()
+        .when(grouped, |d| d.rounded(SETTINGS_ROW_RADIUS))
+        .hover(move |s| s.bg(hover_bg))
         .on_click(move |_, window, cx| run(window, cx))
         .child(card_body(
             p,
             icon,
             title.to_string().into(),
             desc.map(|d| d.to_string().into()),
-            Some(Icon::new(L::SquareArrowOutUpRight).size(icon::SM).text_color(p.text_secondary).into_any_element()),
+            Some(Icon::new(if grouped { L::ChevronRight } else { L::SquareArrowOutUpRight }).size(icon::SM).text_color(p.text_secondary).into_any_element()),
         ))
         .into_any_element()
 }
 
 // ---------------------------------------------------------------- page
 
+thread_local! {
+    /// Window scale factor at the current render pass, for rasterising About's folder icon sharply.
+    static RENDER_SCALE: std::cell::Cell<f32> = const { std::cell::Cell::new(1.0) };
+}
+
 /// `lens_owner`: this page owns the window's settings lens (see `FolderView::lens_owner`); only then is the selected entry glass.
 pub fn render(p: &Palette, window: &mut Window, cx: &mut App, lens_owner: bool, scroll: &ScrollHandle) -> AnyElement {
     use rf_ui::input::InputState;
+    RENDER_SCALE.with(|c| c.set(window.scale_factor()));
     mark_link(p, window, cx);
     // (which add-ons have a page: read again off this thread when one was installed or removed)
     crate::addons_page::watch_pages(cx);
@@ -1818,220 +2417,42 @@ pub fn render(p: &Palette, window: &mut Window, cx: &mut App, lens_owner: bool, 
     let s = cx.global::<Settings>().clone();
     // (what changed since the last draw goes into the Overview's "Recently changed")
     crate::settings_overview::note_changes(&s, cx);
-    let search = match ui(cx).search.clone() {
-        Some(e) => e,
-        None => {
-            let e = cx.new(|cx| InputState::new(window, cx).placeholder(t!("Ayarlarda ara")));
-            // typing redraws the page (the box is not part of a view of its own)
-            cx.observe(&e, |_, cx| cx.refresh_windows()).detach();
-            // Enter in the box, or a click into it, shows the results of what is in it again (issue 3166: after a result was picked
-            // the box kept its text and the page, and only deleting the text and typing it again brought the results back)
-            cx.subscribe(&e, |_, ev: &rf_ui::input::InputEvent, cx| {
-                if shows_results_again(ev) {
-                    show_results(cx);
-                    cx.refresh_windows();
-                }
-            })
-            .detach();
-            ui(cx).search = Some(e.clone());
-            e
-        }
-    };
-    if std::mem::take(&mut ui(cx).focus_search) {
-        search.update(cx, |st, cx| st.focus(window, cx));
-    }
-    let query = search.read(cx).value().trim().to_string();
-    // where the box stands is settled before the list of pages is drawn: while results are shown, the list says how many each
-    // category holds and dims the others (design 3.7)
-    {
-        let u = ui(cx);
-        u.result_for = result_for_now(&query, u.result_for.as_deref());
-        u.query_now = query.clone();
-    }
-    // (a filter chip with an empty box is a list of its own, M29: the Changed view, or every new, experimental or admin setting)
-    let (filter, filter_page) = (ui(cx).filter, ui(cx).filter_page);
-    let page_shown = shows_page(&query, ui(cx).result_for.as_deref()) && !(query.is_empty() && filter.is_some());
-    // a query of one letter, or of little words and verbs only ("how do i", "turn off"), shows nothing (design 3.2, 3.7): no
-    // results, no "no setting matches", and no category dimmed from the first key pressed
-    let searchable = crate::settings_search::is_searchable(&query);
+    let search = ensure_search(window, cx);
+    let (query, page_shown, searchable, filter, filter_page) = update_query_state(&search, cx);
+    let hosted = ui(cx).nav_hosted;
+    let strip = !hosted && nav_is_strip(ui(cx).pane_w);
+    let (_, box_in_page) = search_box_places(strip, at.sub);
     let results = (!page_shown && (searchable || filter.is_some())).then(|| {
-        let all = collect(p, &s, cx);
-        let found = if searchable { ranked_kept(&all, &query, cx) } else { kept(&all).into_iter().enumerate().map(|(i, f)| (f, crate::settings_search::Hit::listed(i))).collect() };
-        let found = match filter {
-            Some(f) => {
-                let titled = crate::settings_changed::titled(f, &s, filter_page);
-                found.into_iter().filter(|(x, _)| crate::settings_changed::keeps(f, x.sub, &x.title, x.experimental || experimental_sub(x.sub), titled.as_ref())).collect()
-            }
-            None => found,
-        };
-        (all, found)
+        let res = compute_search_results(p, &s, &query, searchable, filter, filter_page, cx);
+        let key = (query.clone(), filter, filter_page, crate::i18n::active());
+        let counts = counts_from_results(&res.1);
+        let u = ui(cx);
+        u.counts_key = Some(key);
+        u.search_counts = Some(counts);
+        res
     });
-    let counts: Option<HashMap<nav::Cat, usize>> = results.as_ref().map(|(_, found)| {
-        let mut m = HashMap::new();
-        for (f, _) in found {
-            *m.entry(nav::cat_of(f.sub)).or_insert(0) += 1;
-        }
-        m
-    });
-    // In a narrow pane the list of pages is a strip of icons (each with its name as a tip), so that the settings keep a readable
-    // width; the title and the search box are the full list's.
-    let strip = nav_is_strip(ui(cx).pane_w);
-    // (scrolls: the 13 entries need more than the 420 px the window may be as low as)
-    let mut nav = v_flex().id("settings-nav").w(px(if strip { NAV_STRIP_W } else { NAV_W })).flex_shrink_0().h_full().overflow_y_scroll().px_3();
-    // (no gap between the rows, or the pointer moving from one to the next is over neither: each row's hit area takes half of the
-    // 2 px on either side. What stands above them gives the first row's half back, so that nothing moves)
-    nav = if strip { nav.pt(rems(1.1875)) } else { nav.pt_5() };
-    let (box_in_nav, box_in_page) = search_box_places(strip, at.sub);
-    // (none of what stands in the list shrinks: the list scrolls instead. A category that unfolds many pages, Files, made the list
-    // taller than the window, and the search box and the rows were pressed lower; the owner, 2026-12-25)
-    if !strip {
-        nav = nav.child(typography::TITLE.apply(div()).flex_shrink_0().px(space::SM).pb(space::MD).child(t!("Ayarlar")));
+    if page_shown {
+        let u = ui(cx);
+        u.counts_key = None;
+        u.search_counts = None;
     }
-    if box_in_nav {
-        nav = nav.child(crate::text_menu::search(&search, p).flex_shrink_0().mt_0p5().mb(rems(0.5625)));
-    }
-    // Over glass the selected entry is a lens the engine draws behind the scene (slot 1): no fill and no accent bar, a probe that
-    // reports the row's place on every paint instead. The page is only built for the active tab; the workspace names the one pane that
-    // owns the lens and takes the lens out when no pane does.
-    let lens = lens_owner && crate::glass::shown(crate::look::window::hwnd_of(window));
-    let lens_moving = lens && crate::glass::lens_phase(crate::look::window::hwnd_of(window), crate::glass::SLOT_SETTINGS) != crate::glass::LensPhase::Rest;
-    // (the row is drawn inside its hit area, so its hover comes from the area: the nearest group of this name is its own)
-    let nav_row = |selected: bool, key: u64, h: f32| {
-        h_flex()
-            .h(px(h))
-            .flex_shrink_0()
-            .gap_3()
-            .items_center()
-            .relative()
-            .rounded(if lens { crate::glass::row_radius(h) } else { theme::RADIUS_SM })
-            .text_sm()
-            .when(selected && !lens, |d| d.bg(p.selection).child(theme::selection_pill(p)))
-            .when(selected && lens_moving, |d| d.child(crate::glass::lens_stand_in(p.dark, h)))
-            .when(selected && lens, |d| d.child(crate::glass::lens_probe(crate::glass::SLOT_SETTINGS, key)))
-            .when(!selected, |d| d.group_hover("set-nav-row", |s| s.bg(p.hover)))
-    };
-    // The list is a tree (design 4.2, decided 6.5): the open category unfolds its pages under it, so a page is one click from the
-    // list and the category's list of cards is no longer a level of its own to go through. A category of one page has no pages
-    // under it, and the strip of icons has no room for them (its pages are pills under the page's title instead).
-    enum NavRow {
-        Cat(usize, Cat, L, &'static str),
-        Page(&'static nav::SubInfo),
-    }
-    // (a category with no sub-page ready yet is not listed: the pages are moved into their places one by one)
-    let cats: Vec<_> = nav::CATS.iter().copied().filter(|c| !nav::subs(c.0).is_empty()).collect();
-    let mut rows: Vec<NavRow> = Vec::new();
-    for (i, (cat, icon, label)) in cats.into_iter().enumerate() {
-        rows.push(NavRow::Cat(i, cat, icon, label));
-        let pages = nav::subs(cat);
-        if cat == at.cat && !strip && pages.len() > 1 {
-            rows.extend(pages.into_iter().map(NavRow::Page));
-        }
-    }
-    let count = rows.len();
-    for (k, entry) in rows.into_iter().enumerate() {
-        let (row, place, tip) = match entry {
-            NavRow::Cat(i, cat, icon, label) => {
-                let open = cat == at.cat;
-                // (selected itself only when no page of it is listed under it to carry the selection)
-                let selected = open && (strip || nav::subs(cat).len() < 2);
-                // (while results are shown: how many are in this category, and a category with none dimmed, still a click away)
-                let hits = counts.as_ref().map(|c| c.get(&cat).copied().unwrap_or(0));
-                let dim = hits == Some(0);
-                // (each kind of row its own key: a bare index hashes like the `Sub` of that discriminant, and the lens took a
-                // category row and a page row with the same key for one row scrolled, showing its stand-in instead of sliding)
-                let row = nav_row(selected, crate::glass::key_of(&("cat", i)), 36.)
-                    .when(!strip, |d| d.px_3())
-                    .when(strip, |d| d.justify_center())
-                    .child(Icon::new(icon).size(icon::MD).text_color(if open { p.accent } else if dim { p.text_tertiary } else { p.text_secondary }))
-                    .when(!strip, |d| {
-                        // (the pill never shrinks; a long page name gives way, with "…": the Russian pill was cut, a Discord report)
-                        d.child(
-                            h_flex()
-                                .min_w_0()
-                                .gap_2()
-                                .items_center()
-                                .child(div().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().when(dim, |d| d.text_color(p.text_tertiary)).child(crate::i18n::t(label)))
-                                .when_some(hits.filter(|n| *n > 0), |d, n| d.child(count_pill(p, n))),
-                        )
-                    });
-                (row, Place::cat(cat), strip.then_some(label))
-            }
-            NavRow::Page(info) => {
-                let sub = info.sub;
-                // (indented 28 px past the category's own padding, no icon: design 4.2)
-                let row = nav_row(at.sub == Some(sub), crate::glass::key_of(&("page", sub)), 32.)
-                    .pl(px(40.))
-                    .pr_3()
-                    .child(
-                        h_flex()
-                            .min_w_0()
-                            .gap_2()
-                            .items_center()
-                            .child(div().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().text_color(if at.sub == Some(sub) { p.text } else { p.text_secondary }).child(crate::i18n::t(info.shown_name())))
-                            .when(experimental_sub(sub), |d| d.child(experimental_pill(p))),
-                    );
-                (row, Place::sub(sub), None)
-            }
-        };
-        nav = nav.child(
-            v_flex()
-                .id(("set-nav", k))
-                .flex_shrink_0()
-                .group("set-nav-row")
-                // (none under the last row: the list would scroll 1 px further)
-                .pt(rems(0.0625))
-                .when(k + 1 < count, |d| d.pb(rems(0.0625)))
-                .when_some(tip, |d, label| {
-                    d.tooltip(move |_, cx| rf_ui::tooltip::label(crate::i18n::t(label), cx))
-                })
-                .on_click({
-                    let search = search.clone();
-                    move |_, window, cx| {
-                        open_place(place, cx);
-                        ui(cx).result_for = None;
-                        // (a page picked by hand ends the search)
-                        search.update(cx, |s, cx| s.set_value("", window, cx));
-                        window.refresh();
-                    }
-                })
-                .child(row),
-        );
-    }
+    let nav = (!hosted).then(|| render_sidebar(p, window, cx, lens_owner));
     // (Ferry's page on screen shows this PC to everyone while it is: `ferry::page_seen`)
     if page_shown && page == Some(Page::Ferry) {
         crate::ferry::page_seen(window.window_handle(), cx);
     }
     let cat_name = nav::CATS.iter().find(|c| c.0 == at.cat).map(|c| crate::i18n::t(c.2)).unwrap_or_default();
-    let mut path: Option<AnyElement> = None;
-    let mut blurb: Option<AnyElement> = None;
     let (title, body): (String, Vec<AnyElement>) = if page_shown {
         match at.sub {
             // (a category with no sub-page on this system: the list does not show it, so nothing asks for it but an old link)
             None => (cat_name.to_string(), Vec::new()),
             Some(sub) => {
                 let info = nav::info(sub);
-                // the path on top, when the category has several pages (design 4.2: a click opens its first page)
-                if nav::subs(at.cat).len() > 1 {
-                    path = Some(path_row(p, at.cat, cat_name));
-                }
-                let name = crate::i18n::t(info.shown_name());
-                let title = if experimental_sub(sub) { format!("{name} ({})", t!("deneysel")) } else { name.to_string() };
-                // the one line of what is on the page, under its title (design 4.2): the card that showed it went with the card lists
-                blurb = Some(
-                    div()
-                        .min_w_0()
-                        .pb(space::SM)
-                        .overflow_hidden()
-                        .whitespace_nowrap()
-                        .text_ellipsis()
-                        .text_sm()
-                        .text_color(p.text_secondary)
-                        .child(crate::i18n::t(info.blurb))
-                        .into_any_element(),
-                );
+                let title = if experimental_sub(sub) { format!("{cat_name} ({})", t!("deneysel")) } else { cat_name.to_string() };
+                let _ = info;
                 let mut body = Vec::new();
-                // the strip of icons lists no pages: the open category's are pills under the title instead (design 4.2)
-                if strip && nav::subs(at.cat).len() > 1 {
+                // Multi-page categories show a segmented control at the top of the page (no tree in the sidebar).
+                if nav::subs(at.cat).len() > 1 {
                     body.push(page_pills(p, at));
                 }
                 // (where the page's settings stood before, for one version, design 4.14, M31)
@@ -2051,11 +2472,15 @@ pub fn render(p: &Palette, window: &mut Window, cx: &mut App, lens_owner: bool, 
                     body.push(crate::settings_changed::chips(p, None, None));
                     body.extend(crate::settings_overview::page(p, &s, cx));
                 } else {
-                    body.extend(build_sub(sub, p, &s, cx));
-                    body.extend(related_rows(p, sub));
-                    // every sub-page carries its own reset (issue 2143); a page with nothing of its own (tags, organizer,
-                    // speed) still gets it, and the confirmation says there is nothing to do
-                    body.push(reset_card(p, sub));
+                    body.extend(with_settings_page(|| {
+                        let mut b = build_sub(sub, p, &s, cx);
+                        b.extend(related_rows(p, sub));
+                        b
+                    }));
+                    // Every sub-page carries a quiet right-aligned reset button (B6), except About (B5).
+                    if sub != Sub::About {
+                        body.push(reset_card(p, sub));
+                    }
                 }
                 (title, body)
             }
@@ -2066,18 +2491,20 @@ pub fn render(p: &Palette, window: &mut Window, cx: &mut App, lens_owner: bool, 
         if searchable || filter.is_some() {
             rows.push(crate::settings_changed::chips(p, filter, filter_page));
         }
-        rows.extend(if !searchable && filter == Some(crate::settings_changed::Filter::Changed) {
-            // (the Changed view, design 4.6: each row with its value, its default and its own reset)
-            crate::settings_changed::view(p, &s, filter_page)
-        } else if !searchable && filter.is_none() {
-            Vec::new()
-        } else if found.is_empty() && searchable {
-            no_results(p, &all, &query)
-        } else if found.is_empty() {
-            vec![div().pt_4().px_1().text_sm().text_color(p.text_secondary).child(t!("Burada gösterilecek ayar yok.")).into_any_element()]
-        } else {
-            result_rows(p, found, &query)
-        });
+        rows.extend(with_settings_page(|| {
+            if !searchable && filter == Some(crate::settings_changed::Filter::Changed) {
+                // (the Changed view, design 4.6: each row with its value, its default and its own reset)
+                crate::settings_changed::view(p, &s, filter_page)
+            } else if !searchable && filter.is_none() {
+                Vec::new()
+            } else if found.is_empty() && searchable {
+                no_results(p, &all, &query)
+            } else if found.is_empty() {
+                vec![div().pt_4().px_1().text_sm().text_color(p.text_secondary).child(t!("Burada gösterilecek ayar yok.")).into_any_element()]
+            } else {
+                result_rows(p, found, &query)
+            }
+        }));
         let title = match filter {
             Some(f) if !searchable => f.heading_on(filter_page),
             _ => t!("Arama sonuçları").to_string(),
@@ -2087,82 +2514,97 @@ pub fn render(p: &Palette, window: &mut Window, cx: &mut App, lens_owner: bool, 
     h_flex()
         .size_full()
         .relative()
-        // (the pane's own width, measured at paint: when it crosses the limit the pane is drawn again with the other form of the list)
-        .child(
-            canvas(
-                move |bounds, _, cx| {
-                    let w = f32::from(bounds.size.width);
-                    let u = ui(cx);
-                    if (u.pane_w - w).abs() > 0.5 {
-                        let was = nav_is_strip(u.pane_w);
-                        u.pane_w = w;
-                        if nav_is_strip(w) != was {
-                            // (after this paint: a window that is being drawn does not take a request to be drawn again)
-                            cx.defer(|cx| cx.refresh_windows());
+        .when(!hosted, |d| {
+            d.child(
+                canvas(
+                    move |bounds, _, cx| {
+                        let w = f32::from(bounds.size.width);
+                        let u = ui(cx);
+                        if (u.pane_w - w).abs() > 0.5 {
+                            let was = nav_is_strip(u.pane_w);
+                            u.pane_w = w;
+                            if nav_is_strip(w) != was {
+                                cx.defer(|cx| cx.refresh_windows());
+                            }
                         }
-                    }
-                },
-                |_, _, _, _| {},
+                    },
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                .top_0()
+                .left_0()
+                .size_full(),
             )
-            .absolute()
-            .top_0()
-            .left_0()
-            .size_full(),
-        )
-        .child(nav)
+        })
+        .children(nav)
         .child(
-            // the page scrolls with a scrollbar over its right edge (issue 86: on Windows 10 nothing showed there was more below)
-            div()
-                .relative()
+            v_flex()
                 .flex_1()
                 .min_w_0()
                 .h_full()
+                .when(!hosted, |d| {
+                    d.child(
+                        h_flex()
+                            .h(px(48.))
+                            .flex_shrink_0()
+                            .px(px(28.))
+                            .items_center()
+                            .child(
+                                div()
+                                    .w_full()
+                                    .max_w(px(720.))
+                                    .mx_auto()
+                                    .text_size(px(15.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(p.text)
+                                    .child(title),
+                            ),
+                    )
+                })
                 .child(
-                    {
-                        let scroll_seen = scroll.clone();
-                        div().id("settings-page").size_full().overflow_y_scroll().track_scroll(scroll).child(
-                            v_flex()
-                                .relative()
-                                .w_full()
-                                .max_w(px(980.))
-                                .px_6()
-                                .pt_5()
-                                .pb_8()
-                                .gap_2()
-                                // Close any open dropdown popup if the page scrolls (wheel, scrollbar drag, or keyboard),
-                                // even when the trigger scrolled completely out of view.
-                                .child(
-                                    canvas(
-                                        move |_, window, cx| {
-                                            let y = f32::from(scroll_seen.offset().y);
-                                            let moved = SETTINGS_SCROLL_Y.with(|c| {
-                                                let prev = c.get();
-                                                c.set(Some(y));
-                                                prev.is_some_and(|p| (p - y).abs() > 1.0)
-                                            });
-                                            if moved {
-                                                crate::select_box::close_open_for(window.window_handle(), cx);
-                                            }
-                                        },
-                                        |_, _, _, _| {},
+                    div()
+                        .relative()
+                        .flex_1()
+                        .min_w_0()
+                        .min_h_0()
+                        .child({
+                            let scroll_seen = scroll.clone();
+                            div().id("settings-page").size_full().overflow_y_scroll().track_scroll(scroll).child(
+                                v_flex()
+                                    .relative()
+                                    .w_full()
+                                    .max_w(px(720.))
+                                    .mx_auto()
+                                    .px(px(28.))
+                                    .pt(px(if hosted { 10. } else { 4. }))
+                                    .pb(px(28.))
+                                    .gap_2()
+                                    // Close any open dropdown popup if the page scrolls (wheel, scrollbar drag, or keyboard),
+                                    // even when the trigger scrolled completely out of view.
+                                    .child(
+                                        canvas(
+                                            move |_, window, cx| {
+                                                let y = f32::from(scroll_seen.offset().y);
+                                                let moved = SETTINGS_SCROLL_Y.with(|c| {
+                                                    let prev = c.get();
+                                                    c.set(Some(y));
+                                                    prev.is_some_and(|p| (p - y).abs() > 1.0)
+                                                });
+                                                if moved {
+                                                    crate::select_box::close_open_for(window.window_handle(), cx);
+                                                }
+                                            },
+                                            |_, _, _, _| {},
+                                        )
+                                        .absolute()
+                                        .top_0()
+                                        .left_0()
+                                        .size_full(),
                                     )
-                                    .absolute()
-                                    .top_0()
-                                    .left_0()
-                                    .size_full(),
-                                )
-                                .children(path)
-                                .child(typography::TITLE.apply(div()).when(crate::i18n::active().is_rtl(), |d| d.flex()).pb(space::SM).child(title))
-                                .children(blurb)
-                                .children(body),
-                        )
-                    },
-                )
-                .child(
-                    // Always drawn while the page is longer than the window (issue 3175: "show a scroll bar at the right side"): the
-                    // lists show theirs only while scrolling, as Windows does, but a settings page that is only a wheel turn away
-                    // from more settings should show that there is more
-                    Scrollbar::vertical("settings-scrollbar", scroll, ScrollbarMode::Always),
+                                    .child(GroupedList::new(p, body)),
+                            )
+                        })
+                        .child(Scrollbar::vertical("settings-scrollbar", scroll, ScrollbarMode::Always)),
                 ),
         )
         .into_any_element()
@@ -2202,14 +2644,16 @@ fn related_rows(p: &Palette, sub: Sub) -> Vec<AnyElement> {
     if links.is_empty() {
         return Vec::new();
     }
+    let pill_fill = settings_pill_fill(p);
     let mut out = vec![section(p, t!("İlgili ayarlar"))];
     for (i, &(to, title)) in links.iter().enumerate() {
         let shown = crate::i18n::t(title);
         out.push(
             shell(p)
                 .id(("settings-related", i))
+                .rounded(SETTINGS_ROW_RADIUS)
                 .cursor_pointer()
-                .hover(|s| s.bg(p.pressed))
+                .hover(move |s| s.bg(pill_fill))
                 .on_click(move |_, window, cx| {
                     open_place(Place::sub(to), cx);
                     mark_found(shown.to_string(), window, cx);
@@ -2217,14 +2661,13 @@ fn related_rows(p: &Palette, sub: Sub) -> Vec<AnyElement> {
                 })
                 .child(
                     h_flex()
-                        .min_h(px(48.))
-                        .px_4()
-                        .py_2()
-                        .gap_4()
+                        .min_h(px(42.))
+                        .px(px(14.))
+                        .py(px(8.))
+                        .gap_3()
                         .items_center()
-                        .child(Icon::new(nav::info(to).icon).size(icon::MD).text_color(p.text_secondary))
-                        .child(div().flex_1().min_w_0().text_sm().child(shown))
-                        .child(div().flex_shrink_0().text_xs().text_color(p.text_secondary).child(path_text(to)))
+                        .child(div().flex_1().min_w_0().text_size(px(13.)).text_color(p.text).child(shown))
+                        .child(div().flex_shrink_0().text_size(px(11.)).text_color(p.text_secondary).child(path_text(to)))
                         .child(Icon::new(L::ChevronRight).size(icon::SM).text_color(p.text_secondary)),
                 )
                 .into_any_element(),
@@ -2233,17 +2676,14 @@ fn related_rows(p: &Palette, sub: Sub) -> Vec<AnyElement> {
     out
 }
 
-/// "Reset this page to default" (issue 2143): one card at the end of a sub-page, and the "reset all" on the backup page.
-/// The confirmation names what resets and what stays; the reset itself goes through `settings::update`, so the file, the
-/// dock process, DirectLook and the icon caches follow the usual path and everything the option allows applies at once.
+/// Quiet right-aligned "Reset this page" button at the end of a page (spec B6, issue 2143).
 fn reset_card(p: &Palette, sub: Sub) -> AnyElement {
-    card(
-        p,
-        L::RotateCcw,
-        t!("Bu sayfayı varsayılanlara döndür"),
-        Some(t!("Bu sayfadaki ayarlar ilk kurulduğundaki değerlerine döner; diğer sayfaların ayarları ve dil aynen kalır. Etiketleriniz, sık kullanılanlarınız ve açık sekmeleriniz de kalır.")),
-        button("reset-page", p, t!("Sıfırla…"), move |window, cx| confirm_reset(sub, window, cx)),
-    )
+    h_flex()
+        .w_full()
+        .justify_end()
+        .pt(px(8.))
+        .child(button("reset-page", p, t!("Bu sayfayı varsayılanlara döndür"), move |window, cx| confirm_reset(sub, window, cx)))
+        .into_any_element()
 }
 
 /// The reset-all card (issue 2143), on the backup page next to export and import.
@@ -2385,45 +2825,37 @@ pub(crate) fn path_text(sub: Sub) -> String {
     if nav::subs(info.cat).len() > 1 { format!("{cat} › {}", crate::i18n::t(info.shown_name())) } else { cat.to_string() }
 }
 
-/// The path above a sub-page's title: "Category ›", a click away from the category's first page (design 4.2). It reads as a path,
-/// not as a Back arrow: on the first page itself there is nothing to go back to.
-fn path_row(p: &Palette, cat: Cat, cat_name: &str) -> AnyElement {
-    h_flex()
-        .id("settings-path")
-        .gap_1()
-        .items_center()
-        .text_sm()
-        .text_color(p.text_secondary)
-        .cursor_pointer()
-        .hover(|s| s.text_color(p.text))
-        .on_click(move |_, window, cx| {
-            open_place(Place::cat(cat), cx);
-            window.refresh();
-        })
-        .child(cat_name.to_string())
-        .child(Icon::new(L::ChevronRight).size(icon::SM))
-        .into_any_element()
-}
-
-/// The pages of the category Settings stands in, as a row of pills under the page's title: what the left list shows under the open
-/// category when the list is a strip of icons and has no room for them (design 4.2).
+/// The pages of the category Settings stands in, as a glass capsule segmented control at the top of the page.
 fn page_pills(p: &Palette, at: Place) -> AnyElement {
+    let seg_bg = settings_segment_bg(p);
+    let hover_text = p.text;
+    let seg_shadow = light_glass_shadow(p);
     h_flex()
         .flex_wrap()
-        .gap_1()
-        .pb(space::SM)
+        .self_start()
+        .bg(settings_capsule_fill(p))
+        .border_1()
+        .border_color(settings_glass_edge(p))
+        // Matches full capsule curvature on a single 30 px row without warping into an oval when wrapped.
+        .rounded(px(15.))
+        .p(px(2.))
+        .gap(px(2.))
+        .mb(px(6.))
         .children(nav::subs(at.cat).into_iter().enumerate().map(|(j, info)| {
             let sub = info.sub;
             let on = at.sub == Some(sub);
             div()
                 .id(("set-nav-pill", j))
-                .px_3()
-                .py_1()
+                .h(px(26.))
+                .px(px(11.))
+                .flex()
+                .items_center()
                 .rounded_full()
-                .text_sm()
+                .text_xs()
+                .whitespace_nowrap()
                 .cursor_pointer()
-                .when(on, |d| d.bg(p.selection).text_color(p.text))
-                .when(!on, |d| d.border_1().border_color(p.border).text_color(p.text_secondary).hover(|s| s.bg(p.hover)))
+                .when(on, |d| d.bg(seg_bg).font_weight(FontWeight::MEDIUM).text_color(p.text).when_some(seg_shadow.clone(), |d, sh| d.shadow(sh)))
+                .when(!on, |d| d.text_color(p.text_secondary).hover(move |s| s.text_color(hover_text)))
                 .on_click(move |_, window, cx| {
                     open_place(Place::sub(sub), cx);
                     window.refresh();
@@ -3856,31 +4288,33 @@ pub(crate) fn accent_answer(text: &str) -> Result<String, String> {
 fn accent_card(p: &Palette, s: &Settings) -> AnyElement {
     let current = rf_win::accent::parse_hex(&s.accent_color);
     let chip = |id: &'static str, label: &'static str, on: bool, p: &Palette| {
+        let hover_bg = settings_segment_bg(p);
         div()
             .id(id)
-            .h(px(28.))
-            .px_3()
+            .h(px(26.))
+            .px(px(10.))
             .flex()
             .items_center()
-            .rounded(theme::RADIUS_SM)
+            .rounded_full()
             .border_1()
-            .border_color(if on { p.accent } else { p.border })
-            .bg(p.hover)
-            .text_sm()
+            .border_color(if on { p.accent } else { settings_glass_edge(p) })
+            .bg(if on { p.accent.opacity(0.14) } else { settings_capsule_fill(p) })
+            .text_xs()
+            .text_color(p.text)
             .cursor_pointer()
-            .hover(|d| d.bg(p.pressed))
+            .hover(move |d| d.bg(hover_bg))
             .child(label)
     };
     let mut row = h_flex().flex_wrap().gap_2().items_center().justify_end().child(chip("accent-windows", t!("Windows'un rengi"), current.is_none(), p).on_click(|_, _, cx| settings::update(cx, |s| s.accent_color.clear())));
     // the swatches as one block: on a narrow window they go down a line together, not one by one (Discord, 2026-12-01: "the accent
     // colour row wraps too much")
-    let mut swatches = h_flex().flex_shrink_0().gap_2().items_center();
+    let mut swatches = h_flex().flex_shrink_0().gap(px(6.)).items_center();
     for (i, c) in ACCENT_CHOICES.into_iter().enumerate() {
         let on = current == Some(c);
         swatches = swatches.child(
             div()
                 .id(("accent-choice", i))
-                .size(px(24.))
+                .size(px(18.))
                 .rounded_full()
                 .bg(gpui::rgb(c))
                 .border_2()
@@ -7970,6 +8404,7 @@ fn menu_button(id: &'static str, p: &Palette, label: impl Into<SharedString>, it
         .tab_index(0)
         .hover(|s| s.bg(p.pressed))
         .active(|s| s.opacity(0.8))
+        .when_some(light_glass_shadow(p), |d, sh| d.shadow(sh))
         .child(label.into())
         .child(Icon::new(L::ChevronDown).size(icon::SM).text_color(p.text_secondary))
         .child(canvas(move |b, _, _| seen.set(b), |_, _, _, _| {}).absolute().top_0().left_0().size_full())
@@ -9335,50 +9770,111 @@ fn query_value(v: &str) -> String {
 #[allow(dead_code)]
 const RELEASES_URL: &str = "https://github.com/KangKimpor/kimpor-setup/releases";
 
-/// The About page's top: the logo beside the name, also used on the speed test card, drawn once per
-/// theme at twice its size so it stays sharp up to 200 % scaling.
-fn about_wordmark(p: &Palette) -> AnyElement {
-    use std::sync::{Arc, Mutex};
-    static DRAWN: Mutex<[Option<Arc<gpui::RenderImage>>; 2]> = Mutex::new([None, None]);
-    const HEIGHT: f32 = 44.0;
-    let ink = if p.dark { crate::brand::WORDMARK_INK } else { "#1b1a1f" };
+/// Formats a unix timestamp as "30 Dec 2026" for the About page.
+fn about_build_date(raw: &str) -> String {
+    use chrono::Datelike as _;
+    let Some(secs) = raw.parse::<i64>().ok() else { return String::new() };
+    let Some(dt) = chrono::DateTime::from_timestamp(secs, 0) else { return String::new() };
+    let local = dt.with_timezone(&chrono::Local);
+    format!("{} {}", local.day(), local.format("%b %Y"))
+}
+
+/// The About page's top: the Finder folder icon at 96 px centred, name 24 px semibold, "Version 0.2.0" under it.
+fn about_hero(p: &Palette, ver: &str) -> AnyElement {
+    use std::sync::{Arc, Mutex, OnceLock};
+    const WIDTH: f32 = 96.0;
+    let aspect = crate::brand::finder_folder_aspect();
+    let height = WIDTH / aspect;
+    let scale = RENDER_SCALE.with(|c| c.get()).max(1.0);
+    let target_px = (height * scale).round().max(1.0) as u32;
+    static DRAWN: OnceLock<Mutex<HashMap<u32, Option<Arc<gpui::RenderImage>>>>> = OnceLock::new();
     let image = {
-        let mut drawn = DRAWN.lock().unwrap_or_else(|e| e.into_inner());
-        let slot = &mut drawn[p.dark as usize];
-        if slot.is_none() {
-            *slot = crate::brand::wordmark_image((HEIGHT * 2.0) as u32, ink);
+        let cache = DRAWN.get_or_init(|| Mutex::new(HashMap::new()));
+        let mut map = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(hit) = map.get(&target_px) {
+            hit.clone()
+        } else {
+            let img = crate::brand::finder_folder_image(target_px);
+            map.insert(target_px, img.clone());
+            img
         }
-        slot.clone()
     };
-    let Some(image) = image else { return div().into_any_element() };
-    div()
-        .px_1()
-        .pt_2()
-        .pb_3()
-        .child(gpui::img(image).h(px(HEIGHT)).w(px(HEIGHT * crate::brand::wordmark_aspect())))
+    let subtitle = format!("{} {ver}", t!("Sürüm"));
+    v_flex()
+        .w_full()
+        .items_center()
+        .pt(px(14.))
+        .pb(px(18.))
+        .children(image.map(|img| gpui::img(img).w(px(WIDTH)).h(px(height))))
+        .child(div().mt(px(10.)).text_size(px(24.)).font_weight(FontWeight::SEMIBOLD).text_color(p.text).child("Kimpor's Files"))
+        .child(div().mt(px(2.)).text_size(px(13.)).text_color(p.text_secondary).child(subtitle))
+        .into_any_element()
+}
+
+fn about_info_row(p: &Palette, label: &str, value: String) -> AnyElement {
+    shell(p)
+        .child(
+            h_flex()
+                .min_h(px(42.))
+                .px(px(14.))
+                .gap(px(10.))
+                .items_center()
+                .child(div().text_size(px(13.)).text_color(p.text).child(label.to_string()))
+                .child(div().ml_auto().text_size(px(13.)).text_color(p.text_secondary).child(value)),
+        )
         .into_any_element()
 }
 
 fn about(p: &Palette, cx: &mut App) -> Vec<AnyElement> {
-    let ver = crate::installer::version_full();
-    let version = format!("{} {ver}", t!("Sürüm:"));
+    let ver = crate::installer::version();
+    let commit = env!("RUSTYFILES_COMMIT");
+    let date = about_build_date(env!("RUSTYFILES_BUILT"));
+    let copy_text = if date.is_empty() {
+        format!("Kimpor's Files {ver} ({commit})")
+    } else {
+        format!("Kimpor's Files {ver} ({commit}, {date})")
+    };
     let s = cx.global::<Settings>().clone();
+    let pill_fill = settings_pill_fill(p);
     let mut v = vec![
-        about_wordmark(p),
-        card(
-            p,
-            L::FolderOpen,
-            "Kimpor's Files",
-            Some(&version),
-            button("copy-ver", p, t!("Kopyala"), move |_, cx| cx.write_to_clipboard(ClipboardItem::new_string(format!("Kimpor's Files {ver}")))),
-        ),
-        link_row(p, "about-open-settings", L::FolderOpen, t!("Kayıt ve ayar klasörünü aç"), settings::app_dir().map(|d| d.display().to_string()).as_deref(), |_, cx| {
+        about_hero(p, &ver),
+        about_info_row(p, t!("Sürüm"), ver.clone()),
+        about_info_row(p, t!("Yapı"), commit.to_string()),
+        about_info_row(p, t!("Tarih"), date.clone()),
+        shell(p)
+            .child(
+                h_flex()
+                    .min_h(px(42.))
+                    .px(px(14.))
+                    .items_center()
+                    .justify_end()
+                    .child(button("copy-ver", p, t!("Kopyala"), move |_, cx| cx.write_to_clipboard(ClipboardItem::new_string(copy_text.clone())))),
+            )
+            .into_any_element(),
+        // Small gap between the two info groups via an empty break element.
+        div().h(px(4.)).into_any_element(),
+        link_row(p, "about-open-settings", L::FolderOpen, t!("Kayıt ve ayar klasörünü aç"), None, |_, cx| {
             if let Some(d) = settings::app_dir() {
                 crate::open_main_window_in_front(Some(rf_core::history::Location::Path(d)), cx);
             }
         }),
-        link_row(p, "gh-repo", L::ExternalLink, "GitHub", Some("github.com/KangKimpor/kimpor-setup"), |_, _| open_url(REPO_URL)),
-        section(p, t!("Açık kaynak")),
+        shell(p)
+            .id("gh-repo")
+            .rounded(SETTINGS_ROW_RADIUS)
+            .cursor_pointer()
+            .hover(move |st| st.bg(pill_fill))
+            .on_click(|_, _, _| open_url(REPO_URL))
+            .child(
+                h_flex()
+                    .min_h(px(42.))
+                    .px(px(14.))
+                    .gap(px(8.))
+                    .items_center()
+                    .child(div().text_size(px(13.)).text_color(p.text).child("GitHub"))
+                    .child(div().ml_auto().text_size(px(13.)).text_color(p.text_secondary).child("KangKimpor/kimpor-setup"))
+                    .child(Icon::new(L::ChevronRight).size(icon::SM).text_color(p.text_secondary)),
+            )
+            .into_any_element(),
         expander(
             "license-notices",
             p,
@@ -9395,7 +9891,7 @@ fn about(p: &Palette, cx: &mut App) -> Vec<AnyElement> {
                 ];
                 LICENSES.into_iter().flat_map(|notice| {
                     notice.replace("\r\n", "\n").split("\n\n").map(|paragraph| {
-                        div().px_4().py_1().whitespace_normal().text_sm().text_color(p.text)
+                        div().px(px(14.)).py_1().whitespace_normal().text_size(px(12.)).text_color(p.text_secondary)
                             .child(paragraph.trim().replace('\n', " ")).into_any_element()
                     }).collect::<Vec<_>>()
                 }).collect()

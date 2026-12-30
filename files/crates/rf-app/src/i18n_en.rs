@@ -1176,6 +1176,7 @@ pub const EN: &[(&str, &str)] = &[
     ("Açıklama", "Description"),
     ("Şirket", "Company"),
     ("Sürüm", "Version"),
+    ("Yapı", "Build"),
     ("Yazı tipi okunamadı", "Couldn't read the font"),
     ("glif", "glyphs"),
     ("satır daha", "more rows"),
