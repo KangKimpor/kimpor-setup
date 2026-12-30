@@ -4268,31 +4268,33 @@ pub(crate) fn accent_answer(text: &str) -> Result<String, String> {
 fn accent_card(p: &Palette, s: &Settings) -> AnyElement {
     let current = rf_win::accent::parse_hex(&s.accent_color);
     let chip = |id: &'static str, label: &'static str, on: bool, p: &Palette| {
+        let hover_bg = settings_segment_bg(p);
         div()
             .id(id)
-            .h(px(28.))
-            .px_3()
+            .h(px(26.))
+            .px(px(10.))
             .flex()
             .items_center()
-            .rounded(theme::RADIUS_SM)
+            .rounded_full()
             .border_1()
-            .border_color(if on { p.accent } else { p.border })
-            .bg(p.hover)
-            .text_sm()
+            .border_color(if on { p.accent } else { settings_glass_edge(p) })
+            .bg(if on { p.accent.opacity(0.14) } else { settings_capsule_fill(p) })
+            .text_xs()
+            .text_color(p.text)
             .cursor_pointer()
-            .hover(|d| d.bg(p.pressed))
+            .hover(move |d| d.bg(hover_bg))
             .child(label)
     };
     let mut row = h_flex().flex_wrap().gap_2().items_center().justify_end().child(chip("accent-windows", t!("Windows'un rengi"), current.is_none(), p).on_click(|_, _, cx| settings::update(cx, |s| s.accent_color.clear())));
     // the swatches as one block: on a narrow window they go down a line together, not one by one (Discord, 2026-12-01: "the accent
     // colour row wraps too much")
-    let mut swatches = h_flex().flex_shrink_0().gap_2().items_center();
+    let mut swatches = h_flex().flex_shrink_0().gap(px(6.)).items_center();
     for (i, c) in ACCENT_CHOICES.into_iter().enumerate() {
         let on = current == Some(c);
         swatches = swatches.child(
             div()
                 .id(("accent-choice", i))
-                .size(px(24.))
+                .size(px(18.))
                 .rounded_full()
                 .bg(gpui::rgb(c))
                 .border_2()

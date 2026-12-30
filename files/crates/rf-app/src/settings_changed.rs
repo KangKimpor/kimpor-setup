@@ -165,27 +165,30 @@ pub(crate) fn keeps(filter: Filter, sub: Sub, title: &str, experimental: bool, t
 
 /// The chips, the active one filled (a click on it again takes it off).
 pub(crate) fn chips(p: &Palette, active: Option<Filter>, page: Option<Sub>) -> AnyElement {
-    let pp = *p;
+    let pill_fill = crate::settings_view::settings_pill_fill(p);
+    let glass_edge = crate::settings_view::settings_glass_edge(p);
+    let cap_fill = crate::settings_view::settings_capsule_fill(p);
     h_flex()
         .flex_wrap()
         .gap_2()
-        .pt(space::SM)
+        .pt(space::XS)
         .pb(space::XS)
         .children(Filter::ALL.into_iter().enumerate().filter(|(_, f)| f.offered()).map(|(i, f)| {
             let on = active == Some(f);
             div()
                 .id(("set-filter", i))
                 .h(px(28.))
-                .px_3()
+                .px(px(12.))
                 .flex()
                 .items_center()
                 .rounded_full()
                 .border_1()
-                .border_color(if on { p.accent } else { p.border })
-                .when(on, |d| d.bg(p.accent.opacity(0.14)))
-                .text_sm()
+                .border_color(if on { p.accent } else { glass_edge })
+                .bg(if on { p.accent.opacity(0.14) } else { cap_fill })
+                .text_xs()
+                .text_color(p.text)
                 .cursor_pointer()
-                .hover(move |d| d.bg(pp.pressed))
+                .hover(move |d| d.bg(pill_fill))
                 .child(f.label())
                 .on_click(move |_, window, cx| {
                     crate::settings_view::set_filter((!on).then_some(f), if on { None } else { page }, cx);
@@ -201,23 +204,24 @@ pub(crate) fn page_chip(p: &Palette, s: &Settings, sub: Sub) -> Option<AnyElemen
     if n == 0 {
         return None;
     }
-    let pp = *p;
+    let pill_fill = crate::settings_view::settings_pill_fill(p);
     Some(
         h_flex()
             .child(
                 div()
                     .id("set-page-changed")
-                    .h(px(26.))
-                    .px_3()
+                    .h(px(24.))
+                    .px(px(10.))
                     .flex()
                     .items_center()
                     .rounded_full()
                     .border_1()
                     .border_color(p.accent)
+                    .bg(p.accent.opacity(0.10))
                     .text_xs()
                     .text_color(p.accent)
                     .cursor_pointer()
-                    .hover(move |d| d.bg(pp.pressed))
+                    .hover(move |d| d.bg(pill_fill))
                     .child(t!("Değiştirilenler: {n}").replace("{n}", &n.to_string()))
                     .on_click(move |_, window, cx| {
                         crate::settings_view::set_filter(Some(Filter::Changed), Some(sub), cx);
@@ -264,18 +268,18 @@ pub(crate) fn view(p: &Palette, s: &Settings, page: Option<Sub>) -> Vec<AnyEleme
                 crate::settings_view::shell(p)
                     .child(
                         h_flex()
-                            .min_h(px(52.))
-                            .pl_4()
-                            .pr_2()
-                            .py_2()
+                            .min_h(px(42.))
+                            .px(px(14.))
+                            .py(px(8.))
                             .gap_3()
                             .items_center()
                             .child(
                                 v_flex()
                                     .flex_1()
                                     .min_w_0()
-                                    .child(div().text_sm().whitespace_normal().child(title.clone()))
-                                    .when(!line.is_empty(), |d| d.child(typography::CAPTION.apply(div()).whitespace_normal().text_color(p.text_secondary).child(line))),
+                                    .gap(px(2.))
+                                    .child(div().text_size(px(13.)).text_color(p.text).whitespace_normal().child(title.clone()))
+                                    .when(!line.is_empty(), |d| d.child(div().text_size(px(11.)).whitespace_normal().text_color(p.text_secondary).child(line))),
                             )
                             .child(reset)
                             .child(crate::settings_overview::go_button(p, ("set-changed-go", i), sub, Some(title))),
