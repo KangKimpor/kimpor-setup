@@ -13,36 +13,49 @@ change. (Rewriting both looks doubles the work; deleting the Explorer look takes
 
 Units are logical px. The font stays the system one.
 
-## Tokens (Finder look): glass over the blurred desktop
+## The rule: solid controls, glass only behind the sidebar
 
-The user's references (30 December): a glass window, quiet two-tone icons, outlined pills, dated sections, periwinkle folders.
+The user found the blue tinted chips with a blue outline cheap and asked to follow macOS more closely. Apple's guidelines say the same: glass is for navigation that floats, not for the content layer.
+
+1. **Never** an accent colour at part strength as a fill, and never an accent outline around a control. No `accent.opacity(…)` behind
+   or around a button, chip, card, row or tile. (Drop targets and the rubber band may tint, they last a moment.)
+2. A control at rest is a **solid neutral** fill without an outline. Chosen among several: a **solid raised** segment, grey on dark,
+   white on light. On, or selected with the focus: the **full** accent with white text. Nothing between.
+3. A choice that is one of a few is a segmented control; one of many a pop-up button with its value; on or off a switch; a filter
+   a pull-down whose name becomes its value when set. No chips.
+4. A press shows at once, on the way down (the stronger fill), menus open from the control that was pressed.
+5. Glass (Acrylic) is the sidebar's alone. Content, toolbar, settings pages, lists and groups are solid.
+
+## Tokens (Finder look), all in `theme.rs` as `Palette::finder_*`
 
 | | Dark | Light |
 | --- | --- | --- |
-| Window material | blurred desktop (Acrylic), by default | the same |
-| Content wash | #222223 at 78 % | #F2F4F6 at 76 % |
-| Sidebar wash | #121212 at 80 % | #ECF1F5 at 66 % |
-| Text / secondary / tertiary | white 92 / 62 / 45 % | black 86 / 60 / 50 % |
-| Hairline | white 10 % | black 10 % |
-| Glass edge (window, sidebar, pills, capsules) | white 20 % | white 85 % |
-| Pill fill (selected, hovered) | white 4.5 % | white 42 % |
-| Capsule fill (toolbar controls) | white 5 % | white 38 % |
-| Selected segment | white 16 % | white 85 % |
-| Track of a switch that is off | white 16 % | black 15 % |
-| Accent | #0A84FF | #007AFF |
+| Content, toolbar, bottom bar | #1E1E1F | #FFFFFF |
+| Sidebar over Acrylic | #262628 at 80 % | #EEF0F3 at 80 % |
+| Text | white 92 % | black 86 % |
+| Secondary / tertiary text | white 62 / 45 % | black 60 / 50 % |
+| Hairline `finder_edge` | #343436 | #E3E3E6 |
+| Control at rest `finder_control` | #38383B | #EEEEF0 |
+| Pressed, or on a group `finder_control_strong` | #4A4A4E | #E0E0E3 |
+| Track `finder_track` | #2F2F32 | #E6E6E9 |
+| Chosen segment `finder_segment` | #626267 | #FFFFFF, small shadow |
+| Settings group `finder_group` | #29292B | #F5F5F7 |
+| Hover on content `finder_hover` | #2B2B2D | #F1F1F3 |
+| Behind a selected icon `finder_picked` | #3F3F43 | #DCDCE0 |
+| Every other list row `finder_stripe` | #242426 | #F6F6F8 |
+| Selected sidebar row `finder_pill` | white 13 % | black 9 % |
+| Selection with focus `finder_selection` | #0A6CF0, white text | the same |
 | Item counts | #7F9DFF | #3458C8 |
-| Settings group | white 5 %, glass edge at half strength | white 45 % |
 
-Radius: sidebar rows and list rows 9, grid tiles 12, groups 12, toolbar capsules fully round. The user's accent colour and
-themes still win. Text must stay readable over a white and over a black wallpaper: raise a wash before lowering a text colour.
-Without transparency effects, with the Black theme or when the system gives no blur, the washes become opaque.
+Radius: rows 7, list rows 6, tiles 9, groups 10, segmented control 8 outside and 6 inside, toolbar capsules fully round. The user's
+accent and themes still win. Pictures: `solid-dark.html`, `solid-light.html`.
 
 ## A. File window
 
-1. **Sidebar** runs the full height of the window, from the top edge, with a glass edge at its right. Width 220. Its toggle is in
+1. **Sidebar** runs the full height of the window, from the top edge, with a hairline at its right. Width 220. Its toggle is in
    its top right, 56 px stay free above the first heading. Sections *Favourites* (pins), *Locations* (home, drives, cloud, network, Recycle Bin) and
-   *Tags* when there are any. Headings 11.5 px, regular weight, tertiary. Rows 32 high, medium weight, 18 px two-tone icons in the
-   text colour (`glass-assets/sidebar`), never coloured. The selected row is an outlined glass pill. No pin glyphs, dividers or
+   *Tags* when there are any. Headings 11.5 px, regular weight, tertiary. Rows 30 high, medium weight, 18 px two-tone icons in the
+   text colour (`glass-assets/sidebar`), never coloured. The selected row is a grey fill without an outline. No pin glyphs, dividers or
    accent bar. The folder tree is off by default. Settings is the last row.
 2. **One toolbar**, 56 high, instead of three rows: back and forward in one capsule with a hairline between, the folder's name (16 px
    semibold), then on the right a capsule with the views (icons, list, columns, gallery), a round "more" button with everything
@@ -50,9 +63,9 @@ Without transparency effects, with the Black theme or when the system gives no b
    search button that opens into a field, the Windows caption buttons in the corner. Empty toolbar space drags the window.
    When narrow, the views move into "more".
 3. **Tabs** show only with two or more tabs; one tab is just the folder's name in the toolbar. The tab bar is a row of 42 under the
-   toolbar: one capsule track (32 high, capsule fill, hairline edge) across the content, a round "+" button of 32 at its right.
-   The tabs share the track equally, each a capsule inside it (28 high): the selected one has the selected-segment fill, the
-   glass edge and semibold text, a hovered one the pill fill, a hairline stands between two plain ones. Names 12.5 px, centred
+   toolbar: one capsule track (32 high, `finder_track`) across the content, a round "+" button of 32 at its right.
+   The tabs share the track equally, each a capsule inside it (28 high): the selected one has `finder_segment`
+   and semibold text, a hovered one `finder_hover`, a hairline stands between two plain ones. Names 12.5 px, centred
    in the tab, **no folder icon and no terminal button** (both stay in the menus). The close button is at the left end, 18 px round, on
    the selected and the hovered tab only; its room is taken from the name only then, and a name that fits never moves.
    Pinned tabs keep their icon, in the two-tone set. Ctrl+T and "more" open a tab.
@@ -60,22 +73,26 @@ Without transparency effects, with the Black theme or when the system gives no b
    94.6 GB available" right. Ctrl+L, Alt+D and a click on the folder's name open the address field for typing.
 5. **Icon view** is the default. Tiles 112 wide: icon 68, name (medium), under a folder's name its number of items ("14 items").
    Counting happens in the background, for visible folders only, is cached until the folder changes, and never on network, cloud or
-   removable places. Hover and selection are the outlined glass pill; a hovered folder opens (`folder-open.svg`), its paper
-   sliding up in about 160 ms, at once with animations off. The selection has a stronger fill (accent at 22 %) than hover, so the two
-   are told apart. **Downloads is grouped by date** (Today, Yesterday, Previous 7 Days, Previous 30 Days, then months), other
+   removable places. Hover is `finder_hover` behind the icon; a hovered folder opens (`folder-open.svg`), its paper sliding up in about
+   160 ms, at once with animations off. **Selection as in Finder**: `finder_picked` behind the icon only, and the name in a small
+   rounded label of the full accent with white text; both grey when the window has no focus. **Downloads is grouped by date** (Today, Yesterday, Previous 7 Days, Previous 30 Days, then months), other
    folders are not, unless the user groups them. A section title is 13.5 px semibold, secondary, with a hairline under it, no box.
-6. **List view**: headers 11 px, rows 30, no stripes, hover and selection as in 5. Size shows "--" for a folder instead of
-   "Calculate size" (still in the context menu). No outer card: content meets the window's edges.
+6. **List view** as in Finder: headers 11 px, rows 28, every other row `finder_stripe`, the selected row the full accent with white
+   text (grey without focus), radius 6, hover barely lighter. Size shows "--" for a folder instead of "Calculate size" (still in the context menu). No outer card: content meets the window's edges.
    **Folder icons** are `glass-assets/folder.svg` for plain folders in every view. Folders with their own icon keep it.
 7. The **preview pane** is off by default.
 8. **Existing installs** get the new look once, through a marker in `Settings::migrate`: Explorer look off, tree
    off, preview off, icon view, Acrylic. A later choice by the user stays.
 
+8. **Search** as in Finder: the title says Searching "This PC", the field is in the toolbar. Under it one bar, 36 high: "Search:" and
+   the scopes as words, the chosen one on `finder_segment`; at the right Date, Kind and Size as quiet pull-downs; one that is set shows
+   "Kind: Folder" on `finder_control` and has "Any" in its menu. No icons in them, no "Search options" title.
+
 ## B. Settings
 
 1. A Settings tab replaces the file sidebar: only one sidebar is on the screen. It has the search field, then the
    categories: 28 high, with 20 px full-colour icons (`rf-app/assets/settings`: solid white glyph on a gradient tile), the
-   selected row an outlined glass pill as in the file window.
+   selected row a grey fill without an outline, as in the file window.
 2. The page is one centred column, at most 720 wide, with back/forward and the page's name in the toolbar. Sub-pages
    are rows with a chevron, or a segmented control where there are few.
 3. Rows stand together in **one rounded group per section**: 42 high at least, a hairline between them starting at
@@ -84,7 +101,13 @@ Without transparency effects, with the Black theme or when the system gives no b
 4. Switches are macOS ones: 36 × 21, accent when on. Dropdowns are quiet pop-up buttons.
 5. **About**: app icon 96 px centred, name 24 px semibold, "Version 0.2.0" under it. A group with Version, Build
    and Date, and Copy. A group with Logs and Settings Folder, GitHub, License and Third-Party Notices. No reset row.
-6. "Reset this page" is a quiet button at the end of a page, not a card.
+6. "Reset Page…" is a small button at the end of a page, at its right. At its left, only when something was changed, the words "1 setting
+   changed on this page" as a link to the Changed view. No "Changed" chip at the top.
+7. **Theme** is a row of small window pictures as in macOS Appearance: the chosen one has a 3 px accent ring around the picture and a
+   semibold name, no card. **Accent colour** is one row of round swatches: first Windows' own (half accent, half grey), then the
+   colours, last a colour wheel for one's own; a ring around the chosen one and its name under the row. No text chips.
+8. **Overview**: "Features" are rows with switches in a group like all others; Changed, Experimental and Needs admin are one
+   segmented control with "All" first.
 
 ## Seam between A and B
 
