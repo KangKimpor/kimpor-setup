@@ -128,8 +128,94 @@ struct Ui {
     filter_page: Option<Sub>,
     /// The window draws the list of pages in its own sidebar and the page's name in its toolbar ([`set_nav_hosted`]).
     nav_hosted: bool,
+    /// Cached per-category search hit counts matching `counts_key`, so `render_sidebar` and `render` share them.
+    counts_key: Option<(String, Option<crate::settings_changed::Filter>, Option<Sub>, Lang)>,
+    search_counts: Option<HashMap<nav::Cat, usize>>,
 }
 impl Global for Ui {}
+
+// ---------------------------------------------------------------- Finder Settings tokens
+
+pub(crate) const SETTINGS_ROW_RADIUS: Pixels = px(6.);
+pub(crate) const SETTINGS_CONTROL_RADIUS: Pixels = px(7.);
+pub(crate) const SETTINGS_GROUP_RADIUS: Pixels = px(10.);
+
+fn is_black_palette(p: &Palette) -> bool {
+    p.dark && p.content_bg.l < 0.02
+}
+
+pub(crate) fn settings_group_bg(p: &Palette) -> Hsla {
+    if p.liquid {
+        p.hover
+    } else if is_black_palette(p) {
+        rgb(0x161618).into()
+    } else if p.dark {
+        rgb(0x2a2a2d).into()
+    } else {
+        rgb(0xf5f5f7).into()
+    }
+}
+
+pub(crate) fn settings_hairline(p: &Palette) -> Hsla {
+    if p.dark { rgba(0xffffff17).into() } else { rgba(0x00000017).into() }
+}
+
+pub(crate) fn settings_control_fill(p: &Palette) -> Hsla {
+    if p.dark { rgba(0xffffff14).into() } else { rgba(0x0000000e).into() }
+}
+
+pub(crate) fn settings_switch_off(p: &Palette) -> Hsla {
+    if p.dark { rgba(0xffffff29).into() } else { rgba(0x00000026).into() }
+}
+
+pub(crate) fn settings_segment_bg(p: &Palette) -> Hsla {
+    if p.dark { rgba(0xffffff29).into() } else { rgb(0xffffff).into() }
+}
+
+fn settings_sidebar_bg(p: &Palette) -> Hsla {
+    if p.liquid {
+        p.sidebar_bg
+    } else if is_black_palette(p) {
+        rgb(0x101012).into()
+    } else if p.dark {
+        rgb(0x2a2a2d).into()
+    } else {
+        rgb(0xe9e9ec).into()
+    }
+}
+
+// ---------------------------------------------------------------- category icons (full colour SVGs)
+
+fn cat_icon_bytes(cat: Cat) -> &'static [u8] {
+    match cat {
+        Cat::Overview => include_bytes!("../assets/settings/overview.svg"),
+        Cat::Windows => include_bytes!("../assets/settings/windows.svg"),
+        Cat::Appearance => include_bytes!("../assets/settings/appearance.svg"),
+        Cat::Tabs => include_bytes!("../assets/settings/tabs.svg"),
+        Cat::Files => include_bytes!("../assets/settings/files.svg"),
+        Cat::ContextMenu => include_bytes!("../assets/settings/context-menu.svg"),
+        Cat::Input => include_bytes!("../assets/settings/input.svg"),
+        Cat::Search => include_bytes!("../assets/settings/search.svg"),
+        Cat::Look => include_bytes!("../assets/settings/previews.svg"),
+        Cat::Advanced => include_bytes!("../assets/settings/system.svg"),
+        Cat::About => include_bytes!("../assets/settings/about.svg"),
+        Cat::Shell | Cat::Addons => include_bytes!("../assets/settings/system.svg"),
+    }
+}
+
+fn cat_icon_image(cat: Cat, scale_factor: f32) -> Option<std::sync::Arc<gpui::RenderImage>> {
+    use std::sync::{Arc, Mutex, OnceLock};
+    let size_px = (20.0 * scale_factor).round().max(1.0) as u32;
+    static CACHE: OnceLock<Mutex<HashMap<(Cat, u32), Option<Arc<gpui::RenderImage>>>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut map = cache.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(hit) = map.get(&(cat, size_px)) {
+        return hit.clone();
+    }
+    let img = crate::brand::svg_bytes_image(cat_icon_bytes(cat), size_px);
+    map.insert((cat, size_px), img.clone());
+    img
+}
 
 /// The window tells, before its content is drawn, whether it hosts the list of pages ([`render_sidebar`]) and the page's name
 /// ([`toolbar_title`]) itself: then [`render`] draws the page alone.
@@ -141,14 +227,199 @@ pub(crate) fn set_nav_hosted(hosted: bool, cx: &mut App) {
 
 /// The name of the page shown, for the window's toolbar.
 pub(crate) fn toolbar_title(cx: &mut App) -> String {
-    let at = ui(cx).at;
-    nav::CATS.iter().find(|c| c.0 == at.cat).map(|c| crate::i18n::t(c.2).to_string()).unwrap_or_default()
+    let u = ui(cx);
+    let page_shown = shows_page(&u.query_now, u.result_for.as_deref()) && !(u.query_now.is_empty() && u.filter.is_some());
+    if !page_shown {
+        let searchable = crate::settings_search::is_searchable(&u.query_now);
+        return match u.filter {
+            Some(f) if !searchable => f.heading_on(u.filter_page),
+            _ => t!("Arama sonuçları").to_string(),
+        };
+    }
+    nav::CATS.iter().find(|c| c.0 == u.at.cat).map(|c| crate::i18n::t(c.2).to_string()).unwrap_or_default()
+}
+
+fn ensure_search(window: &mut Window, cx: &mut App) -> Entity<rf_ui::input::InputState> {
+    use rf_ui::input::InputState;
+    let search = match ui(cx).search.clone() {
+        Some(e) => e,
+        None => {
+            let e = cx.new(|cx| InputState::new(window, cx).placeholder(t!("Ayarlarda ara")));
+            cx.observe(&e, |_, cx| cx.refresh_windows()).detach();
+            cx.subscribe(&e, |_, ev: &rf_ui::input::InputEvent, cx| {
+                if shows_results_again(ev) {
+                    show_results(cx);
+                    cx.refresh_windows();
+                }
+            })
+            .detach();
+            ui(cx).search = Some(e.clone());
+            e
+        }
+    };
+    if std::mem::take(&mut ui(cx).focus_search) {
+        search.update(cx, |st, cx| st.focus(window, cx));
+    }
+    search
+}
+
+fn update_query_state(search: &Entity<rf_ui::input::InputState>, cx: &mut App) -> (String, bool, bool, Option<crate::settings_changed::Filter>, Option<Sub>) {
+    let query = search.read(cx).value().trim().to_string();
+    let (filter, filter_page, result_for) = {
+        let u = ui(cx);
+        let rf = result_for_now(&query, u.result_for.as_deref());
+        u.result_for = rf.clone();
+        u.query_now = query.clone();
+        (u.filter, u.filter_page, rf)
+    };
+    let page_shown = shows_page(&query, result_for.as_deref()) && !(query.is_empty() && filter.is_some());
+    let searchable = crate::settings_search::is_searchable(&query);
+    (query, page_shown, searchable, filter, filter_page)
+}
+
+fn counts_from_results(found: &[(Found, crate::settings_search::Hit)]) -> HashMap<nav::Cat, usize> {
+    let mut m = HashMap::new();
+    for (f, _) in found {
+        *m.entry(nav::cat_of(f.sub)).or_insert(0) += 1;
+    }
+    m
+}
+
+fn compute_search_results(
+    p: &Palette,
+    s: &Settings,
+    query: &str,
+    searchable: bool,
+    filter: Option<crate::settings_changed::Filter>,
+    filter_page: Option<Sub>,
+    cx: &mut App,
+) -> (Vec<Found>, Vec<(Found, crate::settings_search::Hit)>) {
+    let all = collect(p, s, cx);
+    let found = if searchable {
+        ranked_kept(&all, query, cx)
+    } else {
+        kept(&all).into_iter().enumerate().map(|(i, f)| (f, crate::settings_search::Hit::listed(i))).collect()
+    };
+    let found = match filter {
+        Some(f) => {
+            let titled = crate::settings_changed::titled(f, s, filter_page);
+            found.into_iter().filter(|(x, _)| crate::settings_changed::keeps(f, x.sub, &x.title, x.experimental || experimental_sub(x.sub), titled.as_ref())).collect()
+        }
+        None => found,
+    };
+    (all, found)
 }
 
 /// The search field and the list of categories, for the window's own sidebar: it fills the slot it is put in. The slot leaves the
 /// toolbar's height free at the top.
-pub(crate) fn render_sidebar(_p: &Palette, _window: &mut Window, _cx: &mut App, _lens_owner: bool) -> AnyElement {
-    div().size_full().into_any_element()
+pub(crate) fn render_sidebar(p: &Palette, window: &mut Window, cx: &mut App, _lens_owner: bool) -> AnyElement {
+    let search = ensure_search(window, cx);
+    let (query, page_shown, searchable, filter, filter_page) = update_query_state(&search, cx);
+    let hosted = ui(cx).nav_hosted;
+    let strip = !hosted && nav_is_strip(ui(cx).pane_w);
+    let at = ui(cx).at;
+    let key = (query.clone(), filter, filter_page, crate::i18n::active());
+    let counts: Option<HashMap<nav::Cat, usize>> = if !page_shown && (searchable || filter.is_some()) {
+        if ui(cx).counts_key.as_ref() == Some(&key) {
+            ui(cx).search_counts.clone()
+        } else {
+            let s = cx.global::<Settings>().clone();
+            let (_, found) = compute_search_results(p, &s, &query, searchable, filter, filter_page, cx);
+            let m = counts_from_results(&found);
+            let u = ui(cx);
+            u.counts_key = Some(key);
+            u.search_counts = Some(m.clone());
+            Some(m)
+        }
+    } else {
+        None
+    };
+    let scale = window.scale_factor();
+    let cats: Vec<_> = nav::CATS.iter().copied().filter(|c| !nav::subs(c.0).is_empty()).collect();
+    let mut nav = v_flex()
+        .id("settings-nav")
+        .when(hosted, |d| d.size_full())
+        .when(!hosted, |d| d.w(px(if strip { NAV_STRIP_W } else { NAV_W })).flex_shrink_0().h_full().bg(settings_sidebar_bg(p)).border_r_1().border_color(settings_hairline(p)))
+        .overflow_y_scroll()
+        .px(px(10.))
+        .pt(px(if hosted { 4. } else { 12. }))
+        .pb(px(10.));
+    if !strip {
+        let search_box = crate::text_menu::input(&search)
+            .prefix(Icon::new(L::Search).size(px(14.)).text_color(p.text_tertiary))
+            .clear_button(t!("Temizle"))
+            .filled(px(28.), settings_control_fill(p))
+            .rounded(SETTINGS_CONTROL_RADIUS)
+            .w_full()
+            .flex_shrink_0()
+            .mb(px(10.));
+        nav = nav.child(search_box);
+    }
+    for (i, (cat, _icon, label)) in cats.into_iter().enumerate() {
+        let selected = cat == at.cat;
+        let hits = counts.as_ref().map(|c| c.get(&cat).copied().unwrap_or(0));
+        let dim = !selected && hits == Some(0);
+        let img = cat_icon_image(cat, scale);
+        let hover_bg = settings_control_fill(p);
+        let row = h_flex()
+            .id(("set-nav", i))
+            .h(px(28.))
+            .flex_shrink_0()
+            .gap(px(8.))
+            .items_center()
+            .rounded(SETTINGS_ROW_RADIUS)
+            .text_sm()
+            .cursor_pointer()
+            .when(!strip, |d| d.px(px(8.)))
+            .when(strip, |d| d.justify_center())
+            .when(selected, |d| d.bg(p.accent).text_color(rgb(0xffffff)))
+            .when(!selected, |d| d.hover(move |st| st.bg(hover_bg)))
+            .when(strip, |d| d.tooltip(move |_, cx| rf_ui::tooltip::label(crate::i18n::t(label), cx)))
+            .children(img.map(|image| gpui::img(image).size(px(20.)).flex_shrink_0()))
+            .when(!strip, |d| {
+                d.child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis()
+                        .when(selected, |d| d.text_color(rgb(0xffffff)))
+                        .when(!selected && dim, |d| d.text_color(p.text_tertiary))
+                        .when(!selected && !dim, |d| d.text_color(p.text))
+                        .child(crate::i18n::t(label)),
+                )
+                .when_some(hits.filter(|n| *n > 0), |d, n| {
+                    d.child(
+                        div()
+                            .flex_shrink_0()
+                            .whitespace_nowrap()
+                            .px(px(6.))
+                            .py(px(1.))
+                            .rounded_full()
+                            .bg(if selected { rgba(0xffffff38).into() } else { settings_control_fill(p) })
+                            .text_size(px(11.))
+                            .text_color(if selected { rgb(0xffffff).into() } else { p.text_secondary })
+                            .child(n.to_string()),
+                    )
+                })
+            })
+            .on_click({
+                let search = search.clone();
+                let place = Place::cat(cat);
+                move |_, window, cx| {
+                    open_place(place, cx);
+                    let u = ui(cx);
+                    u.result_for = None;
+                    u.counts_key = None;
+                    u.search_counts = None;
+                    search.update(cx, |s, cx| s.set_value("", window, cx));
+                    window.refresh();
+                }
+            });
+        nav = nav.child(div().flex_shrink_0().pb(px(1.)).child(row));
+    }
+    nav.into_any_element()
 }
 
 /// The settings searched, folded once (`settings_search::Index`), and what they were made from.
@@ -163,8 +434,8 @@ struct Searched {
 
 /// The pane's width under which the list of pages is a strip of icons, and the widths of the list in its two forms.
 const NAV_STRIP_BELOW: f32 = 640.0;
-const NAV_W: f32 = 232.0;
-const NAV_STRIP_W: f32 = 60.0;
+const NAV_W: f32 = 220.0;
+const NAV_STRIP_W: f32 = 56.0;
 
 /// Where the search box is drawn: (at the top of the list of pages, in the page). It stands at the top of the list on every page,
 /// so that moving between pages does not move it (the owner, 2026-12-25: on the Overview it was the page's own, and it jumped out of
@@ -186,7 +457,7 @@ fn ui(cx: &mut App) -> &mut Ui {
         let last = cx.try_global::<Settings>().map(|s| s.settings_page.clone()).unwrap_or_default();
         let at = nav::place_from_arg(&last).place.filter(|p| p.sub.is_some_and(nav::on_this_system)).unwrap_or(Place::sub(Sub::Overview));
         let focus_search = at.sub == Some(Sub::Overview);
-        cx.set_global(Ui { at, query_now: String::new(), result_for: None, open: HashSet::new(), opened_by_switch: HashSet::new(), search: None, shortcut_box: None, shortcut_filter: ShortcutFilter::default(), hg_focus: Vec::new(), pane_w: 0.0, searched: None, link: None, focus_search, filter: None, filter_page: None, nav_hosted: false });
+        cx.set_global(Ui { at, query_now: String::new(), result_for: None, open: HashSet::new(), opened_by_switch: HashSet::new(), search: None, shortcut_box: None, shortcut_filter: ShortcutFilter::default(), hg_focus: Vec::new(), pane_w: 0.0, searched: None, link: None, focus_search, filter: None, filter_page: None, nav_hosted: false, counts_key: None, search_counts: None });
     }
     cx.global_mut::<Ui>()
 }
@@ -1818,220 +2089,42 @@ pub fn render(p: &Palette, window: &mut Window, cx: &mut App, lens_owner: bool, 
     let s = cx.global::<Settings>().clone();
     // (what changed since the last draw goes into the Overview's "Recently changed")
     crate::settings_overview::note_changes(&s, cx);
-    let search = match ui(cx).search.clone() {
-        Some(e) => e,
-        None => {
-            let e = cx.new(|cx| InputState::new(window, cx).placeholder(t!("Ayarlarda ara")));
-            // typing redraws the page (the box is not part of a view of its own)
-            cx.observe(&e, |_, cx| cx.refresh_windows()).detach();
-            // Enter in the box, or a click into it, shows the results of what is in it again (issue 3166: after a result was picked
-            // the box kept its text and the page, and only deleting the text and typing it again brought the results back)
-            cx.subscribe(&e, |_, ev: &rf_ui::input::InputEvent, cx| {
-                if shows_results_again(ev) {
-                    show_results(cx);
-                    cx.refresh_windows();
-                }
-            })
-            .detach();
-            ui(cx).search = Some(e.clone());
-            e
-        }
-    };
-    if std::mem::take(&mut ui(cx).focus_search) {
-        search.update(cx, |st, cx| st.focus(window, cx));
-    }
-    let query = search.read(cx).value().trim().to_string();
-    // where the box stands is settled before the list of pages is drawn: while results are shown, the list says how many each
-    // category holds and dims the others (design 3.7)
-    {
-        let u = ui(cx);
-        u.result_for = result_for_now(&query, u.result_for.as_deref());
-        u.query_now = query.clone();
-    }
-    // (a filter chip with an empty box is a list of its own, M29: the Changed view, or every new, experimental or admin setting)
-    let (filter, filter_page) = (ui(cx).filter, ui(cx).filter_page);
-    let page_shown = shows_page(&query, ui(cx).result_for.as_deref()) && !(query.is_empty() && filter.is_some());
-    // a query of one letter, or of little words and verbs only ("how do i", "turn off"), shows nothing (design 3.2, 3.7): no
-    // results, no "no setting matches", and no category dimmed from the first key pressed
-    let searchable = crate::settings_search::is_searchable(&query);
+    let search = ensure_search(window, cx);
+    let (query, page_shown, searchable, filter, filter_page) = update_query_state(&search, cx);
+    let hosted = ui(cx).nav_hosted;
+    let strip = !hosted && nav_is_strip(ui(cx).pane_w);
+    let (_, box_in_page) = search_box_places(strip, at.sub);
     let results = (!page_shown && (searchable || filter.is_some())).then(|| {
-        let all = collect(p, &s, cx);
-        let found = if searchable { ranked_kept(&all, &query, cx) } else { kept(&all).into_iter().enumerate().map(|(i, f)| (f, crate::settings_search::Hit::listed(i))).collect() };
-        let found = match filter {
-            Some(f) => {
-                let titled = crate::settings_changed::titled(f, &s, filter_page);
-                found.into_iter().filter(|(x, _)| crate::settings_changed::keeps(f, x.sub, &x.title, x.experimental || experimental_sub(x.sub), titled.as_ref())).collect()
-            }
-            None => found,
-        };
-        (all, found)
+        let res = compute_search_results(p, &s, &query, searchable, filter, filter_page, cx);
+        let key = (query.clone(), filter, filter_page, crate::i18n::active());
+        let counts = counts_from_results(&res.1);
+        let u = ui(cx);
+        u.counts_key = Some(key);
+        u.search_counts = Some(counts);
+        res
     });
-    let counts: Option<HashMap<nav::Cat, usize>> = results.as_ref().map(|(_, found)| {
-        let mut m = HashMap::new();
-        for (f, _) in found {
-            *m.entry(nav::cat_of(f.sub)).or_insert(0) += 1;
-        }
-        m
-    });
-    // In a narrow pane the list of pages is a strip of icons (each with its name as a tip), so that the settings keep a readable
-    // width; the title and the search box are the full list's.
-    let strip = nav_is_strip(ui(cx).pane_w);
-    // (scrolls: the 13 entries need more than the 420 px the window may be as low as)
-    let mut nav = v_flex().id("settings-nav").w(px(if strip { NAV_STRIP_W } else { NAV_W })).flex_shrink_0().h_full().overflow_y_scroll().px_3();
-    // (no gap between the rows, or the pointer moving from one to the next is over neither: each row's hit area takes half of the
-    // 2 px on either side. What stands above them gives the first row's half back, so that nothing moves)
-    nav = if strip { nav.pt(rems(1.1875)) } else { nav.pt_5() };
-    let (box_in_nav, box_in_page) = search_box_places(strip, at.sub);
-    // (none of what stands in the list shrinks: the list scrolls instead. A category that unfolds many pages, Files, made the list
-    // taller than the window, and the search box and the rows were pressed lower; the owner, 2026-12-25)
-    if !strip {
-        nav = nav.child(typography::TITLE.apply(div()).flex_shrink_0().px(space::SM).pb(space::MD).child(t!("Ayarlar")));
+    if page_shown {
+        let u = ui(cx);
+        u.counts_key = None;
+        u.search_counts = None;
     }
-    if box_in_nav {
-        nav = nav.child(crate::text_menu::search(&search, p).flex_shrink_0().mt_0p5().mb(rems(0.5625)));
-    }
-    // Over glass the selected entry is a lens the engine draws behind the scene (slot 1): no fill and no accent bar, a probe that
-    // reports the row's place on every paint instead. The page is only built for the active tab; the workspace names the one pane that
-    // owns the lens and takes the lens out when no pane does.
-    let lens = lens_owner && crate::glass::shown(crate::look::window::hwnd_of(window));
-    let lens_moving = lens && crate::glass::lens_phase(crate::look::window::hwnd_of(window), crate::glass::SLOT_SETTINGS) != crate::glass::LensPhase::Rest;
-    // (the row is drawn inside its hit area, so its hover comes from the area: the nearest group of this name is its own)
-    let nav_row = |selected: bool, key: u64, h: f32| {
-        h_flex()
-            .h(px(h))
-            .flex_shrink_0()
-            .gap_3()
-            .items_center()
-            .relative()
-            .rounded(if lens { crate::glass::row_radius(h) } else { theme::RADIUS_SM })
-            .text_sm()
-            .when(selected && !lens, |d| d.bg(p.selection).child(theme::selection_pill(p)))
-            .when(selected && lens_moving, |d| d.child(crate::glass::lens_stand_in(p.dark, h)))
-            .when(selected && lens, |d| d.child(crate::glass::lens_probe(crate::glass::SLOT_SETTINGS, key)))
-            .when(!selected, |d| d.group_hover("set-nav-row", |s| s.bg(p.hover)))
-    };
-    // The list is a tree (design 4.2, decided 6.5): the open category unfolds its pages under it, so a page is one click from the
-    // list and the category's list of cards is no longer a level of its own to go through. A category of one page has no pages
-    // under it, and the strip of icons has no room for them (its pages are pills under the page's title instead).
-    enum NavRow {
-        Cat(usize, Cat, L, &'static str),
-        Page(&'static nav::SubInfo),
-    }
-    // (a category with no sub-page ready yet is not listed: the pages are moved into their places one by one)
-    let cats: Vec<_> = nav::CATS.iter().copied().filter(|c| !nav::subs(c.0).is_empty()).collect();
-    let mut rows: Vec<NavRow> = Vec::new();
-    for (i, (cat, icon, label)) in cats.into_iter().enumerate() {
-        rows.push(NavRow::Cat(i, cat, icon, label));
-        let pages = nav::subs(cat);
-        if cat == at.cat && !strip && pages.len() > 1 {
-            rows.extend(pages.into_iter().map(NavRow::Page));
-        }
-    }
-    let count = rows.len();
-    for (k, entry) in rows.into_iter().enumerate() {
-        let (row, place, tip) = match entry {
-            NavRow::Cat(i, cat, icon, label) => {
-                let open = cat == at.cat;
-                // (selected itself only when no page of it is listed under it to carry the selection)
-                let selected = open && (strip || nav::subs(cat).len() < 2);
-                // (while results are shown: how many are in this category, and a category with none dimmed, still a click away)
-                let hits = counts.as_ref().map(|c| c.get(&cat).copied().unwrap_or(0));
-                let dim = hits == Some(0);
-                // (each kind of row its own key: a bare index hashes like the `Sub` of that discriminant, and the lens took a
-                // category row and a page row with the same key for one row scrolled, showing its stand-in instead of sliding)
-                let row = nav_row(selected, crate::glass::key_of(&("cat", i)), 36.)
-                    .when(!strip, |d| d.px_3())
-                    .when(strip, |d| d.justify_center())
-                    .child(Icon::new(icon).size(icon::MD).text_color(if open { p.accent } else if dim { p.text_tertiary } else { p.text_secondary }))
-                    .when(!strip, |d| {
-                        // (the pill never shrinks; a long page name gives way, with "…": the Russian pill was cut, a Discord report)
-                        d.child(
-                            h_flex()
-                                .min_w_0()
-                                .gap_2()
-                                .items_center()
-                                .child(div().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().when(dim, |d| d.text_color(p.text_tertiary)).child(crate::i18n::t(label)))
-                                .when_some(hits.filter(|n| *n > 0), |d, n| d.child(count_pill(p, n))),
-                        )
-                    });
-                (row, Place::cat(cat), strip.then_some(label))
-            }
-            NavRow::Page(info) => {
-                let sub = info.sub;
-                // (indented 28 px past the category's own padding, no icon: design 4.2)
-                let row = nav_row(at.sub == Some(sub), crate::glass::key_of(&("page", sub)), 32.)
-                    .pl(px(40.))
-                    .pr_3()
-                    .child(
-                        h_flex()
-                            .min_w_0()
-                            .gap_2()
-                            .items_center()
-                            .child(div().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().text_color(if at.sub == Some(sub) { p.text } else { p.text_secondary }).child(crate::i18n::t(info.shown_name())))
-                            .when(experimental_sub(sub), |d| d.child(experimental_pill(p))),
-                    );
-                (row, Place::sub(sub), None)
-            }
-        };
-        nav = nav.child(
-            v_flex()
-                .id(("set-nav", k))
-                .flex_shrink_0()
-                .group("set-nav-row")
-                // (none under the last row: the list would scroll 1 px further)
-                .pt(rems(0.0625))
-                .when(k + 1 < count, |d| d.pb(rems(0.0625)))
-                .when_some(tip, |d, label| {
-                    d.tooltip(move |_, cx| rf_ui::tooltip::label(crate::i18n::t(label), cx))
-                })
-                .on_click({
-                    let search = search.clone();
-                    move |_, window, cx| {
-                        open_place(place, cx);
-                        ui(cx).result_for = None;
-                        // (a page picked by hand ends the search)
-                        search.update(cx, |s, cx| s.set_value("", window, cx));
-                        window.refresh();
-                    }
-                })
-                .child(row),
-        );
-    }
+    let nav = (!hosted).then(|| render_sidebar(p, window, cx, lens_owner));
     // (Ferry's page on screen shows this PC to everyone while it is: `ferry::page_seen`)
     if page_shown && page == Some(Page::Ferry) {
         crate::ferry::page_seen(window.window_handle(), cx);
     }
     let cat_name = nav::CATS.iter().find(|c| c.0 == at.cat).map(|c| crate::i18n::t(c.2)).unwrap_or_default();
-    let mut path: Option<AnyElement> = None;
-    let mut blurb: Option<AnyElement> = None;
     let (title, body): (String, Vec<AnyElement>) = if page_shown {
         match at.sub {
             // (a category with no sub-page on this system: the list does not show it, so nothing asks for it but an old link)
             None => (cat_name.to_string(), Vec::new()),
             Some(sub) => {
                 let info = nav::info(sub);
-                // the path on top, when the category has several pages (design 4.2: a click opens its first page)
-                if nav::subs(at.cat).len() > 1 {
-                    path = Some(path_row(p, at.cat, cat_name));
-                }
-                let name = crate::i18n::t(info.shown_name());
-                let title = if experimental_sub(sub) { format!("{name} ({})", t!("deneysel")) } else { name.to_string() };
-                // the one line of what is on the page, under its title (design 4.2): the card that showed it went with the card lists
-                blurb = Some(
-                    div()
-                        .min_w_0()
-                        .pb(space::SM)
-                        .overflow_hidden()
-                        .whitespace_nowrap()
-                        .text_ellipsis()
-                        .text_sm()
-                        .text_color(p.text_secondary)
-                        .child(crate::i18n::t(info.blurb))
-                        .into_any_element(),
-                );
+                let title = if experimental_sub(sub) { format!("{cat_name} ({})", t!("deneysel")) } else { cat_name.to_string() };
+                let _ = info;
                 let mut body = Vec::new();
-                // the strip of icons lists no pages: the open category's are pills under the title instead (design 4.2)
-                if strip && nav::subs(at.cat).len() > 1 {
+                // Multi-page categories show a segmented control at the top of the page (no tree in the sidebar).
+                if nav::subs(at.cat).len() > 1 {
                     body.push(page_pills(p, at));
                 }
                 // (where the page's settings stood before, for one version, design 4.14, M31)
@@ -2087,82 +2180,97 @@ pub fn render(p: &Palette, window: &mut Window, cx: &mut App, lens_owner: bool, 
     h_flex()
         .size_full()
         .relative()
-        // (the pane's own width, measured at paint: when it crosses the limit the pane is drawn again with the other form of the list)
-        .child(
-            canvas(
-                move |bounds, _, cx| {
-                    let w = f32::from(bounds.size.width);
-                    let u = ui(cx);
-                    if (u.pane_w - w).abs() > 0.5 {
-                        let was = nav_is_strip(u.pane_w);
-                        u.pane_w = w;
-                        if nav_is_strip(w) != was {
-                            // (after this paint: a window that is being drawn does not take a request to be drawn again)
-                            cx.defer(|cx| cx.refresh_windows());
+        .when(!hosted, |d| {
+            d.child(
+                canvas(
+                    move |bounds, _, cx| {
+                        let w = f32::from(bounds.size.width);
+                        let u = ui(cx);
+                        if (u.pane_w - w).abs() > 0.5 {
+                            let was = nav_is_strip(u.pane_w);
+                            u.pane_w = w;
+                            if nav_is_strip(w) != was {
+                                cx.defer(|cx| cx.refresh_windows());
+                            }
                         }
-                    }
-                },
-                |_, _, _, _| {},
+                    },
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                .top_0()
+                .left_0()
+                .size_full(),
             )
-            .absolute()
-            .top_0()
-            .left_0()
-            .size_full(),
-        )
-        .child(nav)
+        })
+        .children(nav)
         .child(
-            // the page scrolls with a scrollbar over its right edge (issue 86: on Windows 10 nothing showed there was more below)
-            div()
-                .relative()
+            v_flex()
                 .flex_1()
                 .min_w_0()
                 .h_full()
+                .when(!hosted, |d| {
+                    d.child(
+                        h_flex()
+                            .h(px(48.))
+                            .flex_shrink_0()
+                            .px(px(28.))
+                            .items_center()
+                            .child(
+                                div()
+                                    .w_full()
+                                    .max_w(px(720.))
+                                    .mx_auto()
+                                    .text_size(px(15.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(p.text)
+                                    .child(title),
+                            ),
+                    )
+                })
                 .child(
-                    {
-                        let scroll_seen = scroll.clone();
-                        div().id("settings-page").size_full().overflow_y_scroll().track_scroll(scroll).child(
-                            v_flex()
-                                .relative()
-                                .w_full()
-                                .max_w(px(980.))
-                                .px_6()
-                                .pt_5()
-                                .pb_8()
-                                .gap_2()
-                                // Close any open dropdown popup if the page scrolls (wheel, scrollbar drag, or keyboard),
-                                // even when the trigger scrolled completely out of view.
-                                .child(
-                                    canvas(
-                                        move |_, window, cx| {
-                                            let y = f32::from(scroll_seen.offset().y);
-                                            let moved = SETTINGS_SCROLL_Y.with(|c| {
-                                                let prev = c.get();
-                                                c.set(Some(y));
-                                                prev.is_some_and(|p| (p - y).abs() > 1.0)
-                                            });
-                                            if moved {
-                                                crate::select_box::close_open_for(window.window_handle(), cx);
-                                            }
-                                        },
-                                        |_, _, _, _| {},
+                    div()
+                        .relative()
+                        .flex_1()
+                        .min_w_0()
+                        .min_h_0()
+                        .child({
+                            let scroll_seen = scroll.clone();
+                            div().id("settings-page").size_full().overflow_y_scroll().track_scroll(scroll).child(
+                                v_flex()
+                                    .relative()
+                                    .w_full()
+                                    .max_w(px(720.))
+                                    .mx_auto()
+                                    .px(px(28.))
+                                    .pt(px(if hosted { 10. } else { 4. }))
+                                    .pb(px(28.))
+                                    .gap_2()
+                                    // Close any open dropdown popup if the page scrolls (wheel, scrollbar drag, or keyboard),
+                                    // even when the trigger scrolled completely out of view.
+                                    .child(
+                                        canvas(
+                                            move |_, window, cx| {
+                                                let y = f32::from(scroll_seen.offset().y);
+                                                let moved = SETTINGS_SCROLL_Y.with(|c| {
+                                                    let prev = c.get();
+                                                    c.set(Some(y));
+                                                    prev.is_some_and(|p| (p - y).abs() > 1.0)
+                                                });
+                                                if moved {
+                                                    crate::select_box::close_open_for(window.window_handle(), cx);
+                                                }
+                                            },
+                                            |_, _, _, _| {},
+                                        )
+                                        .absolute()
+                                        .top_0()
+                                        .left_0()
+                                        .size_full(),
                                     )
-                                    .absolute()
-                                    .top_0()
-                                    .left_0()
-                                    .size_full(),
-                                )
-                                .children(path)
-                                .child(typography::TITLE.apply(div()).when(crate::i18n::active().is_rtl(), |d| d.flex()).pb(space::SM).child(title))
-                                .children(blurb)
-                                .children(body),
-                        )
-                    },
-                )
-                .child(
-                    // Always drawn while the page is longer than the window (issue 3175: "show a scroll bar at the right side"): the
-                    // lists show theirs only while scrolling, as Windows does, but a settings page that is only a wheel turn away
-                    // from more settings should show that there is more
-                    Scrollbar::vertical("settings-scrollbar", scroll, ScrollbarMode::Always),
+                                    .children(body),
+                            )
+                        })
+                        .child(Scrollbar::vertical("settings-scrollbar", scroll, ScrollbarMode::Always)),
                 ),
         )
         .into_any_element()
@@ -2405,25 +2513,45 @@ fn path_row(p: &Palette, cat: Cat, cat_name: &str) -> AnyElement {
         .into_any_element()
 }
 
-/// The pages of the category Settings stands in, as a row of pills under the page's title: what the left list shows under the open
-/// category when the list is a strip of icons and has no room for them (design 4.2).
+/// The pages of the category Settings stands in, as a macOS segmented control at the top of the page.
 fn page_pills(p: &Palette, at: Place) -> AnyElement {
+    let seg_bg = settings_segment_bg(p);
+    let hover_text = p.text;
     h_flex()
         .flex_wrap()
-        .gap_1()
-        .pb(space::SM)
+        .self_start()
+        .bg(settings_control_fill(p))
+        .rounded(SETTINGS_CONTROL_RADIUS)
+        .p(px(2.))
+        .gap(px(2.))
+        .mb(px(8.))
         .children(nav::subs(at.cat).into_iter().enumerate().map(|(j, info)| {
             let sub = info.sub;
             let on = at.sub == Some(sub);
             div()
                 .id(("set-nav-pill", j))
-                .px_3()
-                .py_1()
-                .rounded_full()
-                .text_sm()
+                .h(px(24.))
+                .px(px(12.))
+                .flex()
+                .items_center()
+                .rounded(px(5.))
+                .text_xs()
+                .whitespace_nowrap()
                 .cursor_pointer()
-                .when(on, |d| d.bg(p.selection).text_color(p.text))
-                .when(!on, |d| d.border_1().border_color(p.border).text_color(p.text_secondary).hover(|s| s.bg(p.hover)))
+                .when(on, |d| {
+                    let d = d.bg(seg_bg).font_weight(FontWeight::MEDIUM).text_color(p.text);
+                    if !p.dark {
+                        d.shadow(vec![BoxShadow {
+                            color: rgba(0x00000024).into(),
+                            offset: point(px(0.), px(1.)),
+                            blur_radius: px(2.),
+                            spread_radius: px(0.),
+                        }])
+                    } else {
+                        d
+                    }
+                })
+                .when(!on, |d| d.text_color(p.text_secondary).hover(move |s| s.text_color(hover_text)))
                 .on_click(move |_, window, cx| {
                     open_place(Place::sub(sub), cx);
                     window.refresh();
