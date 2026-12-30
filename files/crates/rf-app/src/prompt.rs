@@ -753,9 +753,9 @@ impl Render for DialogView {
         let mut buttons = h_flex().gap_2().justify_end();
         for (ix, b) in self.buttons.iter().enumerate() {
             let (bg, fg) = match b.kind {
-                Kind::Primary => (p.accent, p.accent_text),
-                Kind::Danger => (p.danger, p.accent_text),
-                Kind::Normal => (p.hover, p.text),
+                Kind::Primary => (p.accent, rgb(0xffffff).into()),
+                Kind::Danger => (p.danger, rgb(0xffffff).into()),
+                Kind::Normal => (p.finder_control_strong(), p.text),
             };
             let keyed = self.keyed == Some(ix);
             // (the default button's place, for "Snap To")
@@ -781,7 +781,7 @@ impl Render for DialogView {
                     .cursor_pointer()
                     .bg(bg)
                     .text_color(fg)
-                    .when(b.kind == Kind::Normal && !keyed, |d| d.border_1().border_color(p.border))
+                    .when(b.kind == Kind::Normal && !keyed, |d| d.border_0())
                     .when(b.kind != Kind::Normal && !keyed, |d| d.border_2().border_color(transparent_black()))
                     .when(b.kind == Kind::Normal, |d| d.hover(|s| s.bg(normal_hover)).active(|s| s.bg(normal_pressed)))
                     .when(b.kind != Kind::Normal, |d| d.hover(|s| {

@@ -2196,8 +2196,7 @@ impl Render for QuickSearch {
                     .items_center()
                     .rounded(if bar { px(bar_look::ROW_RADIUS) } else { theme::RADIUS_SM })
                     .when(sel && !bar, |d| d.bg(p.selection).child(theme::selection_pill(&p)))
-                    .when(bar, |d| d.border_1().border_color(if sel { p.accent.opacity(0.45) } else { transparent_black() }))
-                    .when(sel && bar, |d| d.bg(p.accent.opacity(0.14)))
+                    .when(sel && bar, |d| d.bg(p.finder_pill()))
                     // the bar has one marked row: the pointer moves the selection
                     .when(bar, |d| {
                         d.on_mouse_move(cx.listener(move |this, ev: &MouseMoveEvent, _, cx| {

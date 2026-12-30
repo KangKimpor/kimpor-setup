@@ -649,7 +649,7 @@ impl Render for EditorView {
                     let mut chips = h_flex().flex_wrap().gap_1().flex_1().min_w_0();
                     for (ki, k) in FileKind::ALL.iter().copied().enumerate() {
                         let on = row.kinds.contains(&k);
-                        chips = chips.child(chip(SharedString::from(format!("ed-kind-{i}-{ki}")), kind_label(k).into(), on, &p).when(on, |d| d.border_1().border_color(p.accent)).on_click(cx.listener(
+                        chips = chips.child(chip(SharedString::from(format!("ed-kind-{i}-{ki}")), kind_label(k).into(), on, &p).on_click(cx.listener(
                             move |this, _, _, cx| {
                                 if let Some(row) = this.conds.get_mut(i) {
                                     match row.kinds.iter().position(|x| *x == k) {

@@ -4377,6 +4377,14 @@ pub const EN: &[(&str, &str)] = &[
     ("Özel düzeni olmayan Resimler, İndirilenler, Müzik ve Videolar klasörlerine uygun görünümü uygular", "Automatically applies matching layouts to Pictures, Downloads, Music and Videos folders without a saved custom layout"),
     ("Kenar çubuğunda Galeri", "Gallery in the sidebar"),
     ("Fotoğrafları kronolojik olarak gezmek için kenar çubuğunda Galeri bölümünü gösterir", "Shows a Gallery entry in the sidebar for chronological photo browsing"),
+    // Finder redesign controls (solid controls, search bar, settings footer, accent swatches)
+    ("Ara:", "Search:"),
+    ("Bu sayfada 1 ayar değiştirildi", "1 setting changed on this page"),
+    ("Bu sayfada {n} ayar değiştirildi", "{n} settings changed on this page"),
+    ("Sayfayı sıfırla…", "Reset Page…"),
+    ("Eflatun", "Magenta"),
+    ("Camgöbeği", "Teal"),
+    ("Özel renk…", "Custom color…"),
 ];
 
 

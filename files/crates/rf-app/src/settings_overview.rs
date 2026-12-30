@@ -8,15 +8,15 @@
 
 use std::cell::RefCell;
 
-use gpui::{App, AnyElement, InteractiveElement as _, IntoElement, ParentElement, SharedString, StatefulInteractiveElement as _, Styled, Window, div, px};
+use gpui::{App, AnyElement, InteractiveElement as _, IntoElement, ParentElement, StatefulInteractiveElement as _, Styled, Window, div, px};
 use rf_ui::tokens::icon;
 use rf_ui::{FluentBuilder as _, Icon, IconName as L, h_flex, v_flex};
 
 use crate::settings::{self, Settings};
 use crate::settings_nav::{Place, Sub};
-use crate::settings_view::{button, group_box, mark_found, open_place, path_text, settings_capsule_fill, settings_glass_edge, settings_pill_fill};
+use crate::settings_view::{button, group_box, mark_found, open_place, path_text, settings_pill_fill, switch};
 use crate::t;
-use crate::theme::{self, Palette};
+use crate::theme::Palette;
 
 /// One tile of "Most asked": the spec it mirrors, its home's field or a preset of a page (design 4.1 ids).
 #[derive(Debug, Clone, Copy)]
@@ -159,22 +159,27 @@ pub(crate) fn go_button(p: &Palette, id: (&'static str, usize), sub: Sub, mark: 
     div()
         .id(id)
         .flex_shrink_0()
-        .p_1()
-        .rounded(theme::RADIUS_SM)
+        .h(px(24.))
+        .pl(px(6.))
+        .pr(px(0.))
+        .flex()
+        .items_center()
+        .justify_end()
+        .rounded(px(6.))
         .cursor_pointer()
-        .hover(move |d| d.bg(pp.pressed))
+        .hover(move |d| d.bg(pp.finder_hover()))
         .tooltip(move |_, cx| rf_ui::tooltip::text(path_text(sub), cx))
         .child(Icon::new(L::ChevronRight).size(icon::SM).text_color(p.text_secondary))
         .on_click(move |_, window, cx| go(sub, mark.clone(), window, cx))
         .into_any_element()
 }
 
-/// A row inside an Overview glass group: title, optional 11 px secondary line, controls on the right.
+/// A row inside an Overview group: title, optional 11 px secondary line, controls on the right.
 fn row(p: &Palette, title: String, line: String, right: Vec<AnyElement>) -> AnyElement {
     h_flex()
-        .min_h(px(42.))
-        .px(px(14.))
-        .py(px(8.))
+        .min_h(px(44.))
+        .px(px(16.))
+        .py(px(10.))
         .gap_3()
         .items_center()
         .child(
@@ -191,7 +196,7 @@ fn row(p: &Palette, title: String, line: String, right: Vec<AnyElement>) -> AnyE
 
 fn heading(p: &Palette, title: &str) -> AnyElement {
     div()
-        .pt(px(14.))
+        .pt(px(16.))
         .pb(px(8.))
         .pl(px(2.))
         .text_size(px(13.))
@@ -224,9 +229,26 @@ pub(crate) fn page(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
     if !tiles.is_empty() {
         out.push(group_box(p, tiles));
     }
-    // Features: the hero switches as glass chips
+    // Features: rows with switches in a rounded group (spec B8)
     out.push(heading(p, t!("Ana özellikler")));
-    out.push(h_flex().flex_wrap().gap_2().children(FEATURES.iter().enumerate().map(|(i, &(id, name, ic))| feature_chip(p, s, i, id, name, ic, cx))).into_any_element());
+    let feature_rows: Vec<AnyElement> = FEATURES
+        .iter()
+        .enumerate()
+        .map(|(i, &(id, name, _ic))| {
+            let (on, usable) = feature_state(id, s, cx);
+            let ctrl = div()
+                .flex_shrink_0()
+                .when(!usable, |d| d.opacity(0.55))
+                .child(switch(("ov-feature", i), p, on, move |window, cx| {
+                    if usable {
+                        set_feature(id, !on, window, cx);
+                    }
+                }))
+                .into_any_element();
+            row(p, crate::i18n::t(name).to_string(), String::new(), vec![ctrl])
+        })
+        .collect();
+    out.push(group_box(p, feature_rows));
     // Recently changed, with Undo; then how many settings differ from their defaults
     out.push(heading(p, t!("Son değiştirilenler")));
     let rows = drawn(s, |d| d.recent.clone());
@@ -245,8 +267,8 @@ pub(crate) fn page(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
     if shown.is_empty() {
         recent_group.push(
             h_flex()
-                .min_h(px(42.))
-                .px(px(14.))
+                .min_h(px(44.))
+                .px(px(16.))
                 .items_center()
                 .text_size(px(13.))
                 .text_color(p.text_secondary)
@@ -272,8 +294,13 @@ pub(crate) fn page(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
         let open = div()
             .id(("ov-changed", 0usize))
             .flex_shrink_0()
-            .p_1()
-            .rounded(theme::RADIUS_SM)
+            .h(px(24.))
+            .pl(px(6.))
+            .pr(px(0.))
+            .flex()
+            .items_center()
+            .justify_end()
+            .rounded(px(6.))
             .cursor_pointer()
             .hover(move |d| d.bg(pill_fill))
             .child(Icon::new(L::ChevronRight).size(icon::SM).text_color(p.text_secondary))
@@ -339,27 +366,6 @@ fn set_feature(id: &'static str, on: bool, window: &mut Window, cx: &mut App) {
         _ => {}
     }
     window.refresh();
-}
-
-fn feature_chip(p: &Palette, s: &Settings, i: usize, id: &'static str, name: &'static str, ic: L, cx: &mut App) -> AnyElement {
-    let (on, usable) = feature_state(id, s, cx);
-    let hover_bg = settings_pill_fill(p);
-    let label: SharedString = format!("{}: {}", crate::i18n::t(name), on_off(on)).into();
-    h_flex()
-        .id(("ov-feature", i))
-        .h(px(30.))
-        .px(px(12.))
-        .gap(px(6.))
-        .items_center()
-        .rounded_full()
-        .border_1()
-        .border_color(if on { p.accent } else { settings_glass_edge(p) })
-        .bg(if on { p.accent.opacity(0.14) } else { settings_capsule_fill(p) })
-        .child(Icon::new(ic).size(icon::SM).text_color(if on { p.accent } else { p.text_secondary }))
-        .child(div().text_xs().text_color(p.text).child(label))
-        .when(usable, |d| d.cursor_pointer().hover(move |st| st.bg(hover_bg)).on_click(move |_, window, cx| set_feature(id, !on, window, cx)))
-        .when(!usable, |d| d.opacity(0.55))
-        .into_any_element()
 }
 
 thread_local! {

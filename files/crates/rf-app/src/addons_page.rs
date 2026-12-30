@@ -205,22 +205,20 @@ fn stats_marks(p: &Palette, s: addons::Stats, full: bool) -> AnyElement {
         .into_any_element()
 }
 
-/// A choice in a row of choices (the themes' filter, the add-ons' order): a pill, tinted when it is the one chosen.
+/// A choice in a row of choices (the themes' filter, the add-ons' order): a solid segment when chosen.
 fn chip(p: &Palette, id: &'static str, label: &str, on: bool) -> Stateful<Div> {
-    let over = if on { p.accent.opacity(0.2) } else { p.pressed };
+    let over = if on { p.finder_segment() } else { p.finder_control_strong() };
     div()
         .id(id)
-        .h(px(28.))
-        .px_3()
+        .h(px(24.))
+        .px(px(12.))
         .flex()
         .items_center()
-        .rounded_full()
-        .border_1()
-        .border_color(if on { p.accent.opacity(0.0) } else { p.border })
-        .bg(if on { p.accent.opacity(0.14) } else { p.hover })
+        .rounded(px(7.))
+        .bg(if on { p.finder_segment() } else { p.finder_control() })
         .text_xs()
-        .text_color(if on { p.accent } else { p.text_secondary })
-        .font_weight(if on { FontWeight::MEDIUM } else { FontWeight::NORMAL })
+        .text_color(if on { p.text } else { p.text_secondary })
+        .font_weight(if on { FontWeight::SEMIBOLD } else { FontWeight::NORMAL })
         .cursor_pointer()
         .tab_index(0)
         .hover(move |s| s.bg(over))
@@ -1432,7 +1430,7 @@ fn action(id: impl Into<ElementId>, p: &Palette, label: impl Into<SharedString>,
 
 /// The small pill of a card: who made it, "Installed", "Experimental".
 pub(crate) fn pill(p: &Palette, icon: Option<L>, text: impl Into<SharedString>, tint: bool) -> AnyElement {
-    let (fg, bg, line) = if tint { (p.accent, p.accent.opacity(0.14), p.accent.opacity(0.0)) } else { (p.text_secondary, p.hover, p.border) };
+    let (fg, bg) = if tint { (rgb(0xffffff).into(), p.accent) } else { (p.text_secondary, p.finder_control_strong()) };
     h_flex()
         .flex_shrink_0()
         .h(px(20.))
@@ -1440,8 +1438,6 @@ pub(crate) fn pill(p: &Palette, icon: Option<L>, text: impl Into<SharedString>, 
         .gap_1()
         .items_center()
         .rounded_full()
-        .border_1()
-        .border_color(line)
         .bg(bg)
         .text_size(px(11.))
         .text_color(fg)
@@ -1575,8 +1571,8 @@ fn addon_row(info: &AddonInfo, p: &Palette, cx: &mut App) -> AnyElement {
             .items_center()
             .justify_center()
             .rounded(crate::theme::RADIUS_SM)
-            .bg(p.accent.opacity(0.14))
-            .child(Icon::new(symbol(&id)).size(icon::LG).text_color(p.accent))
+            .bg(p.finder_control_strong())
+            .child(Icon::new(symbol(&id)).size(icon::LG).text_color(p.text_secondary))
             .into_any_element(),
     };
     let toggle = {
@@ -1669,11 +1665,12 @@ fn addon_row(info: &AddonInfo, p: &Palette, cx: &mut App) -> AnyElement {
 
     let mut frame = v_flex()
         .w_full()
-        .rounded(crate::theme::RADIUS)
-        .bg(p.hover)
-        .border_1()
-        .border_color(if open { p.accent.opacity(0.5) } else { p.border })
-        .child(h_flex().w_full().gap_3().p_3().items_center().child(head).child(stand));
+        .rounded(px(10.))
+        .bg(p.finder_group());
+    if open {
+        frame = frame.border_1().border_color(p.finder_edge());
+    }
+    frame = frame.child(h_flex().w_full().gap_3().p_3().items_center().child(head).child(stand));
     // a download shows on the closed row too
     if let Some((done, total, _)) = &busy {
         let fraction = (*total > 0).then(|| *done as f32 / *total as f32);

@@ -20,16 +20,16 @@ fn search_field(state: &Entity<InputState>, p: &Palette) -> Input {
 }
 
 pub(crate) fn search(state: &Entity<InputState>, p: &Palette) -> Input {
-    search_field(state, p).form(p.hover)
+    search_field(state, p).filled(px(28.), p.finder_control()).rounded(px(14.))
 }
 
 /// The same box moves between the page and the command bar.
 pub(crate) fn bin_search(state: &Entity<InputState>, p: &Palette) -> Input {
-    search_field(state, p).filled(field::TOOLBAR_HEIGHT, p.hover).w(px(220.))
+    search_field(state, p).filled(field::TOOLBAR_HEIGHT, p.finder_control()).rounded(px(14.)).w(px(220.))
 }
 
 pub(crate) fn palette_input(state: &Entity<InputState>, p: &Palette, symbol: L) -> Input {
-    input(state).filled(field::PALETTE_HEIGHT, p.hover)
+    input(state).filled(field::PALETTE_HEIGHT, p.finder_control()).rounded(px(7.))
         .prefix(Icon::new(symbol).size(icon::SM).text_color(p.text_secondary))
 }
 
