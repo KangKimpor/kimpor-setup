@@ -279,7 +279,7 @@ fn finder_tab_snap_hit(cursor: (i32, i32), rect: [i32; 4], scale: f32, buttons: 
     let y = (cursor.1 - rect[1]) as f32 / scale;
     let x = (cursor.0 - rect[0]) as f32 / scale;
     let toolbar = f32::from(finder::TOOLBAR);
-    let bottom = toolbar + if tabs { 32. } else { 0. };
+    let bottom = toolbar + if tabs { 42. } else { 0. };
     let left = if snapped { -16. } else { 0. };
     let right = (rect[2] - rect[0]) as f32 / scale - if y < toolbar { buttons } else { 0. };
     y >= left && y < bottom - left && x >= left && x < right - left
@@ -6474,13 +6474,13 @@ impl Workspace {
             self.tab_widths.clear();
             return None;
         }
-        let gap = 4.;
-        let width = (self.viewport_w - side_used - TITLEBAR_NEW_TAB_SIZE - 2. * gap).max(0.);
-        let (tabs, plus) = self.render_top_tab_strip(p, width, gap, window, cx);
-        self.tab_strip_end_x = tab_strip_end_x(side_used, gap, width, &self.tab_widths);
-        self.tab_strip_gap = gap;
-        Some(h_flex().id("finder-tabs").h(px(32.)).flex_shrink_0().min_w_0().items_end()
-            .border_b_1().border_color(p.divider)
+        let width = (self.viewport_w - side_used - 28. - 8. - 32. - 4.).max(0.);
+        self.tab_strip_start_x = side_used + 16.;
+        self.tab_strip_end_x = self.tab_strip_start_x + width;
+        self.tab_strip_gap = 0.;
+        let (tabs, plus) = self.render_top_tab_strip(p, width, 0., window, cx);
+        Some(h_flex().id("finder-tabs").h(px(42.)).flex_shrink_0().min_w_0().items_center()
+            .px(px(14.)).pt(px(2.)).pb(px(8.)).gap(px(8.))
             .child(tabs).child(plus)
             .on_drop(cx.listener(|this, drag: &TabDrag, window, cx| {
                 hide_tab_drag_popup(cx);
@@ -6498,6 +6498,7 @@ impl Workspace {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> (AnyElement, AnyElement) {
+        let finder_tabs = self.finder_window(cx);
         let popups_open = self.popups_open(cx);
         let mut tabs = h_flex()
             .id("tabs")
@@ -6513,6 +6514,8 @@ impl Workspace {
             .pl(px(control_margin))
             .overflow_x_scroll()
             .track_scroll(&self.tab_scroll)
+            .when(finder_tabs, |d| d.flex_1().h(px(32.)).items_center().px(px(1.))
+                .rounded_full().border_1().border_color(p.divider).bg(p.finder_control()))
             // Keep TitleBar's WindowControlArea::Drag from making tabs HTCAPTION on Windows (which skips SetCapture and breaks tab drag-out).
             .occlude();
         if should_scroll_active_tab(self.tab_scrolled_to, self.active, self.tab_strip_w, tab_strip_w) {
@@ -6539,12 +6542,16 @@ impl Workspace {
             })
             .collect();
         let pinned_total: f32 = self.tabs.iter().zip(&pinned_ws).filter(|(t, _)| t.pinned).map(|(_, w)| w + control_margin).sum();
-        let tab_w = equal_tab_width((tab_strip_w - pinned_total).max(0.), self.tabs.len().saturating_sub(pinned_n), control_margin);
+        let tab_w = if finder_tabs {
+            (tab_strip_w / self.tabs.len().max(1) as f32).max(TAB_MIN_W)
+        } else {
+            equal_tab_width((tab_strip_w - pinned_total).max(0.), self.tabs.len().saturating_sub(pinned_n), control_margin)
+        };
         // Settings > Appearance > "Tabs as wide as their names" (issue 119): each tab its measured name plus its icon and buttons, within
         // the same limits; the buttons are in that width, so they always show
-        let fit_names = cx.global::<crate::settings::Settings>().tabs_fit_names;
+        let fit_names = !finder_tabs && cx.global::<crate::settings::Settings>().tabs_fit_names;
         // Settings > Appearance > "Terminal button on tabs" (issue 119: off, nothing is in the way of a click on a narrow tab)
-        let tab_terminal = cx.global::<crate::settings::Settings>().tab_terminal_button;
+        let tab_terminal = !finder_tabs && cx.global::<crate::settings::Settings>().tab_terminal_button;
         // Settings > Appearance > "The folder's path on tabs" (issue 162: "show whatever number of characters it can on the tab")
         let tab_path = cx.global::<crate::settings::Settings>().tab_shows_path;
         // Settings > Appearance > "Dual pane: both panes' folders on the tab" (issue 915)
@@ -6583,12 +6590,12 @@ impl Workspace {
             let named_pin = pinned && custom.is_some();
             let title = custom.clone().unwrap_or(title);
             let tab_dir = location.path().map(Path::to_path_buf);
-            let shell_tab_icon = self.tab_folder_icon(&location, windows_icons, cx);
+            let shell_tab_icon = if finder_tabs { None } else { self.tab_folder_icon(&location, windows_icons, cx) };
             let windows_home_tab = windows_icons && matches!(&location, Location::Home);
             let term_dir = tab_terminal.then(|| tab_terminal_dir(&location)).flatten().filter(|_| !pinned);
             // A path on a tab is shortened from the front by hand (issue 3323): the text layout only cuts at the end, which hid
             // the folder the tab is in and left tabs under one parent reading the same.
-            let outer_w = if pinned { pinned_ws[i] } else if fit_names { TAB_MAX_W } else { tab_w };
+            let outer_w = if finder_tabs { tab_w } else if pinned { pinned_ws[i] } else if fit_names { TAB_MAX_W } else { tab_w };
             // the room after the title of a tab with no button at its end (see TAB_END_ROOM)
             let end_room = if !close_buttons && !pinned && term_dir.is_none() { TAB_END_ROOM } else { 0. };
             let chrome_w = TAB_CHROME_W - if close_buttons && !pinned { 0. } else { TAB_CLOSE_W } + end_room - if roomy { 0. } else { 22. } + if term_dir.is_some() && roomy { TAB_TERMINAL_W } else { 0. };
@@ -6619,7 +6626,7 @@ impl Workspace {
                 Some((l, r, _)) => format!("{l} | {r}").into(),
                 None => path_title.clone().unwrap_or_else(|| title.clone().into()),
             };
-            let tab_w = if pinned {
+            let tab_w = if finder_tabs { tab_w } else if pinned {
                 pinned_ws[i]
             } else if fit_names {
                 let measured = match &hint {
@@ -6656,8 +6663,14 @@ impl Workspace {
             let show_divider = !active && i + 1 < tab_count && i + 1 != self.active;
             let black = crate::settings::theme_override() == crate::settings::ThemePref::Black;
             let mut tab_paint = inactive_tab_paint(p, inactive_tab_style, black, show_divider);
+            if finder_tabs {
+                tab_paint.bg = None;
+                tab_paint.border = None;
+                tab_paint.hover_bg = p.finder_pill();
+                tab_paint.divider = show_divider.then_some((1., p.divider));
+            }
             // Finder-like tab strip keeps a subtle hairline between inactive tabs when no explicit inactive style is chosen.
-            if !windows_theme && inactive_tab_style == InactiveTabStyle::Off && show_divider {
+            if !finder_tabs && !windows_theme && inactive_tab_style == InactiveTabStyle::Off && show_divider {
                 tab_paint.divider = Some((1., Hsla { a: p.divider.a.max(if p.dark { 0.14 } else { 0.12 }), ..p.divider }));
             }
             // (one closed shape over glass too: a selected tab open at its bottom looked cut off where nothing under the strip
@@ -6676,7 +6689,7 @@ impl Workspace {
             let drop_bg = p.selection;
             // Over glass the selected tab is a lens the engine draws behind the scene (the tab's rectangle made taller downwards by its
             // corner, cut flat by the strip) instead of the Fluent fill. A stable key per tab, so another selection slides the lens.
-            let tab_lens = (active && self.tab_lens && !tab_claimed).then(|| crate::glass::key_of(&tab.left.entity_id().as_u64()));
+            let tab_lens = (active && self.tab_lens && !finder_tabs && !tab_claimed).then(|| crate::glass::key_of(&tab.left.entity_id().as_u64()));
             tab_claimed |= tab_lens.is_some();
             let lens_tab = tab_lens.is_some();
             let anim = self.tab_anim.as_ref().filter(|(v, _)| *v == tab.left).map(|(_, s)| *s);
@@ -6704,11 +6717,15 @@ impl Workspace {
                     .rounded(if windows_theme { theme::RADIUS } else { px(7.) })
                     .mb(px(2.))
                     .text_sm()
+                    .when(finder_tabs, |d| d.relative().rounded_full().mb(px(0.)).gap(px(4.))
+                        .px(px(10.)).text_size(px(12.5)).font_weight(FontWeight::MEDIUM)
+                        .border_1().border_color(transparent_black()))
                     // while the tab moves (tabs open or close beside it, the window is resized) the scene paints the fill itself: the
                     // engine's lens would trail the tab (see glass::LensPhase)
                     .when(active && (tab_lens.is_none() || crate::glass::lens_phase(self.glass_hwnd, crate::glass::SLOT_TAB) != crate::glass::LensPhase::Rest), |d| {
-                        d.bg(p.tab_active)
-                            .when(!windows_theme && tab_lens.is_none(), |d| {
+                        d.bg(if finder_tabs { p.finder_segment() } else { p.tab_active })
+                            .when(finder_tabs, |d| d.border_color(p.finder_edge()))
+                            .when(!finder_tabs && !windows_theme && tab_lens.is_none(), |d| {
                                 d.border_1()
                                     .border_color(p.border)
                                     .when(!p.dark, |d| d.shadow_sm())
@@ -6723,7 +6740,7 @@ impl Workspace {
                     })
                     // the active tab names its colour too: an inherited one is the platform's default, white on Linux (the title
                     // of the active tab was not seen there)
-                    .when(active, |d| d.text_color(p.text).when(!windows_theme, |d| d.font_weight(FontWeight::MEDIUM)))
+                    .when(active, |d| d.text_color(p.text).when(!windows_theme, |d| d.font_weight(if finder_tabs { FontWeight::SEMIBOLD } else { FontWeight::MEDIUM })))
                     // subtle separation between inactive tabs stays behind hover fill so hovering still stands out clearly
                     .when(!active, |d| {
                         d.when_some(tab_paint.bg, |d, bg| d.bg(bg))
@@ -6753,7 +6770,10 @@ impl Workspace {
                     })
                     // a narrow tab gives its icon's room to its name (issue 279: at the narrowest a tab showed only its icon and "…";
                     // the path is in its tip)
-                    .when(roomy, |d| {
+                    .when(finder_tabs && pinned, |d| {
+                        d.justify_center().child(places::finder_sidebar_icon(icon, p.text_secondary, icon::SM))
+                    })
+                    .when(!finder_tabs && roomy, |d| {
                         d.child(match shell_tab_icon {
                             // an animated pack icon plays only with an element id (scoped to this tab's id)
                             Some(image) if image.frame_count() > 1 => img(image).size(icon::SM).flex_shrink_0().id("anim-icon").into_any_element(),
@@ -6769,6 +6789,10 @@ impl Workspace {
                             .overflow_hidden()
                             .whitespace_nowrap()
                             .text_ellipsis()
+                            .when(finder_tabs, |d| d.text_center()
+                                .when(close_buttons && !pinned && active, |d| d.px(px(14.)))
+                                .when(close_buttons && !pinned && !active, |d|
+                                    d.group_hover("tab", |s| s.px(px(14.)))))
                             .when(pinned && !named_pin, |d| d.hidden())
                             .when(path_title.is_some(), |d| d.text_xs())
                             .map(|d| match hint.clone() {
@@ -6940,7 +6964,7 @@ impl Workspace {
         self.tab_widths = rendered_tab_widths;
         self.tab_lens_claimed = tab_claimed;
         // over glass the "+" sits in a round lens (a constant key: it never slides)
-        let plus_lens = self.tab_lens;
+        let plus_lens = self.tab_lens && !finder_tabs;
         self.plus_lens_claimed = plus_lens;
         // outside the scrolling strip: always reachable
         let fluent_plus = || {
@@ -6977,10 +7001,12 @@ impl Workspace {
             .size(px(TITLEBAR_NEW_TAB_SIZE))
             // (level with the tabs and the tab actions button in both looks: issue 168)
             .mb(px(2.))
+            .when(finder_tabs, |d| d.size(px(32.)).rounded_full().mb(px(0.)).ml(px(0.))
+                .bg(p.finder_control()).border_1().border_color(p.divider))
             .flex()
             .items_center()
             .justify_center()
-            .when(!plus_lens, |d| d.rounded(if windows_theme { theme::RADIUS_SM } else { px(7.) }))
+            .when(!finder_tabs && !plus_lens, |d| d.rounded(if windows_theme { theme::RADIUS_SM } else { px(7.) }))
             .when(plus_lens, |d| {
                 d.relative().rounded_full().child(crate::glass::lens_probe_shaped(
                     crate::glass::SLOT_NEW_TAB,
@@ -7016,7 +7042,7 @@ impl Workspace {
                         move |el, d| {
                             let t = ((d - start) / (1. - start)).clamp(0., 1.);
                             let e = ease_out_quint()(t);
-                            el.left(px(-26. * (1. - e))).opacity(e)
+                            if finder_tabs { el.opacity(e) } else { el.left(px(-26. * (1. - e))).opacity(e) }
                         },
                     )
                     .into_any_element()
