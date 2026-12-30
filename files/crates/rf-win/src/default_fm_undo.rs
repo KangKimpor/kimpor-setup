@@ -59,7 +59,11 @@ pub fn ours(classes_root: &str, verb: &str) -> bool {
 }
 
 pub fn our_program(command: &str) -> Option<std::path::PathBuf> {
-    program_of(command).filter(|p| p.file_name().is_some_and(|n| n.eq_ignore_ascii_case("kimpors-files.exe")))
+    program_of(command).filter(|p| is_files_executable(p))
+}
+
+pub(crate) fn is_files_executable(path: &std::path::Path) -> bool {
+    path.file_name().is_some_and(|name| name.eq_ignore_ascii_case("kimporfiles.exe") || name.eq_ignore_ascii_case("kimpors-files.exe"))
 }
 
 /// Our old archive verb overrides go (another app's own ones stay).

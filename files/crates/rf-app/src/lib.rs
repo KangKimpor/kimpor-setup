@@ -131,6 +131,8 @@ mod settings_find;
 mod places;
 mod restart_windows;
 mod settings;
+#[cfg(all(windows, kimpor_dock_embedded))]
+mod kimpor_dock;
 mod sidebar_groups;
 #[cfg(windows)]
 mod shellless;
@@ -421,7 +423,7 @@ pub(crate) fn dialog_registration(mode: DialogReg) -> anyhow::Result<bool> {
             reg::enable(dll, reg::CLASSES)?;
             true
         }
-        (DialogReg::Enable, None) => anyhow::bail!("{} could not be copied from next to rustyfiles.exe", reg::DLL_NAME),
+        (DialogReg::Enable, None) => anyhow::bail!("{} could not be copied from next to kimporfiles.exe", reg::DLL_NAME),
         (DialogReg::Follow, Some(dll)) => reg::point_to(dll, reg::CLASSES),
         (DialogReg::Follow, None) => false,
     };
@@ -828,6 +830,10 @@ pub(crate) fn activate_main_services(cx: &mut App) {
     // Upstream's dock and desktop cover are disabled in Kimpor's Files: Kimpor's Dock owns the shell.
     if false {
         dock::control::start_if_wanted(&s);
+    }
+    #[cfg(all(windows, kimpor_dock_embedded))]
+    if s.kimpor_dock_enabled {
+        kimpor_dock::set_enabled(true);
     }
     // Kimpor's Files leaves Win+E and Explorer to Windows (Kimpor's Dock handles the desktop shell).
     // the folder organizer's watchers (only if a rule runs by itself); not in helper processes
@@ -1876,7 +1882,7 @@ pub fn main() {
             if !background_start && !no_window {
                 crate::i18n::set(settings::Settings::load().language);
                 rf_win::single_instance::notice(
-                    "rustyfiles",
+                    "Kimpor's Files",
                     t!("rustyfiles zaten yönetici olarak çalışıyor ve normal açılan bir rustyfiles ona ulaşamıyor. O pencereyi kullanın ya da onu kapatıp rustyfiles'ı yeniden açın."),
                 );
             }

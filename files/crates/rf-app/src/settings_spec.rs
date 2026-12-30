@@ -225,6 +225,7 @@ pub(crate) const PLACEMENT: &[Place] = {
     // 1.1 windows/explorer
     p("catch_explorer_windows", Some(WindowsExplorer), Child),
     // 1.1 windows/startup
+    p("kimpor_dock_enabled", Some(WindowsStartup), Top),
     p("run_in_background", Some(WindowsStartup), Top),
     p("hide_tray_icon", Some(WindowsStartup), Child),
     // 1.1 windows/dialogs
@@ -1201,6 +1202,7 @@ pub(crate) const LABELS: &[(&str, &str, Shown)] = &[
     ("quick_setup_closed", "Hızlı kurulum", Shown::Name),
     ("tips_off", "Öneriler", Shown::Flipped),
     ("hide_tray_icon", "Tepsi simgesini gizle", Shown::Switch),
+    ("kimpor_dock_enabled", "Kimpor's Dock", Shown::Switch),
     ("run_in_background", "Pencere kapatılınca arka planda çalışmaya devam et", Shown::Switch),
     ("notify_long_ops", "Uzun işlemler bitince bildirim göster", Shown::Switch),
     ("sound_long_ops", "Uzun işlemler bitince ses çal", Shown::Switch),
@@ -1544,7 +1546,7 @@ pub(crate) fn place_of(field: &str) -> Option<&'static Place> {
 /// `rustyfiles.exe --settings=dock/dock#dock_autohide`. `None` for a field with no page.
 pub(crate) fn link_of(field: &str) -> Option<String> {
     let page = place_of(field)?.page?;
-    Some(format!("rustyfiles.exe --settings={}#{field}", page.address()))
+    Some(format!("kimporfiles.exe --settings={}#{field}", page.address()))
 }
 
 // ---------------------------------------------------------------- the trail of the redesign's renames and moves (design 4.14, M31)
@@ -1833,7 +1835,7 @@ pub(crate) mod tests {
     #[test]
     fn every_settings_text_has_a_turkish_source_and_its_english() {
         const SAME_IN_BOTH: &[&str] = &[
-            "Dock", "Alt+Tab", "HyperTask", "HyperSearch", "HyperIsland", "HyperMouse", "hyperdownload", "Ferry", "inalterm", "hypersnip", "hyperdrive",
+            "Dock", "Kimpor's Dock", "Alt+Tab", "HyperTask", "HyperSearch", "HyperIsland", "HyperMouse", "hyperdownload", "Ferry", "inalterm", "hypersnip", "hyperdrive",
             "Terminal", "Normal", "SATA SSD", "NVMe SSD",
         ];
         let en: HashMap<&str, &str> = crate::i18n_en::EN.iter().copied().collect();
@@ -1869,7 +1871,7 @@ pub(crate) mod tests {
         for pl in PLACEMENT.iter().filter(|pl| matches!(pl.role, Role::Hero | Role::Top | Role::Child)) {
             let Some(page) = pl.page else { continue };
             let link = link_of(pl.field).unwrap();
-            let arg = link.strip_prefix("rustyfiles.exe --settings=").expect("the command line");
+            let arg = link.strip_prefix("kimporfiles.exe --settings=").expect("the command line");
             for arg in [arg.to_string(), arg.replacen(page.address(), &page.address().to_uppercase(), 1)] {
                 let target = crate::settings_nav::place_from_arg(&arg);
                 assert_eq!(target.place.and_then(|p| p.sub), Some(crate::settings_nav::drawn_on(page)), "{link}");

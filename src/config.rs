@@ -55,6 +55,10 @@ fn path() -> PathBuf {
 }
 
 impl Config {
+    pub fn paired_files(self) -> Option<String> {
+        self.files
+    }
+
     pub fn pair_files(&mut self, path: String) -> bool {
         if self.files.as_ref() == Some(&path) {
             return false;

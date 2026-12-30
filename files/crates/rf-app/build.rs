@@ -82,6 +82,14 @@ fn main() {
     build_info();
     delay_load();
     debug_stack();
+    println!("cargo:rustc-check-cfg=cfg(kimpor_dock_embedded)");
+    println!("cargo:rerun-if-env-changed=KIMPOR_DOCK_BINARY");
+    if let Some(path) = std::env::var_os("KIMPOR_DOCK_BINARY") {
+        let path = std::fs::canonicalize(path).expect("find the built Kimpor's Dock executable");
+        println!("cargo:rerun-if-changed={}", path.display());
+        println!("cargo:rustc-env=KIMPOR_DOCK_BINARY={}", path.display());
+        println!("cargo:rustc-cfg=kimpor_dock_embedded");
+    }
     println!("cargo:rerun-if-changed=rustyfiles.rc");
     println!("cargo:rerun-if-changed=directlook.rc");
     println!("cargo:rerun-if-changed=assets/rustyfiles.ico");

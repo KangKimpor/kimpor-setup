@@ -1228,6 +1228,8 @@ pub enum DialogPlacement {
 #[serde(default)]
 pub struct Settings {
     pub theme: ThemePref,
+    /// Start Kimpor's Dock when the file manager starts.
+    pub kimpor_dock_enabled: bool,
     /// UI language (`system` follows the Windows UI language).
     pub language: Lang,
     /// Which side the windows are laid out from; automatic follows the language (issue 4866).
@@ -2783,6 +2785,7 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             theme: ThemePref::System,
+            kimpor_dock_enabled: false,
             language: Lang::System,
             layout_direction: LayoutDirection::Auto,
             default_view: DefaultView::Adaptive,
@@ -4195,4 +4198,14 @@ mod dialog_auto_jump_tests {
         let saved = toml::to_string_pretty(&s).unwrap();
         assert!(Settings::parse_lenient(&saved).unwrap().dialog_auto_jump);
     }
+}
+
+#[cfg(test)]
+#[test]
+fn kimpor_dock_defaults_off_and_round_trips() {
+    assert!(!Settings::default().kimpor_dock_enabled);
+    assert!(!Settings::parse_lenient("dock_enabled = true").unwrap().kimpor_dock_enabled);
+    let enabled = Settings { kimpor_dock_enabled: true, ..Default::default() };
+    let saved = toml::to_string(&enabled).unwrap();
+    assert!(Settings::parse_lenient(&saved).unwrap().kimpor_dock_enabled);
 }

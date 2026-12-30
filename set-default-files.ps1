@@ -65,9 +65,13 @@ function Get-CommandProgram([string]$cmd) {
     if ($exe) { return [Environment]::ExpandEnvironmentVariables($exe) }
 }
 
+function Test-FilesExecutable([string]$path) {
+    ($path -split '[\\/]')[-1] -in @('kimporfiles.exe', 'kimpors-files.exe')
+}
+
 function Remove-OurVerb([string]$verb) {
     $exe = Get-CommandProgram (Get-VerbCommand $verb)
-    if ($exe -and ($exe -split '[\\/]')[-1] -ieq 'kimpors-files.exe') {
+    if (Test-FilesExecutable $exe) {
         Remove-RegTree $hkcu "$classesRel\$verb"
     }
 }
@@ -250,10 +254,11 @@ if ($RestoreExplorer) {
 
 # --- Enable Kimpor's Files as default file manager ---
 $distDir = Join-Path $PSScriptRoot 'dist'
-$distDock = Join-Path $distDir 'kimpors-dock.exe'
-$distFiles = Join-Path $distDir 'kimpors-files.exe'
-if ((-not (Test-Path -LiteralPath $distDock)) -or (-not (Test-Path -LiteralPath $distFiles))) {
-    throw "Missing dist binaries. Run .\build-bundle.ps1 first."
+$bundleDir = Join-Path $PSScriptRoot 'target\bundle'
+$bundleDock = Join-Path $bundleDir 'kimpors-dock.exe'
+$distFiles = Join-Path $distDir 'kimporfiles.exe'
+if ((-not (Test-Path -LiteralPath $bundleDock -PathType Leaf)) -or (-not (Test-Path -LiteralPath $distFiles -PathType Leaf))) {
+    throw "Missing build output. Run .\build-bundle.ps1 first."
 }
 
 # Never force-kill an active Kimpor's Files window that might have in-progress file operations.
@@ -275,15 +280,13 @@ if ($runningFiles.Count -gt 0) {
 New-Item -ItemType Directory -Path $InstallDir -Force | Out-Null
 $dockWasRunning = Stop-InstalledDock $dockInstalled
 try {
-    Copy-FileWithRetry $distDock $dockInstalled
+    Copy-FileWithRetry $bundleDock $dockInstalled
     Copy-FileWithRetry $distFiles $filesInstalled
-    foreach ($extra in @('LICENSE-rustyfiles.txt', 'THIRD-PARTY-NOTICES.md')) {
-        $srcExtra = Join-Path $distDir $extra
-        if (Test-Path -LiteralPath $srcExtra) {
-            Copy-FileWithRetry $srcExtra (Join-Path $InstallDir $extra)
-        }
+    $sourceDir = Join-Path $PSScriptRoot 'files'
+    foreach ($extra in @('LICENSE', 'THIRD-PARTY-NOTICES.md')) {
+        Copy-FileWithRetry (Join-Path $sourceDir $extra) (Join-Path $InstallDir $extra)
     }
-    $srcDialog = Join-Path $distDir $dialogName
+    $srcDialog = Join-Path $bundleDir $dialogName
     $dstDialog = Join-Path $InstallDir $dialogName
     if (Test-Path -LiteralPath $srcDialog) {
         Copy-FileWithRetry $srcDialog $dstDialog
@@ -360,7 +363,7 @@ try {
     $applicationRel = "$classesRel\$progId\Application"
     Set-RegValue $hkcu $applicationRel 'ApplicationName' "Kimpor's Files"
     $chosenIcon = Get-IconFile ([string](Get-RegValue $hkcu $applicationRel 'ApplicationIcon'))
-    if (-not $chosenIcon -or ($chosenIcon -split '[\\/]')[-1] -ieq 'kimpors-files.exe' -or -not (Test-Path -LiteralPath $chosenIcon)) {
+    if (-not $chosenIcon -or (Test-FilesExecutable $chosenIcon) -or -not (Test-Path -LiteralPath $chosenIcon)) {
         Set-RegValue $hkcu $applicationRel 'ApplicationIcon' "`"$filesInstalled`",0"
     }
     Set-RegValue $hkcu $applicationRel 'ApplicationCompany' "Kimpor's Dock"

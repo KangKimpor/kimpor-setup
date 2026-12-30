@@ -3,7 +3,7 @@
 //! icon is written into those shortcuts when it is chosen, after an install or an update, and at every start (an update may write the
 //! shortcuts again after its own hook has run); an empty icon gives the shortcut back the program's own.
 //!
-//! Only shortcuts whose target is a `kimpors-files.exe` are touched: a user's own shortcut of the same name to something else stays.
+//! Only shortcuts targeting a Kimpor's Files executable are touched.
 
 use std::path::{Path, PathBuf};
 
@@ -27,7 +27,7 @@ pub fn candidates() -> Vec<PathBuf> {
 
 /// Whether a shortcut's target is rustyfiles' program.
 pub(crate) fn points_at_us(target: &str) -> bool {
-    Path::new(target).file_name().is_some_and(|n| n.eq_ignore_ascii_case("kimpors-files.exe"))
+    crate::default_fm_undo::is_files_executable(Path::new(target))
 }
 
 /// The icon (`path`, index) a shortcut should have for the choice `wanted` (`None`: the program's own, an empty location).

@@ -352,6 +352,10 @@ pub fn update(cx: &mut App, f: impl FnOnce(&mut Settings)) {
     if s.hyperdrive_enabled != old.hyperdrive_enabled && !crate::background::side_process() && !crate::background::one_shot() {
         crate::hyperdrive::apply(s.hyperdrive_enabled, cx);
     }
+    #[cfg(all(windows, kimpor_dock_embedded))]
+    if s.kimpor_dock_enabled != old.kimpor_dock_enabled && !crate::background::side_process() && !crate::background::one_shot() {
+        crate::kimpor_dock::set_enabled(s.kimpor_dock_enabled);
+    }
     s.apply_side_effects();
     if window_changed {
         apply_window_theme(cx);

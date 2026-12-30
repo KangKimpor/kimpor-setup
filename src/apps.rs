@@ -381,10 +381,10 @@ pub fn close(hwnd: HWND) {
     }
 }
 
-const FILES_EXE: &str = "kimpors-files.exe";
+const FILES_EXES: [&str; 2] = ["kimporfiles.exe", "kimpors-files.exe"];
 
 pub fn is_files(path: &str) -> bool {
-    Path::new(path).file_name().is_some_and(|n| n.eq_ignore_ascii_case(FILES_EXE))
+    Path::new(path).file_name().is_some_and(|n| FILES_EXES.iter().any(|name| n.eq_ignore_ascii_case(name)))
 }
 
 #[derive(Default)]
@@ -451,13 +451,23 @@ fn files_is_default(ours: &str) -> bool {
         .is_some_and(|p| p.eq_ignore_ascii_case(ours))
 }
 
-/// Only the companion next to this Dock, never a program on PATH.
+/// Find the Files copy that started this Dock, or an adjacent installation.
 pub fn files() -> Option<String> {
-    let exe = std::env::current_exe().ok()?.with_file_name(FILES_EXE);
-    if !exe.is_file() {
-        return None;
+    let dock_exe = std::env::current_exe().ok()?;
+    let explicit = std::env::var("KIMPORS_FILES_EXE").ok();
+    if let Some(path) = explicit.filter(|p| is_files(p) && Path::new(p).is_absolute() && Path::new(p).is_file()) {
+        return Some(path);
     }
-    exe.into_os_string().into_string().ok()
+    for name in FILES_EXES {
+        let path = dock_exe.with_file_name(name);
+        if path.is_file() {
+            return path.into_os_string().into_string().ok();
+        }
+    }
+    // An embedded Dock launched at Windows login has no environment from Files.
+    dock_exe.ancestors().nth(2).filter(|p| p.ends_with("BundledDock"))?;
+    crate::config::Config::load().paired_files()
+        .filter(|p| is_files(p) && Path::new(p).is_absolute() && Path::new(p).is_file())
 }
 
 fn quick_access() -> Vec<(String, String)> {
@@ -623,6 +633,7 @@ mod tests {
 
     #[test]
     fn only_the_companion_is_files() {
+        assert!(is_files(r"C:\Kimpor's Dock\KIMPORFILES.EXE"));
         assert!(is_files(r"C:\Kimpor's Dock\KIMPORS-FILES.EXE"));
         assert!(!is_files(r"C:\kimpors-files.exe\other.exe"));
         assert!(!is_files(r"C:\not-kimpors-files.exe"));

@@ -20,8 +20,8 @@ BEGIN
       VALUE "ProductName", "Kimpor's Files"
       VALUE "FileVersion", "0.1.0"
       VALUE "ProductVersion", "0.1.0"
-      VALUE "OriginalFilename", "kimpors-files.exe"
-      VALUE "InternalName", "kimpors-files"
+      VALUE "OriginalFilename", "kimporfiles.exe"
+      VALUE "InternalName", "kimporfiles"
     END
   END
   BLOCK "VarFileInfo"

@@ -75,7 +75,11 @@ Settings are in `%APPDATA%\KimporsDock\config.ini`.
 
 ## Kimpor's Files
 
-Keep `kimpors-files.exe` beside `kimpors-dock.exe`. The first time the Dock finds Files, it
+Run `dist\kimporfiles.exe`. To use the Dock, turn on **Kimpor's Dock** in
+**Settings → Windows → Startup and background**.
+The switch is off by default. When enabled, the Dock starts with Files. Turning it off quits the
+Dock and restores the Windows taskbar. If you run the Dock separately, place it beside the Files
+executable. The first time the Dock finds Files, it
 pins it next to the launcher. Existing pins stay in order. Remove it like any other app and it
 stays unpinned. To bring it back, search for **Kimpor's Files** and choose **Keep in Dock**.
 Right-click its Dock icon to open **This PC** or **Recycle Bin** in Files.
@@ -85,17 +89,18 @@ the wider Windows search. Files uses a Finder-style sidebar and tabs, with the s
 Its settings live in `%LOCALAPPDATA%\KimporsDock\Files`. It closes with the last window once
 file operations finish. Background mode and automatic DirectLook startup are off by default.
 
-The [Files source](files/) is based on [rustyfiles at 8d063b5](https://github.com/gelenmedya/rustyfiles/tree/8d063b59f6e300ff5f1bd616e659057346f22797).
-The [MIT license](files/LICENSE) and [third-party notices](files/THIRD-PARTY-NOTICES.md) ship with the bundle.
+The [MIT license](files/LICENSE) and [third-party notices](files/THIRD-PARTY-NOTICES.md) are available
+in **Settings → About**.
 
 ## Building
 
 Needs [Rust](https://rustup.rs) and the *Desktop development with C++* workload of the Visual Studio
 Build Tools.
 
-Run `./build-bundle.ps1` from PowerShell for both programs in `dist\`. Use `-Fast` for the
-Files development profile. The bundle builds the file manager and Dock. Optional system-wide
-Open/Save dialog replacement and the upstream shell replacement are outside this bundle.
+Run `./build-bundle.ps1` from PowerShell to produce `dist\kimporfiles.exe` with the Dock built in.
+Each successful build clears the other entries in `dist`. Use `-Fast` for the Files development
+profile. The Dock executable and optional Open/Save helper are available in `target\bundle` for
+`set-default-files.ps1`. Pass `-NoDialogs` to skip the helper.
 For the Dock alone, run
 
 ```

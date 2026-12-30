@@ -8455,6 +8455,14 @@ fn advanced(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
     out.push(reset_all_card(p));
     // rustyfiles and Windows › Startup and background (design 1.1.2, M14): the two switches people looked for under General
     part_at(out.len(), Sub::WindowsStartup);
+    #[cfg(all(windows, kimpor_dock_embedded))]
+    out.push(card(
+        p,
+        L::PanelBottom,
+        t!("Kimpor's Dock"),
+        Some(t!("Dock'u şimdi açar ve Kimpor's Files açıldığında başlatır.")),
+        sw("kimpor-dock", p, s.kimpor_dock_enabled, |s, v| s.kimpor_dock_enabled = v),
+    ));
     let hide_tray = s.hide_tray_icon;
     let pp = *p;
     out.extend(vec![
@@ -8761,7 +8769,7 @@ fn advanced(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
         let base = if has_dll {
             t!("Uygulamaların dosya açma, kaydetme ve klasör seçme pencereleri rustyfiles ile açılır. Pencereye kendi seçeneklerini ekleyen uygulamalarda Windows'un penceresi açılır. Açık uygulamalarda, yeniden başlatınca geçerli olur.")
         } else {
-            t!("kimpors_files_dialog.dll bulunamadı: build-bundle.ps1 ile derleyip paketleyin.")
+            t!("kimpors_files_dialog.dll bulunamadı: build-bundle.ps1 ile derleyin ve set-default-files.ps1 ile kurun.")
         };
         if rf_win::smart_app_control::is_on() { format!("{base} {}", t!("Akıllı Uygulama Denetimi açık: rustyfiles imzalanana kadar tarayıcılarda indirmeler engellenebilir.")) } else { base.to_string() }
     };
@@ -8798,7 +8806,7 @@ fn advanced(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
     let folders: Vec<(String, String)> = s.dialog_folders.iter().map(|(a, d)| (a.clone(), d.clone())).collect();
     // Without the DLL no "Turn on" can do anything (`set_dialogs` returns): the rows say why, with no button, instead of a line whose
     // button does nothing (review of M14).
-    let no_dll = t!("kimpors_files_dialog.dll bulunamadı: build-bundle.ps1 ile derleyip paketleyin.");
+    let no_dll = t!("kimpors_files_dialog.dll bulunamadı: build-bundle.ps1 ile derleyin ve set-default-files.ps1 ile kurun.");
     out.push(need_expander(
         "dialogs",
         p,
@@ -9298,7 +9306,7 @@ fn query_value(v: &str) -> String {
 }
 const RELEASES_URL: &str = "https://github.com/KangKimpor/kimpors-dock/releases";
 
-/// The About page's top: the logo beside the name (the brand wordmark, as on rustyfiles.com and the speed test card), drawn once per
+/// The About page's top: the logo beside the name, also used on the speed test card, drawn once per
 /// theme at twice its size so it stays sharp up to 200 % scaling.
 fn about_wordmark(p: &Palette) -> AnyElement {
     use std::sync::{Arc, Mutex};
@@ -9352,6 +9360,29 @@ fn about(p: &Palette, cx: &mut App) -> Vec<AnyElement> {
             .child(t!("Rust + GPUI ile yazılmış, hiç donmayan hafif dosya yöneticisi."))
             .into_any_element(),
         section(p, t!("Açık kaynak")),
+        expander(
+            "license-notices",
+            p,
+            L::ScrollText,
+            t!("Lisans ve üçüncü taraf bildirimleri"),
+            None,
+            None,
+            || {
+                const LICENSES: [&str; 4] = [
+                    include_str!("../../../LICENSE"),
+                    include_str!("../../../THIRD-PARTY-NOTICES.md"),
+                    include_str!("../../rf-ui/assets/icons/LICENSE-LUCIDE"),
+                    include_str!("../assets/fonts/OFL.txt"),
+                ];
+                LICENSES.into_iter().flat_map(|notice| {
+                    notice.replace("\r\n", "\n").split("\n\n").map(|paragraph| {
+                        div().px_4().py_1().whitespace_normal().text_sm().text_color(p.text)
+                            .child(paragraph.trim().replace('\n', " ")).into_any_element()
+                    }).collect::<Vec<_>>()
+                }).collect()
+            },
+            cx,
+        ),
         link_row(
             p,
             "icons8-credit",
@@ -9555,8 +9586,8 @@ fn pick_into(window: &mut Window, cx: &mut App, title: &str, target: PickTarget)
             1 | 4 | 5 | 6 => pick(owner, &title, Pick::File { filters: &f(&exe) }),
             7 => pick(owner, &title, Pick::File { filters: &[("QuickLook", "QuickLook.exe")] }),
             8 => pick(owner, &title, Pick::File { filters: &f(&docx) }),
-            2 if crate::themes::list().is_empty() => pick(owner, &title, Pick::Save { filters: &f(&toml), default_name: "rustyfiles-ayarlar.toml" }),
-            2 => pick(owner, &title, Pick::Save { filters: &f(&with_themes), default_name: "rustyfiles-ayarlar.zip" }),
+            2 if crate::themes::list().is_empty() => pick(owner, &title, Pick::Save { filters: &f(&toml), default_name: "kimporfiles-settings.toml" }),
+            2 => pick(owner, &title, Pick::Save { filters: &f(&with_themes), default_name: "kimporfiles-settings.zip" }),
             _ => pick(owner, &title, Pick::File { filters: &f(&import) }),
         };
         let _ = tx.send(r);
