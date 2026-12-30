@@ -9,8 +9,8 @@
 use std::cell::RefCell;
 use std::collections::HashSet;
 
-use gpui::{AnyElement, InteractiveElement as _, IntoElement, ParentElement, StatefulInteractiveElement as _, Styled, div, px};
-use rf_ui::tokens::{space, typography};
+use gpui::{AnyElement, BoxShadow, FontWeight, InteractiveElement as _, IntoElement, ParentElement, StatefulInteractiveElement as _, Styled, div, point, px, rgba};
+use rf_ui::tokens::typography;
 use rf_ui::{FluentBuilder as _, h_flex, v_flex};
 
 use crate::settings::{self, Settings};
@@ -163,71 +163,94 @@ pub(crate) fn keeps(filter: Filter, sub: Sub, title: &str, experimental: bool, t
     }
 }
 
-/// The chips, the active one filled (a click on it again takes it off).
+/// The filter segmented control: "All" first, then Changed, [New if offered], Experimental, Needs admin.
 pub(crate) fn chips(p: &Palette, active: Option<Filter>, page: Option<Sub>) -> AnyElement {
-    let pill_fill = crate::settings_view::settings_pill_fill(p);
-    let glass_edge = crate::settings_view::settings_glass_edge(p);
-    let cap_fill = crate::settings_view::settings_capsule_fill(p);
+    let seg_bg = p.finder_segment();
+    let hover_text = p.text;
+    let seg_shadow = (!p.dark).then(|| {
+        vec![BoxShadow {
+            color: rgba(0x0000002e).into(),
+            offset: point(px(0.), px(1.)),
+            blur_radius: px(2.),
+            spread_radius: px(0.),
+            inset: false,
+        }]
+    });
+    let mut items: Vec<(Option<Filter>, &'static str)> = vec![(None, t!("Tümü"))];
+    for f in Filter::ALL.into_iter().filter(|f| f.offered()) {
+        items.push((Some(f), f.label()));
+    }
     h_flex()
-        .flex_wrap()
-        .gap_2()
-        .pt(space::XS)
-        .pb(space::XS)
-        .children(Filter::ALL.into_iter().enumerate().filter(|(_, f)| f.offered()).map(|(i, f)| {
-            let on = active == Some(f);
-            div()
-                .id(("set-filter", i))
-                .h(px(28.))
-                .px(px(12.))
-                .flex()
-                .items_center()
-                .rounded_full()
-                .border_1()
-                .border_color(if on { p.accent } else { glass_edge })
-                .bg(if on { p.accent.opacity(0.14) } else { cap_fill })
-                .text_xs()
-                .text_color(p.text)
-                .cursor_pointer()
-                .hover(move |d| d.bg(pill_fill))
-                .child(f.label())
-                .on_click(move |_, window, cx| {
-                    crate::settings_view::set_filter((!on).then_some(f), if on { None } else { page }, cx);
-                    window.refresh();
-                })
-        }))
+        .w_full()
+        .justify_center()
+        .child(
+            h_flex()
+                .flex_wrap()
+                .justify_center()
+                .bg(p.finder_track())
+                .rounded(px(8.))
+                .p(px(2.))
+                .gap(px(2.))
+                .children(items.into_iter().enumerate().map(|(i, (f, label))| {
+                    let on = active == f;
+                    div()
+                        .id(("set-filter", i))
+                        .h(px(24.))
+                        .px(px(14.))
+                        .flex()
+                        .items_center()
+                        .rounded(px(6.))
+                        .text_size(px(12.5))
+                        .whitespace_nowrap()
+                        .cursor_pointer()
+                        .when(on, |d| {
+                            d.bg(seg_bg)
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(p.text)
+                                .when_some(seg_shadow.clone(), |d, sh| d.shadow(sh))
+                        })
+                        .when(!on, |d| {
+                            d.text_color(p.text_secondary)
+                                .hover(move |s| s.text_color(hover_text))
+                        })
+                        .child(label)
+                        .on_click(move |_, window, cx| {
+                            crate::settings_view::set_filter(f, f.and(page), cx);
+                            window.refresh();
+                        })
+                })),
+        )
         .into_any_element()
 }
 
-/// The page's own "Changed N" chip, under its title (design 4.2; only while N > 0): opens the Changed view for this page.
-pub(crate) fn page_chip(p: &Palette, s: &Settings, sub: Sub) -> Option<AnyElement> {
+/// Text of the footer link on a settings page: singular for 1, plural for more.
+pub(crate) fn changed_count_text(n: usize) -> String {
+    if n == 1 {
+        t!("Bu sayfada 1 ayar değiştirildi").to_string()
+    } else {
+        t!("Bu sayfada {n} ayar değiştirildi").replace("{n}", &n.to_string())
+    }
+}
+
+/// Footer link at the left of "Reset Page…" when at least one setting on `sub` differs from its default (spec B6).
+pub(crate) fn page_footer_link(p: &Palette, s: &Settings, sub: Sub) -> Option<AnyElement> {
     let n = changed_now(s).iter().filter(|c| c.sub == sub).count();
     if n == 0 {
         return None;
     }
-    let pill_fill = crate::settings_view::settings_pill_fill(p);
+    let link_color = crate::settings_view::settings_count_color(p);
     Some(
-        h_flex()
-            .child(
-                div()
-                    .id("set-page-changed")
-                    .h(px(24.))
-                    .px(px(10.))
-                    .flex()
-                    .items_center()
-                    .rounded_full()
-                    .border_1()
-                    .border_color(p.accent)
-                    .bg(p.accent.opacity(0.10))
-                    .text_xs()
-                    .text_color(p.accent)
-                    .cursor_pointer()
-                    .hover(move |d| d.bg(pill_fill))
-                    .child(t!("Değiştirilenler: {n}").replace("{n}", &n.to_string()))
-                    .on_click(move |_, window, cx| {
-                        crate::settings_view::set_filter(Some(Filter::Changed), Some(sub), cx);
-                        window.refresh();
-                    }),
-            )
+        div()
+            .id("set-page-changed")
+            .text_size(px(12.))
+            .text_color(link_color)
+            .cursor_pointer()
+            .hover(|s| s.underline())
+            .child(changed_count_text(n))
+            .on_click(move |_, window, cx| {
+                crate::settings_view::set_filter(Some(Filter::Changed), Some(sub), cx);
+                window.refresh();
+            })
             .into_any_element(),
     )
 }
@@ -268,9 +291,9 @@ pub(crate) fn view(p: &Palette, s: &Settings, page: Option<Sub>) -> Vec<AnyEleme
                 crate::settings_view::shell(p)
                     .child(
                         h_flex()
-                            .min_h(px(42.))
-                            .px(px(14.))
-                            .py(px(8.))
+                            .min_h(px(44.))
+                            .px(px(16.))
+                            .py(px(10.))
                             .gap_3()
                             .items_center()
                             .child(
@@ -354,5 +377,11 @@ mod tests {
         assert!(!keeps(Filter::Admin, Sub::Tabs, "any", false, None));
         // ("New" is offered only while the table holds something)
         assert_eq!(Filter::New.offered(), !crate::settings_overview::NEW_IN.is_empty());
+    }
+
+    #[test]
+    fn changed_footer_link_handles_singular_and_plural() {
+        assert_eq!(super::changed_count_text(1), crate::t!("Bu sayfada 1 ayar değiştirildi"));
+        assert_eq!(super::changed_count_text(3), crate::t!("Bu sayfada {n} ayar değiştirildi").replace("{n}", "3"));
     }
 }

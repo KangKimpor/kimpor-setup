@@ -10,24 +10,23 @@ use std::cell::RefCell;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-use gpui::{AnyElement, App, Hsla, InteractiveElement as _, IntoElement, ParentElement, SharedString, StatefulInteractiveElement as _, Styled, Window, div, px, rgb};
-use rf_ui::tokens::{icon, radius};
+use gpui::{AnyElement, App, FontWeight, Hsla, InteractiveElement as _, IntoElement, ParentElement, SharedString, StatefulInteractiveElement as _, Styled, Window, div, px, relative, rgb, transparent_black};
+use rf_ui::tokens::icon;
 use rf_ui::{FluentBuilder as _, Icon, IconName as L, h_flex, v_flex};
 
 use crate::settings::{self, Settings};
 use crate::t;
 use crate::theme::Palette;
 
-/// The card's size (design 4.7). Its name has room for two lines: in 92 px one line of a name was cut at the bottom, and a longer
-/// name ("Everything at the left (like Windows 10)") showed a few words and "..." (Discord, 2026-12-25).
-const CARD_W: f32 = 132.;
-const CARD_H: f32 = 112.;
-/// The room the preview has inside a card.
+/// Size of a theme thumbnail picture (matches solid-dark.html / spec B7).
+const THEME_PREVIEW_W: f32 = 72.;
+const THEME_PREVIEW_H: f32 = 48.;
+/// The room the preview has inside a general picture choice.
 const PREVIEW_W: f32 = 116.;
 const PREVIEW_H: f32 = 56.;
 
-/// One card: its name, a tip that says more, its preview, whether it is the current choice, and what picking it does (`None`: a
-/// card that only shows where things stand, the presets' "Custom").
+/// One picture choice: its name, a tip that says more, its preview, whether it is the current choice, and what picking it does (`None`: a
+/// picture that only shows where things stand, the presets' "Custom").
 pub(crate) struct Card {
     pub label: SharedString,
     pub tip: Option<SharedString>,
@@ -36,56 +35,81 @@ pub(crate) struct Card {
     pub pick: Option<Rc<dyn Fn(&mut Window, &mut App)>>,
 }
 
-/// A row of cards, wrapping on a narrow pane. `enabled: false` draws them without a pick (a row dimmed by what it needs).
+/// A row of picture choices without surrounding cards: the chosen picture has a 3 px accent ring around a 2 px gap and a semibold name (spec B7).
 pub(crate) fn cards(id: &'static str, p: &Palette, cards: Vec<Card>, enabled: bool) -> AnyElement {
+    cards_sized(id, p, cards, enabled, PREVIEW_W, PREVIEW_H, true)
+}
+
+fn cards_sized(id: &'static str, p: &Palette, cards: Vec<Card>, enabled: bool, pw: f32, ph: f32, outer_pad: bool) -> AnyElement {
     let pp = *p;
     h_flex()
         .flex_wrap()
-        .gap_2()
-        .px_4()
-        .pb_4()
+        .gap(px(if outer_pad { 12. } else { 10. }))
+        .when(outer_pad, |d| d.px(px(16.)).pb(px(14.)))
         .children(cards.into_iter().enumerate().map(move |(i, c)| {
             let selected = c.selected;
-            // (a long name, which two lines may cut, is said whole in the tip when the card has none of its own)
             let tip = c.tip.clone().or_else(|| (c.label.chars().count() > 36).then(|| c.label.clone()));
             let label = c.label.clone();
+            // Outer wrapper adds a 2 px gap (showing the group bg) and a 3 px solid accent ring when chosen.
+            // Reserving the transparent 3 px border on unselected pictures keeps rows perfectly aligned.
+            let ring = div()
+                .p(px(2.))
+                .rounded(px(12.))
+                .border(px(3.))
+                .border_color(if selected { pp.accent } else { transparent_black() })
+                .child(div().w(px(pw)).h(px(ph)).flex_shrink_0().child(c.preview));
             v_flex()
                 .id((id, i))
-                .relative()
-                .w(px(CARD_W))
-                .h(px(CARD_H))
-                .p(px(7.))
-                .gap_1()
+                .w(px(pw + 10.))
+                .gap(px(4.))
                 .items_center()
-                .rounded(radius::MEDIUM)
-                .when(selected, |d| d.border_2().border_color(pp.accent).bg(pp.accent.opacity(0.10)))
-                .when(!selected, |d| d.border_1().border_color(pp.border))
-                .child(div().w(px(PREVIEW_W)).h(px(PREVIEW_H)).flex_shrink_0().child(c.preview))
-                .child(div().w_full().text_xs().text_center().line_clamp(2).text_ellipsis().child(label.clone()))
-                .when(selected, |d| d.child(check_badge(&pp)))
+                .child(ring)
+                .child(
+                    div()
+                        .w_full()
+                        .text_size(px(11.))
+                        .text_center()
+                        .line_clamp(2)
+                        .text_ellipsis()
+                        .when(selected, |d| d.font_weight(FontWeight::SEMIBOLD).text_color(pp.text))
+                        .when(!selected, |d| d.text_color(pp.text_secondary))
+                        .child(label),
+                )
                 .when_some(tip, |d, tip| d.tooltip(move |_, cx| rf_ui::tooltip::text(tip.clone(), cx)))
                 .when_some(c.pick.filter(|_| enabled && !selected), |d, pick| {
-                    d.cursor_pointer().hover(move |st| st.bg(pp.hover)).on_click(move |_, window, cx| pick(window, cx))
+                    d.cursor_pointer().on_click(move |_, window, cx| pick(window, cx))
                 })
                 .into_any_element()
         }))
         .into_any_element()
 }
 
-/// The check in the corner of the chosen card.
-fn check_badge(p: &Palette) -> AnyElement {
-    div()
-        .absolute()
-        .top(px(4.))
-        .right(px(4.))
-        .size(px(16.))
-        .rounded_full()
-        .bg(p.accent)
-        .flex()
-        .items_center()
-        .justify_center()
-        .child(Icon::new(L::Check).size(px(11.)).text_color(p.accent_text))
-        .into_any_element()
+/// Compact inline row of Theme picture choices (spec B7), aligned inside the Theme setting row.
+pub(crate) fn theme_choices(
+    p: &Palette,
+    current: crate::settings::ThemePref,
+    set: impl Fn(&mut Settings, crate::settings::ThemePref) + Copy + 'static,
+) -> AnyElement {
+    use crate::settings::ThemePref;
+    let options = [
+        (ThemePref::System, t!("Otomatik")),
+        (ThemePref::Light, crate::i18n::tx("Açık", "Light")),
+        (ThemePref::Dark, t!("Koyu")),
+        (ThemePref::Black, t!("Siyah (OLED)")),
+    ];
+    let list = options
+        .into_iter()
+        .map(|(v, label)| Card {
+            label: label.into(),
+            tip: None,
+            preview: theme_preview(p, v),
+            selected: v == current,
+            pick: Some(Rc::new(move |_, cx: &mut App| {
+                settings::update(cx, |s| set(s, v));
+            })),
+        })
+        .collect();
+    cards_sized("theme", p, list, true, THEME_PREVIEW_W, THEME_PREVIEW_H, false)
 }
 
 /// Cards for a choice over `T`: the current one marked, a pick written through `set` (as the list it replaces wrote it). `own` are
@@ -126,7 +150,7 @@ pub(crate) fn pick_cards<T: Copy + PartialEq + 'static>(
 
 /// A rounded box of the preview's size.
 fn frame(bg: impl Into<Hsla>, border: Hsla) -> gpui::Div {
-    div().relative().size_full().rounded(radius::SMALL).overflow_hidden().bg(bg.into()).border_1().border_color(border)
+    div().relative().size_full().rounded(px(7.)).overflow_hidden().bg(bg.into()).border_1().border_color(border)
 }
 
 /// A bar of the given width and height, placed absolutely.
@@ -136,35 +160,34 @@ fn bar(left: f32, top: f32, w: f32, h: f32, color: Hsla) -> AnyElement {
 
 /// The screen behind the Dock's previews: the theme's own background, a window in it.
 fn screen(p: &Palette) -> gpui::Div {
-    frame(p.hover, p.border)
+    frame(p.hover, p.finder_edge())
 }
 
-/// Theme: a window in each look; "Same as Windows" half light, half dark.
+/// Theme: a mini macOS-style window in each look; Automatic half light, half dark.
 pub(crate) fn theme_preview(p: &Palette, theme: crate::settings::ThemePref) -> AnyElement {
     use crate::settings::ThemePref;
-    let light: Hsla = rgb(0xF3F3F3).into();
-    let dark: Hsla = rgb(0x202020).into();
+    let light: Hsla = rgb(0xF5F5F7).into();
+    let dark: Hsla = rgb(0x2A2A2C).into();
     let black: Hsla = rgb(0x000000).into();
-    let window = |bg: Hsla, text: Hsla| {
-        div()
-            .relative()
+    let bar_grey: Hsla = rgb(0x98989D).into();
+    let lines = |bg: Hsla, single: bool| {
+        v_flex()
             .flex_1()
             .h_full()
             .bg(bg)
-            .child(bar(6., 6., 30., 4., text))
-            .child(bar(6., 16., 44., 3., text.opacity(0.6)))
-            .child(bar(6., 24., 36., 3., text.opacity(0.6)))
-            .child(div().absolute().right(px(6.)).top(px(6.)).size(px(6.)).rounded_full().bg(p.accent))
+            .p(px(8.))
+            .gap(px(5.))
+            .child(div().h(px(4.)).w(relative(if single { 0.45 } else { 0.65 })).rounded(px(2.)).bg(p.accent))
+            .child(div().h(px(4.)).w(relative(if single { 0.70 } else { 0.90 })).rounded(px(2.)).bg(bar_grey))
+            .child(div().h(px(4.)).w(relative(if single { 0.70 } else { 0.90 })).rounded(px(2.)).bg(bar_grey))
     };
-    let white: Hsla = rgb(0xFFFFFF).into();
-    let ink: Hsla = rgb(0x1A1A1A).into();
     let body = match theme {
-        ThemePref::System => h_flex().size_full().child(window(light, ink)).child(window(dark, white)),
-        ThemePref::Light => h_flex().size_full().child(window(light, ink)),
-        ThemePref::Dark => h_flex().size_full().child(window(dark, white)),
-        ThemePref::Black => h_flex().size_full().child(window(black, white)),
+        ThemePref::System => h_flex().size_full().child(lines(light, false)).child(lines(dark, false)),
+        ThemePref::Light => h_flex().size_full().child(lines(light, true)),
+        ThemePref::Dark => h_flex().size_full().child(lines(dark, true)),
+        ThemePref::Black => h_flex().size_full().child(lines(black, true)),
     };
-    frame(light, p.border).child(body).into_any_element()
+    frame(light, p.finder_edge()).child(body).into_any_element()
 }
 
 /// Dock style, as `dock_page::style_of` numbers it: three islands, one bar while a window is maximised, always one bar.
@@ -291,9 +314,8 @@ pub(crate) fn note_line(p: &Palette, id: &'static str) -> Option<AnyElement> {
     let text = NOTE.with(|n| n.borrow().as_ref().filter(|n| n.id == id && n.at.elapsed() < NOTE_FOR).map(|n| note_text(&n.fields)))?;
     Some(
         h_flex()
-            .pl(px(56.))
-            .pr_4()
-            .pb_3()
+            .px(px(16.))
+            .pb(px(12.))
             .gap_3()
             .items_center()
             .child(div().flex_1().min_w_0().text_xs().text_color(p.text_secondary).whitespace_normal().child(text))

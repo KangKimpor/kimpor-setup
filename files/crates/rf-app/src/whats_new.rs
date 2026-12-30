@@ -370,18 +370,15 @@ pub fn render(p: &Palette, cx: &App, scroll: &ScrollHandle) -> AnyElement {
         .into_any_element()
 }
 
-/// The top: the version, the title and the subtitle on a wash of the accent colour. The one striking part of the page.
+/// The top: the version, the title and the subtitle in a solid group card.
 fn hero(p: &Palette, release: &Release, turkish: bool) -> AnyElement {
-    let (strong, faint) = if p.dark { (0.30, 0.05) } else { (0.22, 0.04) };
     v_flex()
         .w_full()
         .gap_3()
         .px_8()
         .py_8()
         .rounded(px(16.))
-        .border_1()
-        .border_color(p.border)
-        .bg(linear_gradient(135., linear_color_stop(p.accent.opacity(strong), 0.), linear_color_stop(p.accent.opacity(faint), 1.)))
+        .bg(p.finder_group())
         .child(
             h_flex()
                 .gap_2()
@@ -428,11 +425,11 @@ fn card_view(p: &Palette, index: usize, card: &Card, turkish: bool) -> AnyElemen
                 .size(px(40.))
                 .flex_shrink_0()
                 .rounded(px(10.))
-                .bg(p.accent.opacity(0.14))
+                .bg(p.finder_control_strong())
                 .flex()
                 .items_center()
                 .justify_center()
-                .child(Icon::new(icon).size(icon::XL).text_color(p.accent)),
+                .child(Icon::new(icon).size(icon::XL).text_color(p.text)),
         )
         .child(words)
         .into_any_element()

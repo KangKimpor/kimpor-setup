@@ -23,7 +23,7 @@ use crate::select_box::{Choice, select_box_compact as select_box};
 use crate::i18n::Lang;
 use crate::settings::{
     self, AnimPref, BackdropPref, ClickPref, DatePref, DefaultView, DeletePref, DialogPlacement, FolderAnimPref, IconThemePref, IdePref, InactiveTabStyle, PlaceholderIconsPref,
-    LayoutDirection, ProgramCommands, RendererPref, Settings, StartupPref, ThemePref,
+    LayoutDirection, ProgramCommands, RendererPref, Settings, StartupPref,
 };
 use crate::settings_nav::{self as nav, Cat, Place, Sub};
 use crate::t;
@@ -144,39 +144,52 @@ pub(crate) fn settings_group_edge(p: &Palette) -> Hsla { p.finder_group() }
 pub(crate) fn settings_group_bg(p: &Palette) -> Hsla { p.finder_group() }
 pub(crate) fn settings_hairline(p: &Palette) -> Hsla { p.finder_edge() }
 pub(crate) fn settings_pill_fill(p: &Palette) -> Hsla { p.finder_pill() }
-pub(crate) fn settings_capsule_fill(p: &Palette) -> Hsla { p.finder_control_strong() }
-pub(crate) fn settings_segment_bg(p: &Palette) -> Hsla { p.finder_segment() }
 pub(crate) fn settings_switch_off(p: &Palette) -> Hsla { rgb(if p.dark { 0x4a4a4e } else { 0xd5d5d9 }).into() }
 
-fn light_glass_shadow(p: &Palette) -> Option<Vec<BoxShadow>> {
+pub(crate) fn settings_count_color(p: &Palette) -> Hsla {
+    if p.dark { rgb(0x7f9dff).into() } else { rgb(0x3458c8).into() }
+}
+
+/// Solid press fill for Finder buttons and pop-up buttons (no opacity fade, no outline).
+fn control_press_bg(p: &Palette) -> Hsla {
+    if p.dark { p.finder_segment() } else { p.finder_picked() }
+}
+
+/// Light-mode raised segment shadow (dark mode has none).
+fn light_segment_shadow(p: &Palette) -> Option<Vec<BoxShadow>> {
     (!p.dark).then(|| {
         vec![BoxShadow {
-            color: rgba(0x00000018).into(),
+            color: rgba(0x0000002e).into(),
             offset: point(px(0.), px(1.)),
-            blur_radius: px(2.5),
+            blur_radius: px(2.),
             spread_radius: px(0.),
             inset: false,
         }]
     })
 }
 
-fn settings_count_color(p: &Palette) -> Hsla {
-    if p.dark { rgb(0x7f9dff).into() } else { rgb(0x3458c8).into() }
+/// 3 px solid accent focus ring drawn without shifting layout.
+pub(crate) fn focus_ring_shadow(p: &Palette) -> Vec<BoxShadow> {
+    vec![BoxShadow {
+        color: p.accent,
+        offset: point(px(0.), px(0.)),
+        blur_radius: px(0.),
+        spread_radius: px(3.),
+        inset: false,
+    }]
 }
 
-/// Helper to wrap a slice of rows in a single translucent glass settings group with hairlines between them.
+/// Helper to wrap a slice of rows in a single solid Finder settings group with hairlines between them.
 pub(crate) fn group_box(p: &Palette, rows: Vec<AnyElement>) -> AnyElement {
     let hairline = settings_hairline(p);
     let mut box_el = v_flex()
         .w_full()
         .rounded(SETTINGS_GROUP_RADIUS)
         .bg(settings_group_bg(p))
-        .border_1()
-        .border_color(settings_group_edge(p))
         .overflow_hidden();
     for (i, row) in rows.into_iter().enumerate() {
         if i > 0 {
-            box_el = box_el.child(div().mx(px(14.)).h(px(1.)).bg(hairline));
+            box_el = box_el.child(div().mx(px(16.)).h(px(1.)).bg(hairline));
         }
         box_el = box_el.child(row);
     }
@@ -345,25 +358,24 @@ pub(crate) fn render_sidebar(p: &Palette, window: &mut Window, cx: &mut App, _le
         // No opaque background of its own: the window's washes show through.
         .when(!hosted, |d| d.w(px(if strip { NAV_STRIP_W } else { NAV_W })).flex_shrink_0().h_full().border_r_1().border_color(settings_glass_edge(p)))
         .overflow_y_scroll()
-        .px(px(12.))
-        .pt(px(if hosted { 4. } else { 12. }))
-        .pb(px(12.));
+        .px(px(10.))
+        .pt(px(if hosted { 6. } else { 10. }))
+        .pb(px(10.));
     if !strip {
+        let focused = search.read(cx).focus_handle(cx).is_focused(window);
         let search_box = crate::text_menu::input(&search)
             .prefix(Icon::new(L::Search).size(px(14.)).text_color(p.text_tertiary))
             .clear_button(t!("Temizle"))
-            .filled(px(30.), settings_capsule_fill(p))
-            .rounded_full()
-            .border_1()
-            .border_color(settings_glass_edge(p))
-            .when_some(light_glass_shadow(p), |d, sh| d.shadow(sh))
+            .filled(px(28.), p.finder_control())
+            .rounded(px(14.))
+            .when(focused, |d| d.shadow(focus_ring_shadow(p)))
             .w_full()
             .flex_shrink_0()
             .mb(px(10.));
         nav = nav.child(search_box);
     }
     let pill_fill = settings_pill_fill(p);
-    let glass_edge = settings_glass_edge(p);
+    let hover_fill = p.finder_hover();
     let count_ink = settings_count_color(p);
     for (i, (cat, _icon, label)) in cats.into_iter().enumerate() {
         let selected = cat == at.cat;
@@ -372,22 +384,20 @@ pub(crate) fn render_sidebar(p: &Palette, window: &mut Window, cx: &mut App, _le
         let img = cat_icon_image(cat, scale);
         let row = h_flex()
             .id(("set-nav", i))
-            .h(px(32.))
+            .h(px(28.))
             .flex_shrink_0()
-            .gap(px(10.))
+            .gap(px(8.))
             .items_center()
             .rounded(SETTINGS_ROW_RADIUS)
-            .border_1()
             .text_sm()
             .font_weight(FontWeight::MEDIUM)
             .cursor_pointer()
-            .when(!strip, |d| d.px(px(11.)))
+            .when(!strip, |d| d.px(px(10.)))
             .when(strip, |d| d.justify_center())
-            .when(selected, |d| d.bg(pill_fill).border_color(glass_edge).text_color(p.text))
-            .when(!selected, |d| d.border_color(transparent_black()).hover(move |st| st.bg(pill_fill).border_color(glass_edge)))
+            .when(selected, |d| d.bg(pill_fill).text_color(p.text))
+            .when(!selected, |d| d.hover(move |st| st.bg(hover_fill)))
             .when(strip, |d| d.tooltip(move |_, cx| rf_ui::tooltip::label(crate::i18n::t(label), cx)))
             .children(img.map(|image| gpui::img(image).size(px(20.)).flex_shrink_0()))
-            .when(selected, |d| d.when_some(light_glass_shadow(p), |d, sh| d.shadow(sh)))
             .when(!strip, |d| {
                 d.child(
                     div()
@@ -1333,11 +1343,67 @@ pub fn go_up(cx: &mut App) -> bool {
 
 // ---------------------------------------------------------------- controls
 
-/// macOS-style switch: 36 x 21, accent when on, translucent track when off.
+/// Animated macOS-style switch: 36 x 21, full accent when on, solid neutral track when off.
+/// The thumb slides in 160 ms, starts from its current on-screen position if reversed mid-flight,
+/// and snaps immediately when animations are turned off.
+#[derive(Clone, Copy)]
+struct SwitchAnim {
+    from: f32,
+    target: f32,
+    started_at: std::time::Instant,
+}
+
+const SWITCH_ANIM_MS: f32 = 160.0;
+
+thread_local! {
+    static SWITCH_ANIMS: std::cell::RefCell<HashMap<ElementId, SwitchAnim>> = std::cell::RefCell::new(HashMap::new());
+}
+
+fn switch_pos(id: &ElementId, on: bool, now: std::time::Instant, animate: bool) -> (f32, bool) {
+    let target = if on { 1.0 } else { 0.0 };
+    if !animate {
+        SWITCH_ANIMS.with(|m| {
+            m.borrow_mut().remove(id);
+        });
+        return (target, false);
+    }
+    SWITCH_ANIMS.with(|m| {
+        let mut map = m.borrow_mut();
+        match map.get_mut(id) {
+            None => {
+                map.insert(id.clone(), SwitchAnim { from: target, target, started_at: now });
+                (target, false)
+            }
+            Some(a) => {
+                let t = ((now.saturating_duration_since(a.started_at).as_secs_f32() * 1000.0) / SWITCH_ANIM_MS).clamp(0.0, 1.0);
+                // Smooth ease-out cubic so reversing mid-flight feels natural.
+                let eased = 1.0 - (1.0 - t).powi(3);
+                let cur = a.from + (a.target - a.from) * eased;
+                if (a.target - target).abs() > f32::EPSILON {
+                    a.from = cur;
+                    a.target = target;
+                    a.started_at = now;
+                    (cur, true)
+                } else if t < 1.0 {
+                    (cur, true)
+                } else {
+                    (target, false)
+                }
+            }
+        }
+    })
+}
+
 pub(crate) fn switch(id: impl Into<ElementId>, p: &Palette, on: bool, toggle: impl Fn(&mut Window, &mut App) + 'static) -> AnyElement {
     let id: ElementId = id.into();
     let track_bg = if on { p.accent } else { settings_switch_off(p) };
+    let now = std::time::Instant::now();
+    let (pos, running) = switch_pos(&id, on, now, crate::settings::animations());
+    let thumb_left = 2.0 + 15.0 * pos;
     let thumb = div()
+        .absolute()
+        .top(px(2.))
+        .left(px(thumb_left))
         .size(px(17.))
         .rounded_full()
         .bg(rgb(0xffffff))
@@ -1348,23 +1414,34 @@ pub(crate) fn switch(id: impl Into<ElementId>, p: &Palette, on: bool, toggle: im
             spread_radius: px(0.),
             inset: false,
         }]);
-    h_flex()
+    div()
         .id(id)
         .role(Role::Button)
         .aria_toggled(if on { Toggled::True } else { Toggled::False })
+        .relative()
         .w(px(36.))
         .h(px(21.))
-        .px(px(2.))
         .flex_shrink_0()
-        .items_center()
         .rounded_full()
         .bg(track_bg)
         .cursor_pointer()
         // Tab reaches the switch, Enter / Space flips it
         .tab_index(0)
-        .when(on, |d| d.justify_end())
-        .when(!on, |d| d.justify_start())
         .child(thumb)
+        .when(running, |d| {
+            d.child(
+                canvas(
+                    |_, _, _| (),
+                    |_, _, window, _| {
+                        window.request_animation_frame();
+                    },
+                )
+                .absolute()
+                .top_0()
+                .left_0()
+                .size_full(),
+            )
+        })
         .on_click(move |_, window, cx| toggle(window, cx))
         .into_any_element()
 }
@@ -1513,25 +1590,34 @@ fn icon_variant_dropdown(p: &Palette) -> Option<AnyElement> {
 }
 
 pub(crate) fn button(id: impl Into<ElementId>, p: &Palette, label: impl Into<SharedString>, run: impl Fn(&mut Window, &mut App) + 'static) -> AnyElement {
-    let hover_bg = settings_segment_bg(p);
+    button_colored(id, p, p.text, label, run)
+}
+
+#[allow(dead_code)]
+pub(crate) fn danger_button(id: impl Into<ElementId>, p: &Palette, label: impl Into<SharedString>, run: impl Fn(&mut Window, &mut App) + 'static) -> AnyElement {
+    button_colored(id, p, p.danger, label, run)
+}
+
+fn button_colored(id: impl Into<ElementId>, p: &Palette, fg: Hsla, label: impl Into<SharedString>, run: impl Fn(&mut Window, &mut App) + 'static) -> AnyElement {
+    let press_bg = control_press_bg(p);
     div()
         .id(id)
-        .h(px(28.))
+        .h(px(24.))
         .px(px(12.))
         .flex()
         .items_center()
-        .rounded_full()
-        .bg(settings_capsule_fill(p))
-        .border_1()
-        .border_color(settings_glass_edge(p))
-        .text_sm()
-        .text_color(p.text)
+        .justify_center()
+        .rounded(px(7.))
+        .bg(p.finder_control_strong())
+        .text_size(px(12.5))
+        .line_height(px(16.))
+        .text_color(fg)
+        .whitespace_nowrap()
         .cursor_pointer()
         // Tab reaches the button, Enter / Space presses it
         .tab_index(0)
-        .hover(move |s| s.bg(hover_bg))
-        .active(|s| s.opacity(0.8))
-        .when_some(light_glass_shadow(p), |d, sh| d.shadow(sh))
+        .hover(move |s| s.bg(press_bg))
+        .active(move |s| s.bg(press_bg))
         .child(label.into())
         .on_click(move |_, window, cx| run(window, cx))
         .into_any_element()
@@ -1540,30 +1626,28 @@ pub(crate) fn button(id: impl Into<ElementId>, p: &Palette, label: impl Into<Sha
 pub(crate) fn icon_button(id: impl Into<ElementId>, p: &Palette, icon: L, tip: impl Into<SharedString>, run: impl Fn(&mut Window, &mut App) + 'static) -> AnyElement {
     let tip: SharedString = tip.into();
     let dark = p.dark;
-    let hover_bg = settings_segment_bg(p);
+    let press_bg = control_press_bg(p);
     let base = div()
         .id(id)
-        .size(px(28.))
+        .size(px(24.))
         .flex()
         .items_center()
         .justify_center()
         .cursor_pointer()
-        .tab_index(0)
-        .active(|s| s.opacity(0.8));
+        .tab_index(0);
     let styled = if p.liquid {
         base.rounded_full()
             .bg(crate::liquid::dropdown_fill(dark, false))
             .hover(move |s| s.bg(crate::liquid::dropdown_fill(dark, true)))
     } else {
-        base.rounded_full()
-            .bg(settings_capsule_fill(p))
-            .border_1()
-            .border_color(settings_glass_edge(p))
-            .hover(move |s| s.bg(hover_bg))
+        base.rounded(px(7.))
+            .bg(p.finder_control_strong())
+            .hover(move |s| s.bg(press_bg))
+            .active(move |s| s.bg(press_bg))
     };
     styled
         .tooltip(move |_, cx| rf_ui::tooltip::text(&tip, cx))
-        .child(Icon::new(icon).size(icon::MD).text_color(p.text_secondary))
+        .child(Icon::new(icon).size(px(14.)).text_color(p.text_secondary))
         .on_click(move |_, window, cx| run(window, cx))
         .into_any_element()
 }
@@ -1700,8 +1784,8 @@ impl Element for GroupedList {
                     (Some(RowKind::Groupable), RowKind::Groupable) => px(0.),
                     (Some(RowKind::Heading), RowKind::Groupable) => px(0.),
                     (Some(RowKind::Heading), RowKind::Heading) => px(0.),
-                    (Some(_), RowKind::Heading) => px(14.),
-                    _ => px(12.),
+                    (Some(_), RowKind::Heading) => px(16.),
+                    _ => px(16.),
                 }
             };
             if kind != RowKind::Empty {
@@ -1747,7 +1831,7 @@ impl Element for GroupedList {
         let width = (right - left).max(px(0.));
         // Collect contiguous runs of RowKind::Groupable (skipping RowKind::Empty inside a run).
         let mut run: Vec<usize> = Vec::new();
-        let flush = |run: &mut Vec<usize>, window: &mut Window, group_bg: Hsla, group_edge: Hsla, hairline: Hsla| {
+        let flush = |run: &mut Vec<usize>, window: &mut Window, group_bg: Hsla, _group_edge: Hsla, hairline: Hsla| {
             let visible: Vec<usize> = run.iter().copied().filter(|&i| child_bounds[i].size.height > px(0.)).collect();
             run.clear();
             if let (Some(&first), Some(&last)) = (visible.first(), visible.last()) {
@@ -1758,13 +1842,13 @@ impl Element for GroupedList {
                         Bounds::from_corners(point(left, top), point(right, bottom)),
                         Corners::all(SETTINGS_GROUP_RADIUS),
                         group_bg,
-                        Edges::all(px(1.)),
-                        group_edge,
+                        Edges::all(px(0.)),
+                        gpui::transparent_black(),
                         BorderStyle::default(),
                     ));
                     for &idx in visible.iter().skip(1) {
                         window.paint_quad(gpui::fill(
-                            Bounds::new(point(left + px(14.), child_bounds[idx].top()), size((width - px(28.)).max(px(0.)), px(1.))),
+                            Bounds::new(point(left + px(16.), child_bounds[idx].top()), size((width - px(32.)).max(px(0.)), px(1.))),
                             hairline,
                         ));
                     }
@@ -1814,11 +1898,11 @@ pub(crate) fn card_body_marked(p: &Palette, icon: L, title: SharedString, experi
         .children(desc.map(|d| desc_view(p, title.clone(), d)));
     let row = if grouped {
         h_flex()
-            .min_h(px(42.))
-            .px(px(14.))
-            .py(px(8.))
-            .gap_x(px(12.))
-            .gap_y(px(4.))
+            .min_h(px(44.))
+            .px(px(16.))
+            .py(px(10.))
+            .gap_x(px(16.))
+            .gap_y(px(6.))
             .items_center()
             .flex_wrap()
             .child(words)
@@ -1982,7 +2066,7 @@ fn expander(key: &'static str, p: &Palette, icon: L, title: &str, desc: Option<&
         .when_some(kids.filter(|_| open), |d, kids| {
             let mut inner = v_flex().w_full();
             for kid in kids {
-                inner = inner.child(div().when(grouped, |d| d.mx(px(14.))).h(px(1.)).bg(div_color)).child(kid);
+                inner = inner.child(div().when(grouped, |d| d.mx(px(16.))).h(px(1.)).bg(div_color)).child(kid);
             }
             d.child(inner)
         })
@@ -1994,16 +2078,18 @@ fn expander_head(key: &'static str, p: &Palette, icon: L, title: &str, desc: Opt
     let grouped = in_settings_page();
     let chevron = div()
         .id(SharedString::from(format!("exp-chev-{key}")))
-        .size(px(24.))
+        .w(px(if grouped { 14. } else { 24. }))
+        .h(px(24.))
         .flex()
         .items_center()
-        .justify_center()
+        .justify_end()
+        .when(!grouped, |d| d.justify_center())
         .child(Icon::new(if open { L::ChevronUp } else { L::ChevronDown }).size(icon::SM).text_color(p.text_secondary));
     // The whole header opens and closes the card, as Windows 11's own Settings do (issue 392: only the small arrow did). A control
     // in the header (a switch, a list) keeps its press to itself, or using it would also open or close the card.
     let control = control.map(|c| div().on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation()).child(c));
     let header_control = h_flex().gap_2().items_center().children(control).child(chevron).into_any_element();
-    let hover_bg = if grouped { settings_pill_fill(p) } else { p.pressed };
+    let hover_bg = if grouped { p.finder_control() } else { p.pressed };
     div()
         .id(SharedString::from(format!("exp-head-{key}")))
         .rounded(if grouped { SETTINGS_ROW_RADIUS } else { theme::RADIUS })
@@ -2188,12 +2274,12 @@ pub(crate) fn sub(p: &Palette, title: &str, desc: Option<&str>, control: AnyElem
     note_setting(title, desc);
     let grouped = in_settings_page();
     let row = h_flex()
-        .min_h(px(if grouped { 42. } else { 48. }))
+        .min_h(px(if grouped { 44. } else { 48. }))
         .pl(px(if grouped { 28. } else { 56. }))
-        .pr(px(if grouped { 14. } else { 16. }))
-        .py(px(if grouped { 8. } else { 8. }))
-        .gap_x(px(12.))
-        .gap_y(px(4.))
+        .pr(px(if grouped { 16. } else { 16. }))
+        .py(px(if grouped { 10. } else { 8. }))
+        .gap_x(px(16.))
+        .gap_y(px(6.))
         .items_center()
         .flex_wrap()
         .child(
@@ -2302,7 +2388,7 @@ fn group_heading(p: &Palette, title: &str) -> AnyElement {
 
 fn link_row(p: &Palette, id: &'static str, icon: L, title: &str, desc: Option<&str>, run: impl Fn(&mut Window, &mut App) + 'static) -> AnyElement {
     let grouped = in_settings_page();
-    let hover_bg = if grouped { settings_pill_fill(p) } else { p.pressed };
+    let hover_bg = if grouped { p.finder_control() } else { p.pressed };
     shell(p)
         .id(id)
         .cursor_pointer()
@@ -2399,16 +2485,12 @@ pub fn render(p: &Palette, window: &mut Window, cx: &mut App, lens_owner: bool, 
                 if let Some(line) = crate::settings_spec::moved_line(sub) {
                     body.push(typography::CAPTION.apply(div()).pb(space::SM).text_color(p.text_secondary).child(line).into_any_element());
                 }
-                // (the page's own "Changed N", design 4.2, M29: the Changed view of this page)
-                if sub != Sub::Overview {
-                    body.extend(crate::settings_changed::page_chip(p, &s, sub));
-                }
                 if sub == Sub::Overview {
                     // (no setting of its own: nothing to relate or to reset, design 4.10)
                     if box_in_page {
                         body.push(crate::text_menu::search(&search, p).w_full().into_any_element());
                     }
-                    // (the search's filter chips, M29: here too, so the lists they make are a click away without typing)
+                    // (the filter segmented control: All, Changed, [New], Experimental, Needs admin — spec B8)
                     body.push(crate::settings_changed::chips(p, None, None));
                     body.extend(crate::settings_overview::page(p, &s, cx));
                 } else {
@@ -2417,9 +2499,9 @@ pub fn render(p: &Palette, window: &mut Window, cx: &mut App, lens_owner: bool, 
                         b.extend(related_rows(p, sub));
                         b
                     }));
-                    // Every sub-page carries a quiet right-aligned reset button (B6), except About (B5).
+                    // Every sub-page carries the changed link at left and "Reset Page…" at right (B6), except About (B5).
                     if sub != Sub::About {
-                        body.push(reset_card(p, sub));
+                        body.push(reset_card(p, &s, sub));
                     }
                 }
                 (title, body)
@@ -2515,10 +2597,10 @@ pub fn render(p: &Palette, window: &mut Window, cx: &mut App, lens_owner: bool, 
                                     .w_full()
                                     .max_w(px(720.))
                                     .mx_auto()
-                                    .px(px(28.))
-                                    .pt(px(if hosted { 10. } else { 4. }))
-                                    .pb(px(28.))
-                                    .gap_2()
+                                    .px(px(20.))
+                                    .pt(px(if hosted { 4. } else { 4. }))
+                                    .pb(px(20.))
+                                    .gap(px(16.))
                                     // Close any open dropdown popup if the page scrolls (wheel, scrollbar drag, or keyboard),
                                     // even when the trigger scrolled completely out of view.
                                     .child(
@@ -2616,13 +2698,16 @@ fn related_rows(p: &Palette, sub: Sub) -> Vec<AnyElement> {
     out
 }
 
-/// Quiet right-aligned "Reset this page" button at the end of a page (spec B6, issue 2143).
-fn reset_card(p: &Palette, sub: Sub) -> AnyElement {
+/// Footer at the end of a page: changed count link at left (when > 0) and "Reset Page…" button at right (spec B6).
+fn reset_card(p: &Palette, s: &Settings, sub: Sub) -> AnyElement {
+    let link = crate::settings_changed::page_footer_link(p, s, sub);
     h_flex()
         .w_full()
-        .justify_end()
-        .pt(px(8.))
-        .child(button("reset-page", p, t!("Bu sayfayı varsayılanlara döndür"), move |window, cx| confirm_reset(sub, window, cx)))
+        .items_center()
+        .justify_between()
+        .gap_3()
+        .child(div().flex_1().min_w_0().children(link))
+        .child(button("reset-page", p, t!("Sayfayı sıfırla…"), move |window, cx| confirm_reset(sub, window, cx)))
         .into_any_element()
 }
 
@@ -2765,43 +2850,49 @@ pub(crate) fn path_text(sub: Sub) -> String {
     if nav::subs(info.cat).len() > 1 { format!("{cat} › {}", crate::i18n::t(info.shown_name())) } else { cat.to_string() }
 }
 
-/// The pages of the category Settings stands in, as a glass capsule segmented control at the top of the page.
+/// The pages of the category Settings stands in, as a solid segmented control centred at the top of the page (spec B2, item 6).
 fn page_pills(p: &Palette, at: Place) -> AnyElement {
-    let seg_bg = settings_segment_bg(p);
+    let seg_bg = p.finder_segment();
     let hover_text = p.text;
-    let seg_shadow = light_glass_shadow(p);
+    let seg_shadow = light_segment_shadow(p);
     h_flex()
-        .flex_wrap()
-        .self_start()
-        .bg(settings_capsule_fill(p))
-        .border_1()
-        .border_color(settings_glass_edge(p))
-        // Matches full capsule curvature on a single 30 px row without warping into an oval when wrapped.
-        .rounded(px(15.))
-        .p(px(2.))
-        .gap(px(2.))
-        .mb(px(6.))
-        .children(nav::subs(at.cat).into_iter().enumerate().map(|(j, info)| {
-            let sub = info.sub;
-            let on = at.sub == Some(sub);
-            div()
-                .id(("set-nav-pill", j))
-                .h(px(26.))
-                .px(px(11.))
-                .flex()
-                .items_center()
-                .rounded_full()
-                .text_xs()
-                .whitespace_nowrap()
-                .cursor_pointer()
-                .when(on, |d| d.bg(seg_bg).font_weight(FontWeight::MEDIUM).text_color(p.text).when_some(seg_shadow.clone(), |d, sh| d.shadow(sh)))
-                .when(!on, |d| d.text_color(p.text_secondary).hover(move |s| s.text_color(hover_text)))
-                .on_click(move |_, window, cx| {
-                    open_place(Place::sub(sub), cx);
-                    window.refresh();
-                })
-                .child(crate::i18n::t(info.shown_name()))
-        }))
+        .w_full()
+        .justify_center()
+        .child(
+            h_flex()
+                .flex_wrap()
+                .justify_center()
+                .bg(p.finder_track())
+                .rounded(px(8.))
+                .p(px(2.))
+                .gap(px(2.))
+                .children(nav::subs(at.cat).into_iter().enumerate().map(|(j, info)| {
+                    let sub = info.sub;
+                    let on = at.sub == Some(sub);
+                    div()
+                        .id(("set-nav-pill", j))
+                        .h(px(24.))
+                        .px(px(14.))
+                        .flex()
+                        .items_center()
+                        .rounded(px(6.))
+                        .text_size(px(12.5))
+                        .whitespace_nowrap()
+                        .cursor_pointer()
+                        .when(on, |d| {
+                            d.bg(seg_bg)
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(p.text)
+                                .when_some(seg_shadow.clone(), |d, sh| d.shadow(sh))
+                        })
+                        .when(!on, |d| d.text_color(p.text_secondary).hover(move |s| s.text_color(hover_text)))
+                        .on_click(move |_, window, cx| {
+                            open_place(Place::sub(sub), cx);
+                            window.refresh();
+                        })
+                        .child(crate::i18n::t(info.shown_name()))
+                })),
+        )
         .into_any_element()
 }
 
@@ -3094,10 +3185,8 @@ fn run_mode_card(p: &Palette, s: &Settings) -> AnyElement {
             .id(id)
             .px_3()
             .py_2p5()
-            .rounded(theme::RADIUS)
-            .border_1()
-            .border_color(if selected { pp.accent } else { pp.border })
-            .when(selected, |d| d.bg(pp.accent.opacity(0.14)))
+            .rounded(SETTINGS_ROW_RADIUS)
+            .bg(if selected { pp.finder_control_strong() } else { pp.finder_track() })
             .child(
                 v_flex()
                     .gap_1()
@@ -3105,8 +3194,8 @@ fn run_mode_card(p: &Palette, s: &Settings) -> AnyElement {
                         h_flex()
                             .gap_2()
                             .items_start()
-                            .child(Icon::new(icon).size(px(15.)).align_first_line().text_color(if selected { pp.accent } else { pp.text }))
-                            .child(div().flex_1().min_w_0().text_sm().child(name)),
+                            .child(Icon::new(icon).size(px(15.)).align_first_line().text_color(if selected { pp.text } else { pp.text_secondary }))
+                            .child(div().flex_1().min_w_0().text_sm().when(selected, |d| d.font_weight(FontWeight::SEMIBOLD)).child(name)),
                     )
                     .child(div().text_xs().text_color(pp.text_secondary).child(line)),
             )
@@ -3123,7 +3212,7 @@ fn run_mode_card(p: &Palette, s: &Settings) -> AnyElement {
         let guard = guard.clone();
         tiles.push(
             tile(id, icon, run_mode_name(m), line, selected)
-                .when(!selected, |d| d.cursor_pointer().hover(move |st| st.bg(pp.accent.opacity(0.06))))
+                .when(!selected, |d| d.cursor_pointer().hover(move |st| st.bg(pp.finder_control())))
                 .on_click(move |_, window, cx| {
                     if !selected {
                         choose_run_mode(m, facts, guard.clone(), window, cx);
@@ -4044,18 +4133,16 @@ fn hidden_drives_card(p: &Palette, s: &Settings) -> AnyElement {
         row = row.child(
             h_flex()
                 .id(("drive-hide", i))
-                .h(px(28.))
+                .h(px(24.))
                 .px_2p5()
                 .gap_1p5()
                 .items_center()
-                .rounded(theme::RADIUS_SM)
-                .border_1()
-                .border_color(if off { p.accent } else { p.border })
-                .bg(p.hover)
-                .text_sm()
+                .rounded(px(7.))
+                .bg(if off { p.finder_track() } else { p.finder_control_strong() })
+                .text_size(px(12.5))
                 .when(off || forced, |d| d.text_color(p.text_secondary))
                 .cursor_pointer()
-                .hover(|d| d.bg(p.pressed))
+                .hover(|d| d.bg(control_press_bg(p)))
                 .child(Icon::new(if off || forced { L::EyeOff } else { L::Eye }).size(icon::SM))
                 .child(format!("{letter}:"))
                 .on_click(move |_, _, cx| settings::update(cx, move |s| set_drive_hidden(s, letter, !off))),
@@ -4094,18 +4181,16 @@ fn more_hidden_row(p: &Palette, bar_hidden: &[String]) -> AnyElement {
         row = row.child(
             h_flex()
                 .id(("more-hide", i))
-                .h(px(28.))
+                .h(px(24.))
                 .px_2p5()
                 .gap_1p5()
                 .items_center()
-                .rounded(theme::RADIUS_SM)
-                .border_1()
-                .border_color(if off { p.accent } else { p.border })
-                .bg(p.hover)
-                .text_sm()
+                .rounded(px(7.))
+                .bg(if off { p.finder_track() } else { p.finder_control_strong() })
+                .text_size(px(12.5))
                 .when(off, |d| d.text_color(p.text_secondary))
                 .cursor_pointer()
-                .hover(|d| d.bg(p.pressed))
+                .hover(|d| d.bg(control_press_bg(p)))
                 .child(Icon::new(if off { L::EyeOff } else { L::Eye }).size(icon::SM))
                 .child(crate::i18n::t(label).to_string())
                 .on_click(move |_, _, cx| {
@@ -4146,18 +4231,16 @@ fn hidden_commands_card(p: &Palette, s: &Settings) -> AnyElement {
         row = row.child(
             h_flex()
                 .id(("cmd-hide", i))
-                .h(px(28.))
+                .h(px(24.))
                 .px_2p5()
                 .gap_1p5()
                 .items_center()
-                .rounded(theme::RADIUS_SM)
-                .border_1()
-                .border_color(if off { p.accent } else { p.border })
-                .bg(p.hover)
-                .text_sm()
+                .rounded(px(7.))
+                .bg(if off { p.finder_track() } else { p.finder_control_strong() })
+                .text_size(px(12.5))
                 .when(off, |d| d.text_color(p.text_secondary))
                 .cursor_pointer()
-                .hover(|d| d.bg(p.pressed))
+                .hover(|d| d.bg(control_press_bg(p)))
                 .tooltip(move |_, cx| rf_ui::tooltip::text(&tip, cx))
                 .child(Icon::new(if off { L::EyeOff } else { L::Eye }).size(icon::SM))
                 .child(div().max_w(px(260.)).overflow_hidden().text_ellipsis().whitespace_nowrap().child(shown))
@@ -4191,18 +4274,16 @@ fn hidden_places_card(p: &Palette, s: &Settings) -> AnyElement {
         row = row.child(
             h_flex()
                 .id(("place-hide", i))
-                .h(px(28.))
+                .h(px(24.))
                 .px_2p5()
                 .gap_1p5()
                 .items_center()
-                .rounded(theme::RADIUS_SM)
-                .border_1()
-                .border_color(p.accent)
-                .bg(p.hover)
-                .text_sm()
+                .rounded(px(7.))
+                .bg(p.finder_track())
+                .text_size(px(12.5))
                 .text_color(p.text_secondary)
                 .cursor_pointer()
-                .hover(|d| d.bg(p.pressed))
+                .hover(|d| d.bg(control_press_bg(p)))
                 .child(Icon::new(L::EyeOff).size(icon::SM))
                 .child(name)
                 .on_click(move |_, _, cx| {
@@ -4228,71 +4309,185 @@ pub(crate) fn accent_answer(text: &str) -> Result<String, String> {
     rf_win::accent::parse_hex(text).map(rf_win::accent::to_hex).ok_or_else(|| t!("Rengi #RRGGBB biçiminde yazın, örneğin #F7630C.").to_string())
 }
 
-/// The accent colour: Windows' own, one of a few, or any colour written as #RRGGBB.
+/// Names of the preset accent swatches in order, matching [`ACCENT_CHOICES`].
+const ACCENT_NAMES: [&str; 9] = ["Mavi", "Mor", "Eflatun", "Kırmızı", "Turuncu", "Sarı", "Yeşil", "Camgöbeği", "Gri"];
+
+/// Horizontal left offset for the active accent name under dot `idx`, centred on its swatch and clamped inside the row.
+pub(crate) fn accent_label_left(idx: usize, count: usize, slot_w: f32, gap: f32, label_w: f32) -> f32 {
+    let row_w = count as f32 * slot_w + count.saturating_sub(1) as f32 * gap;
+    let center = idx as f32 * (slot_w + gap) + slot_w * 0.5;
+    (center - label_w * 0.5).clamp(0.0, (row_w - label_w).max(0.0))
+}
+
+/// Rainbow colour-wheel swatch drawn cleanly as 12 wedge slices at display DPI.
+fn colour_wheel_dot(size_px: f32) -> AnyElement {
+    let colors: [u32; 12] = [
+        0xFF3B30, 0xFF6B22, 0xFF9500, 0xFFCC00, 0xA8D400, 0x34C759,
+        0x00C7BE, 0x32ADE6, 0x007AFF, 0x5856D6, 0xAF52DE, 0xFF2D55,
+    ];
+    div()
+        .size(px(size_px))
+        .rounded_full()
+        .overflow_hidden()
+        .child(
+            canvas(
+                |_, _, _| (),
+                move |bounds, _, window, _| {
+                    let cx = bounds.origin.x + bounds.size.width * 0.5;
+                    let cy = bounds.origin.y + bounds.size.height * 0.5;
+                    let r = bounds.size.width.min(bounds.size.height) * 0.52;
+                    let step = std::f32::consts::TAU / colors.len() as f32;
+                    for (i, &c) in colors.iter().enumerate() {
+                        let a0 = i as f32 * step - std::f32::consts::FRAC_PI_2;
+                        let a1 = a0 + step + 0.04;
+                        let mid = (a0 + a1) * 0.5;
+                        let mut path = PathBuilder::fill();
+                        path.move_to(point(cx, cy));
+                        path.line_to(point(cx + r * a0.cos(), cy + r * a0.sin()));
+                        path.line_to(point(cx + r * mid.cos(), cy + r * mid.sin()));
+                        path.line_to(point(cx + r * a1.cos(), cy + r * a1.sin()));
+                        path.close();
+                        if let Ok(built) = path.build() {
+                            window.paint_path(built, rgb(c));
+                        }
+                    }
+                },
+            )
+            .size_full(),
+        )
+        .into_any_element()
+}
+
+/// The accent colour row (spec B7): one row of round swatches — Windows' own first (half accent, half grey),
+/// the preset colours, and a colour wheel last for a custom colour — with a ring around the chosen one and its
+/// name centred under that dot inside the row.
 fn accent_card(p: &Palette, s: &Settings) -> AnyElement {
+    const DOT: f32 = 16.;
+    const SLOT: f32 = 24.; // 16 dot + 2*2 group gap + 2*2 ring
+    const GAP: f32 = 1.;   // visual gap between dots = 4 + 1 + 4 = 9 px (matches solid-dark.html)
     let current = rf_win::accent::parse_hex(&s.accent_color);
-    let chip = |id: &'static str, label: &'static str, on: bool, p: &Palette| {
-        let hover_bg = settings_segment_bg(p);
+    let custom = current.is_some_and(|c| !ACCENT_CHOICES.contains(&c));
+    let ring_color = p.text_secondary;
+    let total_count = 1 + ACCENT_CHOICES.len() + 1;
+    let row_w = total_count as f32 * SLOT + (total_count - 1) as f32 * GAP;
+
+    let swatch_slot = |id: ElementId, tip: SharedString, on: bool, dot: AnyElement| {
         div()
             .id(id)
-            .h(px(26.))
-            .px(px(10.))
+            .role(Role::Button)
+            .aria_label(tip.clone())
+            .size(px(SLOT))
+            .p(px(2.))
             .flex()
             .items_center()
+            .justify_center()
             .rounded_full()
-            .border_1()
-            .border_color(if on { p.accent } else { settings_glass_edge(p) })
-            .bg(if on { p.accent.opacity(0.14) } else { settings_capsule_fill(p) })
-            .text_xs()
-            .text_color(p.text)
+            .border_2()
+            .border_color(if on { ring_color } else { transparent_black() })
             .cursor_pointer()
-            .hover(move |d| d.bg(hover_bg))
-            .child(label)
+            .tooltip(move |_, cx| rf_ui::tooltip::text(tip.clone(), cx))
+            .child(dot)
     };
-    let mut row = h_flex().flex_wrap().gap_2().items_center().justify_end().child(chip("accent-windows", t!("Windows'un rengi"), current.is_none(), p).on_click(|_, _, cx| settings::update(cx, |s| s.accent_color.clear())));
-    // the swatches as one block: on a narrow window they go down a line together, not one by one (Discord, 2026-12-01: "the accent
-    // colour row wraps too much")
-    let mut swatches = h_flex().flex_shrink_0().gap(px(6.)).items_center();
+
+    // 0: Windows' own (half accent, half grey)
+    let win_on = current.is_none();
+    let win_dot = h_flex()
+        .size(px(DOT))
+        .rounded_full()
+        .overflow_hidden()
+        .child(div().w(px(DOT * 0.5)).h_full().bg(p.accent))
+        .child(div().w(px(DOT * 0.5)).h_full().bg(rgb(0x8E8E93)))
+        .into_any_element();
+    let mut swatches = h_flex().flex_wrap().gap(px(GAP)).items_center().justify_end().child(
+        swatch_slot(ElementId::Name("accent-windows".into()), "Windows".into(), win_on, win_dot)
+            .on_click(|_, _, cx| settings::update(cx, |s| s.accent_color.clear())),
+    );
+
+    // 1..=9: preset colours
+    let mut active_idx = 0usize;
+    let mut active_name: String = "Windows".to_string();
     for (i, c) in ACCENT_CHOICES.into_iter().enumerate() {
         let on = current == Some(c);
+        let name = crate::i18n::t(ACCENT_NAMES[i]);
+        if on {
+            active_idx = i + 1;
+            active_name = name.to_string();
+        }
+        let dot = div()
+            .size(px(DOT))
+            .rounded_full()
+            .bg(rgb(c))
+            .border_1()
+            .border_color(rgba(0x0000001f))
+            .into_any_element();
         swatches = swatches.child(
-            div()
-                .id(("accent-choice", i))
-                .size(px(18.))
-                .rounded_full()
-                .bg(gpui::rgb(c))
-                .border_2()
-                .border_color(if on { p.text } else { gpui::transparent_black() })
-                .cursor_pointer()
+            swatch_slot(("accent-choice", i).into(), name.into(), on, dot)
                 .on_click(move |_, _, cx| settings::update(cx, move |s| s.accent_color = rf_win::accent::to_hex(c))),
         );
     }
-    row = row.child(swatches);
-    let custom = current.is_some_and(|c| !ACCENT_CHOICES.contains(&c));
+
+    // 10: custom colour wheel
     let shown = s.accent_color.clone();
-    row = row.child(chip("accent-own", t!("Kendi rengim…"), custom, p).on_click(move |_, window, cx| {
-        crate::prompt::show(
-            t!("Vurgu rengi"),
-            Some(t!("Rengi #RRGGBB biçiminde yazın, örneğin #F7630C.").to_string()),
-            Some((shown.clone(), "#F7630C".to_string())),
-            vec![
-                crate::prompt::Button::new(t!("Kaydet"), crate::prompt::Kind::Primary, |text, _, cx| {
-                    let color = accent_answer(&text.unwrap_or_default())?;
-                    settings::update(cx, move |s| s.accent_color = color);
-                    Ok(())
-                }),
-                crate::prompt::Button::cancel(),
-            ],
-            window,
-            cx,
-        );
-    }));
+    if custom {
+        active_idx = total_count - 1;
+        active_name = format!("{} ({})", t!("Özel"), s.accent_color.to_uppercase());
+    }
+    let wheel_tip: SharedString = if custom { active_name.clone().into() } else { t!("Özel renk…").into() };
+    swatches = swatches.child(
+        swatch_slot(ElementId::Name("accent-own".into()), wheel_tip, custom, colour_wheel_dot(DOT))
+            .on_click(move |_, window, cx| {
+                crate::prompt::show(
+                    t!("Vurgu rengi"),
+                    Some(t!("Rengi #RRGGBB biçiminde yazın, örneğin #F7630C.").to_string()),
+                    Some((shown.clone(), "#F7630C".to_string())),
+                    vec![
+                        crate::prompt::Button::new(t!("Kaydet"), crate::prompt::Kind::Primary, |text, _, cx| {
+                            let color = accent_answer(&text.unwrap_or_default())?;
+                            settings::update(cx, move |s| s.accent_color = color);
+                            Ok(())
+                        }),
+                        crate::prompt::Button::cancel(),
+                    ],
+                    window,
+                    cx,
+                );
+            }),
+    );
+
+    // Position the active accent name directly under its chosen dot, clamped inside the swatch row.
+    let est_w = (active_name.chars().count() as f32 * 5.8).min(row_w);
+    let label_left = accent_label_left(active_idx, total_count, SLOT, GAP, est_w);
+    let control = v_flex()
+        .items_end()
+        .gap(px(2.))
+        .child(swatches)
+        .child(
+            div()
+                .relative()
+                .w(px(row_w))
+                .max_w_full()
+                .h(px(14.))
+                .overflow_hidden()
+                .child(
+                    div()
+                        .absolute()
+                        .left(px(label_left))
+                        .top_0()
+                        .text_size(px(11.))
+                        .line_height(px(14.))
+                        .text_color(p.text_secondary)
+                        .whitespace_nowrap()
+                        .child(active_name),
+                ),
+        )
+        .into_any_element();
+
     card(
         p,
         L::Palette,
         t!("Vurgu rengi"),
-        Some(t!("Düğmelerin, seçimin ve vurguların rengi: Windows'unki, hazır renklerden biri ya da kendi yazdığınız renk.")),
-        row.into_any_element(),
+        None,
+        control,
     )
 }
 
@@ -4417,7 +4612,7 @@ fn glass_preset_card(p: &Palette, s: &Settings) -> AnyElement {
         .child(card_body(p, L::Sparkles, t!("Cam").into(), Some(desc.into()), None))
         .child(cards("glass-preset", p, list, true))
         .children(note_line(p, "glass-preset"))
-        .child(div().pl(px(56.)).pr_4().pb_3().text_xs().text_color(p.text_secondary).child(t!("HyperGlass ekran görüntülerine, kayıtlara ve ekran paylaşımına (OBS, Discord aramaları) girmez. Bunlar için “Cam yok”u seçin.")))
+        .child(div().px(px(16.)).pb(px(12.)).text_xs().text_color(p.text_secondary).child(t!("HyperGlass ekran görüntülerine, kayıtlara ve ekran paylaşımına (OBS, Discord aramaları) girmez. Bunlar için “Cam yok”u seçin.")))
         .into_any_element()
 }
 
@@ -5012,28 +5207,22 @@ fn selection_fade_card(p: &Palette, s: &Settings, cx: &mut App) -> AnyElement {
 
 fn appearance(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
     let mut v: Vec<(AppearanceGroup, AnyElement)> = vec![
-        // (four cards with a window in each look, design 4.7, M27: the list said the names only; Black is a released choice, F2)
-        (ag(AppearanceGroup::Theme), shell(p)
-            .child(card_body(p, L::SunMoon, t!("Tema").into(), None, None))
-            .child(crate::settings_cards::pick_cards(
-                "theme",
-                p,
-                s.theme,
-                vec![(ThemePref::System, t!("Sistem ayarını kullan").into()), (ThemePref::Light, crate::i18n::tx("Açık", "Light").into()), (ThemePref::Dark, t!("Koyu").into()), (ThemePref::Black, t!("Siyah (OLED)").into())],
-                crate::settings_cards::theme_preview,
-                true,
-                vec!["theme"],
-                |s, v| s.theme = v,
-            ))
-            .into_any_element()),
+        // Theme: small macOS window pictures right-aligned in the same row (spec B7).
+        (ag(AppearanceGroup::Theme), card(
+            p,
+            L::SunMoon,
+            t!("Tema"),
+            None,
+            crate::settings_cards::theme_choices(p, s.theme, |s, v| s.theme = v),
+        )),
         (ag(AppearanceGroup::Theme), card(
             p,
             L::Image,
             t!("Dosya ve klasör simgeleri").into(),
-            Some(t!("Dosya ve klasör simgeleri. Sistem simgelerini kullanır; Freedesktop paketlerini listeden seçin ya da klasörü açın. Paketin varyasyonları varsa ayrıca seçilebilir.").into()),
+            None,
             v_flex()
                 .gap_2()
-                .items_start()
+                .items_end()
                 .child(
                     h_flex()
                         .gap_2()
@@ -5417,23 +5606,30 @@ fn appearance(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
                     .w(px(96.))
                     .gap_1()
                     .items_center()
-                    .p_1()
-                    .rounded(theme::RADIUS_SM)
-                    .border_1()
-                    .border_color(if selected { pp.accent } else { transparent_black() })
-                    .hover(|s| s.bg(pp.pressed))
+                    .p(px(2.))
+                    .rounded(px(9.))
+                    .border_2()
+                    .border_color(if selected { pp.text_secondary } else { transparent_black() })
+                    .cursor_pointer()
+                    .on_click(move |_, _, cx| settings::update(cx, |s| s.tint = color))
+                    .hover(|s| s.bg(pp.finder_hover()))
                     .child(
                         div()
                             .w_full()
                             .h(px(44.))
-                            .rounded(theme::RADIUS_SM)
+                            .rounded(px(6.))
                             .border_1()
-                            .border_color(pp.border)
+                            .border_color(pp.finder_edge())
                             .when_some(color, |d, c| d.bg(hsla_alpha(c, 0.55)))
                             .when(color.is_none(), |d| d.bg(pp.content_bg)),
                     )
-                    .child(div().text_xs().text_color(pp.text_secondary).child(label))
-                    .on_click(move |_, _, cx| settings::update(cx, |s| s.tint = color))
+                    .child(
+                        div()
+                            .text_xs()
+                            .when(selected, |d| d.font_weight(FontWeight::SEMIBOLD).text_color(pp.text))
+                            .when(!selected, |d| d.text_color(pp.text_secondary))
+                            .child(label),
+                    )
             };
             let mut grid = div().px_4().py_3().flex().flex_wrap().gap_2();
             grid = grid.child(tile(0, t!("Varsayılan").to_string(), None, tint.is_none()));
@@ -8351,28 +8547,28 @@ fn wt_profile_menu(chosen: Option<&WtChoice>, cx: &mut App) -> Vec<Item> {
 fn menu_button(id: &'static str, p: &Palette, label: impl Into<SharedString>, items: impl Fn(&mut App) -> Vec<Item> + 'static) -> AnyElement {
     let bounds = std::rc::Rc::new(std::cell::Cell::new(Bounds::<Pixels>::default()));
     let seen = bounds.clone();
+    let press_bg = control_press_bg(p);
     div()
         .id(id)
         .relative()
-        .h(px(32.))
-        .pl_4()
-        .pr_3()
+        .h(px(24.))
+        .pl(px(11.))
+        .pr(px(8.))
         .flex()
         .items_center()
-        .gap_2()
-        .rounded(theme::RADIUS_SM)
-        .bg(p.hover)
-        .border_1()
-        .border_color(p.border)
-        .text_sm()
+        .gap(px(7.))
+        .rounded(px(7.))
+        .bg(p.finder_control_strong())
+        .text_size(px(12.5))
+        .line_height(px(16.))
+        .text_color(p.text)
         .cursor_pointer()
         // Tab reaches the button, Enter / Space opens the menu
         .tab_index(0)
-        .hover(|s| s.bg(p.pressed))
-        .active(|s| s.opacity(0.8))
-        .when_some(light_glass_shadow(p), |d, sh| d.shadow(sh))
+        .hover(move |s| s.bg(press_bg))
+        .active(move |s| s.bg(press_bg))
         .child(label.into())
-        .child(Icon::new(L::ChevronDown).size(icon::SM).text_color(p.text_secondary))
+        .child(Icon::new(L::ChevronDown).size(px(12.)).text_color(p.text_secondary))
         .child(canvas(move |b, _, _| seen.set(b), |_, _, _, _| {}).absolute().top_0().left_0().size_full())
         .on_click(move |_, window, cx| {
             let b = bounds.get();
@@ -9781,8 +9977,9 @@ fn about_info_row(p: &Palette, label: &str, value: String) -> AnyElement {
     shell(p)
         .child(
             h_flex()
-                .min_h(px(42.))
-                .px(px(14.))
+                .min_h(px(44.))
+                .px(px(16.))
+                .py(px(10.))
                 .gap(px(10.))
                 .items_center()
                 .child(div().text_size(px(13.)).text_color(p.text).child(label.to_string()))
@@ -9801,7 +9998,7 @@ fn about(p: &Palette, cx: &mut App) -> Vec<AnyElement> {
         format!("Kimpor's Files {ver} ({commit}, {date})")
     };
     let s = cx.global::<Settings>().clone();
-    let pill_fill = settings_pill_fill(p);
+    let hover_bg = p.finder_control();
     let mut v = vec![
         about_hero(p, &ver),
         about_info_row(p, t!("Sürüm"), ver.clone()),
@@ -9810,15 +10007,16 @@ fn about(p: &Palette, cx: &mut App) -> Vec<AnyElement> {
         shell(p)
             .child(
                 h_flex()
-                    .min_h(px(42.))
-                    .px(px(14.))
+                    .min_h(px(44.))
+                    .px(px(16.))
+                    .py(px(10.))
                     .items_center()
                     .justify_end()
                     .child(button("copy-ver", p, t!("Kopyala"), move |_, cx| cx.write_to_clipboard(ClipboardItem::new_string(copy_text.clone())))),
             )
             .into_any_element(),
         // Small gap between the two info groups via an empty break element.
-        div().h(px(4.)).into_any_element(),
+        div().h(px(0.)).into_any_element(),
         link_row(p, "about-open-settings", L::FolderOpen, t!("Kayıt ve ayar klasörünü aç"), None, |_, cx| {
             if let Some(d) = settings::app_dir() {
                 crate::open_main_window_in_front(Some(rf_core::history::Location::Path(d)), cx);
@@ -9828,12 +10026,13 @@ fn about(p: &Palette, cx: &mut App) -> Vec<AnyElement> {
             .id("gh-repo")
             .rounded(SETTINGS_ROW_RADIUS)
             .cursor_pointer()
-            .hover(move |st| st.bg(pill_fill))
+            .hover(move |st| st.bg(hover_bg))
             .on_click(|_, _, _| open_url(REPO_URL))
             .child(
                 h_flex()
-                    .min_h(px(42.))
-                    .px(px(14.))
+                    .min_h(px(44.))
+                    .px(px(16.))
+                    .py(px(10.))
                     .gap(px(8.))
                     .items_center()
                     .child(div().text_size(px(13.)).text_color(p.text).child("GitHub"))
@@ -10912,6 +11111,54 @@ mod hyperglass_tests {
         let unique: std::collections::HashSet<u32> = super::ACCENT_CHOICES.into_iter().collect();
         assert_eq!(unique.len(), super::ACCENT_CHOICES.len());
         assert!(super::ACCENT_CHOICES.iter().all(|c| *c <= 0xFF_FFFF));
+        assert_eq!(super::ACCENT_NAMES.len(), super::ACCENT_CHOICES.len());
+    }
+
+    #[test]
+    fn accent_label_stays_inside_swatch_row_and_centres_under_middle_dots() {
+        // 11 swatches, slot 24, gap 1 => row width 274.
+        assert_eq!(super::accent_label_left(0, 11, 24.0, 1.0, 48.0), 0.0);
+        // Middle dot (index 5, centre 137) with 36 px label => starts at 119.
+        assert!((super::accent_label_left(5, 11, 24.0, 1.0, 36.0) - 119.0).abs() < 0.01);
+        // Last dot (index 10, centre 262) with 44 px label => clamped to 274 - 44 = 230.
+        assert!((super::accent_label_left(10, 11, 24.0, 1.0, 44.0) - 230.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn owned_control_files_never_use_translucent_accent_fills() {
+        // Only the search-hit pulse (`found_mark` in settings_view.rs) and the drawn Glass preview
+        // (`glass_preview` in settings_cards.rs) may call `accent.opacity(`.
+        let files: &[(&str, &str, usize)] = &[
+            ("settings_view.rs", include_str!("settings_view.rs"), 2),
+            ("settings_changed.rs", include_str!("settings_changed.rs"), 0),
+            ("settings_overview.rs", include_str!("settings_overview.rs"), 0),
+            ("settings_cards.rs", include_str!("settings_cards.rs"), 1),
+            ("select_box.rs", include_str!("select_box.rs"), 0),
+            ("search_bar_filters.rs", include_str!("search_bar_filters.rs"), 0),
+            ("addons_page.rs", include_str!("addons_page.rs"), 0),
+            ("whats_new.rs", include_str!("whats_new.rs"), 0),
+            ("quick_search.rs", include_str!("quick_search.rs"), 0),
+            ("bench_view.rs", include_str!("bench_view.rs"), 0),
+            ("organizer/editor.rs", include_str!("organizer/editor.rs"), 0),
+            ("organizer/page.rs", include_str!("organizer/page.rs"), 0),
+            ("open_rules_page.rs", include_str!("open_rules_page.rs"), 0),
+            ("prompt.rs", include_str!("prompt.rs"), 0),
+            ("text_menu.rs", include_str!("text_menu.rs"), 0),
+        ];
+        let needle = concat!("accent", ".opacity(");
+        let mut violations = Vec::new();
+        for &(name, src, allowed) in files {
+            let hits: Vec<String> = src
+                .lines()
+                .enumerate()
+                .filter(|(_, line)| !line.trim_start().starts_with("//") && line.contains(needle))
+                .map(|(i, line)| format!("{name}:{}: {}", i + 1, line.trim()))
+                .collect();
+            if hits.len() > allowed {
+                violations.push(format!("{name}: expected at most {allowed} allowed exception(s), found {}:\n{}", hits.len(), hits.join("\n")));
+            }
+        }
+        assert!(violations.is_empty(), "translucent accent fills found:\n{}", violations.join("\n\n"));
     }
 
     /// Issue 5481: a tag may have any colour; only one that is not among the ready ones is marked as the user's own.

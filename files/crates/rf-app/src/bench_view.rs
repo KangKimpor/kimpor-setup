@@ -951,22 +951,22 @@ pub fn page(p: &Palette, cx: &mut App) -> Vec<AnyElement> {
 }
 
 fn chip(p: &Palette, id: impl Into<ElementId>, label: &str, on: bool, locked: bool, toggle: impl Fn(&mut App) + 'static) -> AnyElement {
+    let hover_bg = if on { p.finder_segment() } else { p.finder_control_strong() };
     h_flex()
         .id(id)
-        .h(px(28.))
-        .px_3()
+        .h(px(24.))
+        .px(px(12.))
         .gap_1p5()
         .items_center()
-        .rounded_full()
-        .border_1()
-        .text_sm()
-        .when(on, |d| d.bg(p.selection).border_color(p.accent))
-        .when(!on, |d| d.border_color(p.border).text_color(p.text_secondary))
-        .when(!locked, |d| d.hover(|s| s.bg(p.pressed)).on_click(move |_, _, cx| {
+        .rounded(px(7.))
+        .text_size(px(12.5))
+        .when(on, |d| d.bg(p.finder_segment()).text_color(p.text).font_weight(FontWeight::SEMIBOLD))
+        .when(!on, |d| d.bg(p.finder_control()).text_color(p.text_secondary))
+        .when(!locked, |d| d.cursor_pointer().hover(move |s| s.bg(hover_bg)).on_click(move |_, _, cx| {
             toggle(cx);
             cx.refresh_windows();
         }))
-        .when(on, |d| d.child(Icon::new(L::Check).size(icon::XS).text_color(p.accent)))
+        .when(on, |d| d.child(Icon::new(L::Check).size(icon::XS).text_color(p.text)))
         .child(label.to_string())
         .into_any_element()
 }

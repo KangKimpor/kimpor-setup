@@ -11,7 +11,7 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use rf_ui::input::{InputEvent, InputState};
-use rf_ui::{Icon, IconName as L, tokens::icon};
+use rf_ui::{Icon, IconName as L};
 use gpui::*;
 use rf_ui::look::Popup;
 use rf_ui::tokens::{radius, space, typography};
@@ -111,9 +111,9 @@ pub fn select_box(id: impl Into<SharedString>, p: &Palette, label: impl Into<Sha
     select_box_h(id, p, label, 28., choices)
 }
 
-/// Compact capsule pop-up button for Settings rows (hugs short labels instead of forcing [`MIN_W`]).
+/// Solid pop-up button for Settings rows (24 px high, hugs short labels instead of forcing [`MIN_W`]).
 pub fn select_box_compact(id: impl Into<SharedString>, p: &Palette, label: impl Into<SharedString>, choices: impl Fn(&App) -> Vec<Choice> + 'static) -> AnyElement {
-    field(id, p, label, 28., false, COMPACT_MIN_W, choices)
+    field(id, p, label, 24., false, COMPACT_MIN_W, choices)
 }
 
 /// [`select_box`] at a given height (to line up with other controls in a row).
@@ -130,18 +130,18 @@ pub fn select_box_fill(id: impl Into<SharedString>, p: &Palette, label: impl Int
 
 /// The smallest and the largest width of a field that sizes itself.
 pub const MIN_W: f32 = 180.0;
-const COMPACT_MIN_W: f32 = 108.0;
+const COMPACT_MIN_W: f32 = 72.0;
 const MAX_W: f32 = 300.0;
 
 fn field(id: impl Into<SharedString>, p: &Palette, label: impl Into<SharedString>, height: f32, fill: bool, min_w: f32, choices: impl Fn(&App) -> Vec<Choice> + 'static) -> AnyElement {
     let key: SharedString = id.into();
     let bounds = Rc::new(Cell::new(Bounds::<Pixels>::default()));
     let seen = bounds.clone();
-    let base = h_flex().id(ElementId::Name(key.clone())).relative().h(px(height)).gap(px(6.)).items_center().text_sm().cursor_pointer()
+    let base = h_flex().id(ElementId::Name(key.clone())).relative().h(px(height)).gap(px(7.)).items_center().text_size(px(12.5)).line_height(px(16.)).cursor_pointer()
         // Tab reaches the field, Enter / Space opens it
         .tab_index(0);
     let base = if fill { base.w_full().min_w_0() } else { base.min_w(px(min_w)).max_w(px(MAX_W)) };
-    // over glass: a capsule with a chevron-down, a wash of white or black and no border; otherwise a quiet glass capsule pop-up button
+    // solid Finder pop-up button (no outline, stronger fill on press) or liquid capsule over glass
     let (field, chevron) = if p.liquid {
         let dark = p.dark;
         (
@@ -149,26 +149,22 @@ fn field(id: impl Into<SharedString>, p: &Palette, label: impl Into<SharedString
             L::ChevronDown,
         )
     } else {
-        let glass_light = !p.dark && p.content_bg.a < 0.99;
-        let (fill_bg, hover_bg, edge): (Hsla, Hsla, Hsla) = if p.dark {
-            (rgba(0xffffff0d).into(), rgba(0xffffff1a).into(), rgba(0xffffff33).into())
-        } else if glass_light {
-            (rgba(0xffffff61).into(), rgba(0xffffff99).into(), rgba(0xffffffd9).into())
-        } else {
-            (rgba(0x0000000a).into(), rgba(0x00000014).into(), rgba(0x0000001a).into())
-        };
-        let d = base.px(px(12.)).rounded_full().bg(fill_bg).border_1().border_color(edge).hover(move |s| s.bg(hover_bg));
-        let d = if !p.dark {
-            d.shadow(vec![BoxShadow { color: rgba(0x00000014).into(), offset: point(px(0.), px(1.)), blur_radius: px(2.), spread_radius: px(0.), inset: false }])
-        } else {
-            d
-        };
+        let fill_bg = p.finder_control_strong();
+        let press_bg = if p.dark { p.finder_segment() } else { p.finder_picked() };
+        let d = base
+            .pl(px(11.))
+            .pr(px(8.))
+            .rounded(px(7.))
+            .bg(fill_bg)
+            .text_color(p.text)
+            .hover(move |s| s.bg(press_bg))
+            .active(move |s| s.bg(press_bg));
         (d, L::ChevronsUpDown)
     };
     let key_seen = key.clone();
     field
         .child(div().flex_1().min_w_0().overflow_hidden().text_ellipsis().whitespace_nowrap().child(label.into()))
-        .child(Icon::new(chevron).size(icon::SM).text_color(p.text_secondary))
+        .child(div().flex_shrink_0().flex().items_center().child(Icon::new(chevron).size(px(12.)).text_color(p.text_secondary)))
         .child(
             canvas(
                 move |b, window, cx| {
@@ -699,8 +695,8 @@ impl Render for SelectView {
                             .flex_shrink_0()
                             .px(space::BADGE_X)
                             .rounded(radius::PILL)
-                            .bg(p.accent.opacity(0.14))
-                            .text_color(p.accent)
+                            .bg(p.finder_control_strong())
+                            .text_color(p.text_secondary)
                             .child(crate::t!("Yerleşik")),
                     )
                     .into_any_element(),

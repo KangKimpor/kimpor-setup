@@ -4385,6 +4385,14 @@ pub const EN: &[(&str, &str)] = &[
     ("Bugün saat", "Today at"),
     ("Dün saat", "Yesterday at"),
     ("saat", "at"),
+    // Finder redesign controls (solid controls, search bar, settings footer, accent swatches)
+    ("Ara:", "Search:"),
+    ("Bu sayfada 1 ayar değiştirildi", "1 setting changed on this page"),
+    ("Bu sayfada {n} ayar değiştirildi", "{n} settings changed on this page"),
+    ("Sayfayı sıfırla…", "Reset Page…"),
+    ("Eflatun", "Magenta"),
+    ("Camgöbeği", "Teal"),
+    ("Özel renk…", "Custom color…"),
 ];
 
 
