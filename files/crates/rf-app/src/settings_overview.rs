@@ -195,7 +195,7 @@ fn heading(p: &Palette, title: &str) -> AnyElement {
         .pb(px(8.))
         .pl(px(2.))
         .text_size(px(13.))
-        .font_weight(FontWeight::SEMIBOLD)
+        .font_weight(gpui::FontWeight::SEMIBOLD)
         .text_color(p.text)
         .child(title.to_string())
         .into_any_element()
