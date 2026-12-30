@@ -355,19 +355,19 @@ pub(crate) fn render_sidebar(p: &Palette, window: &mut Window, cx: &mut App, _le
         .when(!hosted, |d| d.w(px(if strip { NAV_STRIP_W } else { NAV_W })).flex_shrink_0().h_full().border_r_1().border_color(settings_glass_edge(p)))
         .overflow_y_scroll()
         .px(px(10.))
-        .pt(px(if hosted { 4. } else { 10. }))
+        .pt(px(if hosted { 6. } else { 10. }))
         .pb(px(10.));
     if !strip {
         let focused = search.read(cx).focus_handle(cx).is_focused(window);
         let search_box = crate::text_menu::input(&search)
             .prefix(Icon::new(L::Search).size(px(14.)).text_color(p.text_tertiary))
             .clear_button(t!("Temizle"))
-            .filled(px(28.), p.finder_track())
+            .filled(px(28.), p.finder_control())
             .rounded(px(14.))
             .when(focused, |d| d.shadow(focus_ring_shadow(p)))
             .w_full()
             .flex_shrink_0()
-            .mb(px(8.));
+            .mb(px(10.));
         nav = nav.child(search_box);
     }
     let pill_fill = settings_pill_fill(p);
@@ -2085,7 +2085,7 @@ fn expander_head(key: &'static str, p: &Palette, icon: L, title: &str, desc: Opt
     // in the header (a switch, a list) keeps its press to itself, or using it would also open or close the card.
     let control = control.map(|c| div().on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation()).child(c));
     let header_control = h_flex().gap_2().items_center().children(control).child(chevron).into_any_element();
-    let hover_bg = if grouped { settings_pill_fill(p) } else { p.pressed };
+    let hover_bg = if grouped { p.finder_control() } else { p.pressed };
     div()
         .id(SharedString::from(format!("exp-head-{key}")))
         .rounded(if grouped { SETTINGS_ROW_RADIUS } else { theme::RADIUS })
@@ -2384,7 +2384,7 @@ fn group_heading(p: &Palette, title: &str) -> AnyElement {
 
 fn link_row(p: &Palette, id: &'static str, icon: L, title: &str, desc: Option<&str>, run: impl Fn(&mut Window, &mut App) + 'static) -> AnyElement {
     let grouped = in_settings_page();
-    let hover_bg = if grouped { settings_pill_fill(p) } else { p.pressed };
+    let hover_bg = if grouped { p.finder_control() } else { p.pressed };
     shell(p)
         .id(id)
         .cursor_pointer()
@@ -9968,7 +9968,7 @@ fn about(p: &Palette, cx: &mut App) -> Vec<AnyElement> {
         format!("Kimpor's Files {ver} ({commit}, {date})")
     };
     let s = cx.global::<Settings>().clone();
-    let pill_fill = settings_pill_fill(p);
+    let hover_bg = p.finder_control();
     let mut v = vec![
         about_hero(p, &ver),
         about_info_row(p, t!("Sürüm"), ver.clone()),
@@ -9996,7 +9996,7 @@ fn about(p: &Palette, cx: &mut App) -> Vec<AnyElement> {
             .id("gh-repo")
             .rounded(SETTINGS_ROW_RADIUS)
             .cursor_pointer()
-            .hover(move |st| st.bg(pill_fill))
+            .hover(move |st| st.bg(hover_bg))
             .on_click(|_, _, _| open_url(REPO_URL))
             .child(
                 h_flex()
