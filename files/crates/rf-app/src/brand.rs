@@ -13,9 +13,6 @@ pub const WORDMARK: &str = include_str!("../assets/rustyfiles-wordmark.svg");
 /// The small app mark SVG (used where a compact rustyfiles badge is needed, e.g. HyperSearch: issue 2295).
 pub const SMALL_LOGO: &str = include_str!("../assets/rustyfiles-small.svg");
 
-/// The app icon SVG (the blue folder with a K).
-pub const APP_ICON: &str = include_str!("../assets/rustyfiles.svg");
-
 /// The Finder folder SVG used across the windows and on the About page.
 pub const FINDER_FOLDER_ICON: &str = include_str!("../assets/finder/folder.svg");
 
@@ -88,6 +85,7 @@ fn render_svg_image(svg: &str, height_px: u32) -> Option<Arc<RenderImage>> {
 }
 
 /// The wordmark drawn `height_px` pixels tall (device pixels), "rusty" in `ink`, ready for GPUI: BGRA, straight alpha.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn wordmark_image(height_px: u32, ink: &str) -> Option<Arc<RenderImage>> {
     let svg = WORDMARK.replace(WORDMARK_INK, ink);
     render_svg_image(&svg, height_px)
@@ -96,11 +94,6 @@ pub fn wordmark_image(height_px: u32, ink: &str) -> Option<Arc<RenderImage>> {
 /// The small rustyfiles mark drawn `height_px` pixels tall (device pixels), ready for GPUI.
 pub fn small_logo_image(height_px: u32) -> Option<Arc<RenderImage>> {
     render_svg_image(SMALL_LOGO, height_px)
-}
-
-/// The app icon drawn `height_px` pixels tall (device pixels), ready for GPUI.
-pub fn app_icon_image(height_px: u32) -> Option<Arc<RenderImage>> {
-    render_svg_image(APP_ICON, height_px)
 }
 
 #[cfg(test)]

@@ -143,10 +143,21 @@ fn field(id: impl Into<SharedString>, p: &Palette, label: impl Into<SharedString
             L::ChevronDown,
         )
     } else {
-        let fill_bg: Hsla = if p.dark { rgba(0xffffff0d).into() } else { rgba(0xffffff61).into() };
-        let hover_bg: Hsla = if p.dark { rgba(0xffffff1a).into() } else { rgba(0xffffff99).into() };
-        let edge: Hsla = if p.dark { rgba(0xffffff33).into() } else { rgba(0xffffffd9).into() };
-        (base.px(px(12.)).rounded_full().bg(fill_bg).border_1().border_color(edge).hover(move |s| s.bg(hover_bg)), L::ChevronsUpDown)
+        let glass_light = !p.dark && p.content_bg.a < 0.99;
+        let (fill_bg, hover_bg, edge): (Hsla, Hsla, Hsla) = if p.dark {
+            (rgba(0xffffff0d).into(), rgba(0xffffff1a).into(), rgba(0xffffff33).into())
+        } else if glass_light {
+            (rgba(0xffffff61).into(), rgba(0xffffff99).into(), rgba(0xffffffd9).into())
+        } else {
+            (rgba(0x0000000a).into(), rgba(0x00000014).into(), rgba(0x0000001a).into())
+        };
+        let d = base.px(px(12.)).rounded_full().bg(fill_bg).border_1().border_color(edge).hover(move |s| s.bg(hover_bg));
+        let d = if !p.dark {
+            d.shadow(vec![BoxShadow { color: rgba(0x00000014).into(), offset: point(px(0.), px(1.)), blur_radius: px(2.), spread_radius: px(0.), inset: false }])
+        } else {
+            d
+        };
+        (d, L::ChevronsUpDown)
     };
     let key_seen = key.clone();
     field
