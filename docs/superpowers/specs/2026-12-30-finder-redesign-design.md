@@ -4,7 +4,7 @@
 each other, yellow folders, two sidebars in Settings, every setting in its own box. It should read as macOS Finder,
 and Settings as macOS System Settings.
 
-**Not:** traffic lights (removed on purpose in f22bd0a; the Windows caption buttons stay, top right), new settings
+**Not:** traffic lights (removed on purpose in f22bd0a, and left out of the references on the user's word; the Windows caption buttons stay, top right), new settings
 pages, touching the Dock, removing features. What leaves a bar moves to a menu and keeps its shortcut.
 
 **Approach:** the non-Explorer look (`windows_file_explorer_theme = false`) is already tinted like Finder. Finish
@@ -13,49 +13,63 @@ change. (Rewriting both looks doubles the work; deleting the Explorer look takes
 
 Units are logical px. The font stays the system one.
 
-## Tokens (Finder look)
+## Tokens (Finder look): glass over the blurred desktop
+
+The user's references (30 December): a glass window, quiet two-tone icons, outlined pills, dated sections, periwinkle folders.
 
 | | Dark | Light |
 | --- | --- | --- |
-| Content | #1E1E20 | #FFFFFF |
-| Sidebar | #2A2A2D (may keep the window material) | #E9E9EC |
-| Text / secondary / tertiary | white 92 / 58 / 38 % | black 86 / 52 / 35 % |
-| Hairline | white 9 % | black 9 % |
-| Control fill | white 8 % | black 5.5 % |
+| Window material | blurred desktop (Acrylic), by default | the same |
+| Content wash | #222223 at 78 % | #F2F4F6 at 76 % |
+| Sidebar wash | #121212 at 80 % | #ECF1F5 at 66 % |
+| Text / secondary / tertiary | white 92 / 62 / 45 % | black 86 / 60 / 50 % |
+| Hairline | white 10 % | black 10 % |
+| Glass edge (window, sidebar, pills, capsules) | white 20 % | white 85 % |
+| Pill fill (selected, hovered) | white 4.5 % | white 42 % |
+| Capsule fill (toolbar controls) | white 5 % | white 38 % |
+| Selected segment | white 16 % | white 85 % |
 | Track of a switch that is off | white 16 % | black 15 % |
-| Selected segment | white 16 % | #FFFFFF with a small shadow |
 | Accent | #0A84FF | #007AFF |
-| Striped row | white 3.5 % | black 3 % |
-| Settings group | #2A2A2D | #F5F5F7 |
+| Item counts | #7F9DFF | #3458C8 |
+| Settings group | white 5 %, glass edge at half strength | white 45 % |
 
-Radius: rows 6, controls 7, groups 10. The user's own accent colour and themes still win.
+Radius: sidebar rows and list rows 9, grid tiles 12, groups 12, toolbar capsules fully round. The user's accent colour and
+themes still win. Text must stay readable over a white and over a black wallpaper: raise a wash before lowering a text colour.
+Without transparency effects, with the Black theme or when the system gives no blur, the washes become opaque.
 
 ## A. File window
 
-1. **Sidebar** runs the full height of the window, from the top edge. Its toggle is in its top right. Width 220.
-   Sections *Favorites* (pins), *Locations* (home, drives, cloud, Recycle Bin) and *Tags*. Rows 28 high, radius 6,
-   blue 16 px line icons, grey fill on the selected row, 11 px semibold headings. No pin glyphs, dividers or accent
-   bar. The folder tree is off by default. Settings is the last row.
-2. **One toolbar**, 52 high, instead of three rows: back and forward, the folder's name (15 px semibold), then on the right a view
-   switch (icons, list, columns, gallery), sort/group, share, tags, a "more" menu with everything else the command
-   bar had (new, cut, copy, paste, rename, delete, filter, preview, terminal…), a search field, the caption buttons.
-   Empty toolbar space drags the window. When narrow, the search field turns into an icon, then buttons move into "more".
+1. **Sidebar** runs the full height of the window, from the top edge, with a glass edge at its right. Width 220. Its toggle is in
+   its top right, 56 px stay free above the first heading. Sections *Favourites* (pins), *Locations* (home, drives, cloud, network, Recycle Bin) and
+   *Tags* when there are any. Headings 11.5 px, regular weight, tertiary. Rows 32 high, medium weight, 18 px two-tone icons in the
+   text colour (`glass-assets/sidebar`), never coloured. The selected row is an outlined glass pill. No pin glyphs, dividers or
+   accent bar. The folder tree is off by default. Settings is the last row.
+2. **One toolbar**, 56 high, instead of three rows: back and forward in one capsule with a hairline between, the folder's name (16 px
+   semibold), then on the right a capsule with the views (icons, list, columns, gallery), a round "more" button with everything
+   else the command bar had (new, cut, copy, paste, rename, delete, share, tags, sort, group, filter, preview, terminal…), a round
+   search button that opens into a field, the Windows caption buttons in the corner. Empty toolbar space drags the window.
+   When narrow, the views move into "more".
 3. **Tabs** show as a thin row under the toolbar only with two or more tabs. Ctrl+T and "more" open one.
-4. **Path bar** at the bottom, 26 high: small folder icons and names, clickable, drop targets as the crumbs were.
-   Ctrl+L, Alt+D and a click on the folder's name open the address field for typing. Under it the **status bar**,
-   26 high, centred: "1 of 13 selected, 94.6 GB available".
-5. **List**: headers 11 px, rows 26, stripes across the full width with radius 6, the selected row solid accent
-   with white text while the list has the focus, grey when it does not. Size shows "--" for a folder instead of
+4. **One bottom bar**, 30 high: the path left ("Local Disk (C:) › Users › Por"), clickable, drop targets as the crumbs were; "12 items,
+   94.6 GB available" right. Ctrl+L, Alt+D and a click on the folder's name open the address field for typing.
+5. **Icon view** is the default. Tiles 112 wide: icon 68, name (medium), under a folder's name its number of items ("14 items").
+   Counting happens in the background, for visible folders only, is cached until the folder changes, and never on network, cloud or
+   removable places. Hover and selection are the outlined glass pill; a hovered folder opens (`folder-open.svg`), its paper
+   sliding up in about 160 ms, at once with animations off. The selection has a stronger fill (accent at 22 %) than hover, so the two
+   are told apart. **Downloads is grouped by date** (Today, Yesterday, Previous 7 Days, Previous 30 Days, then months), other
+   folders are not, unless the user groups them. A section title is 13.5 px semibold, secondary, with a hairline under it, no box.
+6. **List view**: headers 11 px, rows 30, no stripes, hover and selection as in 5. Size shows "--" for a folder instead of
    "Calculate size" (still in the context menu). No outer card: content meets the window's edges.
-6. **Folder icons** are blue in the Finder look, for plain folders. Folders with their own icon keep it.
+   **Folder icons** are `glass-assets/folder.svg` for plain folders in every view. Folders with their own icon keep it.
 7. The **preview pane** is off by default.
 8. **Existing installs** get the new look once, through a marker in `Settings::migrate`: Explorer look off, tree
-   off, preview off. A later choice by the user stays.
+   off, preview off, icon view, Acrylic. A later choice by the user stays.
 
 ## B. Settings
 
 1. A Settings tab replaces the file sidebar: only one sidebar is on the screen. It has the search field, then the
-   categories: 28 high, a white glyph on a 20 px coloured rounded square, the selected row solid accent, white text.
+   categories: 28 high, with 20 px full-colour icons (`rf-app/assets/settings`: solid white glyph on a gradient tile), the
+   selected row an outlined glass pill as in the file window.
 2. The page is one centred column, at most 720 wide, with back/forward and the page's name in the toolbar. Sub-pages
    are rows with a chevron, or a segmented control where there are few.
 3. Rows stand together in **one rounded group per section**: 42 high at least, a hairline between them starting at
