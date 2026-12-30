@@ -4978,13 +4978,14 @@ impl FolderView {
             self.load_started = Instant::now();
             let generation = self.generation;
             let cancel = self.cancel.clone();
+            let finder_dates = finder_dates_default() && !self.picking;
             self._load_task = Some(cx.spawn(async move |this, cx| {
                 let result = if !crate::hyperdrive::enabled() {
                     Err(cx.background_spawn(async { crate::hyperdrive::unavailable() }).await)
                 } else if let Some(folder) = folder {
                     crate::hyperdrive::list(folder, cancel.clone(), move |entries| {
                         let count = entries.len();
-                        let view = compute_view(&entries, &spec.0, spec.1, spec.3, spec.2, None);
+                        let view = compute_view_ranked_mode(&entries, &spec.0, spec.1, spec.3, spec.2, None, None, finder_dates);
                         vec![Msg::Batch(entries), Msg::View(view), Msg::Done(Ok(count))]
                     }).await
                 } else {
@@ -5389,7 +5390,7 @@ impl FolderView {
                 // (a sort by tag or path is made from ranks the view makes after the listing: a by-name view
                 // made here would be thrown away)
                 let view = (r.is_ok() && !cancel.load(Ordering::Relaxed) && !spec.1.key.needs_ranks())
-                    .then(|| compute_view(&all, &spec.0, spec.1, spec.3, spec.2, None));
+                    .then(|| compute_view_ranked_mode(&all, &spec.0, spec.1, spec.3, spec.2, None, None, finder_dates_default()));
                 if deferred {
                     let _ = tx.unbounded_send(Msg::Batch(all));
                 }
@@ -6095,6 +6096,9 @@ impl FolderView {
 
     /// Uses a view computed elsewhere if it still matches the current entries and settings.
     fn try_install_view(&mut self, view: Option<View>) -> bool {
+        if self.picking && matches!(self.group, GroupBy::Modified) {
+            return false;
+        }
         match view {
             // (a grouping that needs the tag store or the parents was not computed off this thread)
             Some(v) if v.len == self.entries.len() && v.spec == (self.narrow(), self.sort, self.group, self.sort_then) && !self.group.needs_extra() && !self.gallery_months() => {
@@ -7285,6 +7289,10 @@ impl FolderView {
         if finder && self.grid_style == GridStyle::Tiles { FINDER_GRID_GAP_X } else { GRID_GAP }
     }
 
+    fn grid_pad_x(&self, finder: bool) -> f32 {
+        if finder && self.grid_style == GridStyle::Tiles { 16.0 } else { 6.0 }
+    }
+
     /// True if `path` sits on a network, removable, or optical drive (skip background item counting).
     fn is_nonlocal_drive(&self, path: &Path, cx: &App) -> bool {
         if rf_win::ftp::is_remote(path) || rf_win::sftp::is_sftp(path) || rf_win::drives::is_network_path(path) {
@@ -7413,12 +7421,14 @@ impl FolderView {
         let w = self.grid_tile_w_mode(finder);
         let fill = matches!(self.grid_style, GridStyle::Tiles | GridStyle::Cards) && cx.global::<crate::settings::Settings>().grid_fill_width;
         let gap = f32::from(self.grid_gap_x(finder));
-        if fill { px(filled_tile_w(f32::from(w), f32::from(self.content_width) - 12., self.grid_cols.max(1), gap)) } else { w }
+        let pad = self.grid_pad_x(finder) * 2.0;
+        if fill { px(filled_tile_w(f32::from(w), f32::from(self.content_width) - pad, self.grid_cols.max(1), gap)) } else { w }
     }
     /// How many tiles the Grid puts in a row at the width the list has now.
     fn grid_cols_now_mode(&self, finder: bool) -> usize {
         let gap = self.grid_gap_x(finder);
-        (((self.content_width - px(12.) + gap) / (self.grid_tile_w_mode(finder) + gap)).floor() as usize).max(1)
+        let pad = px(self.grid_pad_x(finder) * 2.0);
+        (((self.content_width - pad + gap) / (self.grid_tile_w_mode(finder) + gap)).floor() as usize).max(1)
     }
     fn grid_cols_now(&self) -> usize {
         self.grid_cols_now_mode(finder_dates_default() && !self.picking)
@@ -7890,26 +7900,32 @@ impl FolderView {
         let p = *p;
         let finder = self.finder_mode(cx);
         if finder {
-            return h_flex()
-                .id(("ggrp", row))
+            return div()
                 .w_full()
                 .h(height)
-                .px_2()
-                .pt(px(8.))
                 .pb(px(6.))
-                .gap(px(6.))
-                .items_center()
-                .text_size(px(13.5))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(p.text_secondary)
-                .border_b_1()
-                .border_color(p.divider)
-                .cursor_pointer()
-                .hover(|s| s.text_color(p.text))
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .on_click(cx.listener(move |this, _, _, cx| this.select_group(&key, cx)))
-                .child(self.group_arrow(label, cx))
-                .child(crate::i18n::td(label))
+                .flex()
+                .flex_col()
+                .justify_end()
+                .child(
+                    h_flex()
+                        .id(("ggrp", row))
+                        .w_full()
+                        .pb(px(5.))
+                        .gap(px(6.))
+                        .items_center()
+                        .text_size(px(13.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(p.text_secondary)
+                        .border_b_1()
+                        .border_color(p.divider)
+                        .cursor_pointer()
+                        .hover(|s| s.text_color(p.text))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(cx.listener(move |this, _, _, cx| this.select_group(&key, cx)))
+                        .child(self.group_arrow(label, cx))
+                        .child(crate::i18n::td(label)),
+                )
                 .into_any_element();
         }
         h_flex()
@@ -9547,8 +9563,8 @@ impl FolderView {
                     }
                 }
                 ViewMode::Grid => {
-                    let (pt, pl) = (8.0, 6.0);
                     let finder = self.finder_mode(cx);
+                    let (pt, pl) = (8.0, self.grid_pad_x(finder));
                     let tile_w = f32::from(self.grid_cell_w(cx));
                     let gap_x = f32::from(self.grid_gap_x(finder));
                     let cw = tile_w + gap_x;
@@ -12260,6 +12276,7 @@ impl FolderView {
                     let plain = div()
                         .min_w_0()
                         .flex_shrink(1.)
+                        .when(finder, |d| d.font_weight(FontWeight::MEDIUM))
                         .overflow_hidden()
                         .whitespace_nowrap()
                         .text_ellipsis()
@@ -12663,11 +12680,12 @@ impl FolderView {
                 let rows = if self.grid_grouped() { self.grid_units_now().0.len() } else { count.div_ceil(cols) };
                 let line = if self.grid_grouped() { self.grid_slices().1 } else { self.grid_row_h() };
                 let tail = self.list_tail(rows, line, self.grid_row_h(), cx);
+                let pad_x = px(self.grid_pad_x(self.finder_mode(cx)));
                 uniform_list("grid", rows + tail, cx.processor(|this, range, window, cx| this.render_grid_rows(range, window, cx)))
                     .track_scroll(&self.scroll)
                     .flex_1()
                     .py_2()
-                    .px(px(6.))
+                    .px(pad_x)
                     .into_any_element()
             }
         } else {

@@ -107,6 +107,7 @@ impl ItemCountCache {
     }
 
     /// Look up a cached state without starting work.
+    #[cfg(test)]
     pub fn get(&self, key: &CountKey) -> Option<CountState> {
         self.entries.get(key).copied()
     }
