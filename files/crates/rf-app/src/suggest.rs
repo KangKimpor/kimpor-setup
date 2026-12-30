@@ -306,9 +306,9 @@ enum Item {
 }
 
 const ITEMS: [Item; 9] = [
+    Item::Dock,
     Item::FileManager,
     Item::CatchExplorer,
-    Item::Dock,
     Item::Glass,
     Item::Archives,
     Item::Dialogs,
@@ -376,7 +376,7 @@ impl Item {
                 t!("Explorer pencerelerini yakala"),
                 t!("Explorer'da açılan bir klasör, onu kim açmış olursa olsun rustyfiles'ta açılır"),
             ),
-            Item::Dock => (L::PanelBottom, t!("Dock"), t!("Görev çubuğu yerine Başlat, uygulamalar, tepsi ve saat; tek anahtarla kapanır")),
+            Item::Dock => (L::PanelBottom, t!("Kimpor's Dock"), crate::i18n::tx("Masaüstünde Dock, uygulama başlatıcı ve üst çubuk", "The Dock, app launcher and top bar on your desktop")),
             Item::Glass => (L::Sparkles, "HyperGlass", t!("Pencerelerin arkası cam gibi buzlu görünür")),
             Item::Archives => (
                 L::FileArchive,
@@ -394,6 +394,46 @@ impl Item {
         }
     }
 
+    /// The line under the title with the Finder look: short enough to stay on one line.
+    fn short_line(self) -> &'static str {
+        use crate::i18n::tx;
+        match self {
+            Item::FileManager => tx("Win+E, masaüstü ve diğer programlardan", "From Win+E, the desktop and other apps"),
+            Item::Archives => tx("Zip, 7z ve rar, çift tıklayınca", "Zip, 7z and rar, with a double-click"),
+            Item::Dialogs => tx("Diğer programlar dosyayı burada seçer", "Other apps pick their files here"),
+            Item::Background => tx("Pencere kapandıktan sonra klasörler daha hızlı açılır", "Folders open faster after the window closes"),
+            Item::StartWithWindows => tx("Oturum açtığınızda hazır olur", "Ready when you sign in"),
+            Item::Admin => tx("Windows bir kez sorar; Disk kullanımı hızlanır", "Windows asks once; Disk usage gets faster"),
+            Item::Dock | Item::Glass | Item::CatchExplorer => self.texts().2,
+        }
+    }
+
+    /// The coloured tile of the row with the Finder look, as the pages of Settings have.
+    fn tile(self) -> &'static str {
+        match self {
+            Item::Dock => include_str!("../assets/setup/dock.svg"),
+            Item::FileManager | Item::CatchExplorer => include_str!("../assets/settings/files.svg"),
+            Item::Glass => include_str!("../assets/setup/glass.svg"),
+            Item::Archives => include_str!("../assets/setup/archives.svg"),
+            Item::Dialogs => include_str!("../assets/setup/dialogs.svg"),
+            Item::Background => include_str!("../assets/setup/background.svg"),
+            Item::StartWithWindows => include_str!("../assets/setup/startup.svg"),
+            Item::Admin => include_str!("../assets/setup/admin.svg"),
+        }
+    }
+
+    /// The switch, or for the archives the button that opens Windows' page.
+    fn control(self, p: &Palette, on: bool) -> AnyElement {
+        if self == Item::Archives {
+            return crate::settings_view::button("qs-archives", p, t!("Seç"), |_, cx| turn(Item::Archives, true, cx)).into_any_element();
+        }
+        crate::settings_view::switch(("qs", self as usize), p, on, move |window, cx| {
+            turn_asked(self, !on, window, cx);
+            window.refresh();
+        })
+        .into_any_element()
+    }
+
     /// Shown at all: the dialogs need their DLL beside the program, the administrator switch a feature that uses it.
     fn offered(self, n: &Now) -> bool {
         // Linux has no Explorer to replace or catch, no dock or HyperGlass, no Windows dialogs, archive page or start-up entry:
@@ -402,7 +442,9 @@ impl Item {
             return false;
         }
         match self {
-            Item::Dock | Item::CatchExplorer => return false,
+            Item::CatchExplorer => false,
+            // (the Dock is inside the finished program only: a build without it has nothing to start)
+            Item::Dock => cfg!(all(windows, kimpor_dock_embedded)),
             Item::Dialogs => n.has_dialog_dll || n.dialogs,
             Item::Admin => crate::admin_helper::OFFERED || n.admin,
             _ => true,
@@ -413,7 +455,7 @@ impl Item {
         match self {
             Item::FileManager => n.file_manager,
             Item::CatchExplorer => s.catch_explorer_windows,
-            Item::Dock => s.dock_enabled,
+            Item::Dock => s.kimpor_dock_enabled,
             Item::Glass => s.backdrop == BackdropPref::Glass,
             Item::Archives => s.quick_setup_clicked.iter().any(|k| k == "archives"),
             Item::Dialogs => n.dialogs,
@@ -457,7 +499,7 @@ fn turn(item: Item, on: bool, cx: &mut App) {
             });
         }
         Item::CatchExplorer => settings::update(cx, |s| s.catch_explorer_windows = on),
-        Item::Dock => settings::update(cx, |s| s.dock_enabled = on),
+        Item::Dock => settings::update(cx, |s| s.kimpor_dock_enabled = on),
         Item::Glass => settings::update(cx, |s| {
             s.backdrop = if on {
                 BackdropPref::Glass
@@ -529,7 +571,12 @@ pub fn quick_setup_shown(cx: &App) -> bool {
 fn shown_items(s: &Settings, n: &Now) -> Vec<Item> {
     // running in the background is on by default: its row is shown only while it is off, or it would be turned off by people who
     // take a switch that is on already for one they do not need (the user, 2026-12-11)
-    ITEMS.into_iter().filter(|i| i.offered(n) && !(*i == Item::Background && s.run_in_background)).collect()
+    ITEMS
+        .into_iter()
+        .filter(|i| i.offered(n) && !(*i == Item::Background && s.run_in_background))
+        // (the Finder look has glass behind its sidebar only: frosting the whole window is not something to suggest there)
+        .filter(|i| s.windows_file_explorer_theme || *i != Item::Glass)
+        .collect()
 }
 
 fn home_card(p: &Palette, finder: bool) -> Div {
@@ -619,33 +666,101 @@ pub(crate) fn invitation(p: &Palette, now_ms: i64, cx: &mut App) -> Option<AnyEl
         .into_any_element())
 }
 
-/// Quick setup, at the top of Home: what makes the most of rustyfiles, each a click away; closed with its ✕.
-pub fn quick_setup(p: &Palette, width: f32, cx: &App) -> AnyElement {
+/// A tile of Quick setup, `side` logical pixels wide, kept per picture and size.
+fn tile_picture(svg: &'static str, side: f32, scale: f32) -> Option<std::sync::Arc<RenderImage>> {
+    type Kept = std::collections::HashMap<(usize, u32), Option<std::sync::Arc<RenderImage>>>;
+    static CACHE: std::sync::LazyLock<std::sync::Mutex<Kept>> = std::sync::LazyLock::new(Default::default);
+    let px = (side * scale).round().max(1.) as u32;
+    let mut kept = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    kept.entry((svg.as_ptr() as usize, px)).or_insert_with(|| crate::brand::svg_bytes_image(svg.as_bytes(), px)).clone()
+}
+
+/// Quick setup with the Finder look: a heading as the other sections of Home have, and under it a solid group of rows of one height,
+/// filled column by column.
+fn finder_quick_setup(p: &Palette, width: f32, scale: f32, cx: &App) -> AnyElement {
+    const TILE: f32 = 28.;
     let s = cx.global::<Settings>();
+    let n = now();
+    let items = shown_items(s, &n);
+    let cols = if width >= 720. { 2 } else { 1 };
+    let row = |item: Item, first: bool| {
+        let on = item.is_on(s, &n);
+        h_flex()
+            .h(px(56.))
+            .gap(px(12.))
+            .items_center()
+            .min_w_0()
+            .child(div().size(px(TILE)).flex_shrink_0().children(tile_picture(item.tile(), TILE, scale).map(|im| img(im).size_full())))
+            .child(
+                // (the line between two rows begins under the text, as in Settings)
+                h_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .gap(px(12.))
+                    .items_center()
+                    .when(!first, |d| d.border_t_1().border_color(p.finder_edge()))
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap(px(2.))
+                            .child(div().text_size(px(13.)).line_height(px(18.)).text_color(p.text).whitespace_nowrap().overflow_hidden().text_ellipsis().child(item.texts().1))
+                            .child(div().text_size(px(11.)).line_height(px(14.)).text_color(p.text_secondary).whitespace_nowrap().overflow_hidden().text_ellipsis().child(item.short_line())),
+                    )
+                    .child(div().flex_shrink_0().child(item.control(p, on))),
+            )
+    };
+    let per_col = items.len().div_ceil(cols);
+    let columns = items.chunks(per_col.max(1)).map(|part| v_flex().flex_1().min_w_0().children(part.iter().enumerate().map(|(i, item)| row(*item, i == 0))));
+    v_flex()
+        .gap_4()
+        .child(
+            h_flex()
+                .items_center()
+                .justify_between()
+                .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).text_color(p.text).child(t!("Hızlı kurulum")))
+                .child(
+                    div()
+                        .id("qs-close")
+                        .size(px(24.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded_full()
+                        .cursor_pointer()
+                        .hover(|st| st.bg(p.finder_control()))
+                        .tooltip(|_, cx| rf_ui::tooltip::label(t!("Kapat; Ayarlar › Genel'den yeniden açılır"), cx))
+                        .child(Icon::new(L::X).size(icon::SM).text_color(p.text_secondary))
+                        .on_click(|_, _, cx| settings::update(cx, |s| s.quick_setup_closed = true)),
+                ),
+        )
+        .child(h_flex().items_start().gap(px(32.)).px(px(16.)).py(px(4.)).rounded(rf_ui::tokens::finder::GROUP_RADIUS).bg(p.finder_group()).children(columns))
+        .into_any_element()
+}
+
+/// Quick setup, at the top of Home: what makes the most of rustyfiles, each a click away; closed with its ✕.
+pub fn quick_setup(p: &Palette, width: f32, scale: f32, cx: &App) -> AnyElement {
+    let s = cx.global::<Settings>();
+    if !s.windows_file_explorer_theme {
+        return finder_quick_setup(p, width, scale, cx);
+    }
     let n = now();
     let items = shown_items(s, &n);
     let done = items.iter().filter(|i| i.is_on(s, &n)).count();
     let cols = if width >= (if crate::i18n::active().is_rtl() { 1200. } else { 900. }) { 2 } else { 1 };
-    let finder = !s.windows_file_explorer_theme;
-    let mut grid = div().grid().grid_cols(cols).gap_x(px(if finder { 32. } else { 16. })).gap_y_1();
+    let mut grid = div().grid().grid_cols(cols).gap_x_4().gap_y_1();
     for item in items.iter().copied() {
         let (icon, title, line) = item.texts();
         let on = item.is_on(s, &n);
-        let control = if item == Item::Archives {
-            crate::settings_view::button("qs-archives", p, t!("Seç"), |_, cx| turn(Item::Archives, true, cx))
-        } else {
-            crate::settings_view::switch(("qs", item as usize), p, on, move |window, cx| {
-                turn_asked(item, !on, window, cx);
-                window.refresh();
-            })
-        };
+        let control = item.control(p, on);
         grid = grid.child(
             h_flex()
                 .gap_3()
                 .py_1p5()
                 .items_center()
                 .min_w_0()
-                .child(Icon::new(icon).size(icon::MD).text_color(if on && !finder { p.accent } else { p.text_secondary }))
+                .child(Icon::new(icon).size(icon::MD).text_color(if on { p.accent } else { p.text_secondary }))
                 .child(
                     v_flex()
                         .flex_1()
@@ -656,12 +771,12 @@ pub fn quick_setup(p: &Palette, width: f32, cx: &App) -> AnyElement {
                 .child(control),
         );
     }
-    home_card(p, finder)
+    home_card(p, false)
         .child(
             h_flex()
                 .gap_2()
                 .items_center()
-                .child(Icon::new(L::Wand).size(icon::MD).text_color(if finder { p.text_secondary } else { p.accent }))
+                .child(Icon::new(L::Wand).size(icon::MD).text_color(p.accent))
                 .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).text_color(p.text).child(t!("Hızlı kurulum")))
                 .child(div().text_xs().text_color(p.text_tertiary).child(format!("{done} / {}", items.len())))
                 .child(div().flex_1())
