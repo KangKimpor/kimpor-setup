@@ -620,6 +620,16 @@ impl Palette {
         }
     }
 
+    pub(crate) fn finder_title_bar(&self, height: Pixels, button_width: Pixels, content: impl IntoElement) -> rf_ui::title_bar::FinderTitleBar {
+        rf_ui::title_bar::FinderTitleBar {
+            surface: Surface::Window { background: self.content_bg, text: self.text, hover: self.finder_hover(), pressed: self.finder_control_strong() },
+            labels: caption_labels(),
+            height,
+            button_width,
+            content: content.into_any_element(),
+        }
+    }
+
     pub(crate) fn toggle_colors(&self, idle: Hsla) -> rf_ui::toggle::Colors {
         rf_ui::toggle::Colors {
             idle, disabled: self.text_tertiary, accent: self.accent, selection: self.selection,

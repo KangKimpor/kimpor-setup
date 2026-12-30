@@ -6467,7 +6467,7 @@ impl Workspace {
     }
 
     fn render_finder_tabs(&mut self, p: &Palette, side_used: f32, window: &Window, cx: &mut Context<Self>) -> Option<AnyElement> {
-        self.tab_bar_buttons_w = titlebar_buttons_width(window.is_fullscreen());
+        self.tab_bar_buttons_w = if cfg!(target_os = "windows") && !window.is_fullscreen() { 46. * 3. } else { 0. };
         self.tab_bar_h = f32::from(finder::TOOLBAR);
         self.tab_strip_start_x = side_used;
         self.tab_strip_end_x = side_used;
@@ -6475,13 +6475,13 @@ impl Workspace {
             self.tab_widths.clear();
             return None;
         }
-        let width = (self.viewport_w - side_used - 28. - 8. - 32. - 4.).max(0.);
-        self.tab_strip_start_x = side_used + 16.;
+        let width = (self.viewport_w - side_used - 40. - 8. - 32. - 4.).max(0.);
+        self.tab_strip_start_x = side_used + 22.;
         self.tab_strip_end_x = self.tab_strip_start_x + width;
         self.tab_strip_gap = 0.;
         let (tabs, plus) = self.render_top_tab_strip(p, width, 0., window, cx);
         Some(h_flex().id("finder-tabs").h(px(42.)).flex_shrink_0().min_w_0().items_center()
-            .px(px(14.)).pt(px(2.)).pb(px(8.)).gap(px(8.))
+            .px(px(20.)).pt(px(2.)).pb(px(8.)).gap(px(8.))
             .child(tabs).child(plus)
             .on_drop(cx.listener(|this, drag: &TabDrag, window, cx| {
                 hide_tab_drag_popup(cx);
@@ -9748,7 +9748,8 @@ impl Workspace {
                     .h(px(CRUMB_H))
                     .flex()
                     .items_center()
-                    .px_1p5()
+                    .when(footer && i == 0, |d| d.pl_0().pr_1p5())
+                    .when(!footer || i > 0, |d| d.px_1p5())
                     .rounded(theme::RADIUS_SM)
                     .whitespace_nowrap()
                     .when(footer && last, |d| d.min_w_0().truncate())
@@ -10183,7 +10184,7 @@ impl Workspace {
             .when(from_rail, |d| d.pl(px(rail_peek_icon_pad(windows_theme, icon_px, crate::settings::text_rem()))))
             .when(!compact && !medium, |d| d.py_1())
             .when(medium, |d| d.py(px(2.)))
-            .gap(if windows_theme { px(4.) } else if finder { px(10.) } else { px(8.) })
+            .gap(if windows_theme { px(4.) } else { px(8.) })
             .items_center()
             .when(rail, |d| d.justify_center())
             .rounded(if self.sidebar_lens { crate::glass::row_radius(32.) } else if windows_theme { theme::RADIUS_SM } else if finder { finder::ROW_RADIUS } else { px(7.) })
@@ -10562,7 +10563,7 @@ impl Workspace {
     }
 
     fn finder_sidebar_toggle(&self, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
-        self.nav_button("finder-sidebar", L::PanelLeft, 28., true, p, cx, |_, window, cx| {
+        self.nav_button("finder-sidebar", L::PanelLeft, 32., true, p, cx, |_, window, cx| {
             window.dispatch_action(Box::new(ToggleSidebar), cx);
         })
     }
@@ -10625,9 +10626,9 @@ impl Workspace {
                 return if explorer_look { d.flex_shrink_0().bg(section_divider) } else { d.bg(p.divider) };
             }
             let d = div()
-                .px(if explorer_look { px(8.) } else { px(8.) })
-                .pt(px(if extra_compact { 4. } else if compact { 7. } else if explorer_look { 12. } else { 10. }))
-                .pb(px(if extra_compact { 2. } else if explorer_look { 4. } else { 3. }))
+                .px(if explorer_look { px(8.) } else if finder { px(10.) } else { px(8.) })
+                .pt(px(if extra_compact { 4. } else if compact { 7. } else if explorer_look { 12. } else if finder { 16. } else { 10. }))
+                .pb(px(if extra_compact { 2. } else if explorer_look { 4. } else if finder { 6. } else { 3. }))
                 .map(|d| if explorer_look { d.text_xs() } else { d.text_size(px(if finder { 11.5 } else { 11. })) })
                 .font_weight(if finder { FontWeight::NORMAL } else { FontWeight::SEMIBOLD })
                 .text_color(p.text_tertiary)
@@ -10659,7 +10660,7 @@ impl Workspace {
             // drives' letters and the dividers off its middle, as in the Open / Save dialog, which starts on the rail)
             .when(explorer_look && !rail, |d| d.pl(px(2.)).pr_2().py_2().scrollbar_width(px(bar_room)))
             .when(explorer_look && rail, |d| d.px(px(2.)).py_2())
-            .when(!explorer_look, |d| d.px(px(if finder { 12. } else { 8. })).py_1())
+            .when(!explorer_look, |d| d.px(px(if finder { 10. } else { 8. })).when(finder, |d| d.py_0()).when(!finder, |d| d.py_1()))
             .on_drag_move::<ExternalPaths>(cx.listener(|this, ev: &DragMoveEvent<ExternalPaths>, _, cx| {
                 if !this.sidebar_ext_drag {
                     this.sidebar_ext_drag = true;
@@ -10720,7 +10721,7 @@ impl Workspace {
         let pin_heading = if cx.global::<crate::settings::Settings>().projects_on && !rail {
             self.project_heading(header(""), p, cx)
         } else {
-            header(pin_label)
+            header(pin_label).when(finder, |d| d.pt(px(4.)))
         };
         let pin_header = self.sidebar_fold(pin_heading, pin_label, "pinned", pins_folded, rail, p, cx);
         // (folded, there are no pins on screen: a folder dropped on the heading lights it up and is pinned at the end, as with none
@@ -11431,8 +11432,8 @@ impl Workspace {
                         div()
                             .when(explorer_look && !rail, |d| d.pl(px(2.)).pr(px(8. + bar_room)))
                             .when(explorer_look && rail, |d| d.px(px(2.)))
-                            .when(!explorer_look, |d| d.px(px(if finder { 12. } else { 8. })))
-                            .when(finder, |d| d.pt_1().pb(px(12.)))
+                            .when(!explorer_look, |d| d.px(px(if finder { 10. } else { 8. })))
+                            .when(finder, |d| d.pt_1().pb(px(10.)))
                             .when(!finder, |d| d.py_1())
                             .child(settings),
                     )
@@ -13844,7 +13845,7 @@ impl Render for Workspace {
         let sidebar = settings_sidebar.or_else(|| show_sidebar.then(|| self.render_sidebar(&p, cx).into_any_element()));
         let sidebar_top = (finder_window && show_sidebar).then(|| {
             h_flex().id("finder-sidebar-top").h(finder::TOOLBAR).flex_shrink_0()
-                .pr(px(14.)).pl(px(12.))
+                .items_center().px(px(10.))
                 .window_control_area(WindowControlArea::Drag)
                 .map(|d| if self.sidebar_rail { d.justify_center().px(px(0.)) } else { d.justify_end() })
                 .children((!settings_hosted).then(|| div().occlude().child(self.finder_sidebar_toggle(&p, cx))))

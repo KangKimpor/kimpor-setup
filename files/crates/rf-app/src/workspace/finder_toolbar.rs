@@ -62,7 +62,8 @@ impl Workspace {
         let title = settings_title.clone().unwrap_or_else(|| tab.title(cx));
         let location = tab.location().clone();
         let layout_now = (tab.view_mode, tab.grid_style);
-        let inner_w = available_width - titlebar_reserved_width(window.is_fullscreen(), window.rem_size());
+        let caption_w = if cfg!(target_os = "windows") && !window.is_fullscreen() { 46. * 3. } else { 0. };
+        let inner_w = available_width - caption_w;
         let search_field = self.search_mode;
         let address_field = self.editing_address && !search_field;
         let settings = settings_title.is_some();
@@ -85,7 +86,7 @@ impl Workspace {
             else if search_field && !settings { (None, Some(omnibar)) }
             else { (None, None) };
         let single_tab = self.tabs.len() == 1 && !self.tabs_vertical;
-        let title_button = div().id("finder-title").min_w_0().rounded(finder::ROW_RADIUS).px_1()
+        let title_button = div().id("finder-title").flex().items_center().h(px(32.)).min_w_0().ml(px(8.)).rounded(finder::ROW_RADIUS)
             .text_size(finder::TITLE).font_weight(FontWeight::SEMIBOLD).truncate()
             .when(!settings, |d| d.occlude().role(Role::Button).aria_label(t!("Adres")).aria_description(title.clone())
                 .cursor_pointer().tooltip(|_, cx| rf_ui::tooltip::label(t!("Adres"), cx))
@@ -104,7 +105,7 @@ impl Workspace {
             .child(title);
         let views = (show_views && !settings).then(|| {
             let (track, seg, hover_bg, strong) = (p.finder_track(), p.finder_segment(), p.finder_hover(), p.finder_control_strong());
-            h_flex().id("finder-views").h(px(32.)).flex_shrink_0().rounded_full().bg(track).px_0p5().occlude()
+            h_flex().id("finder-views").h(px(32.)).flex_shrink_0().rounded_full().bg(track).p(px(2.)).items_center().occlude()
                 .children(VIEWS.into_iter().enumerate().map(|(ix, (label, glyph, mode, style))| {
                     let selected = mode == layout_now.0 && (mode != ViewMode::Grid || style == layout_now.1);
                     let name = crate::i18n::t(label);
@@ -125,11 +126,11 @@ impl Workspace {
             let ops = self.ops.read(cx);
             ops.open || ops.running() > 0 || ops.needs_attention()
         };
-        let body = h_flex().id("finder-toolbar").w_full().h_full().min_w_0().gap(px(10.)).pl(px(14.)).pr_2().items_center()
+        let body = h_flex().id("finder-toolbar").w_full().h_full().min_w_0().gap(px(8.)).pl(px(20.)).pr(px(12.)).items_center()
             .when(!sidebar_visible && !settings, |d| d.child(div().id("finder-sidebar-control").occlude().child(self.finder_sidebar_toggle(p, cx))))
             .child(navigation)
             .when(address.is_none(), |d| d.child(title_button))
-            .children(address.map(|address| div().id("finder-address").flex_1().min_w_0().occlude().child(address)))
+            .children(address.map(|address| div().id("finder-address").flex_1().min_w_0().ml(px(8.)).occlude().child(address)))
             .child(div().flex_1().min_w_0())
             .children(views)
             .when(!settings, |d| d.child(round_button("finder-more", L::Ellipsis, t!("Diğer"), p)
@@ -140,7 +141,7 @@ impl Workspace {
             .when(!search_field && !settings, |d| d.child(round_button("finder-search", L::Search, t!("Ara  (Ctrl+F)"), p)
                 .on_click(cx.listener(|this, _, window, cx| this.enter_search(window, cx)))))
             .when(ops_visible && !settings, |d| d.child(div().id("finder-operations").occlude().child(crate::status_center::render_button(&self.ops, p, cx))));
-        p.title_bar(finder::TOOLBAR, body).into_any_element()
+        p.finder_title_bar(finder::TOOLBAR, px(46.), body).into_any_element()
     }
 
     fn finder_more(&mut self, pos: Point<Pixels>, show_views: bool, window: &mut Window, cx: &mut Context<Self>) {
