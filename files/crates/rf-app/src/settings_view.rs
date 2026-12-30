@@ -19,7 +19,7 @@ use gpui_platform_windows::hybrid;
 use crate::gpui_platform_windows::hybrid;
 
 use crate::fluent_menu::{self, Item, Menu, MenuIcon};
-use crate::select_box::{Choice, select_box};
+use crate::select_box::{Choice, select_box_compact as select_box};
 use crate::i18n::Lang;
 use crate::settings::{
     self, AnimPref, BackdropPref, ClickPref, DatePref, DefaultView, DeletePref, DialogPlacement, FolderAnimPref, IconThemePref, IdePref, InactiveTabStyle, PlaceholderIconsPref,
