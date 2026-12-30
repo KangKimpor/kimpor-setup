@@ -6,6 +6,30 @@ use rf_ui::IconName as L;
 use gpui::*;
 use rf_win::{Drive, DriveKind, KnownFolder};
 
+pub(crate) fn finder_sidebar_icon(icon: L, tint: Hsla, side: Pixels) -> AnyElement {
+    macro_rules! asset {
+        ($name:literal) => { include_bytes!(concat!("../assets/finder/sidebar/", $name, ".svg")).as_slice() };
+    }
+    let data = match icon {
+        L::Monitor => asset!("desktop"),
+        L::FileText => asset!("documents"),
+        L::Download | L::FolderDown | L::ArrowDownToLine => asset!("downloads"),
+        L::Image | L::Camera => asset!("pictures"),
+        L::Music => asset!("music"),
+        L::Video => asset!("videos"),
+        L::HardDrive | L::Usb | L::Disc3 => asset!("drive"),
+        L::Cloud => asset!("cloud"),
+        L::Network | L::Server | L::Globe => asset!("network"),
+        L::Trash => asset!("bin"),
+        L::House => asset!("home"),
+        L::Settings => asset!("settings"),
+        L::Images => asset!("gallery"),
+        L::Clock => asset!("recents"),
+        _ => asset!("folder"),
+    };
+    svg().data(data).size(side).text_color(tint).into_any_element()
+}
+
 /// The pictures a folder of the Drives section can have instead of the folder's (issue 408): key, picture, name.
 pub const DRIVE_PLACE_ICONS: [(&str, L, &str); 11] = {
     [

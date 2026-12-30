@@ -7,7 +7,7 @@ use crate::t;
 use std::path::{Path, PathBuf};
 
 use rf_ui::scrollbar::{Scrollbar, ScrollbarMode};
-use rf_ui::{Icon, IconName as L, tokens::{icon, scroll, toolbar}};
+use rf_ui::{Icon, IconName as L, tokens::{finder, icon, scroll, toolbar}};
 use rf_ui::input::{InputEvent, InputState};
 use gpui::*;
 use rf_core::{Location, format};
@@ -9910,6 +9910,7 @@ impl Workspace {
         theme_names: &'static [&'static str],
         shell_icon: Option<&str>,
     ) -> impl IntoElement + use<> {
+        let finder = !crate::settings::windows_file_explorer_theme() && self.picker.is_none();
         let target2 = target.clone();
         let target3 = target.clone();
         let spring_to = target.clone();
@@ -9929,10 +9930,11 @@ impl Workspace {
         // (the sidebar that comes out of the rail keeps the rail's icons as they are, in size and in place: issue 5330)
         let from_rail = self.in_rail_peek();
         let icon_px = sidebar_icon_px(cx.global::<crate::settings::Settings>());
+        let icon_px = if finder && icon_px == 16. { 18. } else { icon_px };
         let icon_px = if rail || from_rail { icon_px.max(RAIL_ICON) } else { icon_px };
         // (a larger icon on a scaled screen has more pixels than the pack pictures of the lists)
         let req_px = if icon_px > RAIL_ICON { crate::image_cache::ICON_PX.max(crate::image_cache::ui_px(icon_px as u32)) } else { crate::image_cache::ICON_PX };
-        let themed = if !matches!(crate::settings::icon_theme(), crate::settings::IconThemePref::Freedesktop) {
+        let themed = if finder || !matches!(crate::settings::icon_theme(), crate::settings::IconThemePref::Freedesktop) {
             None
         } else if let Some(path) = target.path().filter(|p| should_probe_sidebar_path(p)) {
             let dir = path.parent().unwrap_or_else(|| std::path::Path::new(""));
@@ -9982,7 +9984,7 @@ impl Workspace {
         // the sidebar's own text size as a scale (1 when it follows the window's), for the text and the pin button beside it
         let text_scale = if text_percent == 0 { 1. } else { f32::from(text_percent.clamp(75, 125)) / 100. };
         // (Explorer's measures: its navigation pane's rows 32 px apart; Finder's sleek 30 px rows; 8 px less in a compact sidebar)
-        let row_h = sidebar_row_height(if metrics && !rail { 32. } else if windows_theme || rail { 36. } else { 30. }, compact, medium, extra_compact);
+        let row_h = sidebar_row_height(if metrics && !rail { 32. } else if windows_theme || rail { 36. } else if finder { f32::from(finder::SIDEBAR_ROW) } else { 30. }, compact, medium, extra_compact);
         let pin_target = if pin_indicator && !rail && windows_theme && (target.path().is_some() || matches!(target, Location::RecycleBin)) {
             Some(target.clone())
         } else {
@@ -10012,7 +10014,7 @@ impl Workspace {
         let windows_icons = windows_theme || cx.global::<crate::settings::Settings>().sidebar_windows_icons;
         let windows_home = windows_icons && matches!(&target, Location::Home);
         let recycle_icon_watch = windows_icons && matches!(&target, Location::RecycleBin);
-        let shell_icon = if windows_icons {
+        let shell_icon = if finder { None } else if windows_icons {
             let icon_px = icon_px as u32;
             match &target {
                 Location::Home => None,
@@ -10070,16 +10072,18 @@ impl Workspace {
             .gap(if windows_theme { px(4.) } else { px(8.) })
             .items_center()
             .when(rail, |d| d.justify_center())
-            .rounded(if self.sidebar_lens { crate::glass::row_radius(32.) } else if windows_theme { theme::RADIUS_SM } else { px(7.) })
-            .map(|d| if metrics { d.text_size(px(12.)) } else { d.text_sm() })
+            .rounded(if self.sidebar_lens { crate::glass::row_radius(32.) } else if windows_theme { theme::RADIUS_SM } else if finder { finder::ROW_RADIUS } else { px(7.) })
+            .map(|d| if metrics { d.text_size(px(12.)) } else if finder { d.text_size(px(13.)).line_height(px(18.)) } else { d.text_sm() })
             // the sidebar's own text size (Settings > Appearance), as a share of the usual: 12 px with Explorer's measures, otherwise
             // `text_sm`'s 14 px on 20 px lines
             .when(text_percent != 0, |d| {
                 if metrics { d.text_size(px(12. * text_scale)) } else { d.text_size(px(14. * text_scale)).line_height(px((20. * text_scale).round())) }
             })
             .relative()
+            .when(finder, |d| d.border_1().border_color(transparent_black()).font_weight(FontWeight::MEDIUM))
             .when(fluent, |d| {
-                d.bg(p.selection)
+                d.bg(if finder { p.finder_pill() } else { p.selection })
+                    .when(finder, |d| d.border_color(p.finder_edge()))
                     .when(windows_theme, |d| d.child(theme::selection_pill(p)))
                     .when(!windows_theme, |d| d.font_weight(FontWeight::MEDIUM))
             })
@@ -10089,22 +10093,25 @@ impl Workspace {
                 d.child(crate::glass::lens_stand_in(p.dark, if extra_compact { row_h } else { 32. }))
             })
             .when_some(lens_key, |d, key| d.child(crate::glass::lens_probe(crate::glass::SLOT_SIDEBAR, key)))
-            .when(!active, |d| d.hover(|s| s.bg(p.hover)))
+            .when(!active, |d| d.hover(|s| if finder { s.bg(p.finder_pill()).border_color(p.finder_edge()) } else { s.bg(p.hover) }))
             .child(
                 div()
                     .relative()
                     .flex_shrink_0()
-                    .child(match themed {
+                    .child(if finder && !matches!(&target, Location::Tag(_)) {
+                        places::finder_sidebar_icon(icon, p.text, px(icon_px))
+                    } else { match themed {
                         // an animated pack icon plays only with an element id (scoped to this row's id)
                         Some(picture) if picture.frame_count() > 1 => img(picture).size(px(icon_px)).object_fit(ObjectFit::Contain).flex_shrink_0().id("anim-icon").into_any_element(),
                         Some(picture) => img(picture).size(px(icon_px)).object_fit(ObjectFit::Contain).flex_shrink_0().into_any_element(),
                         None => match shell_icon {
                             Some(image) => img(image).size(px(icon_px)).into_any_element(),
                             None if windows_home => crate::icons::windows_home_icon(px(icon_px)),
+                            None if finder && matches!(&target, Location::Tag(_)) => Icon::new(L::Tag).size(px(icon_px)).text_color(p.text).into_any_element(),
                             None => Icon::new(icon).size(px(icon_px)).text_color(icon_color).into_any_element(),
                         },
-                    })
-                    .when_some(tag_dot, |d, c| d.child(crate::tags::corner_dot(c, p.card_bg)))
+                    } })
+                    .when_some(tag_dot.filter(|_| !finder), |d, c| d.child(crate::tags::corner_dot(c, p.card_bg)))
                     .when_some(letter, |d, l| {
                         d.child(
                             div()
@@ -10441,6 +10448,12 @@ impl Workspace {
         Some(list.into_any_element())
     }
 
+    fn finder_sidebar_toggle(&self, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
+        self.nav_button("finder-sidebar", L::PanelLeft, 28., true, p, cx, |_, window, cx| {
+            window.dispatch_action(Box::new(ToggleSidebar), cx);
+        })
+    }
+
     fn render_sidebar(&mut self, p: &Palette, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         // (the places' rows are recorded again as they are made, for the keyboard of Tab's round: see `sidebar_key`)
         self.sidebar_kb_rows.borrow_mut().clear();
@@ -10463,6 +10476,7 @@ impl Workspace {
         // (the pins and drives are read off the UI thread and are there a moment after the window: see the tags below)
         let places_loaded = places.loaded;
         let rail = self.sidebar_rail;
+        let finder = self.picker.is_none() && !cx.global::<crate::settings::Settings>().windows_file_explorer_theme;
         let explorer_look = cx.global::<crate::settings::Settings>().windows_file_explorer_theme;
         // the compact sidebar (Settings > Appearance) also closes up the room under a section's divider and above its heading: the
         // heading's small grey text reads as farther off than it is, so the line keeps no room of its own under it
@@ -10492,16 +10506,17 @@ impl Workspace {
         // for it anyway the rows, their highlight and the drives' bars stopped 20 px short of the sidebar's edge (issue 4608)
         let bar_room = if classic_bar { f32::from(scroll::CLASSIC_TRACK) } else { 0. };
         let header = |t: &'static str| {
+            if rail && finder { return div().h(px(6.)).flex_shrink_0(); }
             if rail {
                 let d = div().mx_2().my(px(if extra_compact { 4. } else { 8. })).h(px(1.));
                 return if explorer_look { d.flex_shrink_0().bg(section_divider) } else { d.bg(p.divider) };
             }
             let d = div()
-                .px(if explorer_look { px(8.) } else { px(10.) })
+                .px(if explorer_look { px(8.) } else { px(8.) })
                 .pt(px(if extra_compact { 4. } else if compact { 7. } else if explorer_look { 12. } else { 10. }))
                 .pb(px(if extra_compact { 2. } else if explorer_look { 4. } else { 3. }))
-                .map(|d| if explorer_look { d.text_xs() } else { d.text_size(px(11.)) })
-                .font_weight(FontWeight::SEMIBOLD)
+                .map(|d| if explorer_look { d.text_xs() } else { d.text_size(px(if finder { 11.5 } else { 11. })) })
+                .font_weight(if finder { FontWeight::NORMAL } else { FontWeight::SEMIBOLD })
                 .text_color(p.text_tertiary)
                 .child(t);
             if explorer_look { d.flex_shrink_0() } else { d }
@@ -10524,14 +10539,14 @@ impl Workspace {
             .flex_1()
             .min_h_0()
             // (Explorer's measures: rows one under the other with no gap)
-            .when((!metrics || rail) && !extra_compact, |d| d.gap_0p5())
+            .when((!metrics || rail) && !extra_compact && !finder, |d| d.gap_0p5())
             .overflow_y_scroll()
             .track_scroll(&sidebar_scroll)
             // (the rail keeps no room for the scrollbar: on a strip 56 px wide those 20 px and the 8 on the right put the icons, the
             // drives' letters and the dividers off its middle, as in the Open / Save dialog, which starts on the rail)
             .when(explorer_look && !rail, |d| d.pl(px(2.)).pr_2().py_2().scrollbar_width(px(bar_room)))
             .when(explorer_look && rail, |d| d.px(px(2.)).py_2())
-            .when(!explorer_look, |d| d.px_2().py_1())
+            .when(!explorer_look, |d| d.px(px(if finder { 10. } else { 8. })).py_1())
             .on_drag_move::<ExternalPaths>(cx.listener(|this, ev: &DragMoveEvent<ExternalPaths>, _, cx| {
                 if !this.sidebar_ext_drag {
                     this.sidebar_ext_drag = true;
@@ -10548,7 +10563,7 @@ impl Workspace {
         let mut head = v_flex()
             .id("sidebar-pins")
             .w_full()
-            .when((!metrics || rail) && !extra_compact, |d| d.gap_0p5())
+            .when((!metrics || rail) && !extra_compact && !finder, |d| d.gap_0p5())
             .when(explorer_look, |d| d.flex_shrink_0())
             // a bookmark dropped on the pinned folders is pinned too (it stays on the bookmarks bar)
             .on_drop(cx.listener(|this, d: &bookmarks_bar::BookmarkDrag, _, cx| this.pin_bookmark(d, cx)))
@@ -10558,7 +10573,7 @@ impl Workspace {
                     cx.notify();
                 }
             }));
-        head = head.child(self.sidebar_item(
+        let home = |this: &Self, cx: &mut Context<Self>| this.sidebar_item(
             "sb-home".into(),
             if rf_core::history::HOME_AS_THIS_PC.load(std::sync::atomic::Ordering::Relaxed) { L::Monitor } else { L::House },
             p.accent,
@@ -10570,8 +10585,11 @@ impl Workspace {
             p,
             cx,
             &["user-home", "folder-home"],
-        ));
-        if cx.global::<crate::settings::Settings>().show_gallery && self.picker.is_none() {
+        );
+        if !finder {
+            head = head.child(home(self, cx));
+        }
+        if !finder && cx.global::<crate::settings::Settings>().show_gallery && self.picker.is_none() {
             head = head.child(self.sidebar_item(
                 "sb-gallery".into(), L::Images, p.accent, t!("Galeri").into(),
                 Location::Gallery, cur == Location::Gallery, false, None, p, cx, &["folder-pictures"],
@@ -10585,12 +10603,13 @@ impl Workspace {
         // files are dragged. (That row first stood under the pins and pushed everything below it down, issue 301; then the header said
         // it itself.)
         let pins_folded = folded("pinned");
+        let pin_label = if finder { t!("Favoriler") } else { t!("Sabitlenenler") };
         let pin_heading = if cx.global::<crate::settings::Settings>().projects_on && !rail {
             self.project_heading(header(""), p, cx)
         } else {
-            header(t!("Sabitlenenler"))
+            header(pin_label)
         };
-        let pin_header = self.sidebar_fold(pin_heading, t!("Sabitlenenler"), "pinned", pins_folded, rail, p, cx);
+        let pin_header = self.sidebar_fold(pin_heading, pin_label, "pinned", pins_folded, rail, p, cx);
         // (folded, there are no pins on screen: a folder dropped on the heading lights it up and is pinned at the end, as with none
         // pinned, and an open pinned folder is the tree's to show)
         let pinned = if pins_folded { Vec::new() } else { pinned };
@@ -10625,7 +10644,7 @@ impl Workspace {
             let s = cx.global::<crate::settings::Settings>();
             (
                 self.hd_installed && s.hd_pinned_top,
-                s.sidebar_recycle_place,
+                if finder && s.sidebar_recycle_place.is_bottom() { crate::settings::SidebarRecyclePlace::List } else { s.sidebar_recycle_place },
                 !s.sidebar_hidden.iter().any(|k| k == "recycle"),
                 s.recycle_pin_position,
             )
@@ -10761,7 +10780,7 @@ impl Workspace {
                     .flex_shrink_0()
                     .max_h(relative(0.45))
                     .overflow_y_scroll()
-                    .border_b_1()
+                    .when(!finder, |d| d.border_b_1())
                     .border_color(if explorer_look { section_divider } else { p.divider }),
             )
         } else {
@@ -10774,12 +10793,21 @@ impl Workspace {
         let (with_groups, group_shown) = self.append_sidebar_groups(col, &cur, rail, p, cx);
         col = with_groups;
         shown_elsewhere |= group_shown;
+        if finder {
+            col = col.child(header(t!("Konumlar"))).child(home(self, cx));
+            if cx.global::<crate::settings::Settings>().show_gallery {
+                col = col.child(self.sidebar_item(
+                    "sb-gallery".into(), L::Images, p.accent, t!("Galeri").into(),
+                    Location::Gallery, cur == Location::Gallery, false, None, p, cx, &["folder-pictures"],
+                ));
+            }
+        }
         let hidden = cx.global::<crate::settings::Settings>().sidebar_hidden.clone();
         let shown = |k: &str| !hidden.iter().any(|h| h == k);
         // (with the folder tree on, the drives are the tree's roots: the user found the second list of them needless)
         let drives_section = shown("drives") && !self.shows_tree(rail);
         let drives = if drives_section { drives } else { Vec::new() };
-        let drives_folded = folded("drives");
+        let drives_folded = !finder && folded("drives");
         // force-stopped USB drives (#3065): greyed rows with a Reconnect button, under the active drives
         let stopped: Vec<crate::stopped_drives::StoppedDrive> =
             if drives_section && !rail && !drives_folded { crate::stopped_drives::list(cx) } else { Vec::new() };
@@ -10824,7 +10852,7 @@ impl Workspace {
         // network drives under Network instead (discussion 1174): their rows are made with the others and put there below
         let net_apart = shown("network") && cx.global::<crate::settings::Settings>().sidebar_network_drives_apart;
         let is_net = |d: &rf_win::drives::Drive| net_apart && d.kind == rf_win::drives::DriveKind::Network;
-        if drives.iter().any(|d| !is_net(d)) || !drive_places.is_empty() || !stopped.is_empty() {
+        if !finder && (drives.iter().any(|d| !is_net(d)) || !drive_places.is_empty() || !stopped.is_empty()) {
             col = col.child(self.sidebar_fold(header(t!("Sürücüler")), t!("Sürücüler"), "drives", drives_folded, rail, p, cx));
         }
         // (a folded section's rows are not made at all; the network drives listed under Network go with that section, not this one)
@@ -10835,6 +10863,7 @@ impl Workspace {
         let space_numbers = cx.global::<crate::settings::Settings>().sidebar_drive_space;
         let free_numbers = cx.global::<crate::settings::Settings>().sidebar_drive_free;
         let bars = cx.global::<crate::settings::Settings>().sidebar_drive_bars;
+        let bars = bars && (!finder || space_numbers);
         for (i, d) in drives.into_iter().enumerate() {
             let loc = Location::Path(d.root.clone());
             let active = cur == loc;
@@ -11096,11 +11125,17 @@ impl Workspace {
             }
             col = col.children(net_drive_rows);
         }
+        if finder && bin_layout.recycle_in_list {
+            col = col.child(self.sidebar_item(
+                "sb-recycle".into(), L::Trash, p.accent, t!("Geri Dönüşüm Kutusu").into(),
+                Location::RecycleBin, cur == Location::RecycleBin, false, None, p, cx, &["user-trash"],
+            ));
+        }
         // The tags are known at once, the pins and drives above them a moment later: drawn before those, the coloured tag rows stood
         // at the top of the sidebar for the first 90 ms of a cold start and then jumped down (seen frame by frame:
         // a red and blue flash when a folder is opened with the app closed). They wait for the places.
         let tag_defs = if shown("tags") && places_loaded { cx.global::<crate::tags::Tags>().0.defs.clone() } else { Vec::new() };
-        if shown("tags") && places_loaded {
+        if shown("tags") && places_loaded && (!finder || !tag_defs.is_empty()) {
             // (the heading stays without a single tag: its + is where the next one is made, issue 4932)
             let add = (!rail).then(|| {
                 div()
@@ -11174,26 +11209,12 @@ impl Workspace {
                 bottom.push(row.into_any_element());
             }
         }
-        // (it can be left out, Settings › Appearance › Sidebar sections: discussion 720)
-        if bin_layout.recycle_in_list || bin_layout.recycle_at_bottom {
+        if bin_layout.recycle_at_bottom || (bin_layout.recycle_in_list && !finder) {
             let row = self.sidebar_item(
-                "sb-recycle".into(),
-                L::Trash,
-                p.text_secondary,
-                t!("Geri Dönüşüm Kutusu").into(),
-                Location::RecycleBin,
-                cur == Location::RecycleBin,
-                false,
-                None,
-                p,
-                cx,
-                &["user-trash"],
+                "sb-recycle".into(), L::Trash, p.text_secondary, t!("Geri Dönüşüm Kutusu").into(),
+                Location::RecycleBin, cur == Location::RecycleBin, false, None, p, cx, &["user-trash"],
             );
-            if bin_layout.recycle_in_list {
-                col = col.child(row);
-            } else {
-                bottom.push(row.into_any_element());
-            }
+            if bin_layout.recycle_in_list { col = col.child(row); } else { bottom.push(row.into_any_element()); }
         }
         let settings = self.sidebar_item(
             "sb-settings".into(),
@@ -11278,7 +11299,7 @@ impl Workspace {
             // of the track's right edge and left a notch in the corner, issue 229)
             // HyperDownload and the Recycle Bin at the bottom, under a line, with the same insets as Settings below them
             .when(!bottom.is_empty(), |d| {
-                d.child(div().when(!explorer_look, |d| d.mx_2()).h(px(1.)).when(explorer_look, |d| d.flex_shrink_0()).bg(p.divider))
+                d.when(!finder, |d| d.child(div().when(!explorer_look, |d| d.mx_2()).h(px(1.)).when(explorer_look, |d| d.flex_shrink_0()).bg(p.divider)))
                     .child(
                         v_flex()
                             .when(explorer_look && !rail, |d| d.pl(px(2.)).pr(px(8. + bar_room)))
@@ -11289,8 +11310,8 @@ impl Workspace {
                     )
             })
             // (not while Settings is the command bar's button: issue 295)
-            .when(!settings_on_bar, |d| {
-                d.child(div().when(!explorer_look, |d| d.mx_2()).h(px(1.)).when(explorer_look, |d| d.flex_shrink_0()).bg(p.divider))
+            .when(finder || !settings_on_bar, |d| {
+                d.when(!finder, |d| d.child(div().when(!explorer_look, |d| d.mx_2()).h(px(1.)).when(explorer_look, |d| d.flex_shrink_0()).bg(p.divider)))
                     // (in the Explorer look with the list's own insets, so that its row lines up with the places above it: 8 px in at
                     // the left, it stood 6 px right of them and ran past their right edge; on the rail, 2 px a side like the list there)
                     .child(
@@ -12525,6 +12546,7 @@ fn accessible_name(tooltip: &str) -> SharedString {
 /// Toolbar tooltips (with shortcuts).
 fn tooltip_text(id: &str) -> &'static str {
     match id {
+        "finder-sidebar" => t!("Kenar çubuğu"),
         "back" => t!("Geri  (Alt+←)"),
         "fwd" => t!("İleri  (Alt+→)"),
         "up" => t!("Üst klasör  (Alt+↑)"),
@@ -13647,6 +13669,7 @@ impl Render for Workspace {
         let show_sidebar = main_sidebar_visible(self.sidebar_open, self.compact.is_some(), self.viewport_w, side_w, vtab_w);
         // (at the right this is the old rule, `viewport_w >= preview_w + LIST_MIN + sidebar`; at the bottom the height decides)
         let preview_bottom = self.preview_at_bottom(cx) && !self.details_open;
+        let finder_window = !windows_theme && !compact && self.picker.is_none();
         let side_used = if show_sidebar { side_w } else { 0. };
         // The content card keeps its outer margin on both sides when there is no sidebar.
         let left_inset = if !windows_theme && !compact && !show_sidebar { 8. } else { 0. };
@@ -13665,6 +13688,11 @@ impl Render for Workspace {
         // (Settings → "tab_focus_cycle": the sidebar's places have the keyboard, and their row Up and Down came to wears a ring)
         self.sidebar_kb_ring = (cx.global::<crate::settings::Settings>().tab_focus_cycle && self.sidebar_focus.is_focused(window)).then_some(self.sidebar_kb);
         let sidebar = show_sidebar.then(|| self.render_sidebar(&p, cx));
+        let sidebar_top = (finder_window && show_sidebar).then(|| {
+            h_flex().h(finder::TOOLBAR).flex_shrink_0().px_1()
+                .map(|d| if self.sidebar_rail { d.justify_center() } else { d.justify_end() })
+                .child(self.finder_sidebar_toggle(&p, cx))
+        });
         self.sidebar_lens = false;
         let plan = crate::glass::lens_plan(
             glass_on,
@@ -13748,7 +13776,9 @@ impl Render for Workspace {
                     this.rail_peek[1] = *h;
                     cx.notify();
                 }))
-                .child(div().h_full().w(px(full_w)).when(rtl, |d| d.ml(px(-1.))).flex_shrink_0().child(full))
+                .child(v_flex().h_full().w(px(full_w)).when(rtl, |d| d.ml(px(-1.))).flex_shrink_0()
+                    .when(finder_window, |d| d.child(div().h(finder::TOOLBAR).flex_shrink_0()))
+                    .child(div().flex_1().min_h_0().child(full)))
                 // the rail's own handle lies under this panel while it is out: the panel's edge sizes the sidebar too, so a rail made by
                 // dragging can be dragged wide again (a user on Discord, 2026-11-20: "now seems impossible")
                 .child(resize_handle("rail-peek-resize", ResizeSidebar, false, rtl));
@@ -14517,31 +14547,18 @@ impl Render for Workspace {
             .child({
                 // The column of tabs (issue 1790) stands beside the toolbar and the file list, from the top of the window: a
                 // browser's vertical tabs. With the strip at the top it is the window it always was.
-                let content_area = h_flex()
-                    .flex_1()
-                    .min_h_0()
-                    .on_drag_move(cx.listener(|this, e: &DragMoveEvent<ResizePreview>, _, cx| {
-                        let s = cx.global::<crate::settings::Settings>();
-                        // (the content card's right margin and border: none in the Explorer look, none at the right when compact)
-                        let margin = if s.windows_file_explorer_theme || s.compact_window { 0. } else { 9. };
-                        // (right to left the docked pane stands at the left; the floating one stays at the right, beyond the sidebar)
-                        let (rtl, floating) = (gpui::layout_rtl(), this.floating_preview_row.is_some());
-                        let margin = if rtl && floating { if !this.sidebar_open { 0. } else if this.sidebar_rail { RAIL_W } else { this.sidebar_w } } else { margin };
-                        let w = pane_drag_width(f32::from(e.event.position.x), f32::from(e.bounds.left()), f32::from(e.bounds.right()), !rtl || floating) - margin;
-                        this.set_pane_width(false, w, cx);
-                    }))
-                    .on_drag_move(cx.listener(|this, e: &DragMoveEvent<ResizeSidebar>, _, cx| {
-                        let w = pane_drag_width(f32::from(e.event.position.x), f32::from(e.bounds.left()), f32::from(e.bounds.right()), gpui::layout_rtl());
-                        this.set_pane_width(true, w, cx);
-                    }))
-                    .children(sidebar.map(|s| {
+                let mut sidebar_slot = sidebar.map(|s| {
                         div()
                             .id("sidebar-slot")
                             .h_full()
                             .relative()
                             .flex_shrink_0()
                             .when(windows_theme && !glass_peek, |d| d.border_r_1().border_color(p.divider))
-                            .child(div().h_full().when(glass_peek, |d| d.opacity(0.)).child(s))
+                            .when(finder_window && !glass_peek, |d| {
+                                (if gpui::layout_rtl() { d.border_l_1() } else { d.border_r_1() }).border_color(p.divider)
+                            })
+                            .when(finder_window, |d| d.bg(p.sidebar_bg))
+                            .child(v_flex().h_full().when(glass_peek, |d| d.opacity(0.)).children(sidebar_top).child(div().flex_1().min_h_0().child(s)))
                             .child(resize_handle("sidebar-resize", ResizeSidebar, false, gpui::layout_rtl()))
                             // on the rail, a pointer that RESTS opens the full sidebar over the content: a pointer only passing over
                             // the rail (on its way from the window's edge to the list, in an Open/Save dialog that starts with the rail)
@@ -14591,7 +14608,21 @@ impl Render for Workspace {
                             }))
                             // drawn after the list and the preview, so it lies over them
                             .children(peek.map(|d| deferred(d).with_priority(1)))
+                    });
+                let content_area = h_flex()
+                    .flex_1()
+                    .min_h_0()
+                    .on_drag_move(cx.listener(|this, e: &DragMoveEvent<ResizePreview>, _, cx| {
+                        let s = cx.global::<crate::settings::Settings>();
+                        // (the content card's right margin and border: none in the Explorer look, none at the right when compact)
+                        let margin = if s.windows_file_explorer_theme || s.compact_window { 0. } else { 9. };
+                        // (right to left the docked pane stands at the left; the floating one stays at the right, beyond the sidebar)
+                        let (rtl, floating) = (gpui::layout_rtl(), this.floating_preview_row.is_some());
+                        let margin = if rtl && floating { if !this.sidebar_open { 0. } else if this.sidebar_rail { RAIL_W } else { this.sidebar_w } } else { margin };
+                        let w = pane_drag_width(f32::from(e.event.position.x), f32::from(e.bounds.left()), f32::from(e.bounds.right()), !rtl || floating) - margin;
+                        this.set_pane_width(false, w, cx);
                     }))
+                    .children(if finder_window { None } else { sidebar_slot.take() })
                     .child({
                         let content_card = div()
                             .flex_1()
@@ -14719,6 +14750,13 @@ impl Render for Workspace {
                     .children(search_options_top)
                     .child(content_area)
                     .when(!windows_theme && !compact, |d| d.child(div().h(px(8.))));
+                let row = h_flex().flex_1().min_h_0().min_w_0().items_stretch()
+                    .on_drag_move(cx.listener(|this, e: &DragMoveEvent<ResizeSidebar>, _, cx| {
+                        let w = pane_drag_width(f32::from(e.event.position.x), f32::from(e.bounds.left()), f32::from(e.bounds.right()), gpui::layout_rtl());
+                        this.set_pane_width(true, w, cx);
+                    }))
+                    .children(sidebar_slot)
+                    .child(right);
                 match vertical_rail {
                     Some(rail) => h_flex()
                         .flex_1()
@@ -14731,9 +14769,9 @@ impl Render for Workspace {
                             this.set_vertical_tabs_width(w, cx);
                         }))
                         .child(rail)
-                        .child(right)
+                        .child(row)
                         .into_any_element(),
-                    None => right.into_any_element(),
+                    None => row.into_any_element(),
                 }
             })
             // Last children = painted on top.

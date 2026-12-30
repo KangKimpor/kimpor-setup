@@ -168,6 +168,8 @@ pub const EN: &[(&str, &str)] = &[
     ("Panel değiştir", "Switch pane"),
     ("Önizleme paneli", "Preview pane"),
     ("Kenar çubuğu", "Sidebar"),
+    ("Favoriler", "Favorites"),
+    ("Konumlar", "Locations"),
     ("Terminalde aç", "Open in terminal"),
     ("inalterm'de yönetici olarak aç", "Open in inalterm as administrator"),
     ("Dosya Gezgini'nde aç", "Open in File Explorer"),
