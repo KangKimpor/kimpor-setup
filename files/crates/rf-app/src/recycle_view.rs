@@ -1405,6 +1405,10 @@ impl Render for RecycleView {
                             let i = *this.order.get(row)?;
                             let it = &this.items[i];
                             let sel = this.selected.contains(&i);
+                            // the Finder look: a selected row is solid, with white text, as in the list view
+                            let finder = !cx.global::<crate::settings::Settings>().windows_file_explorer_theme;
+                            let (sel_bg, sel_fg) = p.finder_selection();
+                            let ink2 = if sel && finder { sel_fg.opacity(0.85) } else { p.text_secondary };
                             // (the selected rows right above and below in the drawn order: the fill joins them into one block)
                             let sel_above = sel && row > 0 && this.order.get(row - 1).is_some_and(|j| this.selected.contains(j));
                             let sel_below = sel && this.order.get(row + 1).is_some_and(|j| this.selected.contains(j));
@@ -1424,11 +1428,13 @@ impl Render for RecycleView {
                                 .when(!sel || !sel_above, |d| d.rounded_tl(theme::RADIUS_SM).rounded_tr(theme::RADIUS_SM))
                                 .when(!sel || !sel_below, |d| d.rounded_bl(theme::RADIUS_SM).rounded_br(theme::RADIUS_SM))
                                 .text_sm()
-                                .when(sel, |d| d.bg(theme::selected_item(&p, cx)).child(theme::selection_pill_joined(&p, sel_above, sel_below)))
+                                .when(sel && finder, |d| d.bg(sel_bg).text_color(sel_fg))
+                                .when(sel && !finder, |d| d.bg(theme::selected_item(&p, cx)).child(theme::selection_pill_joined(&p, sel_above, sel_below)))
                                 .when(!sel, |d| d.hover(|s| s.bg(p.hover)))
                                 .when(checkboxes, |d| d.child(this.selection_check(i, sel, &p, cx)))
                                 .child(
                                     div().size(px(ROW_PICTURE)).flex_shrink_0().flex().items_center().justify_center().child(match (thumb, shell_icon) {
+                                        _ if finder && it.is_dir => crate::icons::finder_folder(18., window.scale_factor()),
                                         (Some(im), _) => img(im)
                                             .max_w(px(ROW_PICTURE))
                                             .max_h(px(ROW_PICTURE))
@@ -1449,10 +1455,10 @@ impl Render for RecycleView {
                                         .overflow_hidden()
                                         .text_ellipsis()
                                         .whitespace_nowrap()
-                                        .text_color(p.text_secondary)
+                                        .text_color(ink2)
                                         .child(crate::rtl::display_path(&it.original_location)),
                                 )
-                                .child(div().w(px(this.deleted_width)).flex_shrink_0().overflow_hidden().text_ellipsis().whitespace_nowrap().text_color(p.text_secondary).child(format::datetime(it.deleted_ms)))
+                                .child(div().w(px(this.deleted_width)).flex_shrink_0().overflow_hidden().text_ellipsis().whitespace_nowrap().text_color(ink2).child(format::datetime(it.deleted_ms)))
                                 .child(
                                     div()
                                         .w(px(this.size_width))
@@ -1462,7 +1468,7 @@ impl Render for RecycleView {
                                         .flex_shrink_0()
                                         .flex()
                                         .justify_end()
-                                        .text_color(p.text_secondary)
+                                        .text_color(ink2)
                                         .child(format::size(it.size)),
                                 )
                                 .on_mouse_down(

@@ -362,7 +362,8 @@ pub(crate) fn render_sidebar(p: &Palette, window: &mut Window, cx: &mut App, _le
         .pt(px(if hosted { 6. } else { 10. }))
         .pb(px(10.));
     if !strip {
-        let focused = search.read(cx).focus_handle(cx).is_focused(window);
+        // (the page opens with the caret here: the ring comes with the first letter, not with the page)
+        let focused = search.read(cx).focus_handle(cx).is_focused(window) && !search.read(cx).value().is_empty();
         let search_box = crate::text_menu::input(&search)
             .prefix(Icon::new(L::Search).size(px(14.)).text_color(p.text_tertiary))
             .clear_button(t!("Temizle"))
@@ -865,7 +866,7 @@ fn result_rows(p: &Palette, found: Vec<(Found, crate::settings_search::Hit)>, qu
                     .child(
                         h_flex()
                             .min_h(px(42.))
-                            .px(px(14.))
+                            .px(px(16.))
                             .py(px(8.))
                             .gap_3()
                             .items_center()
@@ -926,7 +927,7 @@ fn no_results(p: &Palette, all: &[Found], query: &str) -> Vec<AnyElement> {
                     .child(
                         h_flex()
                             .min_h(px(42.))
-                            .px(px(14.))
+                            .px(px(16.))
                             .gap_3()
                             .items_center()
                             .child(div().flex_1().min_w_0().whitespace_normal().text_size(px(13.)).text_color(p.text).child(all[i].title.clone()))
@@ -2684,7 +2685,7 @@ fn related_rows(p: &Palette, sub: Sub) -> Vec<AnyElement> {
                 .child(
                     h_flex()
                         .min_h(px(42.))
-                        .px(px(14.))
+                        .px(px(16.))
                         .py(px(8.))
                         .gap_3()
                         .items_center()
@@ -5467,6 +5468,22 @@ fn appearance(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
             sw("alternating-rows", p, s.alternating_rows, |s, v| s.alternating_rows = v),
         )));
     }
+    // (the Finder look always fills a selected file with the accent colour: the strength is a choice of the Explorer look only)
+    if s.windows_file_explorer_theme {
+        v.push((ag(AppearanceGroup::Files), card(
+            p,
+            L::Paintbrush,
+            t!("Seçili dosyalar"),
+            Some(t!("Seçili dosya ve klasörler vurgu rengiyle bu güçte doldurulur; uzun listelerde daha kolay bulunurlar.")),
+            dropdown(
+                "selection-accent",
+                p,
+                s.selection_accent,
+                vec![(0u8, t!("Sade gri").to_string()), (20, "20 %".to_string()), (35, "35 %".to_string()), (50, "50 %".to_string())],
+                |s, v| s.selection_accent = v,
+            ),
+        )));
+    }
     v.extend([
         (ag(AppearanceGroup::Files), card(
             p,
@@ -5485,19 +5502,6 @@ fn appearance(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
                     (crate::settings::SizeUnit::Gb, "GB".into()),
                 ],
                 |s, v| s.size_column_unit = v,
-            ),
-        )),
-        (ag(AppearanceGroup::Files), card(
-            p,
-            L::Paintbrush,
-            t!("Seçili dosyalar"),
-            Some(t!("Seçili dosya ve klasörler vurgu rengiyle bu güçte doldurulur; uzun listelerde daha kolay bulunurlar.")),
-            dropdown(
-                "selection-accent",
-                p,
-                s.selection_accent,
-                vec![(0u8, t!("Sade gri").to_string()), (20, "20 %".to_string()), (35, "35 %".to_string()), (50, "50 %".to_string())],
-                |s, v| s.selection_accent = v,
             ),
         )),
         (ag(AppearanceGroup::Files), card(

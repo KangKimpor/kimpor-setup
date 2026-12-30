@@ -15,6 +15,24 @@ pub fn loading_icon(side: Pixels, dark: bool, fallback: Option<Category>) -> Any
     LoadingIcon::new(side, fallback.map(|cat| (icon_for(cat), crate::theme::kind_color(cat, dark)))).into_any_element()
 }
 
+/// The Finder look's folder `w` logical pixels wide, drawn for a screen at `scale`.
+pub(crate) fn finder_folder(w: f32, scale: f32) -> AnyElement {
+    let h = w / crate::brand::finder_folder_aspect();
+    let frame = div().w(px(w)).h(px(h)).flex_shrink_0();
+    match crate::brand::finder_folder_image(crate::brand::finder_folder_height_px(w, scale)) {
+        Some(im) => frame.child(img(im).size_full().object_fit(gpui::ObjectFit::Contain)).into_any_element(),
+        None => frame.into_any_element(),
+    }
+}
+
+/// The picture of an item that has none of its own, `side` wide: the Finder look's folder for a folder, else the sign of its kind.
+pub(crate) fn kind_picture(cat: Category, side: f32, dark: bool, scale: f32, cx: &App) -> AnyElement {
+    if cat == Category::Folder && !cx.global::<crate::settings::Settings>().windows_file_explorer_theme {
+        return finder_folder(side, scale);
+    }
+    rf_ui::Icon::new(icon_for(cat)).size(px(side)).text_color(crate::theme::kind_color(cat, dark)).into_any_element()
+}
+
 /// Read the choices once for the visible rows of a list or column.
 pub struct RowIcons {
     previews: bool,

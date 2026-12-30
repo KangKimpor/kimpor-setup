@@ -2422,7 +2422,9 @@ impl Render for PropsView {
                 } else {
                     self.images.update(cx, |c, cx| c.thumbnail(&dir, &e, 96, cx))
                 };
+                let plain_folder = !cx.global::<crate::settings::Settings>().windows_file_explorer_theme && self.images.update(cx, |c, cx| c.plain_finder_folder(&dir, &e, cx));
                 match pic {
+                    _ if plain_folder => crate::icons::finder_folder(48., window.scale_factor()),
                     Some(im) => img(im).size(px(48.)).object_fit(ObjectFit::Contain).into_any_element(),
                     None => {
                         let cat = crate::icons::category(&e);

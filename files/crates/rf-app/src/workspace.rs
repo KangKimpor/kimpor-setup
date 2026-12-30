@@ -7010,7 +7010,6 @@ impl Workspace {
             .mb(px(2.))
             .when(finder_tabs, |d| d.size(px(32.)).rounded_full().mb(px(0.)).ml(px(0.))
                 .bg(p.finder_control())
-                .hover(|s| s.bg(p.finder_control_strong()))
                 .active(|s| s.bg(p.finder_control_strong())))
             .flex()
             .items_center()
@@ -7028,7 +7027,8 @@ impl Workspace {
                 |d| d.bg(p.tab_active),
             )
             .text_color(p.text_secondary)
-            .hover(|s| s.bg(p.hover))
+            // (one hover for both looks: an element takes only one)
+            .hover(|s| s.bg(if finder_tabs { p.finder_control_strong() } else { p.hover }))
             .child(new_tab_icon)
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(cx.listener(|this, _, window, cx| this.open_new_tab(window, cx)))
@@ -10221,7 +10221,13 @@ impl Workspace {
                         None => match shell_icon {
                             Some(image) => img(image).size(px(icon_px)).into_any_element(),
                             None if windows_home => crate::icons::windows_home_icon(px(icon_px)),
-                            None if finder && matches!(&target, Location::Tag(_)) => Icon::new(L::Tag).size(px(icon_px)).text_color(p.text).into_any_element(),
+                            None if finder && matches!(&target, Location::Tag(_)) => div()
+                                .size(px(icon_px))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(div().size(px(12.)).rounded_full().bg(icon_color))
+                                .into_any_element(),
                             None => Icon::new(icon).size(px(icon_px)).text_color(icon_color).into_any_element(),
                         },
                     } })
@@ -10784,7 +10790,9 @@ impl Workspace {
             let drag = PinDrag { ix: i, path: f.path.clone(), title: title.clone().into() };
             let target_path = f.path.clone();
             let recycle_target = f.path.clone();
-            let item = self.sidebar_item(("sb-pin", i).into(), f.icon, p.accent, title, loc, active, true, None, p, cx, crate::icon_theme::FOLDER_NAMES);
+            // (a drive pinned as a folder shows the drive)
+            let pin_icon = if f.path.parent().is_none() && f.icon == L::Folder && finder { L::HardDrive } else { f.icon };
+            let item = self.sidebar_item(("sb-pin", i).into(), pin_icon, p.accent, title, loc, active, true, None, p, cx, crate::icon_theme::FOLDER_NAMES);
             // drag a pin onto another to reorder
             head = head.child(
                 div()

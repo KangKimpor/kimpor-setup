@@ -690,7 +690,7 @@ impl Render for DiskUsageView {
                     )
                     .child(match real {
                         Some(picture) => img(picture).size(px(16.)).flex_shrink_0().into_any_element(),
-                        None => Icon::new(icons::icon_for(cat)).size(icon::MD).text_color(theme::kind_color(cat, p.dark)).into_any_element(),
+                        None => icons::kind_picture(cat, f32::from(icon::MD), p.dark, window.scale_factor(), cx),
                     })
                     .child(div().flex_1().min_w_0().overflow_hidden().text_ellipsis().whitespace_nowrap().child(t.name(id).to_string()))
                     // (at least this wide: Arabic's "99.9 ميغابايت" needs more and would wrap into a second line)

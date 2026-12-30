@@ -272,11 +272,15 @@ impl Render for DetailsPane {
         let facts = self.facts.as_ref();
         // A filesystem path is also a shell parsing name. The cache asks its worker for the
         // picture or large icon, without querying thumbnail providers on the UI thread.
-        let image = local.then(|| self.images.update(cx, |images, cx| {
+        // (the Finder look: a folder without a picture of its own is the folder of the icon view)
+        let plain_folder = !cx.global::<crate::settings::Settings>().windows_file_explorer_theme
+            && path.parent().is_some_and(|dir| self.images.update(cx, |images, cx| images.plain_finder_folder(dir, entry, cx)));
+        let image = (*local && !plain_folder).then(|| self.images.update(cx, |images, cx| {
             images.shell_icon_ui(&path.to_string_lossy(), 128, cx)
         })).flatten();
         let leading = match image {
             Some(image) => img(image).w_full().h(px(108.)).object_fit(ObjectFit::Contain).into_any_element(),
+            None if plain_folder => icons::finder_folder(96., window.scale_factor()),
             None => Icon::new(icons::icon_for(icons::category(entry))).size(px(64.)).text_color(p.accent).into_any_element(),
         };
         let type_name = facts.and_then(|facts| facts.type_name.clone()).unwrap_or_else(|| icons::type_label(entry));

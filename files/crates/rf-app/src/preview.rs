@@ -601,7 +601,7 @@ impl Preview {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .child(Icon::new(icons::icon_for(cat)).size(px(160.)).text_color(theme::kind_color(cat, p.dark)))
+                    .child(icons::kind_picture(cat, 160., p.dark, window.scale_factor(), cx))
                     .into_any_element(),
             }
         };
@@ -1927,7 +1927,7 @@ impl Preview {
                 (Some(im), _) => img(im).w_full().map(|i| if fill { i.h_full() } else { i.h(px(image_h)) }).object_fit(ObjectFit::Contain).into_any_element(),
                 (None, Some(icon)) => img(icon).size(px(128.)).object_fit(ObjectFit::Contain).into_any_element(),
                 (None, None) if preview_win_icons => div().size(px(96.)).flex_shrink_0().into_any_element(),
-                (None, None) => Icon::new(icons::icon_for(cat)).size(px(96.)).text_color(theme::kind_color(cat, p.dark)).into_any_element(),
+                (None, None) => icons::kind_picture(cat, 96., p.dark, window.scale_factor(), cx),
             };
             div()
                 .w_full()

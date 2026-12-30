@@ -8521,6 +8521,8 @@ impl FolderView {
                 let text = crate::rtl::display_text(&self.row_label(e, ext_display, renamed.as_ref()));
                 if finder && style == GridStyle::Tiles {
                     let (label_bg, label_fg) = finder_icon_label_colors(&p, active_focus);
+                    // (7 px of the label on each side, and one to spare: the lines are measured letter by letter)
+                    let lines = centred_name_lines(&text, tile_w - px(15.), list_text, window);
                     div()
                         .w_full()
                         .flex()
@@ -8544,7 +8546,10 @@ impl FolderView {
                                 .when(selected, |d| d.bg(label_bg).text_color(label_fg))
                                 .when(!selected, |d| d.when_some(name_color, |d, c| d.text_color(c)))
                                 .when(dim, |d| d.opacity(0.6))
-                                .child(text),
+                                .map(|d| match lines {
+                                    Some(lines) => d.children(lines.into_iter().map(|l| div().w_full().whitespace_nowrap().overflow_hidden().text_ellipsis().child(l))),
+                                    None => d.child(text),
+                                }),
                         )
                         .into_any_element()
                 } else {
@@ -13568,6 +13573,8 @@ impl FolderView {
                 .rounded(if finder_home { rf_ui::tokens::finder::GROUP_RADIUS } else { theme::RADIUS })
                 .bg(if finder_home { p.finder_group() } else { p.tile_bg })
                 .when(!finder_home, |d| d.border_1().border_color(p.border))
+                // (cards of one row are as tall as the tallest: what a shorter one holds stays in its middle)
+                .when(finder_home, |d| d.justify_center())
                 .cursor_pointer()
                 .hover(|s| s.bg(if finder_home { p.finder_hover() } else { p.tile_hover }))
         };
@@ -13623,14 +13630,25 @@ impl FolderView {
             }
         };
 
+        // a drive, a device or a network place: with the Finder look the two-tone picture the sidebar has for it
+        let place_icon = |picture: Option<Arc<RenderImage>>, fallback: L, size: f32, color: Option<Hsla>| -> AnyElement {
+            if finder_home && picture.is_none() {
+                return crate::places::finder_sidebar_icon(fallback, p.text_secondary, px(size));
+            }
+            home_icon(picture, fallback, size, color)
+        };
+        let scale = window.scale_factor();
+
         // equal-width columns: a card alone on the last row is as wide as the others
         let avail = f32::from(self.content_width) - 48.; // p_6 on both sides
+        // (with the Finder look a pinned folder's name is beside its picture, as a drive's is, and needs the wider card)
+        let (pin_min, pin_max) = if finder_home { (190., 280.) } else { (140., 220.) };
         // the tiles a click selects, in the order they are drawn, for the arrow keys (issue 2072)
         let mut nav: Vec<HomeGroup> = Vec::new();
         if shown("quick") {
-            nav.push(HomeGroup { cols: tile_cols(avail, 140., 220., 12.) as usize, items: pinned.iter().map(|f| (f.path.clone(), true)).collect(), names: pinned.iter().map(|f| crate::places::pin_title(f, &cx.global::<crate::settings::Settings>().pinned_names)).collect(), kind: 0 });
+            nav.push(HomeGroup { cols: tile_cols(avail, pin_min, pin_max, 12.) as usize, items: pinned.iter().map(|f| (f.path.clone(), true)).collect(), names: pinned.iter().map(|f| crate::places::pin_title(f, &cx.global::<crate::settings::Settings>().pinned_names)).collect(), kind: 0 });
         }
-        let mut pinned_grid = div().grid().grid_cols(tile_cols(avail, 140., 220., 12.)).gap_3();
+        let mut pinned_grid = div().grid().grid_cols(tile_cols(avail, pin_min, pin_max, 12.)).gap_3();
         let labels = {
             let names = &cx.global::<crate::settings::Settings>().pinned_names;
             let named: Vec<(String, &std::path::Path)> = pinned.iter().map(|f| (crate::places::pin_title(f, names), f.path.as_path())).collect();
@@ -13655,8 +13673,27 @@ impl FolderView {
             let picture = item_icon(cx, &f.path, &names, Category::Folder, "", true, 28.);
             pinned_grid = pinned_grid.child(
                 card(("pin", i).into())
-                    .child(home_icon(picture.or(shell_icon), f.icon, 28., (!windows_file_explorer_theme).then_some(p.accent)))
-                    .child(div().text_sm().when(crate::i18n::active().is_rtl(), |d| d.flex()).child(labels[i].clone()))
+                    .map(|d| {
+                        let picture = picture.or(shell_icon);
+                        if !finder_home {
+                            return d
+                                .child(home_icon(picture, f.icon, 28., (!windows_file_explorer_theme).then_some(p.accent)))
+                                .child(div().text_sm().when(crate::i18n::active().is_rtl(), |d| d.flex()).child(labels[i].clone()));
+                        }
+                        let icon = match picture {
+                            Some(_) => home_icon(picture, f.icon, 36., None),
+                            None if f.path.parent().is_none() => crate::places::finder_sidebar_icon(L::HardDrive, p.text_secondary, px(28.)),
+                            None => finder_pin_picture(f.icon, scale),
+                        };
+                        d.h(px(64.)).child(
+                            h_flex()
+                                .gap_3()
+                                .items_center()
+                                .min_w_0()
+                                .child(div().w(px(FINDER_PIN_W)).flex_shrink_0().flex().items_center().justify_center().child(icon))
+                                .child(div().flex_1().min_w_0().text_sm().line_height(px(18.)).line_clamp(2).text_ellipsis().when(crate::i18n::active().is_rtl(), |d| d.flex()).child(labels[i].clone())),
+                        )
+                    })
                     .when(picked(0, i, &path), |d| {
                         let d = if finder_home { d.bg(p.finder_picked()) } else { d.bg(p.selection).border_color(p.accent) };
                         d.child(home_reveal_probe(home_probe_view.clone()))
@@ -13735,7 +13772,7 @@ impl FolderView {
                                 .min_w_0()
                                 .gap_2()
                                 .items_center()
-                                .child(home_icon(pack_icon(cx, places::drive_icon_names(d.kind), 20.).or(shell_icon), places::drive_icon(&d), 20., (!windows_file_explorer_theme).then_some(p.text_secondary)))
+                                .child(place_icon(pack_icon(cx, places::drive_icon_names(d.kind), 20.).or(shell_icon), places::drive_icon(&d), 20., (!windows_file_explorer_theme).then_some(p.text_secondary)))
                                 .child(
                                     div()
                                         .id(("drive-name", i))
@@ -13799,7 +13836,7 @@ impl FolderView {
                         h_flex()
                             .gap_3()
                             .items_center()
-                            .child(home_icon(pack_icon(cx, places::drive_icon_names(d.kind), 28.).or(shell_icon), places::drive_icon(&d), 28., (!windows_file_explorer_theme).then_some(p.text_secondary)))
+                            .child(place_icon(pack_icon(cx, places::drive_icon_names(d.kind), 28.).or(shell_icon), places::drive_icon(&d), 28., (!windows_file_explorer_theme).then_some(p.text_secondary)))
                             .child(
                                 // (min_w_0 and the ellipsis: a long network drive name (a share name with its server) pushed
                                 // the bar and the usage button out of the card)
@@ -13930,7 +13967,7 @@ impl FolderView {
                         h_flex()
                             .gap_3()
                             .items_center()
-                            .child(home_icon(pack_icon(cx, &["multimedia-player", "drive-removable-media"], 28.), L::Usb, 28., Some(p.text_secondary)))
+                            .child(place_icon(pack_icon(cx, &["multimedia-player", "drive-removable-media"], 28.), L::Usb, 28., Some(p.text_secondary)))
                             .child(div().flex_1().min_w_0().text_sm().overflow_hidden().text_ellipsis().whitespace_nowrap().when(crate::i18n::active().is_rtl(), |d| d.flex()).child(d.name)),
                     )
                     .on_click(cx.listener(move |this, _, _, cx| this.navigate(loc.clone(), cx))),
@@ -13967,7 +14004,7 @@ impl FolderView {
                         h_flex()
                             .gap_3()
                             .items_center()
-                            .child(home_icon(pack_icon(cx, &["folder-network", "network-workgroup"], 28.), L::Network, 28., Some(p.text_secondary)))
+                            .child(place_icon(pack_icon(cx, &["folder-network", "network-workgroup"], 28.), L::Network, 28., Some(p.text_secondary)))
                             .child(
                                 v_flex()
                                     .flex_1()
@@ -13995,7 +14032,7 @@ impl FolderView {
             nav.push(HomeGroup { cols: 1, items: recent.iter().map(|r| (r.target.clone(), r.is_dir)).collect(), names: recent.iter().map(|r| r.name.clone()).collect(), kind: 5 });
         }
         self.home_groups = nav;
-        let mut recent_list = v_flex().gap_0p5().when(!crate::i18n::active().is_rtl(), |d| d.max_w(px(900.)));
+        let mut recent_list = v_flex().gap_0p5().when(!finder_home && !crate::i18n::active().is_rtl(), |d| d.max_w(px(900.)));
         let recent_times: Vec<String> = if has_recent { recent.iter().map(|r| format::datetime(r.used_ms)).collect() } else { Vec::new() };
         let time_w = if has_recent {
             let sm = px(f32::from(window.rem_size()) * 0.875);
@@ -14014,6 +14051,7 @@ impl FolderView {
             130.
         };
         let windows_icons = cx.global::<crate::settings::Settings>().windows_placeholder_icons;
+        let any_checked = !self.recent_selected.is_empty();
         for (i, (r, time)) in recent.into_iter().zip(recent_times).enumerate() {
             // the marks item_icon gives a folder: a known or customised folder keeps its own Windows picture (issue 3025)
             let e = rf_core::Entry::new(&r.name, if r.is_dir { rf_core::EntryKind::Dir } else { rf_core::EntryKind::File }, 0, 0, 0, if r.is_dir { 0x10 | 0x1 } else { 0x20 });
@@ -14033,10 +14071,13 @@ impl FolderView {
             };
             let picture = item_icon(cx, &r.target, &names, cat, ext, is_dir, 16.);
             let use_win = windows_icons.applies(is_dir);
+            // the Finder look's own folder for a folder without a picture of its own, as in the icon view
+            let plain_folder = finder_home && is_dir && picture.is_none() && r.target.parent().is_none_or(|dir| self.images.update(cx, |c, cx| c.plain_finder_folder(dir, &e, cx)));
             // With the Windows icon theme the row asks for the same icon a folder row asks for (issue 3025). Home asked only for a
             // pack picture here. The outline icons stayed for good while folders showed the Windows icons.
             // Settings › "Windows' icons while pictures load": Windows' own icon for the item's type, as the lists show, instead of ours
             let picture = match (picture, r.target.parent()) {
+                _ if plain_folder => None,
                 (None, Some(dir)) if !freedesktop || pack.is_empty() => self.images.update(cx, |c, cx| c.icon(dir, &e, cx)),
                 (None, Some(dir)) if use_win => self.images.update(cx, |c, cx| c.windows_icon(dir, &e, crate::image_cache::row_icon_px(), cx)),
                 (picture, _) => picture,
@@ -14056,7 +14097,7 @@ impl FolderView {
                     .items_center()
                     .rounded(theme::RADIUS_SM)
                     .text_sm()
-                    .when(selected || checked, |d| d.bg(theme::selected_item(&p, cx)))
+                    .when(selected || checked, |d| d.bg(if finder_home { p.finder_picked() } else { theme::selected_item(&p, cx) }))
                     .when(selected, |d| d.child(home_reveal_probe(home_probe_view.clone())))
                     .hover(|s| s.bg(p.hover))
                     .cursor_pointer()
@@ -14073,6 +14114,8 @@ impl FolderView {
                             .border_1()
                             .when(checked, |d| d.bg(p.accent).border_color(p.accent))
                             .when(!checked, |d| d.border_color(p.text_tertiary))
+                            // (the Finder look keeps the list quiet: the box comes with the pointer, and stays while any row is ticked)
+                            .when(finder_home && !any_checked, |d| d.invisible().group_hover("rowgrp", |s| s.visible()))
                             .when(checked, |d| d.child(Icon::new(L::Check).size(px(11.)).text_color(p.accent_text)))
                             .on_mouse_down(MouseButton::Left, {
                                 let target = target.clone();
@@ -14093,6 +14136,7 @@ impl FolderView {
                     )
                     // (with Windows' icons, nothing of ours stands in for one still on its way)
                     .child(match picture {
+                        None if plain_folder => icons::finder_folder(16., scale),
                         None if use_win => div().size(px(16.)).flex_shrink_0().into_any_element(),
                         picture => home_icon(picture, icons::icon_for(cat), 16., Some(theme::kind_color(cat, p.dark))),
                     })
@@ -14300,7 +14344,7 @@ impl FolderView {
             RecentSort::Opened => t!("Boyut").to_string(),
         };
         let recent_header = h_flex()
-            .when(!crate::i18n::active().is_rtl(), |d| d.max_w(px(900.)))
+            .when(!finder_home && !crate::i18n::active().is_rtl(), |d| d.max_w(px(900.)))
             .px_2()
             .gap_3()
             .items_center()
@@ -14390,7 +14434,7 @@ impl FolderView {
                     .when(has_tags, |d| d.child(div().h_2()).child(section(t!("Etiketler"))).child(tag_grid))
                     .when(recent_off_note, |d| {
                         d.child(div().h_2()).child(section(t!("Son kullanılanlar"))).child(
-                            div().when(!crate::i18n::active().is_rtl(), |d| d.max_w(px(900.))).text_sm().text_color(p.text_secondary).child(t!(
+                            div().when(!finder_home && !crate::i18n::active().is_rtl(), |d| d.max_w(px(900.))).text_sm().text_color(p.text_secondary).child(t!(
                                 "Windows son açılan öğeleri tutmuyor. Burada görmek için Windows Ayarları › Kişiselleştirme › Başlat'ta \"Son açılan öğeleri Başlat'ta, Atlama Listelerinde ve Dosya Gezgini'nde göster\" seçeneğini açın."
                             )),
                         )
@@ -14398,7 +14442,7 @@ impl FolderView {
                     .when(has_any_recent, |d| {
                         d.child(div().h_2())
                             .child(
-                                h_flex().when(!crate::i18n::active().is_rtl(), |d| d.max_w(px(900.))).items_center().gap_3().child(
+                                h_flex().when(!finder_home && !crate::i18n::active().is_rtl(), |d| d.max_w(px(900.))).items_center().gap_3().child(
                                     h_flex()
                                         .flex_1()
                                         .min_w_0()
@@ -14437,7 +14481,7 @@ impl FolderView {
                             )
                             .when(!self.recent_selected.is_empty(), |d| {
                                 d.child(
-                                    h_flex().when(!crate::i18n::active().is_rtl(), |d| d.max_w(px(900.))).gap_3().items_center()
+                                    h_flex().when(!finder_home && !crate::i18n::active().is_rtl(), |d| d.max_w(px(900.))).gap_3().items_center()
                                         .child(
                                             div()
                                                 .id("recent-remove")
@@ -14487,7 +14531,7 @@ impl FolderView {
                             })
                             .child(recent_header)
                             .when(recent_filtered_out, |d| {
-                                d.child(div().when(!crate::i18n::active().is_rtl(), |d| d.max_w(px(900.))).text_sm().text_color(p.text_secondary).child(t!("Filtreye uyan öğe yok.")))
+                                d.child(div().when(!finder_home && !crate::i18n::active().is_rtl(), |d| d.max_w(px(900.))).text_sm().text_color(p.text_secondary).child(t!("Filtreye uyan öğe yok.")))
                             })
                             .when(has_recent, |d| d.child(recent_list))
                     }),
@@ -14561,6 +14605,38 @@ fn recent_items_with_kind(recent: &[places::Recent], selected: &HashSet<PathBuf>
 thread_local! {
     /// The width of the list or page last measured in any folder view: where a new one starts (`content_width`).
     static LAST_CONTENT_WIDTH: std::cell::Cell<Pixels> = const { std::cell::Cell::new(px(900.)) };
+}
+
+/// How wide the folder picture of a Quick access card is with the Finder look.
+const FINDER_PIN_W: f32 = 40.;
+
+/// The picture of a pinned folder on Home with the Finder look: the folder, with the sign of what it holds pressed into its front for
+/// the user's own folders (Desktop, Downloads, ...), as macOS has them.
+fn finder_pin_picture(sign: L, scale: f32) -> AnyElement {
+    let h = FINDER_PIN_W / crate::brand::finder_folder_aspect();
+    // the front of the folder begins 26 of 108 down
+    let front = h * 26. / 108.;
+    div()
+        .relative()
+        .w(px(FINDER_PIN_W))
+        .h(px(h))
+        .flex_shrink_0()
+        .child(icons::finder_folder(FINDER_PIN_W, scale))
+        .when(sign != L::Folder, |d| {
+            d.child(
+                div()
+                    .absolute()
+                    .left_0()
+                    .right_0()
+                    .top(px(front))
+                    .bottom_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(crate::places::finder_sidebar_icon(sign, rgb(0x2F4FB8).into(), px(16.))),
+            )
+        })
+        .into_any_element()
 }
 
 /// Columns for a row of equal cards: as many as fit at `min` width, but enough that none is
@@ -15664,7 +15740,8 @@ fn static_column(
                 let alternating = cx.global::<crate::settings::Settings>().alternating_rows;
                 let single_click = cx.global::<crate::settings::Settings>().single_click;
                 let hover = if alternating { pal.stripe_hover() } else { pal.hover };
-                let row_icons = icons::RowIcons::new(cx.global::<crate::settings::Settings>(), pal.dark, px(COL_ROW_H));
+                let finder = view.read(cx).finder_mode(cx);
+                let row_icons = icons::RowIcons::new(cx.global::<crate::settings::Settings>(), pal.dark, px(COL_ROW_H)).with_finder(finder);
                 let images = view.read(cx).images.clone();
                 // Settings › "Colour file names by type" (issue 2324)
                 let name_colors = crate::themes::name_colors(cx.global::<crate::settings::Settings>().file_type_colors, pal.dark);
@@ -15683,15 +15760,15 @@ fn static_column(
                             .px_2()
                             .gap_2()
                             .items_center()
-                            .rounded(theme::RADIUS_SM)
+                            .rounded(if finder { FINDER_LIST_ROW_RADIUS } else { theme::RADIUS_SM })
                             .when(hand_cursor(single_click, is_dir), |d| d.cursor_pointer())
                             // (with Explorer's measures the other columns write as the current one does: 12 px, the folder on the path not
                             // heavier)
                             .map(|d| if crate::settings::explorer_metrics() { d.text_size(px(12.)) } else { d.text_sm() })
-                            .when(on, |d| d.bg(hover))
+                            .when(on, |d| d.bg(if finder { pal.finder_picked() } else { hover }))
                             .when(on && !crate::settings::explorer_metrics(), |d| d.font_weight(FontWeight::MEDIUM))
-                            .when(!on && alternating && i % 2 == 1, |d| d.bg(pal.stripe()))
-                            .when(!on, |d| d.hover(|s| s.bg(hover)).text_color(pal.text_secondary))
+                            .when(!on && alternating && i % 2 == 1, |d| d.bg(if finder { pal.finder_stripe() } else { pal.stripe() }))
+                            .when(!on, |d| d.hover(|s| s.bg(if finder { pal.finder_hover() } else { hover })).text_color(if finder { pal.text } else { pal.text_secondary }))
                             .child(row_icons.render(&images, Some(&dir), e, None, cx))
                             .child(div().flex_1().min_w_0().overflow_hidden().text_ellipsis().whitespace_nowrap().when_some(name_colors.as_ref().and_then(|c| c.of(e)), |d, c| d.text_color(c)).child(crate::rtl::display_text(&shown_name(e, ext))))
                             .when(is_dir, |d| d.child(Icon::new(L::ChevronRight).size(icon::XS).text_color(pal.text_tertiary)))
@@ -16814,6 +16891,44 @@ fn rtl_grid_lines(name: &str, avail: Pixels, window: &Window) -> Vec<String> {
         window.text_system().shape_line(text, size, &[run], None).width
     };
     rtl_lines(name, avail, 2 + extra_name_lines(), &width)
+}
+
+/// The lines of an icon's name that has spaces and does not fit in one, each without the space it was broken at. `None`: the name is
+/// drawn as it is.
+///
+/// WHY: GPUI centres a wrapped line together with the space at its end, so "Telegram" of "Telegram Desktop" stood 2 px left of the
+/// middle of its folder. The breaks are GPUI's own; only what is centred changes.
+fn centred_name_lines(name: &str, avail: Pixels, size: Pixels, window: &Window) -> Option<Vec<SharedString>> {
+    if !name.contains(' ') {
+        return None;
+    }
+    let font = Font { weight: FontWeight::MEDIUM, ..window.text_style().font() };
+    let mut wrapper = window.text_system().line_wrapper(font, size);
+    let breaks: Vec<usize> = wrapper.wrap_line(&[LineFragment::text(name)], avail, IndentAdjustment::NoIndent).map(|b| b.ix).collect();
+    (!breaks.is_empty()).then(|| name_pieces(name, &breaks, 2 + extra_name_lines()).into_iter().map(SharedString::from).collect())
+}
+
+/// `name` cut at `breaks` into at most `max` pieces without the spaces around them; the last one holds all that is left. Pure.
+fn name_pieces(name: &str, breaks: &[usize], max: usize) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut from = 0;
+    for &at in breaks.iter().take(max.max(1) - 1) {
+        out.push(name[from..at].trim().to_string());
+        from = at;
+    }
+    out.push(name[from..].trim().to_string());
+    out
+}
+
+#[cfg(test)]
+mod name_piece_tests {
+    #[test]
+    fn a_line_of_a_name_has_no_space_at_its_end() {
+        assert_eq!(super::name_pieces("Telegram Desktop", &[9], 2), ["Telegram", "Desktop"]);
+        assert_eq!(super::name_pieces("Two line folder name here", &[9, 16], 2), ["Two line", "folder name here"]);
+        assert_eq!(super::name_pieces("Two line folder name here", &[9, 16], 3), ["Two line", "folder", "name here"]);
+        assert_eq!(super::name_pieces("one", &[], 2), ["one"]);
+    }
 }
 
 /// [`rtl_grid_lines`] with the measuring handed in: at most `max` lines, each as many whole words as fit.

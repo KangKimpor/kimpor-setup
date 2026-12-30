@@ -173,6 +173,7 @@ impl Workspace {
                 });
             }).enabled(enabled)
         };
+        let mut panels: Vec<Item> = Vec::new();
         let mut items = vec![menu_action(t!("Yeni sekme"), L::Plus, NewTab, true).hint("Ctrl+T")];
         if bin {
             let page = view.update(cx, |v, cx| v.bin_view(cx));
@@ -212,6 +213,12 @@ impl Workspace {
                     items.push(Item::sub(t!("Etiketler"), MenuIcon::Lucide(L::Tag), tags));
                 }
             }
+            let (undo, redo) = crate::undo::next_labels();
+            items.extend([
+                Item::Separator,
+                menu_action(t!("Geri al"), L::Undo2, Undo, undo.is_some()).hint("Ctrl+Z"),
+                menu_action(t!("Yinele"), L::Redo2, Redo, redo.is_some()).hint("Ctrl+Y"),
+            ]);
             items.push(Item::Separator);
             items.push(view_menu(t!("Sırala ve gruplandır"), L::ArrowDownUp, || BarMenu::Sort, sort));
             let dual = self.tabs[self.active].right.is_some();
@@ -241,12 +248,16 @@ impl Workspace {
             items.extend([
                 view_menu_item,
                 menu_action(t!("Filtrele"), L::ListFilter, ToggleFilter, filter).checked(self.filter_bar),
+                menu_action(t!("Gizli öğeleri göster"), L::Eye, ToggleHidden, writable).checked(view.read(cx).filter.show_hidden),
+                Item::Separator,
+            ]);
+            panels.extend([
                 menu_action(t!("Önizleme paneli"), L::PanelRight, TogglePreview, true).checked(self.preview_open).hint("Alt+P"),
                 menu_action(t!("Ayrıntılar bölmesi"), L::Info, ToggleDetailsPane, true).checked(self.details_open).hint("Alt+Shift+P"),
-                menu_action(t!("Gizli öğeleri göster"), L::Eye, ToggleHidden, writable).checked(view.read(cx).filter.show_hidden),
                 menu_action(t!("Çift panel"), L::Columns2, ToggleDualPane, true).checked(dual),
                 menu_action(t!("Raf"), L::Inbox, ToggleShelf, true).checked(shelf),
-                Item::Separator,
+            ]);
+            let mut tools = Vec::from([
                 menu_action(t!("Terminalde aç"), L::Terminal, OpenTerminal, writable && !cloud),
                 menu_action(t!("Terminalde yönetici olarak aç"), L::ShieldCheck, OpenTerminalAdmin, writable && !cloud),
                 menu_action(t!("Metin düzenleyicide düzenle"), L::FilePen, EditFiles, selected && !cloud),
@@ -256,19 +267,16 @@ impl Workspace {
             ]);
             let extras = &cx.global::<crate::settings::Settings>().toolbar_extra;
             if extras.iter().any(|k| k == "extensions") {
-                items.push(Item::action(t!("Dosya uzantıları"), MenuIcon::Lucide(L::FileType), |_, cx| {
+                tools.push(Item::action(t!("Dosya uzantıları"), MenuIcon::Lucide(L::FileType), |_, cx| {
                     crate::settings::update(cx, |s| s.show_extensions = !s.show_extensions);
                 }).checked(cx.global::<crate::settings::Settings>().show_extensions));
             }
             if cx.global::<crate::settings::Settings>().folder_sizes_button && writable && !cloud {
                 let measure = view.clone();
-                items.push(Item::action(t!("Tüm klasör boyutlarını hesapla"), MenuIcon::Lucide(L::Ruler),
+                tools.push(Item::action(t!("Tüm klasör boyutlarını hesapla"), MenuIcon::Lucide(L::Ruler),
                     move |_, cx| measure.update(cx, |v, cx| v.measure_all_folders(cx))));
             }
-            let (undo, redo) = crate::undo::next_labels();
-            items.extend([
-                menu_action(t!("Geri al"), L::Undo2, Undo, undo.is_some()).hint("Ctrl+Z"),
-                menu_action(t!("Yinele"), L::Redo2, Redo, redo.is_some()).hint("Ctrl+Y"),
+            let select = Vec::from([
                 menu_action(t!("Tümünü seç"), L::SquareCheck, SelectAll, sort),
                 menu_action(t!("Hiçbirini seçme"), L::Square, ClearSelection, selected),
                 menu_action(t!("Seçimi tersine çevir"), L::ArrowLeftRight, InvertSelection, sort),
@@ -276,10 +284,6 @@ impl Workspace {
                     let view = view.clone();
                     move |_, cx| view.update(cx, |v, cx| v.select_same_type(cx))
                 }).enabled(selected),
-                Item::action(t!("Özellikler"), MenuIcon::Lucide(L::Wrench), {
-                    let view = view.clone();
-                    move |_, cx| view.update(cx, |v, cx| if v.selected.is_empty() { v.folder_properties(cx) } else { v.properties(cx) })
-                }).enabled(writable && !cloud),
                 Item::action(
                     if view.read(cx).all_groups_folded() { t!("Tüm grupları genişlet") } else { t!("Tüm grupları daralt") },
                     MenuIcon::Lucide(if view.read(cx).all_groups_folded() { L::ChevronsUpDown } else { L::ChevronsDownUp }),
@@ -291,7 +295,7 @@ impl Workspace {
             ]);
             let commands = cx.global::<crate::settings::Settings>().toolbar_commands.clone();
             if !commands.is_empty() {
-                items.push(Item::sub(crate::i18n::tx("Özel komutlar", "Custom commands"), MenuIcon::Lucide(L::Layers),
+                tools.push(Item::sub(crate::i18n::tx("Özel komutlar", "Custom commands"), MenuIcon::Lucide(L::Layers),
                     commands.into_iter().map(|command| {
                         let view = view.clone();
                         Item::action(command.menu_label().to_owned(), MenuIcon::Lucide(L::SquareTerminal), move |w, cx| {
@@ -300,26 +304,40 @@ impl Workspace {
                         })
                     }).collect()));
             }
+            items.extend([
+                Item::sub(crate::i18n::tx("Seç", "Select"), MenuIcon::Lucide(L::SquareCheck), select),
+                Item::sub(crate::i18n::tx("Araçlar", "Tools"), MenuIcon::Lucide(L::Terminal), tools),
+                Item::action(t!("Özellikler"), MenuIcon::Lucide(L::Wrench), {
+                    let view = view.clone();
+                    move |_, cx| view.update(cx, |v, cx| if v.selected.is_empty() { v.folder_properties(cx) } else { v.properties(cx) })
+                }).enabled(writable && !cloud),
+            ]);
         }
         let ops = self.ops.clone();
-        items.extend([
-            Item::Separator,
-            Item::action(t!("Yeni etiket"), MenuIcon::Lucide(L::Tag), |window, cx| {
-                let show = |cx: &mut App| crate::settings::update(cx, |s| s.sidebar_folded.retain(|k| k != "tags"));
-                crate::tags::name_dialog(None, show, window, cx);
-            }),
+        panels.extend([
+            menu_action(t!("Kenar çubuğu"), L::PanelLeft, ToggleSidebar, true).checked(self.sidebar_open),
+            menu_action(t!("Yer imleri çubuğu"), L::Bookmark, ToggleBookmarksBar, true).checked(cx.global::<crate::settings::Settings>().bookmarks_bar),
+        ]);
+        let go = Vec::from([
             menu_action(t!("Üst klasör  (Alt+↑)"), L::ArrowUp, GoUp, view.read(cx).location().parent().is_some()),
             menu_action(t!("Yenile  (F5)"), L::RotateCw, Refresh, true),
             menu_action(t!("Adres"), L::FolderOpen, FocusAddress, true).hint("Ctrl+L"),
             menu_action(t!("Sekmeler"), L::Layers, SearchTabs, true).hint("Ctrl+Shift+A"),
             menu_action(t!("Komut paleti  (Ctrl+Shift+P)"), L::SquareChevronRight, ToggleCommandPalette, true),
-            menu_action(t!("Kenar çubuğu"), L::PanelLeft, ToggleSidebar, true).checked(self.sidebar_open),
-            menu_action(t!("Yer imleri çubuğu"), L::Bookmark, ToggleBookmarksBar, true).checked(cx.global::<crate::settings::Settings>().bookmarks_bar),
-            menu_action(t!("Ayarlar"), L::Settings, GoSettings, true).hint("Ctrl+,"),
             Item::action(t!("Durum Merkezi"), MenuIcon::Lucide(L::ListChecks), move |w, cx| {
                 let owner = w.window_handle();
                 ops.update(cx, |ops, cx| ops.toggle(owner, cx));
             }),
+            Item::action(t!("Yeni etiket"), MenuIcon::Lucide(L::Tag), |window, cx| {
+                let show = |cx: &mut App| crate::settings::update(cx, |s| s.sidebar_folded.retain(|k| k != "tags"));
+                crate::tags::name_dialog(None, show, window, cx);
+            }),
+        ]);
+        items.extend([
+            Item::Separator,
+            Item::sub(crate::i18n::tx("Paneller", "Panels"), MenuIcon::Lucide(L::PanelLeft), panels),
+            Item::sub(crate::i18n::tx("Git", "Go"), MenuIcon::Lucide(L::ArrowRight), go),
+            menu_action(t!("Ayarlar"), L::Settings, GoSettings, true).hint("Ctrl+,"),
             Item::action(t!("Çıkış"), MenuIcon::Lucide(L::LogOut), |_, cx| cx.defer(crate::background::quit_all)),
         ]);
         crate::fluent_menu::show(Menu { quick: Vec::new(), items }, pos, window, cx);

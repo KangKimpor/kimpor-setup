@@ -532,14 +532,18 @@ fn shown_items(s: &Settings, n: &Now) -> Vec<Item> {
     ITEMS.into_iter().filter(|i| i.offered(n) && !(*i == Item::Background && s.run_in_background)).collect()
 }
 
-fn home_card(p: &Palette) -> Div {
+fn home_card(p: &Palette, finder: bool) -> Div {
     v_flex()
         .p_4()
         .gap_2()
-        .rounded(theme::RADIUS)
-        .bg(p.tile_bg)
-        .border_1()
-        .border_color(p.border)
+        // (the Finder look: a solid group without a line around it, as the cards under it)
+        .map(|d| {
+            if finder {
+                d.rounded(rf_ui::tokens::finder::GROUP_RADIUS).bg(p.finder_group())
+            } else {
+                d.rounded(theme::RADIUS).bg(p.tile_bg).border_1().border_color(p.border)
+            }
+        })
 }
 
 /// Home has this spot even after Quick setup was closed.
@@ -583,7 +587,8 @@ pub(crate) fn invitation(p: &Palette, now_ms: i64, cx: &mut App) -> Option<AnyEl
             crate::settings_view::open_url(card.url(packaged));
         }
     };
-    Some(home_card(p)
+    let finder = !cx.global::<Settings>().windows_file_explorer_theme;
+    Some(home_card(p, finder)
         .child(
             h_flex()
                 .gap_2()
@@ -621,7 +626,8 @@ pub fn quick_setup(p: &Palette, width: f32, cx: &App) -> AnyElement {
     let items = shown_items(s, &n);
     let done = items.iter().filter(|i| i.is_on(s, &n)).count();
     let cols = if width >= (if crate::i18n::active().is_rtl() { 1200. } else { 900. }) { 2 } else { 1 };
-    let mut grid = div().grid().grid_cols(cols).gap_x_4().gap_y_1();
+    let finder = !s.windows_file_explorer_theme;
+    let mut grid = div().grid().grid_cols(cols).gap_x(px(if finder { 32. } else { 16. })).gap_y_1();
     for item in items.iter().copied() {
         let (icon, title, line) = item.texts();
         let on = item.is_on(s, &n);
@@ -639,7 +645,7 @@ pub fn quick_setup(p: &Palette, width: f32, cx: &App) -> AnyElement {
                 .py_1p5()
                 .items_center()
                 .min_w_0()
-                .child(Icon::new(icon).size(icon::MD).text_color(if on { p.accent } else { p.text_secondary }))
+                .child(Icon::new(icon).size(icon::MD).text_color(if on && !finder { p.accent } else { p.text_secondary }))
                 .child(
                     v_flex()
                         .flex_1()
@@ -650,12 +656,12 @@ pub fn quick_setup(p: &Palette, width: f32, cx: &App) -> AnyElement {
                 .child(control),
         );
     }
-    home_card(p)
+    home_card(p, finder)
         .child(
             h_flex()
                 .gap_2()
                 .items_center()
-                .child(Icon::new(L::Wand).size(icon::MD).text_color(p.accent))
+                .child(Icon::new(L::Wand).size(icon::MD).text_color(if finder { p.text_secondary } else { p.accent }))
                 .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).text_color(p.text).child(t!("Hızlı kurulum")))
                 .child(div().text_xs().text_color(p.text_tertiary).child(format!("{done} / {}", items.len())))
                 .child(div().flex_1())
