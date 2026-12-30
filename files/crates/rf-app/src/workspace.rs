@@ -10972,6 +10972,8 @@ impl Workspace {
         // (a folded section's rows are not made at all; the network drives listed under Network go with that section, not this one)
         let net_folded = folded("network");
         let drives: Vec<_> = drives.into_iter().filter(|d| if is_net(d) { !net_folded } else { !drives_folded }).collect();
+        let drive_roots: Vec<PathBuf> = drives.iter().map(|d| d.root.clone()).collect();
+        let cloud_drive_roots: Vec<PathBuf> = drives.iter().filter(|d| crate::places::is_google_drive_mount(d)).map(|d| d.root.clone()).collect();
         let drive_places = if drives_folded { Vec::new() } else { drive_places };
         let mut net_drive_rows: Vec<AnyElement> = Vec::new();
         let space_numbers = cx.global::<crate::settings::Settings>().sidebar_drive_space;
@@ -11135,6 +11137,11 @@ impl Workspace {
             }
         }
         let cloud = visible_places(self.places.read(cx).cloud.clone(), &cx.global::<crate::settings::Settings>().hidden_places);
+        let cloud: Vec<_> = if finder {
+            cloud.into_iter().filter(|c| !cloud_place_shown_as_drive(&c.path, &drive_roots, &cloud_drive_roots)).collect()
+        } else {
+            cloud
+        };
         #[cfg(windows)]
         let accounts = if self.picker.is_none() && shown("cloud") && cx.global::<crate::settings::Settings>().hyperdrive_enabled {
             crate::hyperdrive::accounts(cx)
@@ -11433,7 +11440,8 @@ impl Workspace {
                             .when(explorer_look && !rail, |d| d.pl(px(2.)).pr(px(8. + bar_room)))
                             .when(explorer_look && rail, |d| d.px(px(2.)))
                             .when(!explorer_look, |d| d.px(px(if finder { 10. } else { 8. })))
-                            .when(finder, |d| d.pt_1().pb(px(10.)))
+                            .when(finder && sidebar_scrollable, |d| d.border_t_1().border_color(p.finder_edge()))
+                            .when(finder, |d| d.pt(px(if sidebar_scrollable { 8. } else { 4. })).pb(px(10.)))
                             .when(!finder, |d| d.py_1())
                             .child(settings),
                     )
@@ -12312,6 +12320,18 @@ const RAIL_BOUNCE: f32 = 0.18;
 const RAIL_IN_MS: u64 = 130;
 
 /// Drawn width of the Windows right-side caption buttons (`0` in full screen or on other platforms).
+fn cloud_place_shown_as_drive(path: &Path, drive_roots: &[PathBuf], cloud_drive_roots: &[PathBuf]) -> bool {
+    let eq = |a: &Path, b: &Path| a.to_string_lossy().eq_ignore_ascii_case(&b.to_string_lossy());
+    if drive_roots.iter().any(|root| eq(path, root)) {
+        return true;
+    }
+    let p_str = path.to_string_lossy().to_ascii_lowercase();
+    cloud_drive_roots.iter().any(|root| {
+        let r_str = root.to_string_lossy().to_ascii_lowercase();
+        p_str.starts_with(&r_str)
+    })
+}
+
 fn titlebar_buttons_width(fullscreen: bool) -> f32 {
     if cfg!(target_os = "windows") {
         f32::from(rf_ui::title_bar::windows_buttons_width(fullscreen))

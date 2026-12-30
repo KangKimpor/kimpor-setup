@@ -117,7 +117,12 @@ impl Workspace {
                         .when(selected, |d| d.bg(seg).when(!p.dark, |d| d.shadow_sm()))
                         .when(!selected, |d| d.hover(move |s| s.bg(hover_bg).text_color(p.text)).active(move |s| s.bg(strong)))
                         .tooltip(move |_, cx| rf_ui::tooltip::label(name, cx))
-                        .child(Icon::new(glyph).size(icon::SM))
+                        .child(if mode == ViewMode::Grid && style == GridStyle::Photos {
+                            svg().data(include_bytes!("../../assets/finder/gallery-view.svg").as_slice()).size(icon::SM)
+                                .text_color(if selected { p.text } else { p.text_secondary }).into_any_element()
+                        } else {
+                            Icon::new(glyph).size(icon::SM).into_any_element()
+                        })
                         .on_click(cx.listener(move |this, _, _, cx| this.with_tab(cx, |view, cx| view.set_layout(mode, style, cx))))
                 }))
         });
