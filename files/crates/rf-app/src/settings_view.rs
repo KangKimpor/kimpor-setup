@@ -134,54 +134,65 @@ struct Ui {
 }
 impl Global for Ui {}
 
-// ---------------------------------------------------------------- Finder Settings tokens
+// ---------------------------------------------------------------- Finder Settings glass tokens
 
-pub(crate) const SETTINGS_ROW_RADIUS: Pixels = px(6.);
-pub(crate) const SETTINGS_CONTROL_RADIUS: Pixels = px(7.);
-pub(crate) const SETTINGS_GROUP_RADIUS: Pixels = px(10.);
+pub(crate) const SETTINGS_ROW_RADIUS: Pixels = px(9.);
+pub(crate) const SETTINGS_GROUP_RADIUS: Pixels = px(12.);
 
-fn is_black_palette(p: &Palette) -> bool {
-    p.dark && p.content_bg.l < 0.02
+pub(crate) fn settings_glass_edge(p: &Palette) -> Hsla {
+    if p.dark { rgba(0xffffff33).into() } else { rgba(0xffffffd9).into() }
+}
+
+pub(crate) fn settings_group_edge(p: &Palette) -> Hsla {
+    // Half strength of the glass edge.
+    if p.dark { rgba(0xffffff1a).into() } else { rgba(0xffffff6c).into() }
 }
 
 pub(crate) fn settings_group_bg(p: &Palette) -> Hsla {
-    if p.liquid {
-        p.hover
-    } else if is_black_palette(p) {
-        rgb(0x161618).into()
-    } else if p.dark {
-        rgb(0x2a2a2d).into()
-    } else {
-        rgb(0xf5f5f7).into()
-    }
+    if p.dark { rgba(0xffffff0d).into() } else { rgba(0xffffff73).into() }
 }
 
 pub(crate) fn settings_hairline(p: &Palette) -> Hsla {
-    if p.dark { rgba(0xffffff17).into() } else { rgba(0x00000017).into() }
+    if p.dark { rgba(0xffffff1a).into() } else { rgba(0x0000001a).into() }
 }
 
-pub(crate) fn settings_control_fill(p: &Palette) -> Hsla {
-    if p.dark { rgba(0xffffff14).into() } else { rgba(0x0000000e).into() }
+pub(crate) fn settings_pill_fill(p: &Palette) -> Hsla {
+    if p.dark { rgba(0xffffff0b).into() } else { rgba(0xffffff6b).into() }
+}
+
+pub(crate) fn settings_capsule_fill(p: &Palette) -> Hsla {
+    if p.dark { rgba(0xffffff0d).into() } else { rgba(0xffffff61).into() }
+}
+
+pub(crate) fn settings_segment_bg(p: &Palette) -> Hsla {
+    if p.dark { rgba(0xffffff29).into() } else { rgba(0xffffffd9).into() }
 }
 
 pub(crate) fn settings_switch_off(p: &Palette) -> Hsla {
     if p.dark { rgba(0xffffff29).into() } else { rgba(0x00000026).into() }
 }
 
-pub(crate) fn settings_segment_bg(p: &Palette) -> Hsla {
-    if p.dark { rgba(0xffffff29).into() } else { rgb(0xffffff).into() }
+fn settings_count_color(p: &Palette) -> Hsla {
+    if p.dark { rgb(0x7f9dff).into() } else { rgb(0x3458c8).into() }
 }
 
-fn settings_sidebar_bg(p: &Palette) -> Hsla {
-    if p.liquid {
-        p.sidebar_bg
-    } else if is_black_palette(p) {
-        rgb(0x101012).into()
-    } else if p.dark {
-        rgb(0x2a2a2d).into()
-    } else {
-        rgb(0xe9e9ec).into()
+/// Helper to wrap a slice of rows in a single translucent glass settings group with hairlines between them.
+pub(crate) fn group_box(p: &Palette, rows: Vec<AnyElement>) -> AnyElement {
+    let hairline = settings_hairline(p);
+    let mut box_el = v_flex()
+        .w_full()
+        .rounded(SETTINGS_GROUP_RADIUS)
+        .bg(settings_group_bg(p))
+        .border_1()
+        .border_color(settings_group_edge(p))
+        .overflow_hidden();
+    for (i, row) in rows.into_iter().enumerate() {
+        if i > 0 {
+            box_el = box_el.child(div().mx(px(14.)).h(px(1.)).bg(hairline));
+        }
+        box_el = box_el.child(row);
     }
+    box_el.into_any_element()
 }
 
 // ---------------------------------------------------------------- category icons (full colour SVGs)
@@ -339,41 +350,48 @@ pub(crate) fn render_sidebar(p: &Palette, window: &mut Window, cx: &mut App, _le
     let mut nav = v_flex()
         .id("settings-nav")
         .when(hosted, |d| d.size_full())
-        .when(!hosted, |d| d.w(px(if strip { NAV_STRIP_W } else { NAV_W })).flex_shrink_0().h_full().bg(settings_sidebar_bg(p)).border_r_1().border_color(settings_hairline(p)))
+        // No opaque background of its own: the window's washes show through.
+        .when(!hosted, |d| d.w(px(if strip { NAV_STRIP_W } else { NAV_W })).flex_shrink_0().h_full().border_r_1().border_color(settings_glass_edge(p)))
         .overflow_y_scroll()
-        .px(px(10.))
+        .px(px(12.))
         .pt(px(if hosted { 4. } else { 12. }))
-        .pb(px(10.));
+        .pb(px(12.));
     if !strip {
         let search_box = crate::text_menu::input(&search)
             .prefix(Icon::new(L::Search).size(px(14.)).text_color(p.text_tertiary))
             .clear_button(t!("Temizle"))
-            .filled(px(28.), settings_control_fill(p))
-            .rounded(SETTINGS_CONTROL_RADIUS)
+            .filled(px(30.), settings_capsule_fill(p))
+            .rounded_full()
+            .border_1()
+            .border_color(settings_glass_edge(p))
             .w_full()
             .flex_shrink_0()
             .mb(px(10.));
         nav = nav.child(search_box);
     }
+    let pill_fill = settings_pill_fill(p);
+    let glass_edge = settings_glass_edge(p);
+    let count_ink = settings_count_color(p);
     for (i, (cat, _icon, label)) in cats.into_iter().enumerate() {
         let selected = cat == at.cat;
         let hits = counts.as_ref().map(|c| c.get(&cat).copied().unwrap_or(0));
         let dim = !selected && hits == Some(0);
         let img = cat_icon_image(cat, scale);
-        let hover_bg = settings_control_fill(p);
         let row = h_flex()
             .id(("set-nav", i))
-            .h(px(28.))
+            .h(px(32.))
             .flex_shrink_0()
-            .gap(px(8.))
+            .gap(px(10.))
             .items_center()
             .rounded(SETTINGS_ROW_RADIUS)
+            .border_1()
             .text_sm()
+            .font_weight(FontWeight::MEDIUM)
             .cursor_pointer()
-            .when(!strip, |d| d.px(px(8.)))
+            .when(!strip, |d| d.px(px(11.)))
             .when(strip, |d| d.justify_center())
-            .when(selected, |d| d.bg(p.accent).text_color(rgb(0xffffff)))
-            .when(!selected, |d| d.hover(move |st| st.bg(hover_bg)))
+            .when(selected, |d| d.bg(pill_fill).border_color(glass_edge).text_color(p.text))
+            .when(!selected, |d| d.border_color(transparent_black()).hover(move |st| st.bg(pill_fill).border_color(glass_edge)))
             .when(strip, |d| d.tooltip(move |_, cx| rf_ui::tooltip::label(crate::i18n::t(label), cx)))
             .children(img.map(|image| gpui::img(image).size(px(20.)).flex_shrink_0()))
             .when(!strip, |d| {
@@ -384,9 +402,8 @@ pub(crate) fn render_sidebar(p: &Palette, window: &mut Window, cx: &mut App, _le
                         .overflow_hidden()
                         .whitespace_nowrap()
                         .text_ellipsis()
-                        .when(selected, |d| d.text_color(rgb(0xffffff)))
-                        .when(!selected && dim, |d| d.text_color(p.text_tertiary))
-                        .when(!selected && !dim, |d| d.text_color(p.text))
+                        .when(dim, |d| d.text_color(p.text_tertiary))
+                        .when(!dim, |d| d.text_color(p.text))
                         .child(crate::i18n::t(label)),
                 )
                 .when_some(hits.filter(|n| *n > 0), |d, n| {
@@ -394,12 +411,8 @@ pub(crate) fn render_sidebar(p: &Palette, window: &mut Window, cx: &mut App, _le
                         div()
                             .flex_shrink_0()
                             .whitespace_nowrap()
-                            .px(px(6.))
-                            .py(px(1.))
-                            .rounded_full()
-                            .bg(if selected { rgba(0xffffff38).into() } else { settings_control_fill(p) })
                             .text_size(px(11.))
-                            .text_color(if selected { rgb(0xffffff).into() } else { p.text_secondary })
+                            .text_color(count_ink)
                             .child(n.to_string()),
                     )
                 })
@@ -646,9 +659,13 @@ impl RenderOnce for Description {
 
 /// Warnings and search results stay whole. Short descriptions need no measurement state.
 fn desc_view(p: &Palette, title: SharedString, desc: SharedString) -> AnyElement {
-    let text = typography::CAPTION.apply(div()).text_color(p.text_secondary).whitespace_normal();
+    let text = if in_settings_page() {
+        div().text_size(px(11.)).text_color(p.text_secondary).whitespace_normal()
+    } else {
+        typography::CAPTION.apply(div()).text_color(p.text_secondary).whitespace_normal()
+    };
     if let Some(cut) = desc_cut(&desc).filter(|_| !never_cut(&title)) {
-        text.child(Description { title, desc, cut, link: p.text }).into_any_element()
+        text.child(Description { title, desc, cut, link: p.accent }).into_any_element()
     } else {
         text.child(rf_ui::selection::SelectableText::new(title, desc)).into_any_element()
     }
@@ -675,7 +692,8 @@ pub(crate) fn found_mark<E: Styled + ParentElement>(title: &str, p: &Palette, ro
     };
     // the wash over the row (not its own background: the rows under it keep theirs): steady with animations off, else pulsing; one
     // animation per pick, so a pick made while another runs starts the pulse over
-    let wash = div().absolute().inset_0().rounded(theme::RADIUS);
+    let r = if in_settings_page() { SETTINGS_ROW_RADIUS } else { theme::RADIUS };
+    let wash = div().absolute().inset_0().rounded(r);
     let wash = if crate::settings::animations() {
         let accent = p.accent;
         wash.with_animation(
@@ -690,7 +708,7 @@ pub(crate) fn found_mark<E: Styled + ParentElement>(title: &str, p: &Palette, ro
     } else {
         wash.bg(p.accent.opacity(FIND_PEAK)).into_any_element()
     };
-    row.relative().rounded(theme::RADIUS).child(wash).child(
+    row.relative().rounded(r).child(wash).child(
         canvas(
             |_, _, _| (),
             |bounds, _, window, _| {
@@ -827,6 +845,7 @@ fn result_rows(p: &Palette, found: Vec<(Found, crate::settings_search::Hit)>, qu
             rows.push(section(p, t!("Kısmen eşleşenler")));
         }
         rows.push(typography::CAPTION.apply(div()).pt_2().px_1().text_color(p.text_secondary).child(path_text(g.key)).into_any_element());
+        let pill_fill = settings_pill_fill(p);
         for &i in &g.rows {
             let (f, hit) = &found[i];
             let why = match &hit.why {
@@ -840,24 +859,25 @@ fn result_rows(p: &Palette, found: Vec<(Found, crate::settings_search::Hit)>, qu
             rows.push(
                 shell(p)
                     .id(("set-found", i))
+                    .rounded(SETTINGS_ROW_RADIUS)
                     .cursor_pointer()
-                    .hover(|s| s.bg(p.pressed))
+                    .hover(move |s| s.bg(pill_fill))
                     .on_click(move |_, window, cx| open_found(&target, &q, window, cx))
                     .child(
                         h_flex()
-                            .min_h(px(52.))
-                            .px_4()
-                            .py_2()
-                            .gap_4()
+                            .min_h(px(42.))
+                            .px(px(14.))
+                            .py(px(8.))
+                            .gap_3()
                             .items_center()
                             .child(
                                 v_flex()
                                     .flex_1()
                                     .min_w_0()
-                                    .gap_0p5()
-                                    .child(div().min_w_0().whitespace_normal().text_sm().child(marked_text(&f.title, query)))
-                                    .children(f.desc.as_deref().map(|d| div().min_w_0().whitespace_normal().text_xs().text_color(p.text_secondary).child(marked_text(d, query))))
-                                    .children(why.map(|w| div().min_w_0().whitespace_normal().text_xs().italic().text_color(p.text_secondary).child(w))),
+                                    .gap(px(2.))
+                                    .child(div().min_w_0().whitespace_normal().text_size(px(13.)).text_color(p.text).child(marked_text(&f.title, query)))
+                                    .children(f.desc.as_deref().map(|d| div().min_w_0().whitespace_normal().text_size(px(11.)).text_color(p.text_secondary).child(marked_text(d, query))))
+                                    .children(why.map(|w| div().min_w_0().whitespace_normal().text_size(px(11.)).italic().text_color(p.text_secondary).child(w))),
                             )
                             .child(Icon::new(L::ChevronRight).size(icon::SM).text_color(p.text_secondary)),
                     )
@@ -894,22 +914,24 @@ fn no_results(p: &Palette, all: &[Found], query: &str) -> Vec<AnyElement> {
     let near = crate::settings_search::nearest(&docs, query, 3);
     if !near.is_empty() {
         rows.push(typography::CAPTION.apply(div()).px_1().text_color(p.text_secondary).child(t!("Bunu mu demek istediniz?")).into_any_element());
+        let pill_fill = settings_pill_fill(p);
         for (n, i) in near.into_iter().enumerate() {
             let (target, q) = ((*all[i]).clone(), query.to_string());
             rows.push(
                 shell(p)
                     .id(("set-near", n))
+                    .rounded(SETTINGS_ROW_RADIUS)
                     .cursor_pointer()
-                    .hover(|s| s.bg(p.pressed))
+                    .hover(move |s| s.bg(pill_fill))
                     .on_click(move |_, window, cx| open_found(&target, &q, window, cx))
                     .child(
                         h_flex()
-                            .min_h(px(44.))
-                            .px_4()
-                            .gap_4()
+                            .min_h(px(42.))
+                            .px(px(14.))
+                            .gap_3()
                             .items_center()
-                            .child(div().flex_1().min_w_0().whitespace_normal().text_sm().child(all[i].title.clone()))
-                            .child(div().flex_shrink_0().text_xs().text_color(p.text_secondary).child(path_text(all[i].sub))),
+                            .child(div().flex_1().min_w_0().whitespace_normal().text_size(px(13.)).text_color(p.text).child(all[i].title.clone()))
+                            .child(div().flex_shrink_0().text_size(px(11.)).text_color(p.text_secondary).child(path_text(all[i].sub))),
                     )
                     .into_any_element(),
             );
@@ -1322,45 +1344,38 @@ pub fn go_up(cx: &mut App) -> bool {
 
 // ---------------------------------------------------------------- controls
 
-/// A Windows 11 switch with its state word ("Açık"/"Kapalı") on the left. Over glass the track and the thumb are the liquid ones
-/// (`liquid::switch_track`); the word and the click are the same.
+/// macOS-style switch: 36 x 21, accent when on, translucent track when off.
 pub(crate) fn switch(id: impl Into<ElementId>, p: &Palette, on: bool, toggle: impl Fn(&mut Window, &mut App) + 'static) -> AnyElement {
     let id: ElementId = id.into();
-    let track: AnyElement = if p.liquid {
-        crate::liquid::switch_track(id, p, on, false, toggle)
-    } else {
-        let knob = if on { p.accent_text } else { p.text_secondary };
-        h_flex()
-            .id(id)
-            .w(px(40.))
-            .h(px(20.))
-            .px(px(3.))
-            .items_center()
-            .rounded_full()
-            .border_1()
-            // Tab reaches the switch, Enter / Space flips it
-            .tab_index(0)
-            .when(on, |d| d.bg(p.accent).border_color(p.accent).justify_end())
-            .when(!on, |d| d.border_color(p.text_secondary).hover(|s| s.bg(p.hover)))
-            .child(div().size(px(12.)).rounded_full().bg(knob))
-            .on_click(move |_, window, cx| toggle(window, cx))
-            .into_any_element()
-    };
+    let track_bg = if on { p.accent } else { settings_switch_off(p) };
+    let thumb = div()
+        .size(px(17.))
+        .rounded_full()
+        .bg(rgb(0xffffff))
+        .shadow(vec![BoxShadow {
+            color: rgba(0x0000004d).into(),
+            offset: point(px(0.), px(1.)),
+            blur_radius: px(2.),
+            spread_radius: px(0.),
+        }]);
     h_flex()
-        .gap_3()
+        .id(id)
+        .role(Role::Button)
+        .aria_toggled(if on { Toggled::True } else { Toggled::False })
+        .w(px(36.))
+        .h(px(21.))
+        .px(px(2.))
+        .flex_shrink_0()
         .items_center()
-        // (the box is as wide as the longer of the two words: if it changed with the switch, the words beside the control would wrap
-        // anew and the row would jump. The other word is there for its width only: unseen, and no height)
-        .child(
-            v_flex()
-                .items_end()
-                .text_sm()
-                .text_color(p.text_secondary)
-                .whitespace_nowrap()
-                .child(if on { t!("Açık") } else { t!("Kapalı") })
-                .child(div().h(px(0.)).overflow_hidden().invisible().child(if on { t!("Kapalı") } else { t!("Açık") })),
-        )
-        .child(track)
+        .rounded_full()
+        .bg(track_bg)
+        .cursor_pointer()
+        // Tab reaches the switch, Enter / Space flips it
+        .tab_index(0)
+        .when(on, |d| d.justify_end())
+        .when(!on, |d| d.justify_start())
+        .child(thumb)
+        .on_click(move |_, window, cx| toggle(window, cx))
         .into_any_element()
 }
 
@@ -1508,21 +1523,23 @@ fn icon_variant_dropdown(p: &Palette) -> Option<AnyElement> {
 }
 
 pub(crate) fn button(id: impl Into<ElementId>, p: &Palette, label: impl Into<SharedString>, run: impl Fn(&mut Window, &mut App) + 'static) -> AnyElement {
+    let hover_bg = settings_segment_bg(p);
     div()
         .id(id)
-        .h(px(32.))
-        .px_4()
+        .h(px(28.))
+        .px(px(12.))
         .flex()
         .items_center()
-        .rounded(theme::RADIUS_SM)
-        .bg(p.hover)
+        .rounded_full()
+        .bg(settings_capsule_fill(p))
         .border_1()
-        .border_color(p.border)
+        .border_color(settings_glass_edge(p))
         .text_sm()
+        .text_color(p.text)
         .cursor_pointer()
         // Tab reaches the button, Enter / Space presses it
         .tab_index(0)
-        .hover(|s| s.bg(p.pressed))
+        .hover(move |s| s.bg(hover_bg))
         .active(|s| s.opacity(0.8))
         .child(label.into())
         .on_click(move |_, window, cx| run(window, cx))
@@ -1532,9 +1549,10 @@ pub(crate) fn button(id: impl Into<ElementId>, p: &Palette, label: impl Into<Sha
 pub(crate) fn icon_button(id: impl Into<ElementId>, p: &Palette, icon: L, tip: impl Into<SharedString>, run: impl Fn(&mut Window, &mut App) + 'static) -> AnyElement {
     let tip: SharedString = tip.into();
     let dark = p.dark;
+    let hover_bg = settings_segment_bg(p);
     let base = div()
         .id(id)
-        .size(px(32.))
+        .size(px(28.))
         .flex()
         .items_center()
         .justify_center()
@@ -1546,11 +1564,11 @@ pub(crate) fn icon_button(id: impl Into<ElementId>, p: &Palette, icon: L, tip: i
             .bg(crate::liquid::dropdown_fill(dark, false))
             .hover(move |s| s.bg(crate::liquid::dropdown_fill(dark, true)))
     } else {
-        base.rounded(theme::RADIUS_SM)
-            .bg(p.hover)
+        base.rounded_full()
+            .bg(settings_capsule_fill(p))
             .border_1()
-            .border_color(p.border)
-            .hover(|s| s.bg(p.pressed))
+            .border_color(settings_glass_edge(p))
+            .hover(move |s| s.bg(hover_bg))
     };
     styled
         .tooltip(move |_, cx| rf_ui::tooltip::text(&tip, cx))
@@ -1579,51 +1597,283 @@ pub(crate) fn card_body(p: &Palette, icon: L, title: SharedString, desc: Option<
     card_body_marked(p, icon, title, false, desc, control)
 }
 
+// ---------------------------------------------------------------- row grouping inside Settings
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RowKind {
+    Break,
+    Groupable,
+    Heading,
+    Empty,
+}
+
+thread_local! {
+    /// True while building elements for the Settings page (not external callers like ferry/addons/layout_panel).
+    static IN_SETTINGS_PAGE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Set by `GroupTag::request_layout` during `GroupedList`'s per-child layout pass.
+    static GROUP_MARK: std::cell::Cell<RowKind> = const { std::cell::Cell::new(RowKind::Break) };
+}
+
+fn in_settings_page() -> bool {
+    IN_SETTINGS_PAGE.with(|c| c.get())
+}
+
+fn with_settings_page<T>(f: impl FnOnce() -> T) -> T {
+    let prev = IN_SETTINGS_PAGE.with(|c| c.replace(true));
+    let out = f();
+    IN_SETTINGS_PAGE.with(|c| c.set(prev));
+    out
+}
+
+/// Zero-size marker element embedded in `shell`, `section`, and `group_heading` so `GroupedList`
+/// recognises groupable rows and headings even after `appearance()` reorders or `page_parts()` slices.
+struct GroupTag(RowKind);
+
+impl IntoElement for GroupTag {
+    type Element = Self;
+    fn into_element(self) -> Self {
+        self
+    }
+}
+
+impl Element for GroupTag {
+    type RequestLayoutState = ();
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(&mut self, _: Option<&GlobalElementId>, _: Option<&InspectorElementId>, window: &mut Window, cx: &mut App) -> (LayoutId, ()) {
+        let kind = self.0;
+        GROUP_MARK.with(|m| {
+            if m.get() == RowKind::Break {
+                m.set(kind);
+            }
+        });
+        let id = window.request_layout(Style { size: Size::default(), ..Default::default() }, [], cx);
+        (id, ())
+    }
+
+    fn prepaint(&mut self, _: Option<&GlobalElementId>, _: Option<&InspectorElementId>, _: Bounds<Pixels>, _: &mut (), _: &mut Window, _: &mut App) {}
+
+    fn paint(&mut self, _: Option<&GlobalElementId>, _: Option<&InspectorElementId>, _: Bounds<Pixels>, _: &mut (), _: &mut (), _: &mut Window, _: &mut App) {}
+}
+
+/// Vertical column of Settings elements that wraps consecutive `RowKind::Groupable` rows into
+/// a single translucent rounded glass group with hairline dividers between rows.
+struct GroupedList {
+    group_bg: Hsla,
+    group_edge: Hsla,
+    hairline: Hsla,
+    children: Vec<AnyElement>,
+}
+
+impl GroupedList {
+    fn new(p: &Palette, children: Vec<AnyElement>) -> Self {
+        Self { group_bg: settings_group_bg(p), group_edge: settings_group_edge(p), hairline: settings_hairline(p), children }
+    }
+}
+
+struct GroupedLayoutState {
+    kinds: Vec<RowKind>,
+    row_ids: Vec<LayoutId>,
+}
+
+impl IntoElement for GroupedList {
+    type Element = Self;
+    fn into_element(self) -> Self {
+        self
+    }
+}
+
+impl Element for GroupedList {
+    type RequestLayoutState = GroupedLayoutState;
+    type PrepaintState = Vec<Bounds<Pixels>>;
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(&mut self, _: Option<&GlobalElementId>, _: Option<&InspectorElementId>, window: &mut Window, cx: &mut App) -> (LayoutId, GroupedLayoutState) {
+        let mut kinds = Vec::with_capacity(self.children.len());
+        let mut raw_ids = Vec::with_capacity(self.children.len());
+        for child in &mut self.children {
+            GROUP_MARK.with(|m| m.set(RowKind::Break));
+            let id = child.request_layout(window, cx);
+            kinds.push(GROUP_MARK.with(|m| m.get()));
+            raw_ids.push(id);
+        }
+        let mut row_ids = Vec::with_capacity(self.children.len());
+        let mut prev: Option<RowKind> = None;
+        for (&raw_id, &kind) in raw_ids.iter().zip(kinds.iter()) {
+            let gap = if kind == RowKind::Empty {
+                px(0.)
+            } else {
+                match (prev, kind) {
+                    (None, _) => px(0.),
+                    (Some(RowKind::Groupable), RowKind::Groupable) => px(0.),
+                    (Some(RowKind::Heading), RowKind::Groupable) => px(0.),
+                    (Some(RowKind::Heading), RowKind::Heading) => px(0.),
+                    (Some(_), RowKind::Heading) => px(14.),
+                    _ => px(12.),
+                }
+            };
+            if kind != RowKind::Empty {
+                prev = Some(kind);
+            }
+            let wrap_id = window.request_layout(
+                Style {
+                    display: Display::Flex,
+                    flex_direction: FlexDirection::Column,
+                    size: Size { width: relative(1.).into(), height: Length::Auto },
+                    margin: Edges { top: gap, right: px(0.).into(), bottom: px(0.).into(), left: px(0.).into() },
+                    ..Default::default()
+                },
+                [raw_id],
+                cx,
+            );
+            row_ids.push(wrap_id);
+        }
+        let container_id = window.request_layout(
+            Style {
+                display: Display::Flex,
+                flex_direction: FlexDirection::Column,
+                size: Size { width: relative(1.).into(), height: Length::Auto },
+                ..Default::default()
+            },
+            row_ids.iter().copied(),
+            cx,
+        );
+        (container_id, GroupedLayoutState { kinds, row_ids })
+    }
+
+    fn prepaint(&mut self, _: Option<&GlobalElementId>, _: Option<&InspectorElementId>, _: Bounds<Pixels>, state: &mut GroupedLayoutState, window: &mut Window, cx: &mut App) -> Vec<Bounds<Pixels>> {
+        let bounds: Vec<Bounds<Pixels>> = state.row_ids.iter().map(|id| window.layout_bounds(*id)).collect();
+        for child in &mut self.children {
+            child.prepaint(window, cx);
+        }
+        bounds
+    }
+
+    fn paint(&mut self, bounds: Bounds<Pixels>, _: Option<&GlobalElementId>, _: Option<&InspectorElementId>, state: &mut GroupedLayoutState, child_bounds: &mut Vec<Bounds<Pixels>>, window: &mut Window, cx: &mut App) {
+        let left = bounds.left();
+        let right = bounds.right();
+        let width = (right - left).max(px(0.));
+        // Collect contiguous runs of RowKind::Groupable (skipping RowKind::Empty inside a run).
+        let mut run: Vec<usize> = Vec::new();
+        let flush = |run: &mut Vec<usize>, window: &mut Window, group_bg: Hsla, group_edge: Hsla, hairline: Hsla| {
+            let visible: Vec<usize> = run.iter().copied().filter(|&i| child_bounds[i].size.height > px(0.)).collect();
+            run.clear();
+            if let (Some(&first), Some(&last)) = (visible.first(), visible.last()) {
+                let top = child_bounds[first].top();
+                let bottom = child_bounds[last].bottom();
+                if bottom > top {
+                    window.paint_quad(gpui::quad(
+                        Bounds::from_corners(point(left, top), point(right, bottom)),
+                        Corners::all(SETTINGS_GROUP_RADIUS),
+                        group_bg,
+                        Edges::all(px(1.)),
+                        group_edge,
+                        BorderStyle::default(),
+                    ));
+                    for &idx in visible.iter().skip(1) {
+                        window.paint_quad(gpui::fill(
+                            Bounds::new(point(left + px(14.), child_bounds[idx].top()), size((width - px(28.)).max(px(0.)), px(1.))),
+                            hairline,
+                        ));
+                    }
+                }
+            }
+        };
+        for (i, &kind) in state.kinds.iter().enumerate() {
+            match kind {
+                RowKind::Groupable => run.push(i),
+                RowKind::Empty => {}
+                RowKind::Break | RowKind::Heading => flush(&mut run, window, self.group_bg, self.group_edge, self.hairline),
+            }
+        }
+        flush(&mut run, window, self.group_bg, self.group_edge, self.hairline);
+        for child in &mut self.children {
+            child.paint(window, cx);
+        }
+    }
+}
+
 /// [`card_body`], with the "Experimental" pill after the title when `experimental` (an add-on that says so in `addons.json`).
 pub(crate) fn card_body_marked(p: &Palette, icon: L, title: SharedString, experimental: bool, desc: Option<SharedString>, control: Option<AnyElement>) -> Div {
     note_setting_marked(&title, desc.as_deref(), experimental);
     let marked = title.clone();
-    let row = h_flex()
-        .min_h(px(64.))
-        .px(space::LG)
-        .py(space::MD)
-        .gap_x(space::LG)
-        .gap_y(space::SM)
-        .items_center()
-        .flex_wrap()
+    let grouped = in_settings_page();
+    let words = v_flex()
+        .flex_1()
+        .min_w(px(WORDS_MIN))
+        .gap(px(2.))
         .child(
-            // (the picture and the words stay together: it is the control that wraps)
             h_flex()
-                .flex_1()
-                .min_w(px(WORDS_MIN + 34.))
-                .gap(space::LG)
+                .gap_2()
                 .items_center()
-                .child(Icon::new(icon).size(icon::LG).text_color(p.text))
                 .child(
-                    v_flex()
-                        .flex_1()
+                    div()
+                        .text_size(if grouped { px(13.) } else { typography::BODY.size })
+                        .when(!crate::i18n::active().is_rtl(), |d| d.flex_1())
                         .min_w_0()
-                        .gap(space::XXS)
-                        .child(
-                            h_flex()
-                                .gap_2()
-                                .items_center()
-                                // (the title wraps inside the words' room: a long one, as the dock's ignored-apps row has, otherwise
-                                // stands on one line under the control and off the card, issue 3554)
-                                .child(typography::BODY.apply(div()).when(!crate::i18n::active().is_rtl(), |d| d.flex_1()).min_w_0().whitespace_normal().child(title.clone()))
-                                // (a setting the running version added or renamed, design 4.3, M31: the Overview lists them)
-                                .when(crate::settings_overview::is_new_title(&title), |r| r.child(div().flex_shrink_0().size(px(6.)).rounded_full().bg(p.accent)))
-                                .when(experimental, |r| r.child(experimental_pill(p))),
-                        )
-                        .children(desc.map(|d| desc_view(p, title.clone(), d))),
-                ),
+                        .whitespace_normal()
+                        .text_color(p.text)
+                        .child(title.clone()),
+                )
+                .when(crate::settings_overview::is_new_title(&title), |r| r.child(div().flex_shrink_0().size(px(6.)).rounded_full().bg(p.accent)))
+                .when(experimental, |r| r.child(experimental_pill(p))),
         )
-        .children(control.map(beside));
+        .children(desc.map(|d| desc_view(p, title.clone(), d)));
+    let row = if grouped {
+        h_flex()
+            .min_h(px(42.))
+            .px(px(14.))
+            .py(px(8.))
+            .gap_x(px(12.))
+            .gap_y(px(4.))
+            .items_center()
+            .flex_wrap()
+            .child(words)
+            .children(control.map(beside))
+    } else {
+        h_flex()
+            .min_h(px(64.))
+            .px(space::LG)
+            .py(space::MD)
+            .gap_x(space::LG)
+            .gap_y(space::SM)
+            .items_center()
+            .flex_wrap()
+            .child(
+                h_flex()
+                    .flex_1()
+                    .min_w(px(WORDS_MIN + 34.))
+                    .gap(space::LG)
+                    .items_center()
+                    .child(Icon::new(icon).size(icon::LG).text_color(p.text))
+                    .child(words),
+            )
+            .children(control.map(beside))
+    };
     found_mark(&marked, p, row)
 }
 
 pub(crate) fn shell(p: &Palette) -> Div {
-    v_flex().w_full().rounded(theme::RADIUS).bg(p.hover).border(tokens::BORDER).border_color(p.border)
+    if in_settings_page() {
+        v_flex().w_full().child(GroupTag(RowKind::Groupable))
+    } else {
+        v_flex().w_full().rounded(theme::RADIUS).bg(p.hover).border(tokens::BORDER).border_color(p.border)
+    }
 }
 
 /// One setting row.
@@ -1747,28 +1997,40 @@ fn expander(key: &'static str, p: &Palette, icon: L, title: &str, desc: Option<&
     let body = expander_head(key, p, icon, title, desc, control, open);
     // (a search looks inside closed expanders too)
     let kids = if open || collecting() { Some(expander_kids(key, children)) } else { None };
-    shell(p).child(body).when_some(kids.filter(|_| open), |d, kids| d.child(div().h(px(1.)).bg(p.divider)).child(v_flex().py_1().children(kids))).into_any_element()
+    let grouped = in_settings_page();
+    let div_color = if grouped { settings_hairline(p) } else { p.divider };
+    shell(p)
+        .child(body)
+        .when_some(kids.filter(|_| open), |d, kids| {
+            let mut inner = v_flex().w_full();
+            for kid in kids {
+                inner = inner.child(div().when(grouped, |d| d.mx(px(14.))).h(px(1.)).bg(div_color)).child(kid);
+            }
+            d.child(inner)
+        })
+        .into_any_element()
 }
 
 /// The header of an expander: its row, with the control (if any) and the chevron at the right.
 fn expander_head(key: &'static str, p: &Palette, icon: L, title: &str, desc: Option<&str>, control: Option<AnyElement>, open: bool) -> Stateful<Div> {
+    let grouped = in_settings_page();
     let chevron = div()
         .id(SharedString::from(format!("exp-chev-{key}")))
-        .size(px(28.))
+        .size(px(24.))
         .flex()
         .items_center()
         .justify_center()
-        .rounded(theme::RADIUS_SM)
-        .child(Icon::new(if open { L::ChevronUp } else { L::ChevronDown }).size(icon::SM));
+        .child(Icon::new(if open { L::ChevronUp } else { L::ChevronDown }).size(icon::SM).text_color(p.text_secondary));
     // The whole header opens and closes the card, as Windows 11's own Settings do (issue 392: only the small arrow did). A control
     // in the header (a switch, a list) keeps its press to itself, or using it would also open or close the card.
     let control = control.map(|c| div().on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation()).child(c));
     let header_control = h_flex().gap_2().items_center().children(control).child(chevron).into_any_element();
+    let hover_bg = if grouped { settings_pill_fill(p) } else { p.pressed };
     div()
         .id(SharedString::from(format!("exp-head-{key}")))
-        .rounded(theme::RADIUS)
+        .rounded(if grouped { SETTINGS_ROW_RADIUS } else { theme::RADIUS })
         .cursor_pointer()
-        .hover(|s| s.bg(p.pressed))
+        .hover(move |s| s.bg(hover_bg))
         .on_click(move |_, window, cx| {
             let u = ui(cx);
             if !u.open.remove(key) {
@@ -1928,31 +2190,40 @@ pub(crate) fn need_expander(
     if !open {
         return shell(p).child(body).into_any_element();
     }
+    let grouped = in_settings_page();
+    let indent = if grouped { 28. } else { 56. };
     let mut rows = Vec::with_capacity(kids.len() + 1);
     if !met && kids.iter().any(|k| k.needs_parent) {
-        rows.push(turn_on_line(p, SharedString::from(format!("exp-on-{key}")), 56., line, label, turn_on));
+        rows.push(turn_on_line(p, SharedString::from(format!("exp-on-{key}")), indent, line, label, turn_on));
     }
     rows.extend(kids.into_iter().map(|k| if !met && k.needs_parent { inert_row(k.row) } else { k.row }));
-    shell(p).child(body).child(div().h(px(1.)).bg(p.divider)).child(v_flex().py_1().children(rows)).into_any_element()
+    let div_color = if grouped { settings_hairline(p) } else { p.divider };
+    let mut inner = v_flex().w_full();
+    for row in rows {
+        inner = inner.child(div().when(grouped, |d| d.mx(px(14.))).h(px(1.)).bg(div_color)).child(row);
+    }
+    shell(p).child(body).child(inner).into_any_element()
 }
 
-/// A child row inside an expander (no icon, indented like Files).
+/// A child row inside an expander (no icon, indented).
 pub(crate) fn sub(p: &Palette, title: &str, desc: Option<&str>, control: AnyElement) -> AnyElement {
     note_setting(title, desc);
+    let grouped = in_settings_page();
     let row = h_flex()
-        .min_h(px(48.))
-        .pl(px(56.))
-        .pr_4()
-        .py_2()
-        .gap_x_4()
-        .gap_y_2()
+        .min_h(px(if grouped { 42. } else { 48. }))
+        .pl(px(if grouped { 28. } else { 56. }))
+        .pr(px(if grouped { 14. } else { 16. }))
+        .py(px(if grouped { 8. } else { 8. }))
+        .gap_x(px(12.))
+        .gap_y(px(4.))
         .items_center()
         .flex_wrap()
         .child(
             v_flex()
                 .flex_1()
                 .min_w(px(WORDS_MIN))
-                .child(div().min_w_0().whitespace_normal().text_sm().child(title.to_string()))
+                .gap(px(2.))
+                .child(div().min_w_0().whitespace_normal().text_size(px(13.)).text_color(p.text).child(title.to_string()))
                 .children(desc.map(|d| desc_view(p, SharedString::new(title), SharedString::new(d)))),
         )
         .child(beside(control));
@@ -2032,27 +2303,40 @@ fn toolbar_icon_of(key: &str) -> L {
 pub(crate) fn section(p: &Palette, title: &str) -> AnyElement {
     // (the sub-page's own title says it already)
     if CURRENT_PART.with(|c| c.get()).is_some_and(|sub| heading_repeats(title, crate::i18n::t(nav::info(sub).shown_name()))) {
-        return div().into_any_element();
+        return div().when(in_settings_page(), |d| d.child(GroupTag(RowKind::Empty))).into_any_element();
     }
     group_heading(p, title)
 }
 
 /// A group's heading, drawn whatever the page is called ([`section`] leaves out one that repeats the page's name).
 fn group_heading(p: &Palette, title: &str) -> AnyElement {
-    typography::LABEL.apply(div()).pt_5().pb(space::XS).text_color(p.text).child(title.to_string()).into_any_element()
+    div()
+        .when(in_settings_page(), |d| d.child(GroupTag(RowKind::Heading)))
+        .pt(px(6.))
+        .pb(px(8.))
+        .pl(px(2.))
+        .text_size(px(13.))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(p.text)
+        .child(title.to_string())
+        .into_any_element()
 }
 
 fn link_row(p: &Palette, id: &'static str, icon: L, title: &str, desc: Option<&str>, run: impl Fn(&mut Window, &mut App) + 'static) -> AnyElement {
+    let grouped = in_settings_page();
+    let hover_bg = if grouped { settings_pill_fill(p) } else { p.pressed };
     shell(p)
         .id(id)
-        .hover(|s| s.bg(p.pressed))
+        .cursor_pointer()
+        .when(grouped, |d| d.rounded(SETTINGS_ROW_RADIUS))
+        .hover(move |s| s.bg(hover_bg))
         .on_click(move |_, window, cx| run(window, cx))
         .child(card_body(
             p,
             icon,
             title.to_string().into(),
             desc.map(|d| d.to_string().into()),
-            Some(Icon::new(L::SquareArrowOutUpRight).size(icon::SM).text_color(p.text_secondary).into_any_element()),
+            Some(Icon::new(if grouped { L::ChevronRight } else { L::SquareArrowOutUpRight }).size(icon::SM).text_color(p.text_secondary).into_any_element()),
         ))
         .into_any_element()
 }
@@ -2144,8 +2428,11 @@ pub fn render(p: &Palette, window: &mut Window, cx: &mut App, lens_owner: bool, 
                     body.push(crate::settings_changed::chips(p, None, None));
                     body.extend(crate::settings_overview::page(p, &s, cx));
                 } else {
-                    body.extend(build_sub(sub, p, &s, cx));
-                    body.extend(related_rows(p, sub));
+                    body.extend(with_settings_page(|| {
+                        let mut b = build_sub(sub, p, &s, cx);
+                        b.extend(related_rows(p, sub));
+                        b
+                    }));
                     // every sub-page carries its own reset (issue 2143); a page with nothing of its own (tags, organizer,
                     // speed) still gets it, and the confirmation says there is nothing to do
                     body.push(reset_card(p, sub));
@@ -2159,18 +2446,20 @@ pub fn render(p: &Palette, window: &mut Window, cx: &mut App, lens_owner: bool, 
         if searchable || filter.is_some() {
             rows.push(crate::settings_changed::chips(p, filter, filter_page));
         }
-        rows.extend(if !searchable && filter == Some(crate::settings_changed::Filter::Changed) {
-            // (the Changed view, design 4.6: each row with its value, its default and its own reset)
-            crate::settings_changed::view(p, &s, filter_page)
-        } else if !searchable && filter.is_none() {
-            Vec::new()
-        } else if found.is_empty() && searchable {
-            no_results(p, &all, &query)
-        } else if found.is_empty() {
-            vec![div().pt_4().px_1().text_sm().text_color(p.text_secondary).child(t!("Burada gösterilecek ayar yok.")).into_any_element()]
-        } else {
-            result_rows(p, found, &query)
-        });
+        rows.extend(with_settings_page(|| {
+            if !searchable && filter == Some(crate::settings_changed::Filter::Changed) {
+                // (the Changed view, design 4.6: each row with its value, its default and its own reset)
+                crate::settings_changed::view(p, &s, filter_page)
+            } else if !searchable && filter.is_none() {
+                Vec::new()
+            } else if found.is_empty() && searchable {
+                no_results(p, &all, &query)
+            } else if found.is_empty() {
+                vec![div().pt_4().px_1().text_sm().text_color(p.text_secondary).child(t!("Burada gösterilecek ayar yok.")).into_any_element()]
+            } else {
+                result_rows(p, found, &query)
+            }
+        }));
         let title = match filter {
             Some(f) if !searchable => f.heading_on(filter_page),
             _ => t!("Arama sonuçları").to_string(),
@@ -2267,7 +2556,7 @@ pub fn render(p: &Palette, window: &mut Window, cx: &mut App, lens_owner: bool, 
                                         .left_0()
                                         .size_full(),
                                     )
-                                    .children(body),
+                                    .child(GroupedList::new(p, body)),
                             )
                         })
                         .child(Scrollbar::vertical("settings-scrollbar", scroll, ScrollbarMode::Always)),
@@ -2310,14 +2599,16 @@ fn related_rows(p: &Palette, sub: Sub) -> Vec<AnyElement> {
     if links.is_empty() {
         return Vec::new();
     }
+    let pill_fill = settings_pill_fill(p);
     let mut out = vec![section(p, t!("İlgili ayarlar"))];
     for (i, &(to, title)) in links.iter().enumerate() {
         let shown = crate::i18n::t(title);
         out.push(
             shell(p)
                 .id(("settings-related", i))
+                .rounded(SETTINGS_ROW_RADIUS)
                 .cursor_pointer()
-                .hover(|s| s.bg(p.pressed))
+                .hover(move |s| s.bg(pill_fill))
                 .on_click(move |_, window, cx| {
                     open_place(Place::sub(to), cx);
                     mark_found(shown.to_string(), window, cx);
@@ -2325,14 +2616,13 @@ fn related_rows(p: &Palette, sub: Sub) -> Vec<AnyElement> {
                 })
                 .child(
                     h_flex()
-                        .min_h(px(48.))
-                        .px_4()
-                        .py_2()
-                        .gap_4()
+                        .min_h(px(42.))
+                        .px(px(14.))
+                        .py(px(8.))
+                        .gap_3()
                         .items_center()
-                        .child(Icon::new(nav::info(to).icon).size(icon::MD).text_color(p.text_secondary))
-                        .child(div().flex_1().min_w_0().text_sm().child(shown))
-                        .child(div().flex_shrink_0().text_xs().text_color(p.text_secondary).child(path_text(to)))
+                        .child(div().flex_1().min_w_0().text_size(px(13.)).text_color(p.text).child(shown))
+                        .child(div().flex_shrink_0().text_size(px(11.)).text_color(p.text_secondary).child(path_text(to)))
                         .child(Icon::new(L::ChevronRight).size(icon::SM).text_color(p.text_secondary)),
                 )
                 .into_any_element(),
@@ -2513,44 +2803,34 @@ fn path_row(p: &Palette, cat: Cat, cat_name: &str) -> AnyElement {
         .into_any_element()
 }
 
-/// The pages of the category Settings stands in, as a macOS segmented control at the top of the page.
+/// The pages of the category Settings stands in, as a glass capsule segmented control at the top of the page.
 fn page_pills(p: &Palette, at: Place) -> AnyElement {
     let seg_bg = settings_segment_bg(p);
     let hover_text = p.text;
     h_flex()
         .flex_wrap()
         .self_start()
-        .bg(settings_control_fill(p))
-        .rounded(SETTINGS_CONTROL_RADIUS)
+        .bg(settings_capsule_fill(p))
+        .border_1()
+        .border_color(settings_glass_edge(p))
+        .rounded_full()
         .p(px(2.))
         .gap(px(2.))
-        .mb(px(8.))
+        .mb(px(6.))
         .children(nav::subs(at.cat).into_iter().enumerate().map(|(j, info)| {
             let sub = info.sub;
             let on = at.sub == Some(sub);
             div()
                 .id(("set-nav-pill", j))
-                .h(px(24.))
+                .h(px(26.))
                 .px(px(12.))
                 .flex()
                 .items_center()
-                .rounded(px(5.))
+                .rounded_full()
                 .text_xs()
                 .whitespace_nowrap()
                 .cursor_pointer()
-                .when(on, |d| {
-                    let d = d.bg(seg_bg).font_weight(FontWeight::MEDIUM).text_color(p.text);
-                    if !p.dark {
-                        d.shadow(vec![BoxShadow {
-                            color: rgba(0x00000024).into(),
-                            offset: point(px(0.), px(1.)),
-                            blur_radius: px(2.),
-                            spread_radius: px(0.),
-                        }])
-                    } else {
-                        d
-                    }
-                })
+                .when(on, |d| d.bg(seg_bg).font_weight(FontWeight::MEDIUM).text_color(p.text))
                 .when(!on, |d| d.text_color(p.text_secondary).hover(move |s| s.text_color(hover_text)))
                 .on_click(move |_, window, cx| {
                     open_place(Place::sub(sub), cx);

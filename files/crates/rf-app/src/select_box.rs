@@ -108,7 +108,7 @@ fn popup_moved_for(key: &SharedString, owner: AnyWindowHandle, field: Bounds<Pix
 
 /// The field. `choices` is asked when it is clicked.
 pub fn select_box(id: impl Into<SharedString>, p: &Palette, label: impl Into<SharedString>, choices: impl Fn(&App) -> Vec<Choice> + 'static) -> AnyElement {
-    select_box_h(id, p, label, 32., choices)
+    select_box_h(id, p, label, 28., choices)
 }
 
 /// [`select_box`] at a given height (to line up with other controls in a row).
@@ -124,18 +124,18 @@ pub fn select_box_fill(id: impl Into<SharedString>, p: &Palette, label: impl Int
 }
 
 /// The smallest and the largest width of a field that sizes itself.
-pub const MIN_W: f32 = 180.0;
-const MAX_W: f32 = 320.0;
+pub const MIN_W: f32 = 108.0;
+const MAX_W: f32 = 300.0;
 
 fn field(id: impl Into<SharedString>, p: &Palette, label: impl Into<SharedString>, height: f32, fill: bool, choices: impl Fn(&App) -> Vec<Choice> + 'static) -> AnyElement {
     let key: SharedString = id.into();
     let bounds = Rc::new(Cell::new(Bounds::<Pixels>::default()));
     let seen = bounds.clone();
-    let base = h_flex().id(ElementId::Name(key.clone())).relative().h(px(height)).gap_2().items_center().text_sm().cursor_pointer()
+    let base = h_flex().id(ElementId::Name(key.clone())).relative().h(px(height)).gap(px(6.)).items_center().text_sm().cursor_pointer()
         // Tab reaches the field, Enter / Space opens it
         .tab_index(0);
     let base = if fill { base.w_full().min_w_0() } else { base.min_w(px(MIN_W)).max_w(px(MAX_W)) };
-    // over glass: a capsule with a chevron-down, a wash of white or black and no border; otherwise the bordered field
+    // over glass: a capsule with a chevron-down, a wash of white or black and no border; otherwise a quiet glass capsule pop-up button
     let (field, chevron) = if p.liquid {
         let dark = p.dark;
         (
@@ -143,7 +143,10 @@ fn field(id: impl Into<SharedString>, p: &Palette, label: impl Into<SharedString
             L::ChevronDown,
         )
     } else {
-        (base.px_3().rounded(theme::RADIUS_SM).bg(p.hover).border_1().border_color(p.border).hover(|s| s.border_color(p.text_tertiary)), L::ChevronsUpDown)
+        let fill_bg: Hsla = if p.dark { rgba(0xffffff0d).into() } else { rgba(0xffffff61).into() };
+        let hover_bg: Hsla = if p.dark { rgba(0xffffff1a).into() } else { rgba(0xffffff99).into() };
+        let edge: Hsla = if p.dark { rgba(0xffffff33).into() } else { rgba(0xffffffd9).into() };
+        (base.px(px(12.)).rounded_full().bg(fill_bg).border_1().border_color(edge).hover(move |s| s.bg(hover_bg)), L::ChevronsUpDown)
     };
     let key_seen = key.clone();
     field
