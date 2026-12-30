@@ -304,6 +304,8 @@ impl Ops {
         self.ops.iter().rev().find(|o| o.phase == OpPhase::Running).map(|o| (o.id, o.title.clone(), percent_of(o.done, o.total, o.bytes.get())))
     }
 
+    pub(crate) fn needs_attention(&self) -> bool { self.unseen_failure }
+
     pub fn running(&self) -> usize {
         self.ops.iter().filter(|o| o.phase == OpPhase::Running).count()
     }

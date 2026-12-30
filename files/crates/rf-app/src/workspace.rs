@@ -57,6 +57,7 @@ mod drive_picker;
 // the bookmarks bar under the address bar (setting `bookmarks_bar`, issue 694)
 #[path = "bookmarks_bar.rs"]
 mod bookmarks_bar;
+mod finder_toolbar;
 
 /// Payload while a pinned sidebar entry is dragged (reordering).
 #[derive(Clone)]
@@ -82,6 +83,16 @@ impl Render for PinDrag {
             .shadow_md()
             .child(self.title.clone())
     }
+}
+
+fn start_tab_drag(drag: &TabDrag, cursor_offset: Point<Pixels>, window: &mut Window, cx: &mut App) -> Entity<TabDrag> {
+    TAB_DRAGGED.store(drag.ix as isize, std::sync::atomic::Ordering::Relaxed);
+    let dark = Palette::for_window(window).dark;
+    let hwnd = crate::look::window::hwnd_of(window);
+    let handle = window.window_handle();
+    let display = window.display(cx).map(|display| display.id());
+    show_tab_drag_popup(drag.clone(), cursor_offset, hwnd, handle, display, dark, cx);
+    cx.new(|_| drag.clone())
 }
 
 /// A separate payload keeps the virtual bin out of bookmark and folder drop handlers.
@@ -264,6 +275,16 @@ fn tab_bar_snap_hit(cursor: (i32, i32), client_rect: [i32; 4], scale: f32, butto
 /// (issue 4285; before, only its top band took the tab).
 /// `already_snapped` adds hysteresis as [`tab_bar_snap_hit`] does: 16 px around, and 20 px more into the window, as the strip's
 /// band reaches 20 px further down, so the tab tears back out once the pointer is over the file list.
+fn finder_tab_snap_hit(cursor: (i32, i32), rect: [i32; 4], scale: f32, buttons: f32, tabs: bool, snapped: bool) -> bool {
+    let y = (cursor.1 - rect[1]) as f32 / scale;
+    let x = (cursor.0 - rect[0]) as f32 / scale;
+    let toolbar = f32::from(finder::TOOLBAR);
+    let bottom = toolbar + if tabs { 32. } else { 0. };
+    let left = if snapped { -16. } else { 0. };
+    let right = (rect[2] - rect[0]) as f32 / scale - if y < toolbar { buttons } else { 0. };
+    y >= left && y < bottom - left && x >= left && x < right - left
+}
+
 fn tab_column_snap_hit(
     cursor: (i32, i32), win_rect: [i32; 4], scale: f32, column_w: f32, buttons_w: f32, bar_h: f32, already_snapped: bool,
 ) -> bool {
@@ -669,6 +690,7 @@ fn show_tab_drag_popup(
                         let ws = t_ws.read(cx);
                         let keep = match ws.tab_column_w(cx) {
                             Some(column_w) => tab_column_snap_hit(c, r, scale, column_w, ws.tab_bar_buttons_w, ws.tab_bar_h, true),
+                            None if ws.finder_window(cx) => finder_tab_snap_hit(c, r, scale, ws.tab_bar_buttons_w, ws.tabs.len() > 1, true),
                             None => tab_bar_snap_hit(c, r, scale, ws.tab_bar_buttons_w, true),
                         };
                         if keep {
@@ -709,6 +731,7 @@ fn show_tab_drag_popup(
                         };
                         let over_tabs = match column_w {
                             Some(w) => tab_column_snap_hit(c, r, t_scale, w, buttons_w, bar_h, false),
+                            None if t_ws.read(cx).finder_window(cx) => finder_tab_snap_hit(c, r, t_scale, buttons_w, t_ws.read(cx).tabs.len() > 1, false),
                             None => tab_bar_snap_hit(c, r, t_scale, buttons_w, false),
                         };
                         if over_tabs {
@@ -3891,7 +3914,7 @@ impl Workspace {
         let tree = self.tree_focus(cx);
         let dual = self.tabs[self.active].right.is_some();
         // (the sidebar's places are the stop when it shows no folder tree)
-        let places = self.sidebar_open && tree.is_none();
+        let places = self.sidebar_open && tree.is_none() && !self.sidebar_kb_rows.borrow().is_empty();
         let here = if self.tabbar_focus.is_focused(window) {
             Ring::Tabs
         } else if tree.as_ref().is_some_and(|f| f.is_focused(window)) {
@@ -3906,7 +3929,8 @@ impl Workspace {
         if self.editing_address {
             self.finish_address_edit();
         }
-        match next_ring(here, forward, !self.tabs_vertical, tree.is_some(), places, dual) {
+        let top_tabs = !self.tabs_vertical && (!self.finder_window(cx) || self.tabs.len() > 1);
+        match next_ring(here, forward, top_tabs, tree.is_some(), places, dual) {
             Ring::Tabs => {
                 self.tabbar_cursor = self.active;
                 window.focus(&self.tabbar_focus, cx);
@@ -6436,6 +6460,35 @@ impl Workspace {
         crate::fluent_menu::is_open(cx) || crate::flyout::is_open(cx) || self.ops.read(cx).open
     }
 
+    fn finder_window(&self, cx: &App) -> bool {
+        let prefs = cx.global::<crate::settings::Settings>();
+        !prefs.windows_file_explorer_theme && !prefs.compact_window && self.compact.is_none() && self.picker.is_none()
+    }
+
+    fn render_finder_tabs(&mut self, p: &Palette, side_used: f32, window: &Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+        self.tab_bar_buttons_w = titlebar_buttons_width(window.is_fullscreen());
+        self.tab_bar_h = f32::from(finder::TOOLBAR);
+        self.tab_strip_start_x = side_used;
+        self.tab_strip_end_x = side_used;
+        if self.tabs_vertical || self.tabs.len() < 2 {
+            self.tab_widths.clear();
+            return None;
+        }
+        let gap = 4.;
+        let width = (self.viewport_w - side_used - TITLEBAR_NEW_TAB_SIZE - 2. * gap).max(0.);
+        let (tabs, plus) = self.render_top_tab_strip(p, width, gap, window, cx);
+        self.tab_strip_end_x = tab_strip_end_x(side_used, gap, width, &self.tab_widths);
+        self.tab_strip_gap = gap;
+        Some(h_flex().id("finder-tabs").h(px(32.)).flex_shrink_0().min_w_0().items_end()
+            .border_b_1().border_color(p.divider)
+            .child(tabs).child(plus)
+            .on_drop(cx.listener(|this, drag: &TabDrag, window, cx| {
+                hide_tab_drag_popup(cx);
+                let last = this.tabs.len().saturating_sub(1);
+                this.move_tab(drag.ix, last, window, cx);
+            })).into_any_element())
+    }
+
     /// The strip of tabs across the title bar (issue 1790: not built while the tabs stand in the column at the left).
     fn render_top_tab_strip(
         &mut self,
@@ -6512,7 +6565,7 @@ impl Workspace {
             .then(|| self.tabbar_cursor.min(self.tabs.len().saturating_sub(1)));
         // Maximized: the strip above the tabs is theirs (Settings > "Tabs reach the top of the screen"), so the pointer thrown to the top
         // edge lands on a tab, as in browsers. How high that strip is: the row's height less the tab and the 2 px under it.
-        let reach_top = window.is_maximized() && cx.global::<crate::settings::Settings>().tabs_reach_top;
+        let reach_top = window.is_maximized() && !self.finder_window(cx) && cx.global::<crate::settings::Settings>().tabs_reach_top;
         let row_h = f32::from(theme::titlebar_h());
         // tabs of folders with the same name: each gets a folder above it that tells them apart (issue 243)
         let hints = tab_hints(&self.tabs.iter().map(|t| t.view().read(cx).location().path().map(Path::to_path_buf)).collect::<Vec<_>>());
@@ -6824,15 +6877,7 @@ impl Workspace {
                         let over = ev.bounds.contains(&ev.event.position);
                         this.drag_over_tab(i, over, window, cx);
                     }))
-                    .on_drag(drag, |d: &TabDrag, cursor_offset, window, cx| {
-                        TAB_DRAGGED.store(d.ix as isize, std::sync::atomic::Ordering::Relaxed);
-                        let dark = Palette::for_window(window).dark;
-                        let owner_hwnd = crate::look::window::hwnd_of(window);
-                        let owner_handle = window.window_handle();
-                        let display_id = window.display(cx).map(|disp| disp.id());
-                        show_tab_drag_popup(d.clone(), cursor_offset, owner_hwnd, owner_handle, display_id, dark, cx);
-                        cx.new(|_| d.clone())
-                    })
+                    .on_drag(drag, start_tab_drag)
                     // The drop marker of a tab that carries the glass lens must not change its box: the lens is measured from the box, and a
                     // 2 px left border made the pill jump and narrow while a dragged tab hovered the selected one. It gets a tint instead.
                     .drag_over::<TabDrag>(move |s, _, _, _| if lens_tab { s.bg(accent.opacity(0.22)) } else { s.border_l_2().border_color(accent) })
@@ -8576,7 +8621,7 @@ impl Workspace {
 
     /// Navigation row: back / forward / up / refresh, the Omnibar (one box for path, search and
     /// commands, like Files) and the Status Center button.
-    fn render_toolbar(&mut self, available_width: f32, p: &Palette, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    fn render_toolbar(&mut self, available_width: f32, finder_mode: bool, sidebar_visible: bool, show_commands: bool, p: &Palette, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let popups_open = self.popups_open(cx);
         let explorer_look = cx.global::<crate::settings::Settings>().windows_file_explorer_theme;
         let has_settings_button = cx.global::<crate::settings::Settings>().toolbar_extra.iter().any(|k| k == "settings");
@@ -8598,12 +8643,19 @@ impl Workspace {
             }
         };
 
-        let suggestions = if self.search_mode { self.render_search_history(p, cx) } else { self.render_suggestions(p, cx) };
-        let field: AnyElement = if searching {
+        let bin_search = (finder_mode && searching && matches!(loc, Location::RecycleBin)).then(|| {
+            self.active_tab().clone().update(cx, |v, cx| v.bin_view(cx)).update(cx, |v, cx| v.search_box(window, cx))
+        });
+        let suggestions = if bin_search.is_some() { None } else if searching { self.render_search_history(p, cx) } else { self.render_suggestions(p, cx) };
+        let field: AnyElement = if let Some(search) = &bin_search {
+            crate::text_menu::bin_search(search, p).into_any_element()
+        } else if searching {
             // (Arabic or Persian typed here: Ctrl+A lit one letter, issue 2015; the rename boxes' way draws the whole selection)
             crate::text_menu::input(&self.search).appearance(false).clear_button(crate::t!("Temizle")).into_any_element()
         } else if self.editing_address {
             crate::text_menu::input(&self.address).appearance(false).into_any_element()
+        } else if finder_mode {
+            div().into_any_element()
         } else {
             self.render_breadcrumb(&loc, p, window, cx).into_any_element()
         };
@@ -8666,31 +8718,31 @@ impl Workspace {
             .aria_label(if searching { accessible_name(t!("Ara  (Ctrl+F)")) } else { t!("Adres").into() })
             .when(!searching, |d| d.aria_description(loc.path().map(|p| p.display().to_string()).unwrap_or_else(|| crate::i18n::td(&loc.title()).to_string())))
             .flex_1()
-            .min_w(px(chrome.omnibar_min_w_px))
+            .min_w(px(if finder_mode { 0. } else { chrome.omnibar_min_w_px }))
             .h(px(if explorer_look { 40. } else { 32. }))
-            .mx(px(chrome.omnibar_margin_x_px))
+            .mx(px(if finder_mode { 0. } else { chrome.omnibar_margin_x_px }))
             .pl(px(if chrome.compact { 6. } else { 8. }))
             .pr_1()
             .gap_1()
             .items_center()
-            .rounded(theme::RADIUS)
+            .rounded(if finder_mode { px(99.) } else { theme::RADIUS })
             .bg({
-                let base = p.address_bar_fill();
+                let base = if finder_mode { p.finder_control() } else { p.address_bar_fill() };
                 if cx.global::<crate::settings::Settings>().accent_address_bar { theme::wash(base, p.accent, theme::accent_wash_amount(p)) } else { base }
             })
             .border_1()
-            .border_color(if focused { p.accent } else { p.border })
+            .border_color(if focused { p.accent } else if finder_mode { p.finder_edge() } else { p.border })
             .relative()
             // the New Year's frost (seasonal.rs)
             .when(crate::seasonal::on(cx), |d| d.child(crate::seasonal::frost(f32::from(theme::RADIUS), p.dark)))
-            .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+            .capture_key_down(cx.listener(move |this, ev: &KeyDownEvent, window, cx| {
                 if this.search_mode && ev.keystroke.key == "escape" {
                     this.exit_search(window, cx);
                     cx.stop_propagation();
                     return;
                 }
                 if this.search_mode {
-                    this.search_history_key(ev, cx);
+                    if !finder_mode || !matches!(this.active_tab().read(cx).location(), Location::RecycleBin) { this.search_history_key(ev, cx); }
                 } else {
                     this.address_key(ev, window, cx)
                 }
@@ -8703,14 +8755,14 @@ impl Workspace {
                     cx.propagate();
                 }
             }))
-            .when(searching && !chrome.compact, |d| d.child(Icon::new(L::Search).size(icon::SM).text_color(p.text_secondary)))
+            .when(searching && (!chrome.compact || finder_mode) && bin_search.is_none(), |d| d.child(Icon::new(L::Search).size(icon::SM).text_color(p.text_secondary)))
             .child(div().flex_1().min_w_0().overflow_hidden().child(field))
             .children(suggestions)
             .children(chip)
-            .when(!chrome.compact, |d| d.child(div().w(px(1.)).h(px(18.)).mx_1().bg(p.divider)))
+            .when(!chrome.compact && !finder_mode, |d| d.child(div().w(px(1.)).h(px(18.)).mx_1().bg(p.divider)))
             // (issue 736: while searching, the globe widens the scope to every indexed drive —
             // the scope a search on Home already has; the chip of a live everywhere-search is the same thing)
-            .when(searching, |d| {
+            .when(searching && bin_search.is_none(), |d| {
                 d.child(mode_btn("omni-scope", L::Network, self.search_everywhere, t!("Her yerde ara"), cx, |this, _, cx| {
                     this.search_everywhere = !this.search_everywhere;
                     this.search_current_folder = None;
@@ -8721,12 +8773,12 @@ impl Workspace {
                     cx.notify();
                 }))
             })
-            .when(!chrome.compact, |d| {
+            .when(!chrome.compact && !finder_mode, |d| {
                 d.child(mode_btn("omni-cmd", L::SquareChevronRight, self.palette.is_some(), t!("Komut paleti  (Ctrl+Shift+P)"), cx, |this, window, cx| {
                     this.toggle_command_palette(window, cx)
                 }))
             })
-            .when(!chrome.compact || !searching, |d| {
+            .when(!finder_mode && (!chrome.compact || !searching), |d| {
                 d.child(mode_btn("omni-search", L::Search, searching, t!("Ara  (Ctrl+F)"), cx, |this, window, cx| this.enter_search(window, cx)))
             })
             .on_click(cx.listener(|this, _, window, cx| {
@@ -8734,6 +8786,10 @@ impl Workspace {
                     this.begin_address_edit(window, cx);
                 }
             }));
+
+        if finder_mode {
+            return self.render_finder_toolbar(available_width, sidebar_visible, show_commands, None, p, window, cx, omnibar.into_any_element());
+        }
 
         let nav_px = chrome.nav_button_px;
         h_flex()
@@ -8781,9 +8837,18 @@ impl Workspace {
                         .child(self.nav_button("settings", L::Settings, nav_px, true, p, cx, |this, w, cx| this.navigate(Location::Settings, w, cx))),
                 )
             })
+            .into_any_element()
     }
 
     fn enter_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.finder_window(cx) && matches!(self.active_tab().read(cx).location(), Location::RecycleBin) {
+            self.finish_address_edit();
+            self.search_mode = true;
+            let field = self.active_tab().clone().update(cx, |v, cx| v.bin_view(cx)).update(cx, |v, cx| v.search_box(window, cx));
+            field.update(cx, |s, cx| s.focus(window, cx));
+            cx.notify();
+            return;
+        }
         // A cloud folder has no index root. An empty root would search every local drive.
         if self.active_tab().read(cx).location().cloud_address().is_some() {
             self.finish_address_edit();
@@ -8815,6 +8880,13 @@ impl Workspace {
     fn exit_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.search_mode = false;
         self.search_hist_sel = None;
+        if self.finder_window(cx) && matches!(self.active_tab().read(cx).location(), Location::RecycleBin) {
+            let field = self.active_tab().clone().update(cx, |v, cx| v.bin_view(cx)).update(cx, |v, cx| v.search_box(window, cx));
+            field.update(cx, |s, cx| s.set_value("", window, cx));
+            self.focus_active(window, cx);
+            cx.notify();
+            return;
+        }
         self.live_search = None;
         self.search_current_folder = None;
         let folder = self.search_folder(cx);
@@ -13628,20 +13700,29 @@ impl Render for Workspace {
         };
         // the accent wash of the selected tab (Settings › Appearance › Theme): only that colour changes, so the rest of the title bar is
         // drawn as before
-        let titlebar = {
+        let finder_window = self.finder_window(cx);
+        let side_w = if self.sidebar_rail { RAIL_W } else { self.sidebar_w };
+        let show_sidebar = main_sidebar_visible(self.sidebar_open, self.compact.is_some(), self.viewport_w, side_w, vtab_w);
+        let side_used = if show_sidebar { side_w } else { 0. };
+        let (titlebar, finder_tabs) = {
             let mut hp = p;
             if cx.global::<crate::settings::Settings>().accent_active_tab {
                 hp.tab_active = theme::wash(p.tab_active, p.accent, theme::accent_wash_amount(&p) * 2.);
             }
-            self.render_titlebar(&hp, window, cx)
+            if finder_window {
+                (None, self.render_finder_tabs(&hp, side_used, window, cx))
+            } else {
+                (Some(self.render_titlebar(&hp, window, cx).into_any_element()), None)
+            }
         };
         self.tab_lens = false;
         let strip_frame = crate::glass::StripFrame {
-            on_screen: true,
+            on_screen: !finder_window || finder_tabs.is_some(),
             tab_claimed: self.tab_lens_claimed,
             plus_claimed: self.plus_lens_claimed,
         };
-        let toolbar = self.render_toolbar((self.viewport_w - vtab_w).max(0.), &p, window, cx);
+        let toolbar_w = self.viewport_w - vtab_w - if finder_window { side_used } else { 0. };
+        let toolbar = self.render_toolbar(toolbar_w.max(0.), finder_window, show_sidebar, show_toolbar, &p, window, cx);
         let bookmarks_bar = self.render_bookmarks_bar(&p, window, cx);
         // the command bar acts on the tab's list: not in Settings, nor on Home's shelves…
         // (the Windows look keeps it on Home too by default, greyed out as Explorer's is: it went away and the page jumped up,
@@ -13653,11 +13734,11 @@ impl Render for Workspace {
         };
         let shows_files = matches!(self.active_tab().read(cx).location(), Location::Path(_) | Location::Search { .. } | Location::Library { .. } | Location::Tag(_) | Location::Shell { .. } | Location::RecycleBin | Location::Gallery);
         let show_commandbar = shows_files || (on_home && matches!(self.active_tab().read(cx).location(), Location::Home));
-        let commandbar = (show_commandbar && show_toolbar).then(|| self.render_commandbar(&p, window, cx).into_any_element());
+        let commandbar = (!finder_window && show_commandbar && show_toolbar).then(|| self.render_commandbar(&p, window, cx).into_any_element());
         // (Settings › "The command bar over the list only" keeps it over the list in the Windows look too, clear of the sidebar)
         let over_list = cx.global::<crate::settings::Settings>().commandbar_over_list;
         let top_search_options = windows_theme && !over_list;
-        let search_options = self.render_search_options(&p, cx);
+        let search_options = (!(finder_window && matches!(self.active_tab().read(cx).location(), Location::RecycleBin))).then(|| self.render_search_options(&p, cx)).flatten();
         let (top_commandbar, content_commandbar) = if top_search_options { (commandbar, None) } else { (None, commandbar) };
         let (search_options_top, search_options_content) = if top_search_options { (search_options, None) } else { (None, search_options) };
         // the filter strip acts on the tab's list: a page without one (Settings…, and Home even when it keeps the command bar) does
@@ -13665,14 +13746,10 @@ impl Render for Workspace {
         let filter_strip = if shows_files { self.render_filter_bar(&p, window, cx) } else { None };
         // Adaptive layout (as Files does): a narrow window gives the list its room first by
         // hiding the preview, then the sidebar. The settings themselves are not changed.
-        let side_w = if self.sidebar_rail { RAIL_W } else { self.sidebar_w };
-        let show_sidebar = main_sidebar_visible(self.sidebar_open, self.compact.is_some(), self.viewport_w, side_w, vtab_w);
         // (at the right this is the old rule, `viewport_w >= preview_w + LIST_MIN + sidebar`; at the bottom the height decides)
         let preview_bottom = self.preview_at_bottom(cx) && !self.details_open;
-        let finder_window = !windows_theme && !compact && self.picker.is_none();
-        let side_used = if show_sidebar { side_w } else { 0. };
         // The content card keeps its outer margin on both sides when there is no sidebar.
-        let left_inset = if !windows_theme && !compact && !show_sidebar { 8. } else { 0. };
+        let left_inset = if !finder_window && !windows_theme && !compact && !show_sidebar { 8. } else { 0. };
         let content_side_used = side_used + left_inset + vtab_w;
         // (the height and the split's shape matter only to the bottom position: the right one reads nothing else)
         let (viewport_h, preview_stacked) = if preview_bottom { (f32::from(window.viewport_size().height), self.preview_stacked(cx)) } else { (0., false) };
@@ -14555,7 +14632,7 @@ impl Render for Workspace {
                             .flex_shrink_0()
                             .when(windows_theme && !glass_peek, |d| d.border_r_1().border_color(p.divider))
                             .when(finder_window && !glass_peek, |d| {
-                                (if gpui::layout_rtl() { d.border_l_1() } else { d.border_r_1() }).border_color(p.divider)
+                                (if gpui::layout_rtl() { d.border_l_1() } else { d.border_r_1() }).border_color(p.finder_edge())
                             })
                             .when(finder_window, |d| d.bg(p.sidebar_bg))
                             .child(v_flex().h_full().when(glass_peek, |d| d.opacity(0.)).children(sidebar_top).child(div().flex_1().min_h_0().child(s)))
@@ -14615,7 +14692,7 @@ impl Render for Workspace {
                     .on_drag_move(cx.listener(|this, e: &DragMoveEvent<ResizePreview>, _, cx| {
                         let s = cx.global::<crate::settings::Settings>();
                         // (the content card's right margin and border: none in the Explorer look, none at the right when compact)
-                        let margin = if s.windows_file_explorer_theme || s.compact_window { 0. } else { 9. };
+                        let margin = if this.finder_window(cx) || s.windows_file_explorer_theme || s.compact_window { 0. } else { 9. };
                         // (right to left the docked pane stands at the left; the floating one stays at the right, beyond the sidebar)
                         let (rtl, floating) = (gpui::layout_rtl(), this.floating_preview_row.is_some());
                         let margin = if rtl && floating { if !this.sidebar_open { 0. } else if this.sidebar_rail { RAIL_W } else { this.sidebar_w } } else { margin };
@@ -14628,13 +14705,13 @@ impl Render for Workspace {
                             .flex_1()
                             .min_w_0()
                             .h_full()
-                            .bg(p.content_bg)
+                            .when(!finder_window, |d| d.bg(p.content_bg))
                             .overflow_hidden()
                             .flex()
                             .flex_col()
                             // (compact: no margin and no round corners at the right and the bottom, only the edges that face the
                             // sidebar and the bars)
-                            .when(!windows_theme && !compact, |d| d.mr_2().rounded(px(10.)).border_1().border_color(p.border))
+                            .when(!finder_window && !windows_theme && !compact, |d| d.mr_2().rounded(px(10.)).border_1().border_color(p.border))
                             .when(left_inset > 0., |d| d.ml_2())
                             .when(!windows_theme && compact, |d| d.rounded_tl(px(10.)).border_l_1().border_t_1().border_color(p.border))
                             .children(content_commandbar)
@@ -14743,13 +14820,15 @@ impl Render for Workspace {
                     .flex_1()
                     .min_w_0()
                     .min_h_0()
-                    .child(titlebar)
+                    .when(finder_window, |d| d.bg(p.content_bg))
+                    .children(titlebar)
                     .child(toolbar)
+                    .children(finder_tabs)
                     .children(bookmarks_bar)
                     .children(top_commandbar)
                     .children(search_options_top)
                     .child(content_area)
-                    .when(!windows_theme && !compact, |d| d.child(div().h(px(8.))));
+                    .when(!finder_window && !windows_theme && !compact, |d| d.child(div().h(px(8.))));
                 let row = h_flex().flex_1().min_h_0().min_w_0().items_stretch()
                     .on_drag_move(cx.listener(|this, e: &DragMoveEvent<ResizeSidebar>, _, cx| {
                         let w = pane_drag_width(f32::from(e.event.position.x), f32::from(e.bounds.left()), f32::from(e.bounds.right()), gpui::layout_rtl());
@@ -14778,7 +14857,7 @@ impl Render for Workspace {
             .children(crate::status_center::render_flyout(
                 &self.ops,
                 &p,
-                theme::titlebar_h() + px(if windows_theme { 60. } else { theme::address_row_h(false) - 4. }),
+                if finder_window { finder::TOOLBAR } else { theme::titlebar_h() + px(if windows_theme { 60. } else { theme::address_row_h(false) - 4. }) },
                 cx,
             ))
             .children(crate::status_center::update_toast(&p, self.picker.is_some(), cx.global::<crate::settings::Settings>().dismissed_update.as_deref()))
