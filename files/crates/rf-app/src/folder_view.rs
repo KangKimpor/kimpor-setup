@@ -125,8 +125,9 @@ pub enum GridStyle {
     Photos,
 }
 
-/// What the Photos layout was made for: the view's generation, the width and the target row height in px, the known shapes.
-type PhotoKey = (u64, i32, i32, u32);
+/// What the Photos layout was made for: the view's generation, the width and the target size in px, the known shapes,
+/// and whether it uses Gallery's uniform grid instead of justified rows.
+type PhotoKey = (u64, i32, i32, u32, bool);
 
 /// The Recent list on Home: which items its created-at filter keeps. The list itself is a feed, not a folder, so it has no
 /// column headers; these are the two filters the user asked for (created and size).
@@ -6885,17 +6886,24 @@ impl FolderView {
         self.view_mode == ViewMode::Grid && self.grid_style == GridStyle::Photos
     }
 
+    fn is_gallery_grid(&self) -> bool {
+        self.photos() && matches!(self.location(), Location::Gallery)
+    }
+
     /// The row height Photos aims for, from the Size slider: 1.4 times the Grid's tile width at that size (124 px tiles: 174 px rows).
     fn photo_target_h(&self) -> f32 {
         (GRID_SIZES[self.grid_size as usize].0 * 1.4).round()
     }
 
     /// The Photos layout for the width the list has now, made again when what it comes from changed (the listing, the width, the size,
-    /// or a picture whose shape became known).
+    /// or a picture whose shape became known). Gallery uses a uniform 4:3 grid; ordinary folders' Photos view keeps justified rows.
     fn photo_layout_now(&mut self) -> std::rc::Rc<photos::Layout> {
-        let width = (f32::from(self.content_width) - 12.).max(1.);
-        let target = self.photo_target_h();
-        let key: PhotoKey = (self.view_gen, width as i32, target as i32, self.photo_aspect_gen);
+        let gallery = self.is_gallery_grid();
+        let pad_x = if gallery { photos::GALLERY_PAD_X } else { 6. };
+        let width = (f32::from(self.content_width) - pad_x * 2.).max(1.);
+        // At default grid_size 2 (photo_target_h = 174), 174 * 1.15 = 200 px cells.
+        let target = if gallery { (self.photo_target_h() * 1.15).round() } else { self.photo_target_h() };
+        let key: PhotoKey = (self.view_gen, width as i32, target as i32, self.photo_aspect_gen, gallery);
         if let Some((k, l)) = &self.photo_layout
             && *k == key
         {
@@ -6908,7 +6916,11 @@ impl FolderView {
             !e.is_dir() && matches!(icons::category(e), icons::Category::Image | icons::Category::Video)
         };
         let aspect = |vi: usize| aspects.get(&entries[visible[vi] as usize].name).copied().unwrap_or(1.);
-        let l = std::rc::Rc::new(photos::layout(&sections, self.visible.len(), is_pic, aspect, width.floor(), target));
+        let l = std::rc::Rc::new(if gallery {
+            photos::gallery_layout(&sections, self.visible.len(), is_pic, width.floor(), target)
+        } else {
+            photos::layout(&sections, self.visible.len(), is_pic, aspect, width.floor(), target)
+        });
         self.photo_layout = Some((key, l.clone()));
         l
     }
@@ -8161,9 +8173,38 @@ impl FolderView {
             .into_any_element()
     }
 
+    /// A month heading in the Gallery: 15 px semibold in the text colour, no hairline under it, clear space above.
+    fn gallery_header(&self, label: &SharedString, row: usize, height: Pixels, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
+        let key = label.to_string();
+        h_flex()
+            .id(("ggrp", row))
+            .w_full()
+            .h(height)
+            .pb(px(10.))
+            .gap(px(6.))
+            .items_end()
+            .cursor_pointer()
+            .text_color(p.text)
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(cx.listener(move |this, _, _, cx| this.select_group(&key, cx)))
+            .child(div().h(px(20.)).flex().items_center().child(self.group_arrow(label, cx)))
+            .child(
+                div()
+                    .h(px(20.))
+                    .flex()
+                    .items_center()
+                    .text_size(px(15.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(p.text)
+                    .child(crate::i18n::td(label)),
+            )
+            .into_any_element()
+    }
+
     /// The Photos layout's list lines (units, see `photos.rs`): the first unit asked for of a header or a row draws it whole, moved up
     /// by the units above it, and the rest of its units only keep its height (as the grouped Grid's slices do).
     fn render_photo_units(&mut self, range: std::ops::Range<usize>, window: &mut Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let gallery = self.is_gallery_grid();
         let layout = self.photo_layout_now();
         let p = Palette::for_window(window);
         let hover_select = cx.global::<crate::settings::Settings>().select_on_hover;
@@ -8203,13 +8244,20 @@ impl FolderView {
             drawn = Some(li);
             let above = unit * (u - line.first) as f32;
             let whole: AnyElement = match &line.kind {
-                photos::LineKind::Header(label, n) => self.grid_header(label, *n, li, unit * line.units as f32, &p, cx),
+                photos::LineKind::Header(label, n) => {
+                    if gallery {
+                        self.gallery_header(label, li, unit * line.units as f32, &p, cx)
+                    } else {
+                        self.grid_header(label, *n, li, unit * line.units as f32, &p, cx)
+                    }
+                }
                 photos::LineKind::Pics { items, height } => {
                     let mut r = div().relative().w_full().h(unit * line.units as f32);
                     for &(vi, x, w) in items {
-                        // the thumbnail is asked for in steps of 64 px of the cell's long side, so a row that grows or shrinks a little
-                        // as shapes become known does not ask for every picture again
-                        let long = (w.max(*height) / 64.).ceil().max(1.) * 64.;
+                        // the thumbnail is asked for in steps of 64 px of the picture box's long side, so a row that grows or shrinks
+                        // a little as shapes become known does not ask for every picture again
+                        let pic_h = if gallery { (*height - photos::GALLERY_CAPTION_H).max(16.) } else { *height };
+                        let long = (w.max(pic_h) / 64.).ceil().max(1.) * 64.;
                         (g.tile_w, g.row_h, g.style) = (px(w), px(*height + 4.), GridStyle::Photos);
                         (g.visual_px, g.thumb_px) = (px(long), picture_px(step, px(long), scale));
                         if let Some(cell) = self.grid_cell(vi, Some(0), &g, window, cx) {
@@ -8454,8 +8502,11 @@ impl FolderView {
         // online-only file of a type that has no picture (`has_cloud_thumbnail`).
         let dim = dim
             && !(!placeholder && (icons::has_cloud_thumbnail(e) || icons::has_cached_thumbnail(e)) && !e.is_hidden() && !(crate::cut_marks::any() && self.path_of(ei).is_some_and(|p| crate::cut_marks::is_cut(&p))));
-        // The Photos layout draws a picture at its row's own size, not in a square box (`photo_cell`).
+        // Gallery renders a uniform 4:3 card with caption; ordinary folders' Photos view keeps `photo_cell`.
         if style == GridStyle::Photos && !e.is_dir() && matches!(cat, Category::Image | Category::Video) {
+            if matches!(self.location(), Location::Gallery) {
+                return Some(self.gallery_cell(vi, ei, part, thumb, placeholder, cat, dim, g, cx));
+            }
             return Some(self.photo_cell(vi, ei, part, thumb, placeholder, cat, dim, g, cx));
         }
         let is_thumb = finder_folder_visual.is_none() && !placeholder && icons::has_thumbnail(e);
@@ -8995,6 +9046,123 @@ impl FolderView {
         self.finish_cell(base, vi, ei, part, g, corner_check, true, renaming_here, a11y, cx).flex_shrink_0()
     }
 
+    /// One cell of the uniform Gallery grid: a 4:3 rounded-8 neutral frame showing the full picture centred without cropping or
+    /// upscaling past its decoded pixel size (`im.size(0)` divided by display scale), plus a left-aligned name and date caption.
+    #[allow(clippy::too_many_arguments)]
+    fn gallery_cell(&mut self, vi: usize, ei: u32, part: Option<usize>, thumb: Option<Arc<RenderImage>>, placeholder: bool, cat: Category, dim: bool, g: &GridCellCtx, cx: &mut Context<Self>) -> Stateful<Div> {
+        let p = g.p;
+        let w = g.tile_w;
+        let total_h = g.row_h - px(4.);
+        let frame_h = (total_h - px(photos::GALLERY_CAPTION_H)).max(px(16.));
+        let selected = self.selected.contains(&ei);
+        let hovered = self.grid_hover.is_some_and(|(h, _)| h == vi);
+        let renaming_here = self.renaming.as_ref().is_some_and(|(i, _)| *i == ei);
+        let frame_bg = if g.finder { p.finder_group() } else { p.tile_bg };
+        let frame_hover = if g.finder { p.finder_track() } else { p.hover };
+        let (sel_bg, sel_fg) = finder_icon_label_colors(&p, g.active_focus);
+        let visual: AnyElement = match thumb {
+            Some(im) if !placeholder && icons::has_thumbnail(&self.entries[ei as usize]) => {
+                let size = im.size(0);
+                let (fw, fh) = photos::gallery_fit_size(size.width.0 as f32, size.height.0 as f32, f32::from(w), f32::from(frame_h), g.scale);
+                img(im).w(px(fw)).h(px(fh)).flex_shrink_0().object_fit(ObjectFit::Contain).into_any_element()
+            }
+            Some(im) => img(im).size(icon::PHOTO_PLACEHOLDER).object_fit(ObjectFit::Contain).into_any_element(),
+            None => icons::loading_icon(w.min(frame_h) * icon::PHOTO_FALLBACK, p.dark, (!placeholder).then_some(cat)),
+        };
+        let visual = match self.path_of(ei) {
+            Some(path) => crate::flip_tiles::over(&path, visual, w, frame_h, &p, cx),
+            None => visual,
+        };
+        let (show_checkboxes, ext, date_format) = {
+            let s = cx.global::<crate::settings::Settings>();
+            (s.show_checkboxes, ExtDisplay::from_settings(s), s.date_format)
+        };
+        let corner_check = (show_checkboxes && !renaming_here).then(|| self.selection_check(vi, selected, "cellgrp", &p, cx));
+        let rename_input = self.renaming.as_ref().filter(|(i, _)| *i == ei).map(|(_, inp)| inp.clone());
+        let e = &self.entries[ei as usize];
+        let name_text = crate::rtl::display_text(&self.row_label(e, ext, self.renamed.as_ref()));
+        let date_text = item_datetime(e.modified_ms, g.finder, date_format);
+        let a11y = (name_text.clone(), g.a11y.then(|| a11y_item_description(e, None)));
+        let frame = div()
+            .relative()
+            .w(w)
+            .h(frame_h)
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .overflow_hidden()
+            .rounded(px(8.))
+            .bg(if !selected && hovered { frame_hover } else { frame_bg })
+            .when(!selected && part.is_none(), |d| d.group_hover("cellgrp", move |s| s.bg(frame_hover)))
+            .child(div().size_full().flex().items_center().justify_center().when(dim, |d| d.opacity(0.6)).child(visual))
+            .when(cat == Category::Video, |d| {
+                d.child(
+                    div()
+                        .absolute()
+                        .left(px(6.))
+                        .bottom(px(6.))
+                        .size(px(22.))
+                        .rounded_full()
+                        .bg(gpui::black().opacity(0.55))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(Icon::new(L::Play).size(icon::XS).text_color(Hsla::white())),
+                )
+            })
+            .when(selected && !renaming_here && g.finder, |d| {
+                d.child(div().absolute().inset_0().rounded(px(8.)).border_2().border_color(sel_bg))
+            })
+            .when(selected && !renaming_here && !g.finder, |d| {
+                d.child(div().absolute().inset_0().rounded(px(8.)).border_2().border_color(p.accent).bg(photo_wash(theme::selected_item(&p, cx))))
+            });
+        let name_el: AnyElement = match rename_input {
+            Some(inp) => rename_frame(p.card_bg, p.accent)
+                .w_full()
+                .h(px(20.))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_mouse_down_out(cx.listener(|this, _: &MouseDownEvent, window, cx| this.commit_rename_if_open(window, cx)))
+                .child(inp.render_single(RenameSize::caption(), px(0.)))
+                .into_any_element(),
+            None => div()
+                .max_w_full()
+                .h(px(16.))
+                .text_size(px(12.))
+                .line_height(px(16.))
+                .whitespace_nowrap()
+                .overflow_hidden()
+                .text_ellipsis()
+                .when(selected && g.finder, |d| d.px(px(6.)).rounded(FINDER_NAME_LABEL_RADIUS).bg(sel_bg).text_color(sel_fg))
+                .when(!(selected && g.finder), |d| d.text_color(p.text))
+                .when(dim, |d| d.opacity(0.6))
+                .on_mouse_down(MouseButton::Left, cx.listener(|this, _: &MouseDownEvent, _, _| this.name_hit = true))
+                .child(name_text)
+                .into_any_element(),
+        };
+        let caption = v_flex()
+            .w_full()
+            .h(px(photos::GALLERY_CAPTION_H))
+            .pt(px(6.))
+            .items_start()
+            .overflow_hidden()
+            .child(name_el)
+            .child(
+                div()
+                    .w_full()
+                    .mt(px(2.))
+                    .text_size(px(11.))
+                    .line_height(px(15.))
+                    .text_color(p.text_secondary)
+                    .whitespace_nowrap()
+                    .overflow_hidden()
+                    .text_ellipsis()
+                    .child(date_text),
+            );
+        let base = v_flex().w_full().h_full().items_start().child(frame).child(caption);
+        self.finish_cell(base, vi, ei, part, g, corner_check, true, renaming_here, a11y, cx).flex_shrink_0()
+    }
+
     /// What every tile of the grid shares once its inside is made (`base`): its box, selection look, mouse and drag handling.
     #[allow(clippy::too_many_arguments)]
     fn finish_cell(&self, base: Div, vi: usize, ei: u32, part: Option<usize>, g: &GridCellCtx, corner_check: Option<Stateful<Div>>, mark_in_corner: bool, renaming_here: bool, a11y: (String, Option<String>), cx: &mut Context<Self>) -> Stateful<Div> {
@@ -9003,6 +9171,7 @@ impl FolderView {
         let selected = self.selected.contains(&ei);
         let is_cursor = self.cursor == Some(vi);
         let finder_icons = finder && style == GridStyle::Tiles;
+        let bare_cell = finder_icons || (style == GridStyle::Photos && matches!(self.location(), Location::Gallery));
         let finder_list = finder && style == GridStyle::List;
         let (list_sel_bg, _, _) = finder_list_colors(&p, active_focus);
         let pill_radius = if finder_list {
@@ -9038,26 +9207,26 @@ impl FolderView {
             .when_some(corner_check, |d, c| d.relative().child(div().absolute().top(px(5.)).left(px(5.)).child(c)))
             .when_some(compare_mark, |d, m| d.relative().child(div().absolute().top(px(5.)).right(px(5.)).child(m)))
             .rounded(pill_radius)
-            // Finder icon view keeps no fill and no outline over the whole tile; the icon box and name label carry selection/hover.
-            .when(finder && !finder_icons && selected && !renaming_here, |d| d.bg(sel_bg))
-            .when(!finder && selected && !renaming_here, |d| d.bg(sel_bg).border_1().border_color(sel_border))
-            .when(!finder && selected && renaming_here, |d| d.bg(sel_bg).border_1().border_color(transparent_black()))
-            .when(!finder && !selected, |d| d.border_1().border_color(transparent_black()))
+            // Finder icon view and Gallery keep no fill and no outline over the whole tile; the picture/icon frame and name label carry selection/hover.
+            .when(finder && !bare_cell && selected && !renaming_here, |d| d.bg(sel_bg))
+            .when(!finder && !bare_cell && selected && !renaming_here, |d| d.bg(sel_bg).border_1().border_color(sel_border))
+            .when(!finder && !bare_cell && selected && renaming_here, |d| d.bg(sel_bg).border_1().border_color(transparent_black()))
+            .when(!finder && !bare_cell && !selected, |d| d.border_1().border_color(transparent_black()))
             // the keyboard cursor during a Ctrl+arrow walk: an inner accent ring, and a stronger accent wash on a selected item (see
             // `focus_ring`); laid inside the tile, so nothing in it moves
             .when(is_cursor && self.focus_walk && !renaming_here, |d| {
-                d.when(selected && !finder, |d| d.bg(focus_walk_fill(&p))).relative().child(focus_ring(&p, pill_radius))
+                d.when(selected && !finder && !bare_cell, |d| d.bg(focus_walk_fill(&p))).relative().child(focus_ring(&p, pill_radius))
             })
             // the "Recent changes heatmap" (Sort and group menu): the tile's whole box, under the hover
-            .when_some(g.heat_now.filter(|_| !selected).and_then(|now| entry_heat(e, now, p.dark)), |d, h| d.bg(h))
-            .when(!finder_icons && !selected && part.is_none(), |d| {
+            .when_some(g.heat_now.filter(|_| !selected && !bare_cell).and_then(|now| entry_heat(e, now, p.dark)), |d, h| d.bg(h))
+            .when(!bare_cell && !selected && part.is_none(), |d| {
                 if finder {
                     d.hover(|s| s.bg(p.finder_hover()))
                 } else {
                     d.hover(|s| s.bg(hover))
                 }
             })
-            .when(!finder_icons && !selected && part.is_some() && self.grid_hover.is_some_and(|(h, _)| h == vi), |d| {
+            .when(!bare_cell && !selected && part.is_some() && self.grid_hover.is_some_and(|(h, _)| h == vi), |d| {
                 if finder {
                     d.bg(p.finder_hover())
                 } else {
@@ -9891,7 +10060,16 @@ impl FolderView {
                 }
                 ViewMode::Grid => {
                     let finder = self.finder_mode(cx);
-                    let (pt, pl) = (8.0, self.grid_pad_x(finder));
+                    let (pt, pl) = (
+                        8.0,
+                        if self.is_gallery_grid() {
+                            photos::GALLERY_PAD_X
+                        } else if self.photos() {
+                            6.0
+                        } else {
+                            self.grid_pad_x(finder)
+                        },
+                    );
                     let tile_w = f32::from(self.grid_cell_w(cx));
                     let gap_x = f32::from(self.grid_gap_x(finder));
                     let cw = tile_w + gap_x;
@@ -13013,13 +13191,14 @@ impl FolderView {
             list_body = true;
             if self.photos() {
                 let layout = self.photo_layout_now();
+                let pad_x = if self.is_gallery_grid() { photos::GALLERY_PAD_X } else { 6. };
                 let last = px(layout.lines.last().map_or(0, |l| l.units) as f32 * photos::UNIT);
                 let tail = self.list_tail(layout.total, px(photos::UNIT), last, cx);
                 uniform_list("photos", layout.total + tail, cx.processor(|this, range, window, cx| this.render_photo_units(range, window, cx)))
                     .track_scroll(&self.scroll)
                     .flex_1()
                     .py_2()
-                    .px(px(6.))
+                    .px(px(pad_x))
                     .into_any_element()
             } else {
                 let rows = if self.grid_grouped() { self.grid_units_now().0.len() } else { count.div_ceil(cols) };
@@ -13054,7 +13233,8 @@ impl FolderView {
             .then(|| {
                 let off = -f32::from(self.scroll.0.borrow().base_handle.offset().y);
                 let layout = self.photo_layout_now();
-                let label = (off > 8. + photos::UNIT * 9.).then(|| layout.header_at(((off - 8.) / photos::UNIT) as usize).cloned()).flatten()?;
+                let header_units = if self.is_gallery_grid() { photos::GALLERY_HEADER_UNITS } else { photos::HEADER_UNITS };
+                let label = (off > 8. + photos::UNIT * header_units as f32).then(|| layout.header_at(((off - 8.) / photos::UNIT) as usize).cloned()).flatten()?;
                 Some(
                     div()
                         .absolute()

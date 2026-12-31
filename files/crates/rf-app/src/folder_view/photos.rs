@@ -13,7 +13,17 @@ use gpui::SharedString;
 pub(super) const UNIT: f32 = 4.;
 pub(super) const GAP: f32 = 4.;
 /// A group header: 9 units.
-const HEADER_UNITS: usize = 9;
+pub(super) const HEADER_UNITS: usize = 9;
+/// Gallery's uniform grid spacing and caption geometry (logical px; row gap and caption are whole UNITs).
+pub(super) const GALLERY_PAD_X: f32 = 20.;
+pub(super) const GALLERY_GAP_X: f32 = 16.;
+pub(super) const GALLERY_ROW_GAP: f32 = 20.;
+/// Under the 4:3 picture: 6 gap + 16 name + 2 gap + 15 date + 1 bottom = 40 px (10 units).
+pub(super) const GALLERY_CAPTION_H: f32 = 40.;
+/// Gallery month heading: 11 units (44 px) for clear space above, no hairline under it.
+pub(super) const GALLERY_HEADER_UNITS: usize = 11;
+/// Minimum width where Gallery enforces at least 2 columns.
+const GALLERY_MIN_TWO_COL_WIDTH: f32 = 220.;
 /// What is not a picture (a folder, a document) is drawn as a small tile of the Grid, after the group's pictures: a name has to
 /// be readable there, and a folder must stay reachable (hiding them would leave no way into a subfolder from this layout).
 pub(super) const OTHER_W: f32 = 76.;
@@ -127,6 +137,53 @@ pub(super) fn sections(rows: &[super::Row], count: usize) -> Vec<Section> {
     out
 }
 
+/// Uniform Gallery column count, cell width, and 4:3 picture frame height filling `width`.
+/// Never fewer than 2 columns unless the viewport is really narrow. Pure.
+pub(super) fn gallery_metrics(width: f32, target_w: f32) -> (usize, f32, f32) {
+    let width = width.max(1.);
+    let target_w = target_w.max(60.);
+    let mut cols = (((width + GALLERY_GAP_X) / (target_w + GALLERY_GAP_X)).floor() as usize).max(1);
+    if cols < 2 && width >= GALLERY_MIN_TWO_COL_WIDTH {
+        cols = 2;
+    }
+    let cell_w = ((width - GALLERY_GAP_X * cols.saturating_sub(1) as f32) / cols as f32).max(1.);
+    let frame_h = (cell_w * 0.75).round().max(1.);
+    (cols, cell_w, frame_h)
+}
+
+/// Logical `(w, h)` to draw a picture of `nat_w x nat_h` physical pixels inside a `box_w x box_h`
+/// logical frame at display `scale`, preserving aspect ratio and never enlarging past 1:1 physical pixels. Pure.
+pub(super) fn gallery_fit_size(nat_w: f32, nat_h: f32, box_w: f32, box_h: f32, scale: f32) -> (f32, f32) {
+    let (nw, nh) = (nat_w.max(1.), nat_h.max(1.));
+    let s = scale.max(0.5);
+    let (nat_lw, nat_lh) = (nw / s, nh / s);
+    let fit = (box_w.max(1.) / nat_lw).min(box_h.max(1.) / nat_lh).min(1.0);
+    ((nat_lw * fit).round().max(1.), (nat_lh * fit).round().max(1.))
+}
+
+fn finish_layout(lines: Vec<Line>, total: usize, order: Vec<usize>, count: usize) -> Layout {
+    let mut pos_of = vec![usize::MAX; count];
+    for (pos, &vi) in order.iter().enumerate() {
+        if let Some(p) = pos_of.get_mut(vi) {
+            *p = pos;
+        }
+    }
+    let mut line_of = vec![usize::MAX; count];
+    for (li, l) in lines.iter().enumerate() {
+        let vis: Vec<usize> = match &l.kind {
+            LineKind::Header(..) => continue,
+            LineKind::Pics { items, .. } => items.iter().map(|i| i.0).collect(),
+            LineKind::Others { items } => items.iter().map(|i| i.0).collect(),
+        };
+        for vi in vis {
+            if let Some(p) = line_of.get_mut(vi) {
+                *p = li;
+            }
+        }
+    }
+    Layout { lines, total, order, pos_of, line_of }
+}
+
 /// The layout of `sections` for a view `width` wide: `is_pic` says which items are pictures, `aspect` gives a picture's shape
 /// (a square until its thumbnail's is known) and `target_h` is the height a row aims for. Pure.
 pub(super) fn layout(sections: &[Section], count: usize, is_pic: impl Fn(usize) -> bool, aspect: impl Fn(usize) -> f32, width: f32, target_h: f32) -> Layout {
@@ -167,26 +224,41 @@ pub(super) fn layout(sections: &[Section], count: usize, is_pic: impl Fn(usize) 
             push(LineKind::Others { items }, (OTHER_PITCH / UNIT) as usize, &mut lines);
         }
     }
-    let mut pos_of = vec![usize::MAX; count];
-    for (pos, &vi) in order.iter().enumerate() {
-        if let Some(p) = pos_of.get_mut(vi) {
-            *p = pos;
+    finish_layout(lines, total, order, count)
+}
+
+/// Uniform-cell layout for Gallery: every cell shares one width and 4:3 picture frame plus caption height,
+/// spread to fill `width` with `GALLERY_GAP_X` between columns and `GALLERY_ROW_GAP` between rows. Pure.
+pub(super) fn gallery_layout(sections: &[Section], count: usize, is_pic: impl Fn(usize) -> bool, width: f32, target_w: f32) -> Layout {
+    let (cols, cell_w, frame_h) = gallery_metrics(width, target_w);
+    let units = (((frame_h + GALLERY_CAPTION_H + GALLERY_ROW_GAP) / UNIT).ceil() as usize).max(3);
+    let cell_h = units as f32 * UNIT - GALLERY_ROW_GAP;
+    let mut lines: Vec<Line> = Vec::new();
+    let mut total = 0;
+    let mut order = Vec::with_capacity(count);
+    let mut push = |kind: LineKind, span: usize, lines: &mut Vec<Line>| {
+        lines.push(Line { kind, first: total, units: span });
+        total += span;
+    };
+    for s in sections {
+        if let Some((label, n)) = &s.header {
+            push(LineKind::Header(label.clone(), *n), GALLERY_HEADER_UNITS, &mut lines);
+        }
+        let pics: Vec<usize> = s.items.iter().copied().filter(|&vi| is_pic(vi)).collect();
+        let others: Vec<usize> = s.items.iter().copied().filter(|&vi| !is_pic(vi)).collect();
+        for chunk in pics.chunks(cols) {
+            let items = chunk.iter().enumerate().map(|(k, &vi)| (vi, k as f32 * (cell_w + GALLERY_GAP_X), cell_w)).collect();
+            order.extend(chunk.iter().copied());
+            push(LineKind::Pics { items, height: cell_h }, units, &mut lines);
+        }
+        let per_row = (((width + GAP) / (OTHER_W + GAP)).floor() as usize).max(1);
+        for chunk in others.chunks(per_row) {
+            let items = chunk.iter().enumerate().map(|(k, &vi)| (vi, k as f32 * (OTHER_W + GAP))).collect();
+            order.extend(chunk.iter().copied());
+            push(LineKind::Others { items }, (OTHER_PITCH / UNIT) as usize, &mut lines);
         }
     }
-    let mut line_of = vec![usize::MAX; count];
-    for (li, l) in lines.iter().enumerate() {
-        let vis: Vec<usize> = match &l.kind {
-            LineKind::Header(..) => continue,
-            LineKind::Pics { items, .. } => items.iter().map(|i| i.0).collect(),
-            LineKind::Others { items } => items.iter().map(|i| i.0).collect(),
-        };
-        for vi in vis {
-            if let Some(p) = line_of.get_mut(vi) {
-                *p = li;
-            }
-        }
-    }
-    Layout { lines, total, order, pos_of, line_of }
+    finish_layout(lines, total, order, count)
 }
 
 impl Layout {
@@ -243,12 +315,18 @@ impl Layout {
         }
         let mut out = Vec::new();
         for line in &self.lines[self.line_at(u0)..=self.line_at(u1.min(self.total - 1))] {
-            let spans: Vec<(usize, f32, f32)> = match &line.kind {
+            let line_top = line.first as f32 * UNIT;
+            let spans: Vec<(usize, f32, f32, f32)> = match &line.kind {
                 LineKind::Header(..) => continue,
-                LineKind::Pics { items, .. } => items.clone(),
-                LineKind::Others { items } => items.iter().map(|&(v, x)| (v, x, OTHER_W)).collect(),
+                LineKind::Pics { items, height } => items.iter().map(|&(v, x, w)| (v, x, w, *height)).collect(),
+                LineKind::Others { items } => items.iter().map(|&(v, x)| (v, x, OTHER_W, OTHER_PITCH - GAP)).collect(),
             };
-            out.extend(spans.into_iter().filter(|&(_, sx, sw)| sx <= x.end && sx + sw >= x.start).map(|s| s.0));
+            out.extend(
+                spans
+                    .into_iter()
+                    .filter(|&(_, sx, sw, sh)| sx <= x.end && sx + sw >= x.start && line_top <= y.end && line_top + sh >= y.start)
+                    .map(|s| s.0),
+            );
         }
         out
     }
@@ -368,5 +446,109 @@ mod tests {
         let hit = l.hit(0.0..(l.total as f32 * UNIT), 0.0..1.0);
         assert!(hit.contains(&0) && hit.contains(&2) && hit.contains(&3));
         assert!(!hit.contains(&1));
+    }
+
+    #[test]
+    fn gallery_columns_fill_width_with_equal_cells_and_left_aligned_last_row() {
+        let secs = vec![
+            Section { header: Some(("December 2026".into(), 6)), items: vec![0, 1, 2, 3, 4, 5] },
+            Section { header: Some(("November 2026".into(), 3)), items: vec![6, 7, 8] },
+        ];
+        let width = 1000.;
+        let (cols, cell_w, frame_h) = gallery_metrics(width, 200.);
+        assert_eq!(cols, 4);
+        assert!((cell_w - 238.).abs() < 0.01);
+        assert_eq!(frame_h, (cell_w * 0.75).round());
+
+        let l = gallery_layout(&secs, 9, |_| true, width, 200.);
+        let mut at = 0;
+        let mut first_cell = None;
+        let mut full_rows = 0;
+        for line in &l.lines {
+            assert_eq!(line.first, at);
+            at += line.units;
+            if let LineKind::Pics { items, height } = &line.kind {
+                let first_h = first_cell.get_or_insert((cell_w, *height));
+                assert!((first_h.1 - *height).abs() < 0.01);
+                assert!(*height >= frame_h + GALLERY_CAPTION_H);
+                for (k, &(_, x, w)) in items.iter().enumerate() {
+                    assert!((w - cell_w).abs() < 0.01);
+                    let expected_x = k as f32 * (cell_w + GALLERY_GAP_X);
+                    assert!((x - expected_x).abs() < 0.01);
+                }
+                if items.len() == cols {
+                    let (_, lx, lw) = items.last().unwrap();
+                    assert!((lx + lw - width).abs() < 0.5);
+                    full_rows += 1;
+                }
+            }
+        }
+        assert_eq!(l.total, at);
+        assert_eq!(full_rows, 1);
+
+        // Last row of group 1 has 2 items left-aligned at columns 0 and 1.
+        let LineKind::Pics { items: last_dec, .. } = &l.lines[2].kind else { panic!("expected pics row") };
+        assert_eq!(last_dec.len(), 2);
+        assert_eq!(last_dec[0].1, 0.);
+        assert!((last_dec[1].1 - (cell_w + GALLERY_GAP_X)).abs() < 0.01);
+    }
+
+    #[test]
+    fn gallery_column_count_keeps_two_until_very_narrow() {
+        assert_eq!(gallery_metrics(400., 200.).0, 2);
+        assert_eq!(gallery_metrics(400., 900.).0, 2);
+        assert_eq!(gallery_metrics(220., 200.).0, 2);
+        assert_eq!(gallery_metrics(180., 200.).0, 1);
+        assert_eq!(gallery_metrics(1200., 200.).0, 5);
+    }
+
+    #[test]
+    fn gallery_hit_vertical_and_order_are_consistent() {
+        let secs = vec![
+            Section { header: Some(("A".into(), 5)), items: vec![0, 1, 2, 3, 4] },
+            Section { header: Some(("B".into(), 2)), items: vec![5, 6] },
+        ];
+        let l = gallery_layout(&secs, 7, |_| true, 1000., 200.);
+        assert_eq!(l.order, vec![0, 1, 2, 3, 4, 5, 6]);
+        for (i, &vi) in l.order.iter().enumerate() {
+            assert_eq!(l.pos_of[vi], i);
+        }
+        // Row 0: [0, 1, 2, 3]; row 1: [4]; header B; row 2: [5, 6]
+        assert_eq!(l.vertical(0, true), 4);
+        assert_eq!(l.vertical(3, true), 4);
+        assert_eq!(l.vertical(4, true), 5);
+        assert_eq!(l.vertical(5, false), 4);
+        assert_eq!(l.vertical(6, false), 4);
+        assert_eq!(l.vertical(0, false), 0);
+        assert_eq!(l.vertical(5, true), 5);
+
+        // Hit inside row 0 selects only the column touched.
+        let row0 = &l.lines[1];
+        let LineKind::Pics { items, height } = &row0.kind else { panic!("expected pics") };
+        let (_, x1, w1) = items[1];
+        let y0 = row0.first as f32 * UNIT;
+        assert_eq!(l.hit((y0 + 10.)..(y0 + 20.), (x1 + 5.)..(x1 + w1 - 5.)), vec![1]);
+        // Hit strictly inside the empty 20 px row gap selects nothing.
+        let gap_start = y0 + height + 1.;
+        let gap_end = (row0.first + row0.units) as f32 * UNIT - 1.;
+        assert!(gap_end > gap_start);
+        assert!(l.hit(gap_start..gap_end, 0.0..1000.).is_empty());
+        // Header label tracks scroll across sections.
+        assert_eq!(l.header_at(0).map(|s| s.to_string()), Some("A".into()));
+        assert_eq!(l.header_at(l.total - 1).map(|s| s.to_string()), Some("B".into()));
+    }
+
+    #[test]
+    fn gallery_fit_never_enlarges_past_physical_pixels() {
+        // 250x40 screenshot in a 300x225 cell at 1x stays 250x40.
+        assert_eq!(gallery_fit_size(250., 40., 300., 225., 1.0), (250., 40.));
+        // Same screenshot in a 220x165 cell at 1x shrinks to fit width keeping aspect.
+        assert_eq!(gallery_fit_size(250., 40., 220., 165., 1.0), (220., 35.));
+        // Same screenshot at 1.5x stays 1:1 physical (167x27 logical ~= 250x40 physical).
+        assert_eq!(gallery_fit_size(250., 40., 300., 225., 1.5), (167., 27.));
+        // Large photo shrinks to fit height without cropping.
+        assert_eq!(gallery_fit_size(400., 800., 220., 165., 1.0), (83., 165.));
+        // Tiny icon stays tiny at 1x.
+        assert_eq!(gallery_fit_size(32., 32., 200., 150., 1.0), (32., 32.));
     }
 }
