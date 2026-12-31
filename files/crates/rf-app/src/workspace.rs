@@ -9685,7 +9685,8 @@ impl Workspace {
         // (the box lives in the page: it is made once and drawn here, so the search survives the bar and the page taking turns)
         let search = bin.update(cx, |v, cx| v.search_box(window, cx));
         let can_act = st.has_sel && !st.busy;
-        let can_empty = !st.empty && !st.busy;
+        let can_delete = st.has_sel && !st.operating;
+        let can_empty = !st.empty && !st.operating;
         let count = if st.loading {
             // (the bin is still being read: the count is what has been read so far)
             format!("{} · {}", t!("Yükleniyor…"), crate::i18n::items(st.count))
@@ -9717,8 +9718,8 @@ impl Workspace {
                     }))),
             )
             .child(
-                cmd("rb-delete", L::TrashOff, "Kalıcı olarak sil", can_act)
-                    .when(can_act, |b| b.on_click(cx.listener(|this, _, window, cx| {
+                cmd("rb-delete", L::TrashOff, "Kalıcı olarak sil", can_delete)
+                    .when(can_delete, |b| b.on_click(cx.listener(|this, _, window, cx| {
                         this.active_tab().clone().update(cx, |v, cx| v.bin_view(cx)).update(cx, |v, cx| v.delete_selected(window, cx));
                     }))),
             )

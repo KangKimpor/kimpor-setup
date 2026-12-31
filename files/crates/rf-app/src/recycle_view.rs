@@ -52,6 +52,8 @@ pub(crate) struct BinBar {
     /// A shown row is selected (the same rule the commands act by).
     pub has_sel: bool,
     pub busy: bool,
+    /// A mutating command (delete, empty, restore, cut, drag) is running; sorting alone leaves this false.
+    pub operating: bool,
     /// The bin is still being read: the count so far is not all of it yet.
     pub loading: bool,
     /// The bin listed nothing.
@@ -134,13 +136,10 @@ pub struct RecycleView {
     load_gen: u64,
     /// Rejects obsolete search results, including those waiting for the previous sort to finish.
     arrange_gen: Arc<AtomicU64>,
-    /// Set when the bin folder watcher notices a change while a command is busy, so it runs afterwards.
-    pending_reload: bool,
+    /// Coordinates pending watcher/interrupted reloads and post-delete settle coalescing.
+    reloads: ReloadCoordinator,
     /// True while a background reload keeps existing rows visible until the new snapshot is ready.
     quiet_load: bool,
-    /// Coalesces debounced watcher notices arriving right after a delete/empty completes.
-    settle_until: Option<std::time::Instant>,
-    settle_gen: u64,
     _settle_task: Option<Task<()>>,
     /// The view takes the keyboard once, so Delete and Shift+Delete reach it (and not the folder list behind it).
     focus: FocusHandle,
@@ -289,8 +288,94 @@ impl Rows {
     }
 }
 
+#[derive(Debug, Default)]
+struct ReloadCoordinator {
+    pending: bool,
+    settle_until: Option<std::time::Instant>,
+    settle_gen: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WatchAction {
+    Deferred,
+    ScheduleSettle(u64),
+    ReloadNow,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FinishAction {
+    ScheduleSettle(u64),
+    ReloadNow,
+    Idle,
+}
+
+impl ReloadCoordinator {
+    fn mark_pending(&mut self) {
+        self.pending = true;
+    }
+
+    fn clear_pending(&mut self) {
+        self.pending = false;
+    }
+
+    /// Cancels any active settle timer without losing `pending`; a cancelled load (streaming or quiet) marks pending.
+    fn on_load_cancelled(&mut self, was_loading: bool) {
+        if was_loading {
+            self.pending = true;
+        }
+        self.settle_gen = self.settle_gen.wrapping_add(1);
+        self.settle_until = None;
+    }
+
+    fn on_watch_poke(&mut self, busy: bool, now: std::time::Instant) -> WatchAction {
+        if busy {
+            self.pending = true;
+            return WatchAction::Deferred;
+        }
+        if self.settle_until.is_some_and(|t| now < t) {
+            self.pending = true;
+            return WatchAction::ScheduleSettle(self.settle_gen);
+        }
+        WatchAction::ReloadNow
+    }
+
+    fn on_op_finished(&mut self, force_reload: bool, use_settle: bool, now: std::time::Instant) -> FinishAction {
+        if force_reload {
+            self.pending = true;
+        }
+        self.settle_gen = self.settle_gen.wrapping_add(1);
+        if use_settle {
+            self.settle_until = Some(now + std::time::Duration::from_millis(600));
+            if self.pending {
+                FinishAction::ScheduleSettle(self.settle_gen)
+            } else {
+                FinishAction::Idle
+            }
+        } else {
+            self.settle_until = None;
+            if std::mem::take(&mut self.pending) {
+                FinishAction::ReloadNow
+            } else {
+                FinishAction::Idle
+            }
+        }
+    }
+
+    fn on_settle_fired(&mut self, turn: u64, busy: bool) -> bool {
+        if self.settle_gen != turn {
+            return false;
+        }
+        self.settle_until = None;
+        if busy {
+            return false;
+        }
+        std::mem::take(&mut self.pending)
+    }
+}
+
 /// Removes `targets` from the visible list state immediately (items, order, groups, counts and totals),
-/// moving the selection to the next remaining row as Explorer does. Scroll is untouched.
+/// moving the selection to the next remaining row as Explorer does when a shown row was removed.
+/// Scroll is untouched.
 fn remove_from_view(
     items: &mut Rows,
     order: &mut Vec<usize>,
@@ -304,7 +389,7 @@ fn remove_from_view(
         return;
     }
     let removed: HashSet<usize> = targets.iter().copied().collect();
-    let first_pos = order.iter().position(|r| removed.contains(r)).unwrap_or(0);
+    let first_pos = order.iter().position(|r| removed.contains(r));
     items.hide(targets);
     if groups.on() {
         let mut rebuilt = Vec::new();
@@ -321,15 +406,17 @@ fn remove_from_view(
     } else {
         order.retain(|r| !removed.contains(r));
     }
-    selected.clear();
-    if order.is_empty() {
-        *anchor = None;
-        *cursor = None;
-    } else {
-        let next = order[first_pos.min(order.len() - 1)];
-        selected.insert(next);
-        *anchor = Some(next);
-        *cursor = Some(next);
+    if let Some(first_pos) = first_pos {
+        selected.clear();
+        if order.is_empty() {
+            *anchor = None;
+            *cursor = None;
+        } else {
+            let next = order[first_pos.min(order.len() - 1)];
+            selected.insert(next);
+            *anchor = Some(next);
+            *cursor = Some(next);
+        }
     }
 }
 
@@ -369,9 +456,8 @@ fn confirm_still_present(current: &Rows, confirmed: &[RecycleItem]) -> Option<Ve
     Some(confirmed.to_vec())
 }
 
-/// Brings back only the items that could not be deleted (or all of this delete's items when unknown),
-/// matching by key rather than saved slot indices. Respects the current search filter when updating
-/// `order` and `selected`.
+/// Brings back only the items listed in `failed_keys`, matching by key rather than saved slot indices.
+/// Respects the current search filter when updating `order` and `selected`.
 fn restore_failed_rows(
     items: &mut Rows,
     order: &mut Vec<usize>,
@@ -380,9 +466,8 @@ fn restore_failed_rows(
     query: &str,
     removed_keys: &HashSet<String>,
     failed_keys: &HashSet<String>,
-    restore_all: bool,
 ) -> Vec<usize> {
-    if items.hidden.is_empty() || removed_keys.is_empty() {
+    if items.hidden.is_empty() || removed_keys.is_empty() || failed_keys.is_empty() {
         return Vec::new();
     }
     let restored: Vec<usize> = items
@@ -392,7 +477,7 @@ fn restore_failed_rows(
         .filter(|&idx| {
             items.get(idx).is_some_and(|it| {
                 let k = item_key(&it.parsing_path);
-                removed_keys.contains(&k) && (restore_all || failed_keys.contains(&k))
+                removed_keys.contains(&k) && failed_keys.contains(&k)
             })
         })
         .collect();
@@ -419,16 +504,19 @@ fn restore_failed_rows(
     restored
 }
 
-/// Builds a compact [`Rows`] holding only the items from `saved` that failed to empty (or all when unknown).
-fn rows_of_failed(saved: &Rows, failed_keys: &HashSet<String>, restore_all: bool) -> Rows {
+/// Builds a compact [`Rows`] holding only the items from `saved` whose keys are in `failed_keys`.
+fn rows_of_failed(saved: &Rows, failed_keys: &HashSet<String>) -> Rows {
     let mut out = Rows::default();
+    if failed_keys.is_empty() {
+        return out;
+    }
     let mut chunk = Vec::new();
     for i in 0..saved.slot_count() {
         if saved.is_hidden(i) {
             continue;
         }
         let it = &saved[i];
-        if restore_all || failed_keys.contains(&item_key(&it.parsing_path)) {
+        if failed_keys.contains(&item_key(&it.parsing_path)) {
             chunk.push(it.clone());
             if chunk.len() >= BATCH {
                 out.push(std::mem::take(&mut chunk));
@@ -439,6 +527,37 @@ fn rows_of_failed(saved: &Rows, failed_keys: &HashSet<String>, restore_all: bool
         out.push(chunk);
     }
     out
+}
+
+/// Atomically replaces `items`, `order`, and `groups` together with pre-arranged data that matches
+/// `items`, preserving selection by key among the shown rows.
+fn publish_arranged_snapshot(
+    items: &mut Rows,
+    order: &mut Vec<usize>,
+    groups: &mut Groups,
+    selected: &mut HashSet<usize>,
+    staging: Rows,
+    new_order: Vec<usize>,
+    new_groups: Vec<(String, Vec<usize>)>,
+) {
+    let old_sel_keys: HashSet<String> = selected
+        .iter()
+        .filter_map(|&i| items.get(i))
+        .map(|it| item_key(&it.parsing_path))
+        .collect();
+    *items = staging;
+    if !new_groups.is_empty() {
+        groups.set(new_groups);
+        *order = groups.shown();
+    } else {
+        groups.set(Vec::new());
+        *order = new_order;
+    }
+    let shown: HashSet<usize> = order.iter().copied().collect();
+    *selected = shown
+        .into_iter()
+        .filter(|&i| old_sel_keys.contains(&item_key(&items[i].parsing_path)))
+        .collect();
 }
 
 impl std::ops::Index<usize> for Rows {
@@ -494,10 +613,8 @@ impl RecycleView {
             cancel: None,
             load_gen: 0,
             arrange_gen: Arc::new(AtomicU64::new(0)),
-            pending_reload: false,
+            reloads: ReloadCoordinator::default(),
             quiet_load: false,
-            settle_until: None,
-            settle_gen: 0,
             _settle_task: None,
             focus: cx.focus_handle(),
             took_focus: false,
@@ -547,67 +664,58 @@ impl RecycleView {
     }
 
     fn on_bin_watch_poke(&mut self, cx: &mut Context<Self>) {
-        if self.activity.busy {
-            self.pending_reload = true;
-            return;
+        match self.reloads.on_watch_poke(self.activity.busy, std::time::Instant::now()) {
+            WatchAction::Deferred => {}
+            WatchAction::ScheduleSettle(turn) => self.schedule_settled_reload(turn, cx),
+            WatchAction::ReloadNow => self.reload_quiet(cx),
         }
-        // Coalesce notices arriving inside the post-delete settle window (DirWatch debounces at 400 ms).
-        if self.settle_until.is_some_and(|t| std::time::Instant::now() < t) {
-            self.pending_reload = true;
-            self.schedule_settled_reload(cx);
-            return;
-        }
-        self.reload_quiet(cx);
     }
 
-    fn cancel_in_flight_load(&mut self) -> bool {
+    fn cancel_in_flight_load(&mut self) {
         if let Some(old) = self.cancel.take() {
             old.store(true, Ordering::Relaxed);
         }
         self.load_gen += 1;
-        let was_streaming = self.activity.loading && !self.quiet_load;
+        let was_loading = self.activity.loading;
         self.activity.loading = false;
         self.quiet_load = false;
-        self.settle_gen = self.settle_gen.wrapping_add(1);
+        self.reloads.on_load_cancelled(was_loading);
         self._settle_task = None;
-        self.settle_until = None;
-        was_streaming
     }
 
-    fn schedule_settled_reload(&mut self, cx: &mut Context<Self>) {
+    fn finish_load_state(&mut self) {
+        self.activity.loading = false;
+        self.quiet_load = false;
+    }
+
+    fn schedule_settled_reload(&mut self, turn: u64, cx: &mut Context<Self>) {
         if self._settle_task.is_some() {
             return;
         }
-        let settle_turn = self.settle_gen;
         let delay = self
+            .reloads
             .settle_until
             .and_then(|t| t.checked_duration_since(std::time::Instant::now()))
             .unwrap_or_else(|| std::time::Duration::from_millis(500));
         self._settle_task = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(delay).await;
             let _ = this.update(cx, |v, cx| {
-                if v.settle_gen != settle_turn {
-                    return;
-                }
                 v._settle_task = None;
-                v.settle_until = None;
-                if v.activity.busy {
-                    return;
-                }
-                if std::mem::take(&mut v.pending_reload) {
+                if v.reloads.on_settle_fired(turn, v.activity.busy) {
                     v.reload_quiet(cx);
                 }
             });
         }));
     }
 
-    fn begin_settle_after_op(&mut self, force_reload: bool, cx: &mut Context<Self>) {
-        self.settle_gen = self.settle_gen.wrapping_add(1);
+    /// Single exit point for every command that sets `activity.busy`.
+    fn finish_busy(&mut self, force_reload: bool, use_settle: bool, cx: &mut Context<Self>) {
+        self.activity.busy = false;
         self._settle_task = None;
-        self.settle_until = Some(std::time::Instant::now() + std::time::Duration::from_millis(600));
-        if force_reload {
-            self.pending_reload = true;
-            self.schedule_settled_reload(cx);
+        match self.reloads.on_op_finished(force_reload, use_settle, std::time::Instant::now()) {
+            FinishAction::ScheduleSettle(turn) => self.schedule_settled_reload(turn, cx),
+            FinishAction::ReloadNow => self.reload_quiet(cx),
+            FinishAction::Idle => {}
         }
     }
 
@@ -617,7 +725,7 @@ impl RecycleView {
     pub fn reload(&mut self, cx: &mut Context<Self>) {
         if self.activity.busy {
             // A tab switch during a running delete must not wipe the list or start a competing load.
-            self.pending_reload = true;
+            self.reloads.mark_pending();
             return;
         }
         if let Some(old) = self.cancel.take() {
@@ -630,7 +738,7 @@ impl RecycleView {
         // (an ordering still on its way is for rows that are gone now)
         self.arrange_gen.fetch_add(1, Ordering::Relaxed);
         self.activity.begin_load();
-        self.pending_reload = false;
+        self.reloads.clear_pending();
         self.quiet_load = false;
         self.incomplete = false;
         self.items = Rows::default();
@@ -688,7 +796,7 @@ impl RecycleView {
     }
 
     /// Re-reads the bin in the background while keeping the current rows, selection and scroll on screen
-    /// until the new snapshot is sorted and ready, avoiding a reload flash.
+    /// until the new snapshot is sorted and grouped for the current query/sort/group, then swaps atomically.
     pub fn reload_quiet(&mut self, cx: &mut Context<Self>) {
         if let Some(old) = self.cancel.take() {
             old.store(true, Ordering::Relaxed);
@@ -697,84 +805,103 @@ impl RecycleView {
         self.cancel = Some(Arc::clone(&cancel));
         self.load_gen += 1;
         let reading = self.load_gen;
-        self.pending_reload = false;
+        self.reloads.clear_pending();
         self.quiet_load = true;
         self.activity.loading = true;
         let (query, sort, group) = (self.query(cx), self.sort, self.group);
-        let bg_query = query.clone();
+        let bg_cancel = Arc::clone(&cancel);
         let work = cx.background_spawn(async move {
             let mut staging = Rows::default();
-            let result = rf_win::recycle::load_records(BATCH, &|| cancel.load(Ordering::Relaxed), &mut |batch| {
+            let result = rf_win::recycle::load_records(BATCH, &|| bg_cancel.load(Ordering::Relaxed), &mut |batch| {
                 staging.push(batch);
             });
-            let (order, groups) = if result.is_ok() && !cancel.load(Ordering::Relaxed) {
-                let order = arrange(&staging, &bg_query, sort.0, sort.1);
-                let groups = arrange_groups(&staging, &order, group);
-                (order, groups)
-            } else {
-                (Vec::new(), Vec::new())
-            };
-            (result, staging, order, groups)
+            (result, staging)
         });
         self._task = Some(cx.spawn(async move |this, cx| {
-            let (result, staging, order, groups) = work.await;
-            let _ = this.update(cx, |v, cx| {
-                if v.load_gen != reading {
-                    return;
+            let (result, staging) = work.await;
+            let complete = match result {
+                Ok(report) => {
+                    if report.skipped + report.errors > 0 {
+                        log::warn!("recycle bin: {} invalid pairs, {} read errors", report.skipped, report.errors);
+                    }
+                    report.errors == 0
                 }
-                v.activity.loading = false;
-                v.quiet_load = false;
-                if v.activity.busy {
-                    v.pending_reload = true;
-                    return;
-                }
-                let complete = match result {
-                    Ok(report) => {
-                        if report.skipped + report.errors > 0 {
-                            log::warn!("recycle bin: {} invalid pairs, {} read errors", report.skipped, report.errors);
+                Err(e) => {
+                    log::warn!("recycle bin: {e:#}");
+                    let _ = this.update(cx, |v, cx| {
+                        if v.load_gen == reading {
+                            v.finish_load_state();
+                            v.incomplete = true;
+                            cx.notify();
                         }
-                        report.errors == 0
-                    }
-                    Err(e) => {
-                        log::warn!("recycle bin: {e:#}");
-                        v.incomplete = true;
-                        cx.notify();
-                        return;
-                    }
-                };
-                let old_sel_keys: HashSet<String> = v
-                    .selected
-                    .iter()
-                    .filter_map(|&i| v.items.get(i))
-                    .map(|it| item_key(&it.parsing_path))
-                    .collect();
-                v.items = staging;
-                v.incomplete = !complete;
-                if complete || !v.items.is_empty() {
-                    crate::workspace::set_recycle_full(!v.items.is_empty(), cx);
+                    });
+                    return;
                 }
-                if v.query(cx) == query && v.sort == sort && v.group == group {
+            };
+            let mut cur_query = query;
+            let mut cur_sort = sort;
+            let mut cur_group = group;
+            loop {
+                if cancel.load(Ordering::Relaxed) {
+                    return;
+                }
+                let sort_rows = staging.clone();
+                let sort_query = cur_query.clone();
+                let sort_spec = cur_sort;
+                let group_spec = cur_group;
+                let (order, groups) = cx
+                    .background_spawn(async move {
+                        let order = arrange(&sort_rows, &sort_query, sort_spec.0, sort_spec.1);
+                        let groups = arrange_groups(&sort_rows, &order, group_spec);
+                        (order, groups)
+                    })
+                    .await;
+                enum Step {
+                    Done,
+                    Retry(String, (Col, bool), GroupBy),
+                }
+                let step = this.update(cx, |v, cx| {
+                    if v.load_gen != reading {
+                        return Step::Done;
+                    }
+                    if v.activity.busy {
+                        v.finish_load_state();
+                        v.reloads.mark_pending();
+                        return Step::Done;
+                    }
+                    let now_query = v.query(cx);
+                    if now_query != cur_query || v.sort != cur_sort || v.group != cur_group {
+                        return Step::Retry(now_query, v.sort, v.group);
+                    }
                     v.arrange_gen.fetch_add(1, Ordering::Relaxed);
                     v.activity.arranging = false;
-                    v.order = order;
-                    if !groups.is_empty() {
-                        v.groups.set(groups);
-                        v.show_groups();
-                    } else {
-                        v.groups.set(Vec::new());
+                    v.finish_load_state();
+                    v.incomplete = !complete;
+                    publish_arranged_snapshot(
+                        &mut v.items,
+                        &mut v.order,
+                        &mut v.groups,
+                        &mut v.selected,
+                        staging.clone(),
+                        order,
+                        groups,
+                    );
+                    if complete || !v.items.is_empty() {
+                        crate::workspace::set_recycle_full(!v.items.is_empty(), cx);
                     }
-                    let shown: HashSet<usize> = v.order.iter().copied().collect();
-                    v.selected = shown
-                        .into_iter()
-                        .filter(|&i| old_sel_keys.contains(&item_key(&v.items[i].parsing_path)))
-                        .collect();
                     v.reset_gesture();
-                } else {
-                    v.selected.clear();
-                    v.rearrange(false, cx);
+                    cx.notify();
+                    Step::Done
+                });
+                match step {
+                    Ok(Step::Retry(q, s, g)) => {
+                        cur_query = q;
+                        cur_sort = s;
+                        cur_group = g;
+                    }
+                    _ => return,
                 }
-                cx.notify();
-            });
+            }
         }));
     }
 
@@ -1011,6 +1138,7 @@ impl RecycleView {
         BinBar {
             has_sel: !self.selected.is_empty(),
             busy: self.activity.blocked(),
+            operating: self.activity.busy,
             loading: self.activity.loading,
             empty: self.items.is_empty(),
             count: self.items.len(),
@@ -1097,8 +1225,8 @@ impl RecycleView {
                     log::warn!("recycle: {e:#}");
                     v.status = Some((e.to_string(), true));
                 }
-                v.activity.busy = false;
-                v.reload(cx);
+                v.finish_busy(true, false, cx);
+                cx.notify();
             });
         })
         .detach();
@@ -1153,15 +1281,14 @@ impl RecycleView {
         cx.spawn(async move |this, cx| {
             let completed = rx.await.is_ok();
             let Ok(reading) = this.update(cx, |v, cx| {
-                v.activity.busy = false;
-                v.reload(cx);
+                v.finish_busy(true, false, cx);
                 v.load_gen
             }) else { return };
             if completed {
                 cx.background_executor().timer(std::time::Duration::from_millis(1500)).await;
                 let _ = this.update(cx, |v, cx| {
                     if v.load_gen == reading && !v.activity.busy {
-                        v.reload(cx);
+                        v.reload_quiet(cx);
                     }
                 });
             }
@@ -1187,10 +1314,10 @@ impl RecycleView {
         cx.spawn(async move |this, cx| {
             let result = rx.await;
             let _ = this.update(cx, |v, cx| {
-                v.activity.busy = false;
                 if let Ok(Err(e)) = result {
                     v.status = Some((e.to_string(), true));
                 }
+                v.finish_busy(false, false, cx);
                 cx.notify();
             });
         }).detach();
@@ -1208,7 +1335,7 @@ impl RecycleView {
                 if v.activity.busy {
                     return;
                 }
-                let was_streaming = v.cancel_in_flight_load();
+                v.cancel_in_flight_load();
                 // Snapshot by Arc clones only so clearing the view stays instant even on huge bins.
                 let saved_items = v.items.clone();
                 v.arrange_gen.fetch_add(1, Ordering::Relaxed);
@@ -1220,7 +1347,6 @@ impl RecycleView {
                 v.reset_gesture();
                 v.status = Some((format!("{}…", t!("Siliniyor")), false));
                 v.activity.busy = true;
-                v.pending_reload = was_streaming;
                 let work = cx.background_spawn(async move {
                     rf_win::shell::ensure_com();
                     let items: Vec<RecycleItem> = (0..saved_items.slot_count())
@@ -1244,12 +1370,11 @@ impl RecycleView {
                         log::warn!("recycle empty: before {}, deleted {}, left {}, unknown {}, error {:?}", empty_report.before, empty_report.deleted, empty_report.left, empty_report.unknown, empty_report.error);
                     }
                     let _ = me.update(cx, |v, cx| {
-                        v.activity.busy = false;
                         v.status = recycle_text::empty_status(&empty_report);
-                        let need_restore = outcome.report.unknown || !outcome.failed_keys.is_empty();
+                        let failed_set: HashSet<String> = outcome.failed_keys.iter().cloned().collect();
+                        let restored = rows_of_failed(&saved_items, &failed_set);
+                        let need_restore = !restored.is_empty();
                         if need_restore {
-                            let failed_set: HashSet<String> = outcome.failed_keys.iter().cloned().collect();
-                            let restored = rows_of_failed(&saved_items, &failed_set, outcome.report.unknown);
                             let q = rf_core::entry::fold_case(v.query(cx).trim());
                             v.order = (0..restored.slot_count()).filter(|&i| matches(&restored[i], &q)).collect();
                             v.selected = v.order.iter().copied().collect();
@@ -1261,8 +1386,7 @@ impl RecycleView {
                         if need_restore {
                             v.rearrange(false, cx);
                         }
-                        let force_reload = v.pending_reload || outcome.report.unknown || outcome.report.collateral > 0;
-                        v.begin_settle_after_op(force_reload, cx);
+                        v.finish_busy(outcome.report.unknown || outcome.report.collateral > 0, true, cx);
                         cx.notify();
                     });
                 })
@@ -1324,16 +1448,15 @@ impl RecycleView {
     /// Removes the confirmed rows immediately, then deletes them off the UI thread with the fast
     /// direct engine (falling back to the shell only for what remains). Only failed items come back.
     fn delete_now(&mut self, confirmed: Vec<RecycleItem>, cx: &mut Context<Self>) {
-        let was_streaming = self.cancel_in_flight_load();
+        self.cancel_in_flight_load();
         let confirmed_keys: HashSet<String> = confirmed.iter().map(|it| item_key(&it.parsing_path)).collect();
-        let targets: Vec<usize> = self
-            .order
-            .iter()
-            .copied()
-            .filter(|&i| self.items.get(i).is_some_and(|it| !self.items.is_hidden(i) && confirmed_keys.contains(&item_key(&it.parsing_path))))
+        // Hide every confirmed row in `items`, even if the search filter hid it while the prompt was open.
+        let targets: Vec<usize> = (0..self.items.slot_count())
+            .filter(|&i| !self.items.is_hidden(i) && confirmed_keys.contains(&item_key(&self.items[i].parsing_path)))
             .collect();
 
-        // Invalidate any in-flight sort that saw these rows before they were hidden.
+        // Invalidate any in-flight sort that saw these rows before they were hidden, then restart it.
+        let had_arrange = self.activity.arranging;
         self.arrange_gen.fetch_add(1, Ordering::Relaxed);
         self.activity.arranging = false;
         remove_from_view(&mut self.items, &mut self.order, &mut self.groups, &mut self.selected, &mut self.anchor, &mut self.cursor, &targets);
@@ -1341,8 +1464,10 @@ impl RecycleView {
         self.drag_from = None;
         self.band = None;
         self.activity.busy = true;
-        self.pending_reload = was_streaming;
         self.status = Some((format!("{}…", t!("Siliniyor")), false));
+        if had_arrange {
+            self.rearrange(false, cx);
+        }
         let work = cx.background_spawn(async move {
             rf_win::shell::ensure_com();
             rf_win::recycle::delete_fast(&confirmed)
@@ -1354,7 +1479,6 @@ impl RecycleView {
                 log::warn!("recycle delete: requested {}, deleted {}, left {}, collateral {}, error {:?}", report.requested, report.deleted, report.left, report.collateral, report.error);
             }
             let _ = this.update(cx, |v, cx| {
-                v.activity.busy = false;
                 let failed_set: HashSet<String> = outcome.failed_keys.iter().cloned().collect();
                 let query = v.query(cx);
                 let restored = restore_failed_rows(
@@ -1365,7 +1489,6 @@ impl RecycleView {
                     &query,
                     &confirmed_keys,
                     &failed_set,
-                    outcome.report.unknown,
                 );
                 v.status = Some(recycle_text::delete_status(&outcome.report));
                 if !outcome.report.unknown {
@@ -1374,8 +1497,7 @@ impl RecycleView {
                 if !restored.is_empty() {
                     v.rearrange(false, cx);
                 }
-                let force_reload = v.pending_reload || outcome.report.unknown || outcome.report.collateral > 0;
-                v.begin_settle_after_op(force_reload, cx);
+                v.finish_busy(outcome.report.unknown || outcome.report.collateral > 0, true, cx);
                 cx.notify();
             });
         })
@@ -2222,7 +2344,7 @@ mod tests {
             super::item_key(r"C:\bin\$Rstuck"),
         ]);
         let failed = HashSet::from([super::item_key(r"C:\bin\$Rstuck")]);
-        let restored = restore_failed_rows(&mut items, &mut order, false, &mut selected, "", &removed, &failed, false);
+        let restored = restore_failed_rows(&mut items, &mut order, false, &mut selected, "", &removed, &failed);
         assert_eq!(restored, vec![1]);
         assert_eq!(items.len(), 2);
         assert_eq!(items.total, 50);
@@ -2235,7 +2357,7 @@ mod tests {
             make("ok.txt", r"C:\bin\$Rok", 10),
             make("stuck.txt", r"C:\bin\$Rstuck", 20),
         ]);
-        let recovered = rows_of_failed(&saved, &failed, false);
+        let recovered = rows_of_failed(&saved, &failed);
         assert_eq!(recovered.len(), 1);
         assert_eq!(recovered.total, 20);
         assert_eq!(recovered[0].name, "stuck.txt");
@@ -2262,14 +2384,190 @@ mod tests {
         let (mut anchor, mut cursor) = (Some(0), Some(0));
         remove_from_view(&mut items, &mut order, &mut groups, &mut selected, &mut anchor, &mut cursor, &[0]);
 
-        // User changed the search box to "txt" while deletion ran; failed "report.pdf" must stay hidden from order & selection.
         let removed = HashSet::from([super::item_key(r"C:\bin\$Rpdf")]);
         let failed = removed.clone();
-        let restored = restore_failed_rows(&mut items, &mut order, false, &mut selected, "txt", &removed, &failed, false);
+        let restored = restore_failed_rows(&mut items, &mut order, false, &mut selected, "txt", &removed, &failed);
         assert_eq!(restored, vec![0]);
         assert_eq!(items.len(), 2, "underlying item is unhidden so clearing search shows it");
         assert_eq!(order, vec![1], "non-matching failed row stays out of filtered order");
         assert!(selected.is_empty(), "non-matching failed row must not be selected");
+    }
+
+    #[test]
+    fn unknown_outcome_restores_only_failed_keys_not_deleted_items() {
+        use super::{Groups, Rows, remove_from_view, restore_failed_rows, rows_of_failed};
+        use std::collections::HashSet;
+
+        let make = |name: &str, path: &str, size: u64| {
+            let mut it = item(name, r"C:\", 100, size);
+            it.parsing_path = path.into();
+            it
+        };
+        let mut items = Rows::default();
+        items.push(vec![
+            make("deleted.txt", r"C:\bin\$Rdel", 10),
+            make("unknown.txt", r"C:\bin\$Runk", 20),
+        ]);
+        let mut order = vec![0, 1];
+        let mut groups = Groups::default();
+        let mut selected = HashSet::from([0, 1]);
+        let (mut anchor, mut cursor) = (Some(0), Some(1));
+        remove_from_view(&mut items, &mut order, &mut groups, &mut selected, &mut anchor, &mut cursor, &[0, 1]);
+
+        let removed = HashSet::from([super::item_key(r"C:\bin\$Rdel"), super::item_key(r"C:\bin\$Runk")]);
+        // Only the unknown key is in `failed_keys`; the confirmed-deleted item must stay gone.
+        let failed = HashSet::from([super::item_key(r"C:\bin\$Runk")]);
+        let restored = restore_failed_rows(&mut items, &mut order, false, &mut selected, "", &removed, &failed);
+        assert_eq!(restored, vec![1]);
+        assert_eq!(items.len(), 1);
+        assert_eq!(order, vec![1]);
+        assert_eq!(selected, HashSet::from([1]));
+
+        let mut saved = Rows::default();
+        saved.push(vec![make("deleted.txt", r"C:\bin\$Rdel", 10), make("unknown.txt", r"C:\bin\$Runk", 20)]);
+        let recovered = rows_of_failed(&saved, &failed);
+        assert_eq!(recovered.len(), 1);
+        assert_eq!(recovered[0].name, "unknown.txt");
+    }
+
+    #[test]
+    fn confirmed_row_hidden_by_filter_is_still_removed_from_items_and_counts() {
+        use super::{Groups, Rows, remove_from_view};
+        use std::collections::HashSet;
+
+        let make = |name: &str, path: &str, size: u64| {
+            let mut it = item(name, r"C:\", 100, size);
+            it.parsing_path = path.into();
+            it
+        };
+        let mut items = Rows::default();
+        items.push(vec![
+            make("hidden.pdf", r"C:\bin\$Rpdf", 10),
+            make("visible.txt", r"C:\bin\$Rtxt", 20),
+        ]);
+        // Filter hides index 0 from `order`, leaving only index 1 shown and selected.
+        let mut order = vec![1];
+        let mut groups = Groups::default();
+        let mut selected = HashSet::from([1]);
+        let (mut anchor, mut cursor) = (Some(1), Some(1));
+        remove_from_view(&mut items, &mut order, &mut groups, &mut selected, &mut anchor, &mut cursor, &[0]);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items.total, 20);
+        assert_eq!(order, vec![1]);
+        assert_eq!(selected, HashSet::from([1]), "selection stays untouched when only hidden rows went");
+    }
+
+    #[test]
+    fn publish_arranged_snapshot_never_yields_out_of_bounds_index_after_sort_change() {
+        use super::{Col, GroupBy, Groups, Rows, arrange, arrange_groups, publish_arranged_snapshot};
+        use std::collections::HashSet;
+
+        let make = |name: &str, path: &str, deleted_ms: i64| {
+            let mut it = item(name, r"C:\", deleted_ms, 10);
+            it.parsing_path = path.into();
+            it
+        };
+        // Previously 4 items; new snapshot has only 2 items with a different sort.
+        let mut items = Rows::default();
+        items.push(vec![
+            make("a.txt", r"C:\bin\$Ra", 1),
+            make("b.txt", r"C:\bin\$Rb", 2),
+            make("c.txt", r"C:\bin\$Rc", 3),
+            make("d.txt", r"C:\bin\$Rd", 4),
+        ]);
+        let mut order = vec![0, 1, 2, 3];
+        let mut groups = Groups::default();
+        let mut selected = HashSet::from([2, 3]); // c.txt, d.txt
+
+        let mut staging = Rows::default();
+        staging.push(vec![
+            make("z.txt", r"C:\bin\$Rz", 10),
+            make("c.txt", r"C:\bin\$Rc", 3),
+        ]);
+        let new_order = arrange(&staging, "", Col::Name, false);
+        let new_groups = arrange_groups(&staging, &new_order, GroupBy::None);
+        publish_arranged_snapshot(&mut items, &mut order, &mut groups, &mut selected, staging, new_order, new_groups);
+
+        assert_eq!(items.len(), 2);
+        assert!(order.iter().all(|&i| i < items.slot_count()), "every order index must be in bounds");
+        assert_eq!(order, vec![1, 0], "sorted by Name: c.txt then z.txt");
+        assert_eq!(selected, HashSet::from([1]), "selection preserved by key at its new slot index");
+    }
+
+    #[test]
+    fn external_change_during_settle_survives_failing_second_delete_and_triggers_one_reload() {
+        use super::{FinishAction, ReloadCoordinator, WatchAction};
+        use std::time::{Duration, Instant};
+
+        let mut rc = ReloadCoordinator::default();
+        let t0 = Instant::now();
+        // Delete 1 finishes cleanly -> enters settle window, nothing pending.
+        assert_eq!(rc.on_op_finished(false, true, t0), FinishAction::Idle);
+        // External change arrives during settle window.
+        assert!(matches!(rc.on_watch_poke(false, t0 + Duration::from_millis(200)), WatchAction::ScheduleSettle(_)));
+        // Delete 2 starts and cancels the settle timer without losing pending.
+        rc.on_load_cancelled(false);
+        assert!(rc.pending);
+        // Delete 2 fails -> schedules one settled reload.
+        let FinishAction::ScheduleSettle(turn) = rc.on_op_finished(false, true, t0 + Duration::from_millis(300)) else {
+            panic!("expected ScheduleSettle");
+        };
+        assert!(rc.on_settle_fired(turn, false), "must trigger exactly one reload");
+        assert!(!rc.on_settle_fired(turn, false), "must not reload a second time");
+    }
+
+    #[test]
+    fn watch_notice_during_cut_triggers_one_reload_on_completion() {
+        use super::{FinishAction, ReloadCoordinator, WatchAction};
+        use std::time::Instant;
+
+        let mut rc = ReloadCoordinator::default();
+        let t0 = Instant::now();
+        assert_eq!(rc.on_watch_poke(true, t0), WatchAction::Deferred);
+        assert_eq!(rc.on_op_finished(false, false, t0), FinishAction::ReloadNow);
+        assert_eq!(rc.on_op_finished(false, false, t0), FinishAction::Idle);
+    }
+
+    #[test]
+    fn settle_timer_firing_while_busy_preserves_pending_flag() {
+        use super::{FinishAction, ReloadCoordinator};
+        use std::time::Instant;
+
+        let mut rc = ReloadCoordinator::default();
+        let t0 = Instant::now();
+        rc.on_load_cancelled(true); // quiet or streaming load cancelled
+        let FinishAction::ScheduleSettle(turn) = rc.on_op_finished(false, true, t0) else {
+            panic!("expected ScheduleSettle");
+        };
+        assert!(!rc.on_settle_fired(turn, true), "must not reload while busy");
+        assert!(rc.pending, "pending flag must remain set for finish_busy");
+        assert_eq!(rc.on_op_finished(false, false, t0), FinishAction::ReloadNow);
+    }
+
+    #[test]
+    fn sort_in_flight_before_delete_excludes_hidden_items_when_restarted() {
+        use super::{Col, Groups, Rows, arrange, remove_from_view};
+        use std::collections::HashSet;
+
+        let make = |name: &str, path: &str| {
+            let mut it = item(name, r"C:\", 100, 10);
+            it.parsing_path = path.into();
+            it
+        };
+        let mut items = Rows::default();
+        items.push(vec![
+            make("c.txt", r"C:\bin\$Rc"),
+            make("a.txt", r"C:\bin\$Ra"),
+            make("b.txt", r"C:\bin\$Rb"),
+        ]);
+        let mut order = vec![0, 1, 2];
+        let mut groups = Groups::default();
+        let mut selected = HashSet::from([1]);
+        let (mut anchor, mut cursor) = (Some(1), Some(1));
+        remove_from_view(&mut items, &mut order, &mut groups, &mut selected, &mut anchor, &mut cursor, &[1]);
+        // Restarted sort (Col::Name asc) sees only remaining rows in the requested order.
+        let sorted = arrange(&items, "", Col::Name, false);
+        assert_eq!(sorted, vec![2, 0], "b.txt then c.txt, deleted a.txt excluded");
     }
 
     #[test]
