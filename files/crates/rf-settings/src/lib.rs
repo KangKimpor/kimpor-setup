@@ -87,6 +87,7 @@ pub enum ProgramCommands {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum DefaultView {
+    #[default]
     Details,
     Grid,
     Columns,
@@ -94,9 +95,10 @@ pub enum DefaultView {
     List,
     /// The Cards view (wide tiles with type and size beside the picture; issue 893).
     Cards,
+    /// Pictures in justified rows at their own shapes, grouped by month.
+    Photos,
     /// Picks per folder, like Explorer's folder types: mostly pictures/videos → grid, Pictures
     /// and Videos → grid, Downloads → newest first in date groups, otherwise details.
-    #[default]
     Adaptive,
 }
 
@@ -1501,6 +1503,8 @@ pub struct Settings {
     pub adaptive_offered: bool,
     /// The window was switched to the new Finder layout once.
     pub finder_layout_migrated: bool,
+    /// The default view was moved once to Details for existing installs.
+    pub details_default_migrated: bool,
     /// The one-time turn of "run in the background" to on for a file from before 1.2.0 (`migrate`) has been looked at.
     pub background_offered: bool,
     /// The one-time turn of `dock_minimize_flight` to on for an install from before it was the default (`migrate`) has been looked at.
@@ -2790,7 +2794,7 @@ impl Default for Settings {
             kimpor_dock_enabled: false,
             language: Lang::System,
             layout_direction: LayoutDirection::Auto,
-            default_view: DefaultView::Grid,
+            default_view: DefaultView::Details,
             default_row_size: 1,
             default_grid_size: 2,
             show_hidden: false,
@@ -2892,6 +2896,7 @@ impl Default for Settings {
             tip_answered_ms: 0,
             adaptive_offered: false,
             finder_layout_migrated: false,
+            details_default_migrated: false,
             background_offered: false,
             flight_offered: false,
             background_notice_due: false,
@@ -3864,6 +3869,12 @@ impl Settings {
             }
             self.adaptive_offered = true;
         }
+        // Details became the single default view for every folder after the Finder layout and
+        // adaptive migrations, so older files are moved once after those steps run.
+        if !self.details_default_migrated {
+            self.default_view = DefaultView::Details;
+            self.details_default_migrated = true;
+        }
         // Running in the background became a new install's default in 1.2.0, but a file from before keeps the `false` the old default
         // wrote into it, so nearly nobody who updated got the fast start, and the speed tests people shared showed the slow one. The file
         // cannot tell "never touched" from "turned off"; what can: before 1.2.0 the switch was off unless someone turned it on, so a
@@ -4052,10 +4063,10 @@ impl Settings {
 #[cfg(test)]
 #[test]
 fn finder_defaults_are_applied_once() {
-    let choices = "windows_file_explorer_theme = true\nsidebar_tree = true\npreview_open = true\ndefault_view = \"details\"\nbackdrop = \"mica\"\n";
+    let choices = "windows_file_explorer_theme = true\nsidebar_tree = true\npreview_open = true\ndefault_view = \"grid\"\nbackdrop = \"mica\"\n";
     let fresh = Settings::default();
     assert!(!fresh.windows_file_explorer_theme && !fresh.sidebar_tree && !fresh.preview_open);
-    assert_eq!((fresh.default_view, fresh.backdrop), (DefaultView::Grid, BackdropPref::Acrylic));
+    assert_eq!((fresh.default_view, fresh.backdrop), (DefaultView::Details, BackdropPref::Acrylic));
     let old = Settings::parse_lenient(choices).unwrap();
     let migrated = Settings::parse_migrated(choices).unwrap();
     let file = toml::from_str(choices).unwrap();
@@ -4066,11 +4077,19 @@ fn finder_defaults_are_applied_once() {
     ) else { panic!("the migration must be saved") };
     let again = Settings::parse_migrated(&saved.to_string()).unwrap();
     assert!(again.finder_layout_migrated);
+    assert!(again.details_default_migrated);
     assert!(!again.windows_file_explorer_theme && !again.sidebar_tree && !again.preview_open);
-    assert_eq!((again.default_view, again.backdrop), (DefaultView::Grid, BackdropPref::Acrylic));
-    let opted_back_in = Settings::parse_migrated(&format!("finder_layout_migrated = true\nadaptive_offered = true\n{choices}")).unwrap();
+    assert_eq!((again.default_view, again.backdrop), (DefaultView::Details, BackdropPref::Acrylic));
+    let current_grid = Settings::parse_migrated("finder_layout_migrated = true\nadaptive_offered = true\ndefault_view = \"grid\"\n").unwrap();
+    assert!(current_grid.details_default_migrated);
+    assert_eq!(current_grid.default_view, DefaultView::Details);
+    let opted_back_in = Settings::parse_migrated(&format!("finder_layout_migrated = true\nadaptive_offered = true\ndetails_default_migrated = true\n{choices}")).unwrap();
     assert!(opted_back_in.windows_file_explorer_theme && opted_back_in.sidebar_tree && opted_back_in.preview_open);
-    assert_eq!((opted_back_in.default_view, opted_back_in.backdrop), (DefaultView::Details, BackdropPref::Mica));
+    assert_eq!((opted_back_in.default_view, opted_back_in.backdrop), (DefaultView::Grid, BackdropPref::Mica));
+    let photos = Settings::parse_migrated("finder_layout_migrated = true\nadaptive_offered = true\ndetails_default_migrated = true\ndefault_view = \"photos\"\n").unwrap();
+    assert_eq!(photos.default_view, DefaultView::Photos);
+    let unknown = Settings::parse_migrated("finder_layout_migrated = true\nadaptive_offered = true\ndetails_default_migrated = true\ndefault_view = \"unknown_future_view\"\n").unwrap();
+    assert_eq!(unknown.default_view, DefaultView::Details);
 }
 
 /// When 1.2.0, the first release that runs in the background by default, came out (Unix ms).

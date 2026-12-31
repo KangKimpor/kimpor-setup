@@ -21,6 +21,9 @@ pub struct Filter {
     pub spec: String,
 }
 
+/// Latest startup-ack protocol version understood by this DLL.
+pub const ACK_VERSION: u32 = 1;
+
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, Default)]
 pub struct Request {
     pub mode: Mode,
@@ -51,6 +54,11 @@ pub struct Request {
     /// to the folder last picked in for this app, as Windows' own dialog does with its memory (HANO on Discord, 2026-12-05).
     #[serde(default)]
     pub folder_from_app: Option<bool>,
+    /// Protocol capability negotiated by the DLL. `0` (omitted by older DLLs) means Files must
+    /// send only the final [`Response`]. `>= 1` allows Files to send a [`Ready`] frame once the
+    /// picker window is up before the final [`Response`].
+    #[serde(default)]
+    pub ack_version: u32,
 }
 
 /// Whether an app that showed an Open dialog also takes a folder from it, from what its OK button says for each kind of selection.
@@ -77,15 +85,64 @@ pub struct Response {
     pub windows: bool,
 }
 
+/// Optional startup acknowledgement sent by a newer Files once its picker window is up, ONLY when
+/// [`Request::ack_version`] >= 1. Lets the DLL distinguish a stalled startup from a healthy user
+/// taking time to pick, and monitor the picker window with `IsHungAppWindow`.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct Ready {
+    pub ready: bool,
+    #[serde(default)]
+    pub hwnd: isize,
+}
+
+/// A message sent from Files back to the DLL on the pick pipe.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PipeMsg {
+    Ready(Ready),
+    Response(Response),
+}
+
+/// Parses either a [`Ready`] frame or a final [`Response`] frame from JSON bytes.
+pub fn parse_pipe_msg(bytes: &[u8]) -> std::io::Result<PipeMsg> {
+    let value: serde_json::Value =
+        serde_json::from_slice(bytes).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    if value.get("ready").and_then(serde_json::Value::as_bool) == Some(true) {
+        let ready: Ready =
+            serde_json::from_value(value).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        return Ok(PipeMsg::Ready(ready));
+    }
+    let resp: Response =
+        serde_json::from_value(value).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    Ok(PipeMsg::Response(resp))
+}
+
+/// Sends a [`Ready`] acknowledgement when the calling DLL requested `ack_version >= 1`.
+/// Does nothing for older DLLs (`ack_version == 0`) so they never see an unexpected frame.
+pub fn send_picker_ready(w: &mut impl Write, req: &Request, hwnd: isize) -> std::io::Result<()> {
+    if req.ack_version < 1 {
+        return Ok(());
+    }
+    write_msg(w, &Ready { ready: true, hwnd })
+}
+
 /// The programs whose Open / Save windows stay Windows' own (issue 371: "a per-app blacklist ... One incompatible app wouldn't
-/// force the feature off for everyone"): one program name per line ("myapp.exe"), in `%LOCALAPPDATA%\rustyfiles`. rustyfiles
+/// force the feature off for everyone"): one program name per line ("myapp.exe"), in `%LOCALAPPDATA%\KimporsDock\Files`. Files
 /// writes it from its settings (`Settings::dialog_windows_apps`); the DLL, loaded in the app that asks, only reads it. A test
 /// copy (`RUSTYFILES_CONFIG_DIR`) keeps its own.
 pub fn windows_apps_path() -> Option<std::path::PathBuf> {
-    if let Some(dir) = std::env::var_os("RUSTYFILES_CONFIG_DIR") {
+    windows_apps_path_for(
+        std::env::var_os("RUSTYFILES_CONFIG_DIR").as_deref(),
+        std::env::var_os("LOCALAPPDATA").as_deref(),
+    )
+}
+
+fn windows_apps_path_for(config_dir: Option<&std::ffi::OsStr>, local_app_data: Option<&std::ffi::OsStr>) -> Option<std::path::PathBuf> {
+    if let Some(dir) = config_dir.filter(|d| !d.is_empty()) {
         return Some(std::path::PathBuf::from(dir).join(WINDOWS_APPS_FILE));
     }
-    std::env::var_os("LOCALAPPDATA").map(|base| std::path::PathBuf::from(base).join("rustyfiles").join(WINDOWS_APPS_FILE))
+    local_app_data
+        .filter(|d| !d.is_empty())
+        .map(|base| std::path::PathBuf::from(base).join("KimporsDock").join("Files").join(WINDOWS_APPS_FILE))
 }
 
 pub const WINDOWS_APPS_FILE: &str = "dialog-windows-apps.txt";
@@ -219,6 +276,26 @@ mod tests {
         assert!(!super::windows_app_listed("# myapp.exe\n", "myapp.exe"), "a comment is not a name");
     }
 
+    #[test]
+    fn windows_apps_path_defaults_to_kimpors_files_profile() {
+        use std::ffi::OsStr;
+        use std::path::PathBuf;
+        let local = Some(OsStr::new(r"C:\Users\me\AppData\Local"));
+        assert_eq!(
+            super::windows_apps_path_for(None, local),
+            Some(PathBuf::from(r"C:\Users\me\AppData\Local").join("KimporsDock").join("Files").join(super::WINDOWS_APPS_FILE)),
+        );
+        assert_eq!(
+            super::windows_apps_path_for(Some(OsStr::new("")), local),
+            Some(PathBuf::from(r"C:\Users\me\AppData\Local").join("KimporsDock").join("Files").join(super::WINDOWS_APPS_FILE)),
+        );
+        assert_eq!(
+            super::windows_apps_path_for(Some(OsStr::new(r"C:\Temp\profile")), local),
+            Some(PathBuf::from(r"C:\Temp\profile").join(super::WINDOWS_APPS_FILE)),
+        );
+        assert_eq!(super::windows_apps_path_for(None, None), None);
+    }
+
     use super::*;
 
     #[test]
@@ -239,8 +316,34 @@ mod tests {
     fn a_request_from_an_older_dll_has_no_folder_label() {
         let mut v = serde_json::to_value(Request::default()).unwrap();
         v.as_object_mut().unwrap().remove("folder_label");
+        v.as_object_mut().unwrap().remove("ack_version");
         let r: Request = serde_json::from_value(v).unwrap();
         assert_eq!(r.folder_label, "");
+        assert_eq!(r.ack_version, 0);
+    }
+
+    #[test]
+    fn ack_protocol_is_compatible_both_ways() {
+        // Older DLL (ack_version == 0): send_picker_ready writes nothing at all.
+        let mut old_buf = Vec::new();
+        send_picker_ready(&mut old_buf, &Request::default(), 1234).unwrap();
+        assert!(old_buf.is_empty(), "older DLL must never receive a Ready frame");
+
+        // Newer DLL (ack_version == 1): Ready and Response are distinguished cleanly.
+        let mut new_buf = Vec::new();
+        let req = Request { ack_version: ACK_VERSION, ..Default::default() };
+        send_picker_ready(&mut new_buf, &req, 4242).unwrap();
+        let ready_len = u32::from_le_bytes(new_buf[..4].try_into().unwrap()) as usize;
+        assert_eq!(
+            parse_pipe_msg(&new_buf[4..4 + ready_len]).unwrap(),
+            PipeMsg::Ready(Ready { ready: true, hwnd: 4242 })
+        );
+
+        let resp = Response { ok: true, paths: vec![r"C:\a.txt".into()], filter_index: 1, windows: false };
+        let mut resp_buf = Vec::new();
+        write_msg(&mut resp_buf, &resp).unwrap();
+        let resp_len = u32::from_le_bytes(resp_buf[..4].try_into().unwrap()) as usize;
+        assert_eq!(parse_pipe_msg(&resp_buf[4..4 + resp_len]).unwrap(), PipeMsg::Response(resp));
     }
 
     /// The DLL lives inside other programs, where a panic ends the program: whatever comes down the pipe (cut short, a wild length,

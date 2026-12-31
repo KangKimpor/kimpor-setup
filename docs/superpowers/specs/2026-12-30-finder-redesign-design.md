@@ -56,8 +56,8 @@ Steps of 4 px (2 inside a control). What belongs on a line is on it to the pixel
 
 - **Left and right edge of the content: 20.** The back capsule, section titles and hairlines, list rows, the search bar, settings groups and the
   path all start there, and end 20 before the right edge.
-- **Toolbar**: 56 high, every control 32 high and centred on one line with the sidebar's toggle and the glyphs of the caption buttons (these are
-  46 wide and as high as the toolbar). 8 between controls, 16 between the back capsule and the title, 12 before the caption buttons.
+- **Toolbar**: 48 high, every control 32 high and centred on one line. 8 between controls, 20 at the left and right edges.
+  The tab row above it is 44 high and holds the caption buttons (46 wide and as high as the tab row) and the sidebar's toggle.
 - **Sidebar**: 220 wide, rows inset 10, their content inset another 10: icons and headings all start at 20, text at 46 (20 px icons: 48). 16 above a
   heading, 6 under it, no gap between rows. Icon, text and count are centred on the row's middle.
 - **Icon view**: columns of 120, spread so that the first starts at 20 and the last ends 20 before the edge, 12 between rows. In a tile, all centred on
@@ -76,57 +76,97 @@ Steps of 4 px (2 inside a control). What belongs on a line is on it to the pixel
    *Tags* when there are any. Headings 11.5 px, regular weight, tertiary. Rows 30 high, medium weight, 18 px two-tone icons in the
    text colour (`glass-assets/sidebar`), never coloured. The selected row is a grey fill without an outline. No pin glyphs, dividers or
    accent bar. The folder tree is off by default. Settings is the last row.
-2. **One toolbar**, 56 high, instead of three rows: back and forward in one capsule with a hairline between, the folder's name (16 px
-   semibold), then on the right a capsule with the views (icons, list, columns, gallery), a round "more" button with everything
-   else the command bar had (new, cut, copy, paste, rename, delete, share, tags, sort, group, filter, preview, terminal…), a round
-   search button that opens into a field, the Windows caption buttons in the corner. Empty toolbar space drags the window.
-   When narrow, the views move into "more".
-3. **Tabs** show only with two or more tabs; one tab is just the folder's name in the toolbar. The tab bar is a row of 42 under the
-   toolbar: one capsule track (32 high, `finder_track`) across the content, a round "+" button of 32 at its right.
-   The tabs share the track equally, each a capsule inside it (28 high): the selected one has `finder_segment`
-   and semibold text, a hovered one `finder_hover`, a hairline stands between two plain ones. Names 12.5 px, centred
-   in the tab, **no folder icon and no terminal button** (both stay in the menus). The close button is at the left end, 18 px round, on
-   the selected and the hovered tab only; its room is taken from the name only then, and a name that fits never moves.
-   Pinned tabs keep their icon, in the two-tone set. Ctrl+T and "more" open a tab.
-4. **One bottom bar**, 30 high: the path left ("Local Disk (C:) › Users › Por"), clickable, drop targets as the crumbs were; "12 items,
-   94.6 GB available" right. Ctrl+L, Alt+D and a click on the folder's name open the address field for typing.
-5. **Icon view** is the default. Tiles 120 wide: picture 64, name (medium), under a folder's name its number of items ("14 items").
+2. **One toolbar** under the tab row, 48 high: back and forward in one capsule with a hairline between, the breadcrumb address
+   track (32 high, `finder_track`, radius 8) filling the room to the view buttons, then on the right a capsule with the views (icons,
+   list, columns, gallery), a round "more" button with everything else the command bar had (new, cut, copy, paste, rename, delete,
+   share, tags, sort, group, filter, preview, terminal…), and a round search button that opens into a field. In the breadcrumb: PC icon ›
+   This PC › drive › folder › folder ›, every name clickable to go there and every chevron clickable to list subfolders; hovering a
+   name lights it together with its chevron. Middle parents collapse to "…" when narrow so the current folder stays visible. Places
+   without a path show icon + name; a hosted Settings page keeps its plain 16 px semibold title. Clicking the empty part of the track,
+   Ctrl+L or Alt+D turns it into the text field with the full path selected; Esc or leaving brings the breadcrumb back. When narrow,
+   the views move into "more". With vertical tabs (no top tab row), the toolbar holds the Windows caption buttons instead.
+3. **Tab row on top**, always shown (also with one tab) when tabs are horizontal: the window's title bar, 44 high, starting at the
+   content's left edge while the sidebar stays full height. Tabs sit left aligned, equal width up to 240 px, shrinking then scrolling
+   when many, with a round 28 px "+" button directly after the last tab, empty space that drags the window (double-click maximises),
+   and the Windows caption buttons at the top right. Each tab has a small two-tone folder/home icon at the left, name left aligned,
+   and a close button at the right (visible on the active and hovered tab). The selected tab has solid `finder_segment` fill and
+   semibold text; inactive tabs are plain with `finder_hover` on hover and a hairline between adjacent plain ones. Pinned tabs keep
+   their icon only (or custom name). Solid neutral fills only, no accent tints, no outlines. Ctrl+T and "+" open a tab.
+4. **One bottom bar**, 30 high: no path (it is in the toolbar). Item count and selection stay at the left; free space
+   ("94.6 GB available") stays at the right.
+5. **Details view** is the default for everything, and a view chosen anywhere is saved as the single global default view for every
+   folder, new tab, new window and restart (sorting, grouping, sizes and columns stay remembered per folder; Gallery keeps its photo
+   layout). In Icon view, tiles are 120 wide: picture 64, name (medium), under a folder's name its number of items ("14 items").
    Counting happens in the background, for visible folders only, is cached until the folder changes, and never on network, cloud or
    removable places. Hover is `finder_hover` behind the icon; a hovered folder opens (`folder-open.svg`), its paper sliding up in about
    160 ms, at once with animations off. **Selection as in Finder**: `finder_picked` behind the icon only, and the name in a small
-   rounded label of the full accent with white text; both grey when the window has no focus. **Downloads is grouped by date** (Today, Yesterday, Previous 7 Days, Previous 30 Days, then months), other
+   rounded label of the full accent with white text; both grey when the window has no focus. **Downloads is grouped by date** (Today, Yesterday, Previous 7 Days, Previous 30 Days, then months) in the active global view, other
    folders are not, unless the user groups them. A section title is 13.5 px semibold, secondary, with a hairline under it, no box.
 6. **List view** as in Finder: headers 11 px, rows 28, every other row `finder_stripe`, the selected row the full accent with white
    text (grey without focus), radius 6, hover barely lighter. Size shows "--" for a folder instead of "Calculate size" (still in the context menu). No outer card: content meets the window's edges.
-   **Folder icons** are `glass-assets/folder.svg` for plain folders in every view. Folders with their own icon keep it.
+   **Folder icons** are yellow `assets/finder/folder.svg` (`folder-open.svg` on hover/drag-over) for plain folders in every view. Folders with their own icon keep it.
 7. The **preview pane** is off by default.
-8. **Existing installs** get the new look once, through a marker in `Settings::migrate`: Explorer look off, tree
-   off, preview off, icon view, Acrylic. A later choice by the user stays.
+8. **Existing installs** get the new look once, through markers in `Settings::migrate`: Explorer look off, tree
+   off, preview off, Acrylic (`finder_layout_migrated`), and Details as the default view (`details_default_migrated`). A later choice by the user stays.
 
 8. **Search** as in Finder: the title says Searching "This PC", the field is in the toolbar. Under it one bar, 36 high: "Search:" and
    the scopes as words, the chosen one on `finder_segment`; at the right Date, Kind and Size as quiet pull-downs; one that is set shows
    "Kind: Folder" on `finder_control` and has "Any" in its menu. No icons in them, no "Search options" title.
+9. **Two panes**: each pane has its own path above its headers, in a capsule 26 high, radius 8, level with the rows and the toolbar (20 px in). The pane in
+   front is marked as the chosen tab is, by a neutral fill (`finder_control`) and stronger text; the other has no fill and quieter text,
+   and its selection is grey. No accent line. The folder shown is semibold, those above it secondary, and in a narrow pane they shorten first.
 
 ## B. Settings
 
-1. A Settings tab replaces the file sidebar: only one sidebar is on the screen. It has the search field, then the
-   categories: 28 high, with 20 px full-colour icons (`rf-app/assets/settings`: solid white glyph on a gradient tile), the
-   selected row a grey fill without an outline, as in the file window.
-2. The page is one centred column, at most 720 wide, with back/forward and the page's name in the toolbar. Sub-pages
-   are rows with a chevron, or a segmented control where there are few.
-3. Rows stand together in **one rounded group per section**: 42 high at least, a hairline between them starting at
-   the text, title left, control right, an optional grey 11 px line under the title. No icon per row, no box per row.
+1. A Settings tab replaces the file sidebar: only one sidebar is on the screen. It has **five pages** and no search field:
+   **General, Appearance, Files, Shortcuts, About**. Rows are 28 high with 20 px full-colour icons (`rf-app/assets/settings`:
+   solid white glyph on a gradient tile; General uses `system.svg`). The selected row is a grey fill without an outline.
+   No Overview, no "Most asked", no "Features", no "Recently changed", no filter control, no sub-pages, no chevrons to other
+   pages, and no "N settings changed" links. Settings opens on General.
+2. The page is one centred column, at most 720 wide, with back/forward and the page's name in the toolbar.
+3. Rows stand together in **one rounded group per section**: 44 high at least, a hairline between them starting at
+   the text, title left, control right, at most one optional short grey 11 px line under the title. No icon per row, no box per row.
    Section titles are 13 px semibold above the group.
 4. Switches are macOS ones: 36 × 21, accent when on. Dropdowns are quiet pop-up buttons.
-5. **About**: app icon 96 px centred, name 24 px semibold, "Version 0.2.0" under it. A group with Version, Build
-   and Date, and Copy. A group with Logs and Settings Folder, GitHub, License and Third-Party Notices. No reset row.
-6. "Reset Page…" is a small button at the end of a page, at its right. At its left, only when something was changed, the words "1 setting
-   changed on this page" as a link to the Changed view. No "Changed" chip at the top.
-7. **Theme** is a row of small window pictures as in macOS Appearance: the chosen one has a 3 px accent ring around the picture and a
-   semibold name, no card. **Accent colour** is one row of round swatches: first Windows' own (half accent, half grey), then the
-   colours, last a colour wheel for one's own; a ring around the chosen one and its name under the row. No text chips.
-8. **Overview**: "Features" are rows with switches in a group like all others; Changed, Experimental and Needs admin are one
-   segmented control with "All" first.
+5. **General**: three sections — *Windows* (Default file manager, Use Files in Open and Save windows when the DLL is present,
+   Start with Windows and keep running as one switch driving both settings, Kimpor's Dock), *Opening* (Folders from other programs
+   open in, When Files starts), and *Language* (language pop-up).
+6. **Appearance**: Theme cards (row of small window pictures with a 3 px accent ring around the chosen one and a semibold name),
+   Accent colour swatches (Windows' own first, presets, custom wheel last; ring around the chosen one and its name under the row),
+   Text size, and Animations. Nothing else.
+7. **Files**: Show hidden items, Show file name extensions, Open items with a single click, Ask before deleting, Folder tree in
+   the sidebar, and Preview pane. **Shortcuts**: the keyboard shortcut list/editor with its filter box (Ctrl+F focuses it on
+   Shortcuts and is a no-op on the other four pages).
+8. **About**: app icon 96 px centred, name 24 px semibold, "Version 0.2.0" under it; a group with Version, Build, Date and Copy;
+   a group with Logs and Settings Folder, GitHub, and License and Third-Party Notices; and one small group at the end with
+   Export settings…, Import settings…, and Reset all settings…. Every other setting keeps its field, default, loading/saving and
+   behaviour in `rf-settings` with no row here. Old addresses, links and notices resolve to the closest of the five pages;
+   context-menu hidden commands remain reachable from the context menu itself when any command is hidden.
+
+## Open and Save windows
+
+The `--pick` dialogs other programs show (Select folder, Open, Save as) use the same Finder chrome, material,
+full-height sidebar, colours, radii, fonts, yellow folders and Details list when `windows_file_explorer_theme` and
+`compact_window` are both off; with either on, the dialog stays as before.
+
+- **Title row (44 high)**: with one tab, shows no tab — just the dialog title (13 px semibold) and the calling app's
+  name in secondary colour. With two or more tabs, the Finder tab row takes its place. Close button only at the top right;
+  drag, double-click maximise and edge resizing stay.
+- **Toolbar (48 high)**: back/forward capsule, breadcrumb address track, view capsule (moves into "more" when narrow),
+  a round New folder button in Folder and Save modes (Open mode keeps it under "more"), round "more", round search. No
+  command bar row.
+- **"More" menu**: New tab, view and sort, New folder, show hidden items, preview pane, plus the three dialog controls
+  as words — always start this program in this folder (pin, checked when active), Quick jump (Ctrl+G), and use Windows'
+  own window for this program.
+- **Sidebar**: full named sidebar (collapsible, not starting as an icon rail) with Favorites, Locations and Tags; no
+  Settings, Gallery or Recycle Bin rows.
+- **Bottom bar (56 high)**: one bar replacing status bar + footer, hairline on top, 16 px side padding. Small secondary
+  item/selection count only when there is room. Field (32 high, radius 8, `finder_track`, accent focus ring) with folder
+  glyph (Folder), file glyph (Open) or "Save as" label (Save); file type selector (Open/Save when types were given);
+  32 px radius-8 buttons (min 88, 8 px apart) in `prompt.rs` order: Primary (accent with white text, neutral disabled
+  look when nothing can be accepted) then Cancel (`finder_control`).
+- **Preview pane**: shown only when the user's `preview_open` setting is on.
+- **Narrow (640×400)**: field and type selector shrink first; buttons never shrink or clip.
 
 ## Seam between A and B
 

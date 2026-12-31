@@ -6,6 +6,9 @@
 //! setting) to the new, the experimental and the ones that ask for administrator rights. Private and bookkeeping fields never
 //! count: the list is `settings_reset::changed_all`, the reset-all's own list.
 
+// Kept for legacy changed-view tests; Settings no longer shows filter chips or the Changed view.
+#![allow(dead_code)]
+
 use std::cell::RefCell;
 use std::collections::HashSet;
 

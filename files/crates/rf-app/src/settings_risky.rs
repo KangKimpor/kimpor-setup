@@ -169,10 +169,21 @@ fn write_default_fm(job: Fm) {
         (Fm::TakeOver, Some(exe)) => rf_win::default_fm::take_over_folders(&exe, classes),
         (_, None) => Ok(()),
     };
+    let ok = r.is_ok();
     if let Err(e) = r {
         log::warn!("default file manager, {job:?}: {e:#}");
     }
-    crate::DEFAULT_FM.store(rf_win::default_fm::is_enabled(classes), std::sync::atomic::Ordering::Relaxed);
+    let enabled = rf_win::default_fm::is_enabled(classes);
+    crate::DEFAULT_FM.store(enabled, std::sync::atomic::Ordering::Relaxed);
+    #[cfg(windows)]
+    if ok && enabled && matches!(job, Fm::On | Fm::TakeOver) {
+        if crate::auto_enable_file_dialogs_once() == crate::DialogRegStatus::Locked {
+            // Keep the ordered default-manager queue responsive while retrying dialog registration off it.
+            let _ = std::thread::Builder::new()
+                .name("rf-dlg-auto-retry".into())
+                .spawn(crate::auto_enable_file_dialogs_if_needed);
+        }
+    }
 }
 
 /// Draws the windows again once a queued write is done (the switches read `DEFAULT_FM`).

@@ -393,7 +393,9 @@ fn hero(p: &Palette, release: &Release, turkish: bool) -> AnyElement {
 
 /// One highlight: its icon on an accent tile, its words, and the button to its setting where it has one.
 fn card_view(p: &Palette, index: usize, card: &Card, turkish: bool) -> AnyElement {
-    let place = card.action.as_deref().and_then(action_place).filter(|pl| pl.sub.is_none_or(crate::settings_nav::on_this_system));
+    let place = card.action.as_deref().and_then(action_place).map(|pl| {
+        pl.sub.map_or_else(|| crate::settings_nav::simple_place(pl.cat), |s| Place::sub(crate::settings_nav::simple_sub(s)))
+    });
     let icon = icon_named(&card.icon).unwrap_or(L::Sparkles);
     let words = v_flex()
         .flex_1()

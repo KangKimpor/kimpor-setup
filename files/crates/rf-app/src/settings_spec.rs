@@ -815,6 +815,7 @@ pub(crate) const PLACEMENT: &[Place] = {
     p("starts", None, Bookkeeping),
     p("adaptive_offered", None, Bookkeeping),
     p("finder_layout_migrated", None, Bookkeeping),
+    p("details_default_migrated", None, Bookkeeping),
     p("background_offered", None, Bookkeeping),
     p("background_notice_due", None, Bookkeeping),
     p("flight_offered", None, Bookkeeping),

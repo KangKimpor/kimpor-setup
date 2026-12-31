@@ -220,6 +220,7 @@ pub struct FinderTitleBar {
     pub labels: Labels,
     pub height: Pixels,
     pub button_width: Pixels,
+    pub close_only: bool,
     pub content: AnyElement,
 }
 
@@ -232,8 +233,13 @@ impl RenderOnce for FinderTitleBar {
         };
         let layout = layout(window, cx);
         let mut controls = window.window_controls();
-        controls.minimize &= window.is_minimizable();
-        controls.maximize &= window.is_resizable();
+        if self.close_only {
+            controls.minimize = false;
+            controls.maximize = false;
+        } else {
+            controls.minimize &= window.is_minimizable();
+            controls.maximize &= window.is_resizable();
+        }
         let maximized = window.is_maximized();
         let bw = self.button_width;
         let buttons = |group| {

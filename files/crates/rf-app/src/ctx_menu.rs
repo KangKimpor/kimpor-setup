@@ -3141,7 +3141,21 @@ pub fn load_shell_more(menu: WeakEntity<fluent_menu::MenuView>, target: ShellTar
                     let is_hidden = |it: &ShellItem| !it.verb.is_empty() && HIDDEN_VERBS.contains(&it.verb.to_ascii_lowercase().as_str());
                     let keep: Vec<ShellItem> = shell.into_iter().filter(|it| !is_hidden(it)).collect();
                     let items = to_items(&me, session, &tidy(keep), cx);
-                    Pending::Ready(Rc::new(without_hidden_commands(items, &cx.global::<crate::settings::Settings>().menu, &names)))
+                    let mut items = without_hidden_commands(items, &cx.global::<crate::settings::Settings>().menu, &names);
+                    if !cx.global::<crate::settings::Settings>().menu.hidden_commands.is_empty() {
+                        items.push(Item::Separator);
+                        items.push(Item::action(
+                            crate::i18n::tx("Gizli komutları yönet…", "Manage hidden commands…"),
+                            icon(L::EyeOff),
+                            |_, cx| {
+                                cx.defer(|cx| {
+                                    crate::settings_view::open_hidden_commands(cx);
+                                    crate::workspace::show_settings(cx);
+                                });
+                            },
+                        ));
+                    }
+                    Pending::Ready(Rc::new(items))
                 }
                 Err(e) => {
                     log::warn!("shell menu: {e}");

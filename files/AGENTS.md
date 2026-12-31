@@ -54,7 +54,8 @@ cargo run -p rf-app --bin rustyfiles -- C:\some\folder
 ```
 
 - **Try it in a copy with its own settings**, never on the user's real ones:
-  `RUSTYFILES_CONFIG_DIR=<empty folder>` and `RUSTYFILES_MULTI_INSTANCE=1`.
+  `KIMPORS_FILES_CONFIG_DIR=<empty folder>` and `RUSTYFILES_MULTI_INSTANCE=1`
+  (`main.rs` overwrites `RUSTYFILES_CONFIG_DIR` with the user's real profile unless `KIMPORS_FILES_CONFIG_DIR` is set).
 - Do not end `explorer.exe`, change the shell in the registry, or do anything that asks for
   administrator rights as part of a test.
 - Add a test for logic that can break (parsing, sorting, file operations). Tests that measure speed

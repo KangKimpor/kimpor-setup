@@ -7,6 +7,7 @@ use std::cell::{Cell, RefCell};
 use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use futures::StreamExt;
 use rf_ui::{Icon, tokens::icon};
@@ -41,6 +42,9 @@ pub struct PickSession {
     /// the name the app gave: a file the list selected by itself (the one saved last time, say) took its place, and a browser's
     /// next download was saved over the file before it (issue 389).
     pub touched: Cell<bool>,
+    /// True when the name box holds text the user typed/edited/pasted/picked from suggestions or UIA rather than text filled from
+    /// the list selection or the host's initial `file_name`.
+    pub name_from_user: Cell<bool>,
     _sub: RefCell<Option<Subscription>>,
     /// The names offered over the name box (discussion 1591).
     suggest: RefCell<Suggest>,
@@ -63,6 +67,22 @@ struct Suggest {
 const SUGGESTED: usize = 8;
 
 impl PickSession {
+    /// Tells the app that the window is up. `false`: it did not wait, and has Windows' dialog open by now.
+    fn tell_ready(&self, hwnd: isize) -> bool {
+        if let Some(f) = self.pipe.borrow_mut().as_mut() {
+            return rustyfiles_dialog::notify_picker_ready(f, &self.req, hwnd);
+        }
+        true
+    }
+
+    /// Whether the app still waits for the answer (an answered request counts as such: its window is closing by itself).
+    fn still_asked(&self) -> bool {
+        if let Some(f) = self.pipe.borrow().as_ref() {
+            return rustyfiles_dialog::pipe_is_open(f);
+        }
+        true
+    }
+
     /// The patterns of the chosen file type ("" = all files).
     pub fn patterns(&self) -> String {
         self.req.filters.get(self.filter_ix.get().saturating_sub(1) as usize).map(|f| f.spec.clone()).unwrap_or_default()
@@ -77,17 +97,30 @@ impl PickSession {
     /// The app is already waiting to read, so the write doesn't block.
     fn answer(&self, resp: Response) {
         if let Some(mut f) = self.pipe.borrow_mut().take() {
+            if rustyfiles_dialog::host_withdrew(&f) {
+                dialog_log("app picker: the app went on with Windows' dialog, this answer is dropped");
+                return;
+            }
+            // Before the answer, right after the look at the pipe: a Firefox-based browser destroys the window it gave as the owner as
+            // soon as the answer reaches it, and the browser then fell behind the window in back (see `hand_foreground`). An app that
+            // answers with a dialog of its own next ("Replace?") would also get its window unlocked behind that one. The app's own
+            // fallback cannot slip in between: Windows' dialog needs many times longer to come up than these two lines.
             if self.req.owner != 0 {
                 let (top, taken) = rf_win::window::hand_foreground(self.req.owner);
                 dialog_log(&format!("app picker: the foreground goes back to {top:#x} (owner {:#x}), taken: {taken}", self.req.owner));
             }
-            if let Err(e) = write_msg(&mut f, &resp) {
-                log::warn!("picker answer: {e}");
-                // the app that asked is gone (crashed, ended): it disabled its window for the
-                // dialog and can no longer enable it again; left so, that window ignored every
-                // click (a Chrome window whose print to PDF ended mid-way)
-                if self.req.owner != 0 {
-                    rf_win::window::enable(self.req.owner);
+            match write_msg(&mut f, &resp) {
+                Ok(()) => {}
+                Err(e) => {
+                    let withdrew = rustyfiles_dialog::host_withdrew(&f);
+                    let raw = e.raw_os_error();
+                    log::warn!("picker answer: {e} (os={raw:?}, withdrew={withdrew})");
+                    // Only re-enable when the asking app actually ended (a Chrome print-to-PDF helper
+                    // crashing mid-way left the owner window ignoring clicks). A withdrawn host has
+                    // Windows' own dialog open and must never have its owner unlocked behind it.
+                    if self.req.owner != 0 && rustyfiles_dialog::should_reenable_owner_after_write_error(raw, withdrew) {
+                        rf_win::window::enable(self.req.owner);
+                    }
                 }
             }
         }
@@ -113,31 +146,74 @@ fn is_pick_pipe(pipe: &str) -> bool {
         && pipe[PREFIX.len()..].chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
 }
 
+/// The requests whose window is not up yet (see [`Loading`]).
+static LOADING: AtomicUsize = AtomicUsize::new(0);
+
+/// How many pickers are on their way. The app must not end under them: with no window yet nothing else shows that they are there, and
+/// the program that asked for the second one got Windows' own dialog when the first one's program went away early.
+pub(crate) fn loading() -> usize {
+    LOADING.load(Ordering::Relaxed)
+}
+
+/// One request from its arrival until its window is up or it has failed, however that ends.
+struct Loading;
+
+impl Loading {
+    fn start() -> Self {
+        LOADING.fetch_add(1, Ordering::Relaxed);
+        Loading
+    }
+}
+
+impl Drop for Loading {
+    fn drop(&mut self) {
+        LOADING.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 /// `--pick <pipe>` (or the same message from a second launch): read the request, open the window.
 pub fn begin(pipe: String, cx: &mut App) {
     if !is_pick_pipe(&pipe) {
         log::warn!("picker request: not a dialog's pipe, ignored: {pipe:?}");
         return;
     }
+    let loading = Loading::start();
     let task = cx.background_spawn(async move {
+        // (before the pipe is opened: the DLL looks for it as soon as we are connected, and expects `notify_picker_ready` then)
+        rustyfiles_dialog::advertise_ack_v1();
         let mut f = std::fs::OpenOptions::new().read(true).write(true).open(&pipe)?;
         let req: Request = read_msg(&mut f)?;
         Ok::<_, std::io::Error>((f, req))
     });
-    cx.spawn(async move |cx| match task.await {
-        Ok((f, req)) => {
-            let candidates = cx.update(|cx| start_folder_candidates(&req, cx));
-            // Resolve directory existence off the UI thread so slow/offline shares never stall the app.
-            let start = cx
-                .background_spawn(async move {
-                    resolve_start_folder(candidates, |p, limit| crate::is_dir_bounded(p.to_path_buf(), limit))
-                })
-                .await;
-            cx.update(|cx| open_window(f, req, start, cx));
-        }
-        Err(e) => log::warn!("picker request: {e}"),
+    cx.spawn(async move |cx| {
+        let (f, req) = match task.await {
+            Ok(asked) => asked,
+            Err(e) => {
+                log::warn!("picker request: {e}");
+                return cx.update(|cx| end_without_window(loading, cx));
+            }
+        };
+        let candidates = cx.update(|cx| start_folder_candidates(&req, cx));
+        // Resolve directory existence off the UI thread so slow/offline shares never stall the app.
+        let start = cx
+            .background_spawn(async move {
+                resolve_start_folder(candidates, |p, limit| crate::is_dir_bounded(p.to_path_buf(), limit))
+            })
+            .await;
+        cx.update(|cx| {
+            if !open_window(f, req, start, cx) {
+                end_without_window(loading, cx);
+            }
+        });
     })
     .detach();
+}
+
+/// No window will come of this request. A process started only for it would stay for ever: it ends when its last window closes, and
+/// it has none. (Another request that is still loading keeps it, see `crate::quit_when_idle`; this one no longer counts.)
+fn end_without_window(this_one: Loading, cx: &mut App) {
+    drop(this_one);
+    crate::last_window::settle(cx, false);
 }
 
 /// Whether the app that asked takes a folder from its Open dialog too (`rustyfiles_dialog::proto::folder_label_from`).
@@ -221,6 +297,299 @@ fn windows_dialog_button(s: &PickSession, p: &Palette, cx: &mut Context<Workspac
             .on_click(cx.listener(|ws, _, window, cx| use_windows_dialog(ws, window, cx)))
             .into_any_element(),
     )
+}
+
+fn app_display_name(req: &Request) -> Option<String> {
+    let trimmed = req.app.trim().trim_end_matches(".exe").trim_end_matches(".EXE").trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
+}
+
+/// Title text and optional calling app name for the Finder-look picker title row.
+pub(crate) fn title_parts(req: &Request) -> (String, Option<String>) {
+    let base = if req.title.trim().is_empty() { mode_title(req.mode).to_string() } else { req.title.trim().to_string() };
+    (base, app_display_name(req))
+}
+
+/// Inputs for the single pure accept decision shared by the OK button, UIA enabled state, and `accept_as_typed`.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct AcceptInput<'a> {
+    pub mode: Mode,
+    pub multi: bool,
+    pub takes_folders: bool,
+    pub dir: Option<&'a Path>,
+    pub typed: &'a str,
+    pub name_from_user: bool,
+    pub sel: &'a [(PathBuf, bool)],
+}
+
+/// What pressing Accept does right now. Computed without disk I/O so button rendering and `accept` always agree.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum AcceptPlan {
+    Disabled,
+    Finish(Vec<PathBuf>),
+    OpenFolder(PathBuf),
+    ResolveFolderTyped(String),
+    /// The calling app filled the box: its folder if there is one, else the folder shown. (An app that sends any old text there
+    /// must not leave the user with an error about a name they never typed.)
+    ResolveFolderHint(String, Option<PathBuf>),
+    ResolveOpenTyped(Vec<String>),
+    ResolveSaveTyped(String),
+}
+
+pub(crate) fn accept_plan(inp: AcceptInput<'_>) -> AcceptPlan {
+    let text = inp.typed.trim();
+    match inp.mode {
+        Mode::Folder => {
+            if inp.name_from_user && !text.is_empty() {
+                return AcceptPlan::ResolveFolderTyped(text.to_string());
+            }
+            if let [(p, true)] = inp.sel {
+                return AcceptPlan::Finish(vec![p.clone()]);
+            }
+            if !text.is_empty() && inp.dir.is_some() {
+                return AcceptPlan::ResolveFolderHint(text.to_string(), inp.dir.map(Path::to_path_buf));
+            }
+            inp.dir.map(|d| AcceptPlan::Finish(vec![d.to_path_buf()])).unwrap_or(AcceptPlan::Disabled)
+        }
+        Mode::Open => {
+            if let Some(folder) = folder_choice(inp.takes_folders, inp.sel, text, inp.dir) {
+                return AcceptPlan::Finish(vec![folder]);
+            }
+            let files: Vec<PathBuf> = inp.sel.iter().filter(|(_, d)| !d).map(|(p, _)| p.clone()).collect();
+            if !files.is_empty() && text == names_text(&files) {
+                let out = if inp.multi { files } else { files.into_iter().take(1).collect() };
+                return AcceptPlan::Finish(out);
+            }
+            let names = parse_names(text);
+            if !names.is_empty() {
+                return AcceptPlan::ResolveOpenTyped(names);
+            }
+            match inp.sel {
+                [(p, true)] => AcceptPlan::OpenFolder(p.clone()),
+                _ => AcceptPlan::Disabled,
+            }
+        }
+        Mode::Save => {
+            if text.is_empty() {
+                AcceptPlan::Disabled
+            } else {
+                AcceptPlan::ResolveSaveTyped(text.to_string())
+            }
+        }
+    }
+}
+
+pub(crate) fn can_accept_plan(plan: &AcceptPlan) -> bool {
+    !matches!(plan, AcceptPlan::Disabled)
+}
+
+/// Initial selection range for a Save dialog's file name: selects the stem without its extension. Pure.
+pub(crate) fn save_stem_range(name: &str) -> std::ops::Range<usize> {
+    match name.rfind('.') {
+        Some(dot) if dot > 0 => 0..dot,
+        _ => 0..name.len(),
+    }
+}
+
+/// Pure responsive layout for the Finder-look picker bottom bar.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct FooterLayout {
+    pub wrap_filter: bool,
+    pub show_save_label: bool,
+    pub show_count: bool,
+    pub name_min_w: f32,
+    pub filter_min_w: f32,
+    pub accept_w: f32,
+    pub cancel_w: f32,
+}
+
+const FOOTER_PAD_X: f32 = 16.;
+const FOOTER_GAP: f32 = 8.;
+const FOOTER_BTN_MIN_W: f32 = 88.;
+const FOOTER_BTN_PX: f32 = 16.;
+const FOOTER_NAME_MIN_W: f32 = 80.;
+const FOOTER_NAME_SINGLE_MIN_W: f32 = 140.;
+const FOOTER_NAME_LABEL_MIN_W: f32 = 160.;
+const FOOTER_NAME_COUNT_MIN_W: f32 = 200.;
+const FOOTER_FILTER_MIN_W: f32 = 120.;
+const FOOTER_FILTER_PREF_W: f32 = 180.;
+
+pub(crate) fn footer_layout(
+    content_w: f32,
+    has_filter: bool,
+    is_save: bool,
+    ok_text_w: f32,
+    cancel_text_w: f32,
+    save_label_w: f32,
+    count_w: f32,
+) -> FooterLayout {
+    let accept_w = (ok_text_w + FOOTER_BTN_PX * 2.).ceil().max(FOOTER_BTN_MIN_W);
+    let cancel_w = (cancel_text_w + FOOTER_BTN_PX * 2.).ceil().max(FOOTER_BTN_MIN_W);
+    let inner_w = (content_w - FOOTER_PAD_X * 2.).max(0.);
+    let buttons_w = accept_w + FOOTER_GAP + cancel_w;
+    let wrap_filter = has_filter
+        && (FOOTER_NAME_SINGLE_MIN_W + FOOTER_GAP + FOOTER_FILTER_MIN_W + FOOTER_GAP + buttons_w > inner_w);
+    let filter_on_row = if has_filter && !wrap_filter { FOOTER_FILTER_MIN_W + FOOTER_GAP } else { 0. };
+    let filter_pref_on_row = if has_filter && !wrap_filter { FOOTER_FILTER_PREF_W + FOOTER_GAP } else { 0. };
+    let label_cost = if is_save { save_label_w + FOOTER_GAP } else { 0. };
+    let show_save_label = is_save
+        && (label_cost + FOOTER_NAME_LABEL_MIN_W + FOOTER_GAP + filter_on_row + buttons_w <= inner_w);
+    let used_label = if show_save_label { label_cost } else { 0. };
+    let show_count = count_w > 0.
+        && (count_w + FOOTER_GAP * 2. + used_label + FOOTER_NAME_COUNT_MIN_W + FOOTER_GAP + filter_pref_on_row + buttons_w <= inner_w);
+    FooterLayout {
+        wrap_filter,
+        show_save_label,
+        show_count,
+        name_min_w: FOOTER_NAME_MIN_W,
+        filter_min_w: FOOTER_FILTER_MIN_W,
+        accept_w,
+        cancel_w,
+    }
+}
+
+fn measure_text(window: &Window, text: &str, size: Pixels, weight: FontWeight) -> f32 {
+    if text.is_empty() {
+        return 0.;
+    }
+    let mut font = window.text_style().font();
+    font.weight = weight;
+    let run = TextRun { len: text.len(), font, color: Hsla::default(), background_color: None, underline: None, strikethrough: None };
+    f32::from(window.text_system().layout_line(text, size, &[run], None).width).ceil()
+}
+
+/// Title row content for a single-tab Finder-look picker: mode/app title in 13 px semibold plus the calling app in secondary ink.
+pub(crate) fn finder_title_content(s: &PickSession, p: &Palette) -> AnyElement {
+    let (title, app) = title_parts(&s.req);
+    h_flex()
+        .min_w_0()
+        .gap(px(8.))
+        .items_center()
+        .child(div().min_w_0().truncate().text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).text_color(p.text).child(title))
+        .children(app.map(|a| div().flex_shrink_0().text_size(px(13.)).text_color(p.text_secondary).child(a)))
+        .into_any_element()
+}
+
+/// Items for the Finder-look picker's "more" menu, keeping every view, sort, folder, hidden, preview and dialog control reachable.
+pub(crate) fn more_menu_items(
+    ws: &Workspace,
+    s: &Rc<PickSession>,
+    view: Entity<FolderView>,
+    pos: Point<Pixels>,
+    show_views: bool,
+    cx: &App,
+) -> Vec<crate::fluent_menu::Item> {
+    use crate::actions::{NewFolder, NewTab, ToggleHidden, TogglePreview};
+    use crate::ctx_menu::BarMenu;
+    use crate::fluent_menu::{Item, MenuIcon};
+    use crate::folder_view::{GridStyle, ViewMode};
+    use rf_ui::IconName as L;
+
+    let tab = view.read(cx);
+    let loc = tab.location();
+    let writable = loc.path().is_some() || loc.cloud_address().is_some();
+    let sort = crate::workspace::can_sort_or_filter(loc);
+    let show_hidden = tab.filter.show_hidden;
+    let mode_now = tab.view_mode;
+    let style_now = tab.grid_style;
+    let action = |label: &'static str, glyph: L, a: Box<dyn Action>, enabled: bool| {
+        Item::action(label, MenuIcon::Lucide(glyph), move |window, cx| window.dispatch_action(a.boxed_clone(), cx)).enabled(enabled)
+    };
+    let view_menu = |label, glyph, which: fn() -> BarMenu, enabled| {
+        let view = view.downgrade();
+        Item::action(label, MenuIcon::Lucide(glyph), move |w, cx| {
+            let view = view.clone();
+            w.defer(cx, move |w, cx| {
+                if let Some(view) = view.upgrade() {
+                    view.update(cx, |v, cx| v.show_bar_menu(which(), pos, w, cx));
+                }
+            });
+        })
+        .enabled(enabled)
+    };
+    let view_item = if show_views {
+        view_menu(crate::i18n::tx("Görünüm", "View"), L::LayoutGrid, || BarMenu::View { dual: false, shelf: false }, sort)
+    } else {
+        let mut choices: Vec<Item> = [
+            ("Izgara", L::Grid2x2, ViewMode::Grid, GridStyle::Tiles),
+            ("Ayrıntılar", L::List, ViewMode::Details, GridStyle::Tiles),
+            ("Sütunlar", L::Columns3, ViewMode::Columns, GridStyle::Tiles),
+            ("Fotoğraflar", L::Monitor, ViewMode::Grid, GridStyle::Photos),
+        ]
+        .into_iter()
+        .map(|(label, glyph, mode, style)| {
+            let layout = view.clone();
+            Item::action(crate::i18n::t(label), MenuIcon::Lucide(glyph), move |_, cx| {
+                layout.update(cx, |v, cx| v.set_layout(mode, style, cx));
+            })
+            .checked(mode_now == mode && (mode != ViewMode::Grid || style_now == style))
+        })
+        .collect();
+        choices.push(Item::Separator);
+        choices.push(view_menu(crate::i18n::tx("Görünüm", "View"), L::LayoutGrid, || BarMenu::View { dual: false, shelf: false }, sort));
+        Item::sub(crate::i18n::tx("Görünüm", "View"), MenuIcon::Lucide(L::LayoutGrid), choices)
+    };
+    let mut items = vec![
+        action(t!("Yeni sekme"), L::Plus, Box::new(NewTab), true).hint("Ctrl+T"),
+        Item::Separator,
+        view_item,
+        view_menu(t!("Sırala ve gruplandır"), L::ArrowDownUp, || BarMenu::Sort, sort),
+        action(t!("Yeni klasör"), L::FolderPlus, Box::new(NewFolder), writable).hint("Ctrl+Shift+N"),
+        action(t!("Gizli öğeleri göster"), L::Eye, Box::new(ToggleHidden), writable).checked(show_hidden),
+        action(t!("Önizleme paneli"), L::PanelRight, Box::new(TogglePreview), true).checked(ws.preview_open_now()).hint("Alt+P"),
+        Item::Separator,
+    ];
+    let key = app_key(&s.req);
+    if !key.is_empty() {
+        let app = app_display_name(&s.req).unwrap_or_default();
+        let kept = cx.try_global::<crate::settings::Settings>().and_then(|st| st.dialog_folders.get(&key).cloned());
+        let dir = tab.current_dir();
+        let here = matches!((&kept, &dir), (Some(k), Some(d)) if Path::new(k) == d.as_path());
+        let pin_label = format!("{} {app}", t!("Hep bu klasörde açılsın:"));
+        let k2 = key.clone();
+        let d2 = dir.clone();
+        items.push(
+            Item::action(pin_label, MenuIcon::Lucide(L::Pin), move |_, cx| {
+                let (key, dir) = (k2.clone(), d2.clone());
+                crate::settings::update(cx, move |st| {
+                    if here {
+                        st.dialog_folders.remove(&key);
+                    } else if let Some(d) = dir {
+                        st.dialog_folders.insert(key, d.display().to_string());
+                    }
+                });
+            })
+            .checked(here)
+            .enabled(here || dir.is_some()),
+        );
+    }
+    items.push(
+        Item::action(t!("Quick jump"), MenuIcon::Lucide(L::FolderOpen), |window, cx| {
+            window.dispatch_action(Box::new(crate::actions::QuickJump), cx);
+        })
+        .hint("Ctrl+G"),
+    );
+    if !key.is_empty() {
+        let app = app_display_name(&s.req).unwrap_or_default();
+        let win_label = format!("{} {app}", t!("Bundan sonra Windows'un penceresini kullan:"));
+        let s2 = s.clone();
+        items.push(Item::action(win_label, MenuIcon::Lucide(L::AppWindow), move |window, cx| {
+            let key = app_key(&s2.req);
+            if !key.is_empty() {
+                crate::settings::update(cx, move |st| {
+                    if !st.dialog_windows_apps.contains(&key) {
+                        st.dialog_windows_apps.push(key);
+                        st.dialog_windows_apps.sort();
+                    }
+                });
+            }
+            s2.answer(Response { ok: false, paths: Vec::new(), filter_index: s2.filter_ix.get(), windows: true });
+            Workspace::hide_window(window);
+            Workspace::release_preview_host(window);
+            window.remove_window();
+        }));
+    }
+    items
 }
 
 /// The app's key in `Settings::dialog_folders`: its program name in lower case (empty when the dialog did not say).
@@ -377,6 +746,7 @@ pub(crate) fn pasted_text(ws: &mut Workspace, text: &str, window: &mut Window, c
     if name.is_empty() {
         return;
     }
+    s.name_from_user.set(true);
     if let Some(u) = &s.uia {
         u.set_name(&name);
     }
@@ -548,8 +918,13 @@ fn finished_folder(mode: Mode, paths: &[PathBuf]) -> Option<PathBuf> {
     if mode == Mode::Folder || first.is_dir() { Some(first.clone()) } else { first.parent().map(Path::to_path_buf) }
 }
 
-fn open_window(pipe: File, req: Request, start: Location, cx: &mut App) {
+/// Opens the picker's window. `false`: there is none.
+fn open_window(pipe: File, req: Request, start: Location, cx: &mut App) -> bool {
     crate::preview_trace::process_facts("picker: window requested");
+    if rustyfiles_dialog::host_withdrew(&pipe) || !rustyfiles_dialog::pipe_is_open(&pipe) {
+        dialog_log("app picker: the app went on with Windows' dialog before the window opened");
+        return false;
+    }
     let title = {
         let base = if req.title.trim().is_empty() { mode_title(req.mode).to_string() } else { req.title.clone() };
         if req.app.is_empty() { base } else { format!("{base} — {}", req.app.trim_end_matches(".exe")) }
@@ -570,6 +945,7 @@ fn open_window(pipe: File, req: Request, start: Location, cx: &mut App) {
     };
     // the folders open in rustyfiles' own windows come along as tabs (issue 226), after the one the dialog starts in
     let start_path = start.path().map(Path::to_path_buf);
+    let initial_dir = start_path.clone();
     let others: Vec<PathBuf> = crate::workspace::open_folders(cx)
         .into_iter()
         .filter(|p| start_path.as_ref().is_none_or(|s| !s.as_os_str().eq_ignore_ascii_case(p.as_os_str())))
@@ -582,21 +958,31 @@ fn open_window(pipe: File, req: Request, start: Location, cx: &mut App) {
         window.set_window_title(&title);
         let hwnd = crate::look::window::hwnd_of(window);
         sh.set(hwnd);
-        if owner != 0 {
-            // stays above the app that asked, like its own dialog would
-            rf_win::window::set_owner(hwnd, owner);
-        }
-        if owner != 0 && rf_win::window::owner_chain_topmost(owner) {
-            // the app's window is "always on top" (Prism's Download File dialog): a normal window, however far forward, stays under
-            // it. Windows' own dialog would be topmost with its owner, so ours is too (it goes away with the picker).
-            let _ = rf_win::window::set_topmost(hwnd, true);
-            dialog_log("app picker: owner is always on top, picker made topmost");
-        }
-        rf_win::window::bring_to_front(hwnd);
-        if owner != 0 {
-            // setting the owner did not move us above it (see raise_above_owner)
-            dialog_log(&format!("app picker: shown, above its owner: {:?}", rf_win::window::is_above(hwnd, owner)));
-            raise_off_thread(hwnd);
+        let withdrew = pipe.borrow().as_ref().is_some_and(|f| rustyfiles_dialog::host_withdrew(f) || !rustyfiles_dialog::pipe_is_open(f));
+        if !withdrew {
+            if owner != 0 {
+                // stays above the app that asked, like its own dialog would
+                rf_win::window::set_owner(hwnd, owner);
+            }
+            #[cfg(debug_assertions)]
+            if let Some(ms) = std::env::var("RF_TEST_PICKER_PAUSE_AFTER_OWNER_MS").ok().and_then(|s| s.parse::<u64>().ok()) {
+                dialog_log(&format!("app picker: debug pause {ms}ms after set_owner (hwnd {hwnd:#x})"));
+                std::thread::sleep(std::time::Duration::from_millis(ms));
+            }
+            if owner != 0 && rf_win::window::owner_chain_topmost(owner) {
+                // the app's window is "always on top" (Prism's Download File dialog): a normal window, however far forward, stays under
+                // it. Windows' own dialog would be topmost with its owner, so ours is too (it goes away with the picker).
+                let _ = rf_win::window::set_topmost(hwnd, true);
+                dialog_log("app picker: owner is always on top, picker made topmost");
+            }
+            rf_win::window::bring_to_front(hwnd);
+            if owner != 0 {
+                // setting the owner did not move us above it (see raise_above_owner)
+                dialog_log(&format!("app picker: shown, above its owner: {:?}", rf_win::window::is_above(hwnd, owner)));
+                raise_off_thread(hwnd);
+            }
+        } else {
+            dialog_log("app picker: the app went on with Windows' dialog before owner was set, skipping attach");
         }
         let pipe = pipe.borrow_mut().take();
         let uia_title = title.clone();
@@ -618,6 +1004,15 @@ fn open_window(pipe: File, req: Request, start: Location, cx: &mut App) {
                     ok_label: ok_text,
                     cancel_label: t!("İptal").to_string(),
                     initial_name: req.file_name.clone(),
+                    initial_ok_enabled: can_accept_plan(&accept_plan(AcceptInput {
+                        mode: req.mode,
+                        multi: req.multi,
+                        takes_folders: takes_folders(&req),
+                        dir: initial_dir.as_deref(),
+                        typed: &req.file_name,
+                        name_from_user: false,
+                        sel: &[],
+                    })),
                 },
                 move |cmd| {
                     let _ = uia_tx.unbounded_send(cmd);
@@ -632,6 +1027,7 @@ fn open_window(pipe: File, req: Request, start: Location, cx: &mut App) {
                 name: name.clone(),
                 last_selection: RefCell::new(Vec::new()),
                 touched: Cell::new(false),
+                name_from_user: Cell::new(false),
                 _sub: RefCell::new(None),
                 suggest: RefCell::default(),
                 ok_at: Rc::new(Cell::new(None)),
@@ -641,6 +1037,9 @@ fn open_window(pipe: File, req: Request, start: Location, cx: &mut App) {
                 match ev {
                     InputEvent::PressEnter { .. } => accept(ws, window, cx),
                     InputEvent::Change => {
+                        if let Some(s) = ws.picker() {
+                            s.name_from_user.set(true);
+                        }
                         if let Some(u) = ws.picker().and_then(|s| s.uia.clone()) {
                             u.set_name(&input.read(cx).value());
                         }
@@ -662,6 +1061,7 @@ fn open_window(pipe: File, req: Request, start: Location, cx: &mut App) {
                                         let _ = ws_ent.update(cx, |ws, cx| {
                                             if let Some(s) = ws.picker() {
                                                 s.touched.set(true);
+                                                s.name_from_user.set(true);
                                                 s.name.update(cx, |st, cx| st.set_value(val, window, cx));
                                             }
                                         });
@@ -705,7 +1105,7 @@ fn open_window(pipe: File, req: Request, start: Location, cx: &mut App) {
             // own dialog; nothing had it, and typing went nowhere (Discord, 2026-11-23). On the next frame: a focus target that is
             // not part of the frame being drawn is dropped by GPUI.
             if save {
-                cx.on_next_frame(window, move |_, window, cx| select_name(&name, window, cx));
+                cx.on_next_frame(window, move |_, window, cx| select_name_stem(&name, window, cx));
             } else {
                 // Open / pick a folder: the list has the keyboard, as in Windows' own dialog: the arrows move in it, Enter opens a
                 // folder, and Enter on nothing is the OK button (issue 1237: with nothing focused, Enter went nowhere and "Select
@@ -723,14 +1123,28 @@ fn open_window(pipe: File, req: Request, start: Location, cx: &mut App) {
         Ok(picker) => picker,
         Err(e) => {
             log::error!("picker window: {e:#}");
-            return;
+            return false;
         }
     };
     // The app that asked can go away while its dialog is up (it crashed, or was ended): its window goes with it, and the dialog
     // stayed on the screen with nobody left to answer (seen on 2026-12-04, with a test program closed under its Open dialog: two
     // such windows were still there minutes later). Windows closes a dialog with its owner; ours belongs to another process, so
     // it looks for the owner itself and leaves with it.
-    if owner != 0 {
+    //
+    // The app also gives up on a window of ours that is late or hangs, and shows Windows' own dialog (rf-dialog's ipc.rs): it is told
+    // here that the window is up, and a window that comes to itself after that closes, so that there are never two dialogs.
+    {
+        let (handle, workspace) = &picker;
+        let hwnd = shown_hwnd.get();
+        let _ = handle.update(cx, |_, window, cx| {
+            workspace.update(cx, |ws, _| {
+                if !ws.picker().is_none_or(|s| s.tell_ready(hwnd)) {
+                    cancel(ws, window);
+                }
+            })
+        });
+    }
+    {
         let shown = shown_hwnd.clone();
         cx.spawn(async move |cx| {
             loop {
@@ -739,9 +1153,10 @@ fn open_window(pipe: File, req: Request, start: Location, cx: &mut App) {
                 if hwnd != 0 && !rf_win::window::exists(hwnd) {
                     break;
                 }
-                if !rf_win::window::exists(owner) {
-                    dialog_log("app picker: the window that asked is gone, the picker closes");
-                    let (handle, workspace) = &picker;
+                let (handle, workspace) = &picker;
+                let asked = handle.update(cx, |_, _, cx| workspace.read(cx).picker().is_none_or(|s| s.still_asked())).unwrap_or(false);
+                if !asked || (owner != 0 && !rf_win::window::exists(owner)) {
+                    dialog_log("app picker: the window that asked is gone or went on without us, the picker closes");
                     let _ = handle.update(cx, |_, window, cx| workspace.update(cx, |ws, _| cancel(ws, window)));
                     break;
                 }
@@ -806,6 +1221,7 @@ fn open_window(pipe: File, req: Request, start: Location, cx: &mut App) {
         }
     })
     .detach();
+    true
 }
 
 /// Whether the picker's startup retry loop should keep pulling the dialog back to the front.
@@ -946,6 +1362,7 @@ fn suggest(ws: &Workspace, cx: &mut Context<Workspace>) {
 /// Puts a suggestion into the name box; the list goes away with it.
 fn take_suggestion(s: &PickSession, ix: usize, window: &mut Window, cx: &mut App) {
     if let Some((name, _)) = s.suggest.take().names.into_iter().nth(ix) {
+        s.name_from_user.set(true);
         s.name.update(cx, |st, cx| {
             st.set_value(name, window, cx);
             st.focus(window, cx);
@@ -975,6 +1392,7 @@ pub(crate) fn suggest_key(s: &PickSession, ev: &KeyDownEvent, window: &mut Windo
             let to = if key == "down" { at.map_or(0, |i| (i + 1) % n) } else { at.map_or(n - 1, |i| (i + n - 1) % n) };
             s.suggest.borrow_mut().at = Some(to);
             let name = s.suggest.borrow().names[to].0.clone();
+            s.name_from_user.set(true);
             s.name.update(cx, |st, cx| st.set_value(name, window, cx));
         }
         "escape" => drop(s.suggest.take()),
@@ -985,14 +1403,16 @@ pub(crate) fn suggest_key(s: &PickSession, ev: &KeyDownEvent, window: &mut Windo
 }
 
 /// The list of suggestions, over the name box (the box is at the window's bottom).
-fn suggestions(s: &Rc<PickSession>, p: &Palette) -> Option<AnyElement> {
+fn suggestions(s: &Rc<PickSession>, p: &Palette, finder: bool) -> Option<AnyElement> {
     use rf_ui::IconName as L;
     let shown = s.suggest.borrow();
     if shown.names.is_empty() {
         return None;
     }
+    let (sel_bg, sel_fg) = p.finder_selection();
     let rows = shown.names.iter().enumerate().map(|(i, (name, dir))| {
         let s = s.clone();
+        let active = shown.at == Some(i);
         h_flex()
             .id(("pick-suggest", i))
             .mx_1()
@@ -1000,12 +1420,24 @@ fn suggestions(s: &Rc<PickSession>, p: &Palette) -> Option<AnyElement> {
             .h(px(28.))
             .gap_2()
             .items_center()
-            .rounded(theme::RADIUS_SM)
+            .rounded(if finder { px(6.) } else { theme::RADIUS_SM })
             .text_sm()
-            .when(shown.at == Some(i), |d| d.bg(p.selection))
-            .hover(|d| d.bg(p.hover))
+            .when(active, |d| {
+                if finder {
+                    d.bg(sel_bg).text_color(sel_fg)
+                } else {
+                    d.bg(p.selection)
+                }
+            })
+            .when(!active, |d| d.hover(|d| d.bg(if finder { p.finder_hover() } else { p.hover })))
             .cursor_pointer()
-            .child(Icon::new(if *dir { L::Folder } else { L::File }).size(icon::SM).text_color(if *dir { p.accent } else { p.text_secondary }))
+            .child(Icon::new(if *dir { L::Folder } else { L::File }).size(icon::SM).text_color(if active && finder {
+                sel_fg
+            } else if *dir && !finder {
+                p.accent
+            } else {
+                p.text_secondary
+            }))
             .child(div().overflow_hidden().text_ellipsis().whitespace_nowrap().child(name.clone()))
             .on_mouse_down(MouseButton::Left, move |_, window, cx| {
                 cx.stop_propagation();
@@ -1019,10 +1451,10 @@ fn suggestions(s: &Rc<PickSession>, p: &Palette) -> Option<AnyElement> {
         .left_0()
         .right_0()
         .py_1()
-        .rounded(theme::RADIUS)
-        .bg(p.card_bg)
+        .rounded(if finder { px(8.) } else { theme::RADIUS })
+        .bg(if finder { p.content_bg } else { p.card_bg })
         .border_1()
-        .border_color(p.border)
+        .border_color(if finder { p.finder_edge() } else { p.border })
         .shadow_lg()
         .children(rows);
     Some(deferred(list).with_priority(2).into_any_element())
@@ -1037,6 +1469,7 @@ fn sync_name(ws: &Workspace, s: &PickSession, window: &mut Window, cx: &mut App)
     // button ("Select Folder") do not say two things.
     if takes_folders(&s.req) && matches!(sel.as_slice(), [(_, true)]) && !s.last_selection.borrow().is_empty() {
         s.last_selection.borrow_mut().clear();
+        s.name_from_user.set(false);
         s.name.update(cx, |st, cx| st.set_value("", window, cx));
         return;
     }
@@ -1045,11 +1478,18 @@ fn sync_name(ws: &Workspace, s: &PickSession, window: &mut Window, cx: &mut App)
         *s.last_selection.borrow_mut() = wanted;
         return;
     }
+    // In Folder mode, clearing a selection that previously filled the box returns the box to the open folder's empty state.
+    if s.req.mode == Mode::Folder && wanted.is_empty() && !s.name_from_user.get() && !s.last_selection.borrow().is_empty() {
+        s.last_selection.borrow_mut().clear();
+        s.name.update(cx, |st, cx| st.set_value("", window, cx));
+        return;
+    }
     if wanted.is_empty() || *s.last_selection.borrow() == wanted {
         return;
     }
     *s.last_selection.borrow_mut() = wanted.clone();
     let text = names_text(&wanted);
+    s.name_from_user.set(false);
     s.name.update(cx, |st, cx| st.set_value(text, window, cx));
 }
 
@@ -1099,6 +1539,7 @@ pub(crate) fn picked(ws: &mut Workspace, paths: Vec<PathBuf>, window: &mut Windo
         Mode::Save => {
             if let Some(p) = paths.into_iter().next() {
                 let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                s.name_from_user.set(false);
                 s.name.update(cx, |st, cx| st.set_value(name, window, cx));
                 accept(ws, window, cx);
             }
@@ -1153,6 +1594,15 @@ fn name_after_folder(req: &Request, filter_ix: u32) -> String {
     renamed_for_type(&req.file_name, spec(req.filter_index), spec(filter_ix)).unwrap_or_else(|| req.file_name.clone())
 }
 
+/// Initial Save dialog focus: selects the name stem without its extension.
+fn select_name_stem(name: &Entity<InputState>, window: &mut Window, cx: &mut App) {
+    name.update(cx, |s, cx| {
+        let range = save_stem_range(&s.value());
+        s.focus(window, cx);
+        s.set_selected_range(range, cx);
+    });
+}
+
 /// The keyboard goes to the name box, with the name selected. The extension too: left behind a folder's name typed there, it made a
 /// file's name of it (#2507). A name typed without one gets it back ([`save_ext`]).
 fn select_name(name: &Entity<InputState>, window: &mut Window, cx: &mut App) {
@@ -1168,6 +1618,7 @@ fn open_typed_folder(ws: &mut Workspace, s: &PickSession, to: PathBuf, window: &
     ws.active_view().update(cx, |v, cx| v.navigate(Location::Path(to), cx));
     let name = name_after_folder(&s.req, s.filter_ix.get());
     let back = !name.is_empty();
+    s.name_from_user.set(false);
     s.name.update(cx, |st, cx| st.set_value(name, window, cx));
     if back {
         // nothing is picked in this folder yet: a file the list selects by itself must not take the name's place
@@ -1183,33 +1634,32 @@ fn accept_as_typed(ws: &mut Workspace, window: &mut Window, cx: &mut Context<Wor
     let dir = view.read(cx).current_dir();
     let text = s.name.read(cx).value().trim().to_string();
     let sel = selection(ws, cx);
-    match s.req.mode {
-        Mode::Folder => {
-            let chosen = match sel.as_slice() {
-                [(p, true)] => Some(p.clone()),
-                _ => resolve(dir.as_deref(), &text).filter(|p| !text.is_empty() && p.is_dir()).or(dir),
-            };
-            match chosen {
-                Some(p) => finish(ws, vec![p], window, cx),
-                None => tell(t!("Bir klasöre girin ya da bir klasör seçin."), window, cx),
+    let plan = accept_plan(AcceptInput {
+        mode: s.req.mode,
+        multi: s.req.multi,
+        takes_folders: takes_folders(&s.req),
+        dir: dir.as_deref(),
+        typed: &text,
+        name_from_user: s.name_from_user.get(),
+        sel: &sel,
+    });
+    match plan {
+        AcceptPlan::Disabled => {}
+        AcceptPlan::Finish(paths) => finish(ws, paths, window, cx),
+        AcceptPlan::OpenFolder(folder) => open_typed_folder(ws, &s, folder, window, cx),
+        AcceptPlan::ResolveFolderTyped(typed) => match resolve(dir.as_deref(), &typed).filter(|p| p.is_dir()) {
+            Some(p) => finish(ws, vec![p], window, cx),
+            None => {
+                let msg = t!("Klasör bulunamadı: {path}").replace("{path}", &typed);
+                tell(&msg, window, cx);
+            }
+        },
+        AcceptPlan::ResolveFolderHint(hint, shown) => {
+            if let Some(p) = resolve(dir.as_deref(), &hint).filter(|p| p.is_dir()).or(shown) {
+                finish(ws, vec![p], window, cx);
             }
         }
-        Mode::Open => {
-            // (an app that takes a folder as well, such as IntelliJ IDEA opening a project)
-            if let Some(folder) = folder_choice(takes_folders(&s.req), &sel, &text, dir.as_deref()) {
-                return finish(ws, vec![folder], window, cx);
-            }
-            let files: Vec<PathBuf> = sel.iter().filter(|(_, d)| !d).map(|(p, _)| p.clone()).collect();
-            if !files.is_empty() && text == names_text(&files) {
-                return finish(ws, if s.req.multi { files } else { files.into_iter().take(1).collect() }, window, cx);
-            }
-            let names = parse_names(&text);
-            if names.is_empty() {
-                if let [(p, true)] = sel.as_slice() {
-                    open_typed_folder(ws, &s, p.clone(), window, cx);
-                }
-                return;
-            }
+        AcceptPlan::ResolveOpenTyped(names) => {
             let targets: Vec<PathBuf> = names.iter().filter_map(|n| resolve(dir.as_deref(), n)).collect();
             if let [one] = targets.as_slice() {
                 if one.is_dir() {
@@ -1221,11 +1671,8 @@ fn accept_as_typed(ws: &mut Workspace, window: &mut Window, cx: &mut Context<Wor
             }
             finish(ws, if s.req.multi { targets } else { targets.into_iter().take(1).collect() }, window, cx);
         }
-        Mode::Save => {
-            if text.is_empty() {
-                return;
-            }
-            let Some(mut target) = resolve(dir.as_deref(), &text) else {
+        AcceptPlan::ResolveSaveTyped(typed) => {
+            let Some(mut target) = resolve(dir.as_deref(), &typed) else {
                 return tell(t!("Önce kaydedilecek klasörü açın."), window, cx);
             };
             if target.is_dir() {
@@ -1294,6 +1741,7 @@ pub(crate) fn pick_address_file(ws: &mut Workspace, tab: Entity<FolderView>, pat
             }
             s.touched.set(true);
             *s.last_selection.borrow_mut() = vec![target.clone()];
+            s.name_from_user.set(false);
             s.name.update(cx, |st, cx| st.set_value(name, window, cx));
             confirm_overwrite(target, window, cx);
         }
@@ -1341,14 +1789,27 @@ pub(crate) fn footer(ws: &mut Workspace, s: &Rc<PickSession>, p: &Palette, windo
         s.suggest.take();
     }
     // the button says what it will do: the app's own words for a folder while a folder is what OK answers with
-    let ok: SharedString = {
-        let dir = ws.active_view().read(cx).current_dir();
-        let typed = s.name.read(cx).value().to_string();
-        match folder_choice(takes_folders(&s.req), &selection(ws, cx), &typed, dir.as_deref()) {
-            Some(_) => s.req.folder_label.replace('&', "").into(),
-            None => ok_label(&s.req),
-        }
+    let dir = ws.active_view().read(cx).current_dir();
+    let typed = s.name.read(cx).value().to_string();
+    let sel = selection(ws, cx);
+    let ok: SharedString = match folder_choice(takes_folders(&s.req), &sel, &typed, dir.as_deref()) {
+        Some(_) => s.req.folder_label.replace('&', "").into(),
+        None => ok_label(&s.req),
     };
+    let can_accept = can_accept_plan(&accept_plan(AcceptInput {
+        mode: s.req.mode,
+        multi: s.req.multi,
+        takes_folders: takes_folders(&s.req),
+        dir: dir.as_deref(),
+        typed: &typed,
+        name_from_user: s.name_from_user.get(),
+        sel: &sel,
+    }));
+    if let Some(u) = &s.uia {
+        u.set_accept_state(&ok, can_accept);
+        // (a name put in by the selection is no edit, so nothing else tells a screen reader of it)
+        u.set_name(&typed);
+    }
     // file type: a select box, like the ones in Settings
     let filter = (!s.req.filters.is_empty() && s.req.mode != Mode::Folder).then(|| {
         let current: SharedString =
@@ -1412,7 +1873,7 @@ pub(crate) fn footer(ws: &mut Workspace, s: &Rc<PickSession>, p: &Palette, windo
         .relative()
         .key_context(crate::actions::PICK_NAME_CTX)
         .child(uia_place(s, rf_win::picker_uia::PickerPart::Name))
-        .children(suggestions(s, p));
+        .children(suggestions(s, p, false));
     let quick_jump_btn = div()
         .id("pick-quick-jump")
         .size(px(36.))
@@ -1443,9 +1904,11 @@ pub(crate) fn footer(ws: &mut Workspace, s: &Rc<PickSession>, p: &Palette, windo
             let at = s.ok_at.clone();
             button("pick-ok", ok, true)
                 .relative()
+                .aria_disabled(!can_accept)
+                .when(!can_accept, |d| d.opacity(0.45).cursor_default())
                 .child(canvas(move |b, _, _| at.set(Some(b)), |_, _, _, _| {}).absolute().top_0().left_0().size_full())
                 .child(uia_place(s, rf_win::picker_uia::PickerPart::Accept))
-                .on_click(cx.listener(|ws, _, window, cx| accept(ws, window, cx)))
+                .when(can_accept, |d| d.on_click(cx.listener(|ws, _, window, cx| accept(ws, window, cx))))
         })
         .child(
             button("pick-cancel", t!("İptal").into(), false)
@@ -1465,6 +1928,211 @@ pub(crate) fn footer(ws: &mut Workspace, s: &Rc<PickSession>, p: &Palette, windo
         .bg(p.bar_bg)
         .child(name_row)
         .child(action_row)
+        .into_any_element()
+}
+
+/// The single 56 px Finder-look bottom bar replacing both status bar and old two-row picker footer.
+pub(crate) fn finder_footer(
+    ws: &mut Workspace,
+    s: &Rc<PickSession>,
+    content_w: f32,
+    p: &Palette,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) -> AnyElement {
+    use rf_ui::IconName as L;
+
+    sync_name(ws, s, window, cx);
+    if !s.name.read(cx).focus_handle(cx).is_focused(window) || ws.active_view().read(cx).current_dir() != s.suggest.borrow().dir {
+        s.suggest.take();
+    }
+    let view = ws.active_view();
+    let (dir, item_count, sel_count, on_home) = {
+        let v = view.read(cx);
+        (v.current_dir(), v.item_count(), v.selection_summary().0, matches!(v.location(), Location::Home))
+    };
+    let typed = s.name.read(cx).value().to_string();
+    let sel = selection(ws, cx);
+    let ok: SharedString = match folder_choice(takes_folders(&s.req), &sel, &typed, dir.as_deref()) {
+        Some(_) => s.req.folder_label.replace('&', "").into(),
+        None => ok_label(&s.req),
+    };
+    let can_accept = can_accept_plan(&accept_plan(AcceptInput {
+        mode: s.req.mode,
+        multi: s.req.multi,
+        takes_folders: takes_folders(&s.req),
+        dir: dir.as_deref(),
+        typed: &typed,
+        name_from_user: s.name_from_user.get(),
+        sel: &sel,
+    }));
+    if let Some(u) = &s.uia {
+        u.set_accept_state(&ok, can_accept);
+        // (a name put in by the selection is no edit, so nothing else tells a screen reader of it)
+        u.set_name(&typed);
+    }
+    let has_filter = !s.req.filters.is_empty() && s.req.mode != Mode::Folder;
+    let is_save = s.req.mode == Mode::Save;
+    let cancel_label: SharedString = t!("İptal").into();
+    let save_label_text: SharedString = t!("Farklı kaydet").into();
+    // (Home is a page, not a list: "0 items" under its folders and drives was wrong)
+    let raw_count = (!on_home).then(|| {
+        if sel_count > 0 {
+            crate::i18n::items_selected(sel_count)
+        } else {
+            crate::i18n::items(item_count)
+        }
+    });
+    let ok_w = measure_text(window, &ok, px(13.), FontWeight::SEMIBOLD);
+    let cancel_w = measure_text(window, &cancel_label, px(13.), FontWeight::NORMAL);
+    let save_label_w = if is_save { measure_text(window, &save_label_text, px(13.), FontWeight::NORMAL) } else { 0. };
+    let count_w = raw_count.as_deref().map_or(0., |txt| measure_text(window, txt, px(11.5), FontWeight::NORMAL) + 8.);
+    let layout = footer_layout(content_w, has_filter, is_save, ok_w, cancel_w, save_label_w, count_w);
+    let count_text = raw_count.filter(|_| layout.show_count);
+    let filter = has_filter.then(|| {
+        let current: SharedString =
+            s.req.filters.get(s.filter_ix.get().saturating_sub(1) as usize).map(|f| f.name.clone()).unwrap_or_default().into();
+        let me = cx.entity().downgrade();
+        let filters = s.req.filters.clone();
+        let sel_ix = s.filter_ix.get();
+        div()
+            .map(|d| {
+                if layout.wrap_filter {
+                    d.w_full().min_w_0()
+                } else {
+                    d.w(px(FOOTER_FILTER_PREF_W)).min_w(px(layout.filter_min_w)).max_w(px(220.)).flex_shrink(1.)
+                }
+            })
+            .child(crate::select_box::select_box_fill("pick-filter", p, current, 32., move |_| {
+                filters
+                    .iter()
+                    .enumerate()
+                    .map(|(i, f)| {
+                        let me = me.clone();
+                        crate::select_box::Choice::new(f.name.clone(), sel_ix == i as u32 + 1, move |window, cx| {
+                            if let Some(ws) = me.upgrade() {
+                                ws.update(cx, |ws, cx| ws.set_pick_filter(i as u32 + 1, window, cx));
+                            }
+                        })
+                    })
+                    .collect()
+            }))
+    });
+    let focused = s.name.read(cx).focus_handle(cx).is_focused(window);
+    let prefix = (s.req.mode != Mode::Save).then(|| {
+        let glyph = if s.req.mode == Mode::Folder { L::Folder } else { L::File };
+        div().pr(px(2.)).flex().items_center().text_color(p.text_secondary).child(Icon::new(glyph).size(px(15.)))
+    });
+    let save_label = (is_save && layout.show_save_label).then(|| {
+        div()
+            .flex_shrink_0()
+            .text_size(px(13.))
+            .text_color(p.text_secondary)
+            .child(save_label_text)
+    });
+    let name_field = h_flex()
+        .id("pick-name-field")
+        .relative()
+        .flex_1()
+        .min_w(px(layout.name_min_w))
+        .h(px(32.))
+        // (the box in it brings its own padding: with one here too the name stood too far in, and a narrow window lost its end)
+        .items_center()
+        .rounded(px(8.))
+        .bg(p.finder_track())
+        .border_1()
+        .border_color(if focused { p.accent } else { transparent_black() })
+        .key_context(crate::actions::PICK_NAME_CTX)
+        .child(div().flex_1().min_w_0().child(
+            match prefix {
+                Some(ic) => crate::text_menu::input(&s.name).appearance(false).prefix(ic),
+                None => crate::text_menu::input(&s.name).appearance(false),
+            },
+        ))
+        .child(uia_place(s, rf_win::picker_uia::PickerPart::Name))
+        .children(suggestions(s, p, true));
+    let cancel_bg = p.finder_control();
+    let cancel_hover = p.finder_control_strong();
+    let accept_btn = {
+        let at = s.ok_at.clone();
+        div()
+            .id("pick-ok")
+            .relative()
+            .role(Role::Button)
+            .aria_label(ok.clone())
+            .aria_disabled(!can_accept)
+            .h(px(32.))
+            .min_w(px(layout.accept_w))
+            .px(px(FOOTER_BTN_PX))
+            .flex()
+            .flex_shrink_0()
+            .items_center()
+            .justify_center()
+            .whitespace_nowrap()
+            .rounded(px(8.))
+            .text_size(px(13.))
+            .font_weight(FontWeight::SEMIBOLD)
+            .when(can_accept, |d| {
+                d.bg(p.accent)
+                    .text_color(rgb(0xffffff))
+                    .cursor_pointer()
+                    .hover(|d| d.opacity(0.9))
+                    .active(|d| d.opacity(0.8))
+            })
+            .when(!can_accept, |d| d.bg(cancel_bg).text_color(p.text_tertiary))
+            .child(canvas(move |b, _, _| at.set(Some(b)), |_, _, _, _| {}).absolute().top_0().left_0().size_full())
+            .child(uia_place(s, rf_win::picker_uia::PickerPart::Accept))
+            .child(ok)
+            .when(can_accept, |d| d.on_click(cx.listener(|ws, _, window, cx| accept(ws, window, cx))))
+    };
+    let cancel_btn = div()
+        .id("pick-cancel")
+        .relative()
+        .role(Role::Button)
+        .aria_label(cancel_label.clone())
+        .h(px(32.))
+        .min_w(px(layout.cancel_w))
+        .px(px(FOOTER_BTN_PX))
+        .flex()
+        .flex_shrink_0()
+        .items_center()
+        .justify_center()
+        .whitespace_nowrap()
+        .rounded(px(8.))
+        .text_size(px(13.))
+        .bg(cancel_bg)
+        .text_color(p.text)
+        .cursor_pointer()
+        .hover(move |d| d.bg(cancel_hover))
+        .active(move |d| d.bg(cancel_hover))
+        .child(uia_place(s, rf_win::picker_uia::PickerPart::Cancel))
+        .child(cancel_label)
+        .on_click(cx.listener(|ws, _, window, _| cancel(ws, window)));
+
+    let buttons = h_flex().flex_shrink_0().gap(px(FOOTER_GAP)).items_center().child(accept_btn).child(cancel_btn);
+    let (top_filter, row_filter) = if layout.wrap_filter { (filter, None) } else { (None, filter) };
+    let main_row = h_flex()
+        .w_full()
+        .h(px(32.))
+        .gap(px(FOOTER_GAP))
+        .items_center()
+        .children(count_text.map(|txt| div().flex_shrink_0().pr(px(8.)).text_size(px(11.5)).text_color(p.text_secondary).child(txt)))
+        .children(save_label)
+        .child(name_field)
+        .children(row_filter)
+        .child(buttons);
+    v_flex()
+        .id("picker-finder-footer")
+        .w_full()
+        .flex_shrink_0()
+        .px(px(FOOTER_PAD_X))
+        .py(px(12.))
+        .gap(px(FOOTER_GAP))
+        .bg(p.content_bg)
+        .border_t_1()
+        .border_color(p.finder_edge())
+        .children(top_filter)
+        .child(main_row)
         .into_any_element()
 }
 
@@ -1615,13 +2283,104 @@ mod tests {
             AddressFileAction::Navigate(PathBuf::from(r"C:\Users\tb\Documents\firefox-extensions"))
         );
     }
+
+    #[test]
+    fn finder_picker_helpers_cover_titles_accept_state_stem_and_count() {
+        use super::{AcceptInput, AcceptPlan, accept_plan, can_accept_plan, footer_layout, save_stem_range, title_parts};
+        use rustyfiles_dialog::proto::{Mode, Request};
+
+        let req = Request { mode: Mode::Folder, title: "".into(), app: "T3 Code.exe".into(), ..Default::default() };
+        let (title, app) = title_parts(&req);
+        assert!(!title.is_empty());
+        assert_eq!(app.as_deref(), Some("T3 Code"));
+        let custom = Request { mode: Mode::Open, title: "Choose PDF".into(), app: "".into(), ..Default::default() };
+        assert_eq!(title_parts(&custom), ("Choose PDF".into(), None));
+
+        let dir = Path::new(r"C:\work");
+        let sub = (PathBuf::from(r"C:\work\sub"), true);
+        let sub2 = (PathBuf::from(r"C:\work\sub2"), true);
+        let f1 = (PathBuf::from(r"C:\work\a.pdf"), false);
+        let f2 = (PathBuf::from(r"C:\work\b.pdf"), false);
+        let sub_only = [sub.clone()];
+        let two_subs = [sub.clone(), sub2];
+        let two_files = [f1.clone(), f2];
+        let one_file = [f1];
+        let plan = |mode, multi, takes_folders, dir, typed, name_from_user, sel: &[(PathBuf, bool)]| {
+            accept_plan(AcceptInput { mode, multi, takes_folders, dir, typed, name_from_user, sel })
+        };
+
+        // Folder mode: empty box without dir is disabled; empty box with dir picks dir;
+        // selection (name_from_user=false) picks selected folder; user-typed text wins over selection.
+        assert_eq!(plan(Mode::Folder, false, false, None, "", false, &[]), AcceptPlan::Disabled);
+        assert_eq!(plan(Mode::Folder, false, false, Some(dir), "", false, &[]), AcceptPlan::Finish(vec![dir.to_path_buf()]));
+        assert_eq!(plan(Mode::Folder, false, false, Some(dir), "sub", false, &sub_only), AcceptPlan::Finish(vec![sub.0.clone()]));
+        assert_eq!(plan(Mode::Folder, false, false, Some(dir), "missing", true, &sub_only), AcceptPlan::ResolveFolderTyped("missing".into()));
+        assert_eq!(plan(Mode::Folder, false, false, Some(dir), "   ", true, &sub_only), AcceptPlan::Finish(vec![sub.0.clone()]));
+        assert!(can_accept_plan(&plan(Mode::Folder, false, false, None, r"C:\missing", true, &[])));
+
+        // A name the app put in is tried, falls back to the folder shown, and gives way to a selection.
+        assert_eq!(
+            plan(Mode::Folder, false, false, Some(dir), "host-hint", false, &[]),
+            AcceptPlan::ResolveFolderHint("host-hint".into(), Some(dir.to_path_buf()))
+        );
+        assert_eq!(plan(Mode::Folder, false, false, Some(dir), "host-hint", false, &sub_only), AcceptPlan::Finish(vec![sub.0.clone()]));
+        assert_eq!(plan(Mode::Folder, false, false, None, "host-hint", false, &[]), AcceptPlan::Disabled);
+
+        // Open mode: disabled with nothing or several folders selected; one folder navigates; files finish.
+        assert_eq!(plan(Mode::Open, false, false, Some(dir), "", false, &[]), AcceptPlan::Disabled);
+        assert_eq!(plan(Mode::Open, true, false, Some(dir), "", false, &two_subs), AcceptPlan::Disabled);
+        assert_eq!(plan(Mode::Open, true, true, Some(dir), "", false, &two_subs), AcceptPlan::Disabled);
+        assert_eq!(plan(Mode::Open, false, false, Some(dir), "", false, &sub_only), AcceptPlan::OpenFolder(sub.0.clone()));
+        assert_eq!(
+            plan(Mode::Open, true, false, Some(dir), r#""a.pdf" "b.pdf""#, false, &two_files),
+            AcceptPlan::Finish(vec![two_files[0].0.clone(), two_files[1].0.clone()])
+        );
+        assert_eq!(plan(Mode::Open, false, false, Some(dir), "doc.pdf", true, &[]), AcceptPlan::ResolveOpenTyped(vec!["doc.pdf".into()]));
+        assert_eq!(plan(Mode::Open, false, true, Some(dir), "", false, &[]), AcceptPlan::Finish(vec![dir.to_path_buf()]));
+        assert_eq!(plan(Mode::Open, false, true, Some(dir), "old.pdf", false, &sub_only), AcceptPlan::Finish(vec![sub.0]));
+
+        // Save mode: disabled when blank, resolves otherwise.
+        assert_eq!(plan(Mode::Save, false, false, Some(dir), "  ", true, &one_file), AcceptPlan::Disabled);
+        assert_eq!(plan(Mode::Save, false, false, Some(dir), "report.pdf", false, &[]), AcceptPlan::ResolveSaveTyped("report.pdf".into()));
+
+        assert_eq!(save_stem_range("report.pdf"), 0..6);
+        assert_eq!(save_stem_range("my.file.tar.gz"), 0..11);
+        assert_eq!(save_stem_range(".gitignore"), 0..10);
+        assert_eq!(save_stem_range("README"), 0..6);
+
+        // Footer responsive layout at 640x400 with a 240 px sidebar (content_w = 400 px).
+        let narrow_folder_de = footer_layout(400., false, false, 112., 66., 0., 40.);
+        assert!(!narrow_folder_de.wrap_filter);
+        assert!(!narrow_folder_de.show_count);
+        assert_eq!(narrow_folder_de.accept_w, 144.);
+        assert_eq!(narrow_folder_de.cancel_w, 98.);
+        assert_eq!(narrow_folder_de.name_min_w, 80.);
+
+        let narrow_open_filter = footer_layout(400., true, false, 36., 42., 0., 40.);
+        assert!(narrow_open_filter.wrap_filter);
+        assert!(!narrow_open_filter.show_count);
+        assert_eq!(narrow_open_filter.accept_w, 88.);
+        assert_eq!(narrow_open_filter.cancel_w, 88.);
+
+        let narrow_save_de = footer_layout(400., true, true, 102., 66., 48., 40.);
+        assert!(narrow_save_de.wrap_filter);
+        assert!(!narrow_save_de.show_save_label);
+        assert!(!narrow_save_de.show_count);
+        assert_eq!(narrow_save_de.accept_w, 134.);
+        assert_eq!(narrow_save_de.cancel_w, 98.);
+
+        let wide_save = footer_layout(880., true, true, 36., 42., 48., 44.);
+        assert!(!wide_save.wrap_filter);
+        assert!(wide_save.show_save_label);
+        assert!(wide_save.show_count);
+    }
 }
 
-/// Appends a line to `%LOCALAPPDATA%/rustyfiles/dialog.log` (where the dialog DLL logs).
+/// Appends a line to `%LOCALAPPDATA%/KimporsDock/Files/dialog.log` (where the dialog DLL logs).
 fn dialog_log(line: &str) {
     use std::io::Write;
     let Some(dir) = std::env::var_os("LOCALAPPDATA") else { return };
-    let path = PathBuf::from(dir).join("rustyfiles").join("dialog.log");
+    let path = PathBuf::from(dir).join("KimporsDock").join("Files").join("dialog.log");
     let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
     if let Ok(mut f) = std::fs::OpenOptions::new().append(true).open(&path) {
         let _ = writeln!(f, "{secs} rustyfiles[{}] app {} {line}", std::process::id(), env!("CARGO_PKG_VERSION"));
@@ -1723,6 +2482,19 @@ mod start_folder_tests {
             assert_eq!(chosen, Location::Path(root.clone()), "archive path {inside:?} falls back to real folder");
         }
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_picker_that_never_opens_leaves_the_app_to_one_still_loading() {
+        // (the only test that starts requests, so the count is its own)
+        let (first, second) = (super::Loading::start(), super::Loading::start());
+        assert_eq!(super::loading(), 2);
+        drop(first);
+        assert_eq!(crate::work_before_quit(0, super::loading(), false), 1, "the second request's window is still to come");
+        assert_eq!(crate::work_before_quit(0, super::loading(), true), 0, "the user's own Exit does not wait for it");
+        drop(second);
+        assert_eq!(crate::work_before_quit(0, super::loading(), false), 0);
+        assert_eq!(crate::work_before_quit(2, super::loading(), true), 2, "a running copy is always waited for");
     }
 
     #[test]

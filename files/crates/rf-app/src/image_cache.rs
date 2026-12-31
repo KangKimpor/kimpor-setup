@@ -813,7 +813,7 @@ impl ImageCache {
             .flatten()
     }
 
-    /// True when `e` is a plain folder that should use the periwinkle Finder SVG (`assets/finder/folder.svg`)
+    /// True when `e` is a plain folder that should use the yellow Finder SVG (`assets/finder/folder.svg`)
     /// rather than a theme icon, freedesktop icon pack icon, user-chosen icon/colour, or known folder icon.
     pub fn plain_finder_folder(&mut self, dir: &Path, e: &Entry, cx: &mut Context<Self>) -> bool {
         if !e.is_dir() {

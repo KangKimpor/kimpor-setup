@@ -626,7 +626,15 @@ impl Palette {
             labels: caption_labels(),
             height,
             button_width,
+            close_only: false,
             content: content.into_any_element(),
+        }
+    }
+
+    pub(crate) fn finder_dialog_title_bar(&self, height: Pixels, button_width: Pixels, content: impl IntoElement) -> rf_ui::title_bar::FinderTitleBar {
+        rf_ui::title_bar::FinderTitleBar {
+            close_only: true,
+            ..self.finder_title_bar(height, button_width, content)
         }
     }
 
@@ -736,7 +744,7 @@ pub fn glass_bar_wash(surface: u8) -> f32 {
 pub fn kind_color(cat: crate::icons::Category, dark: bool) -> Hsla {
     use crate::icons::Category::*;
     let c = match cat {
-        Folder => if dark { 0x47B5FF } else { 0x2E9AF0 },
+        Folder => if dark { 0xF5C242 } else { 0xD9960B },
         Image => 0xAF52DE,
         Video => 0xFF375F,
         Audio => 0xFF9F0A,

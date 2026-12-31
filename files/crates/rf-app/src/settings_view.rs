@@ -201,7 +201,8 @@ pub(crate) fn group_box(p: &Palette, rows: Vec<AnyElement>) -> AnyElement {
 fn cat_icon_bytes(cat: Cat) -> &'static [u8] {
     match cat {
         Cat::Overview => include_bytes!("../assets/settings/overview.svg"),
-        Cat::Windows => include_bytes!("../assets/settings/windows.svg"),
+        // General uses the macOS-style grey gear icon.
+        Cat::Windows => include_bytes!("../assets/settings/system.svg"),
         Cat::Appearance => include_bytes!("../assets/settings/appearance.svg"),
         Cat::Tabs => include_bytes!("../assets/settings/tabs.svg"),
         Cat::Files => include_bytes!("../assets/settings/files.svg"),
@@ -238,19 +239,15 @@ pub(crate) fn set_nav_hosted(hosted: bool, cx: &mut App) {
 }
 
 pub(crate) fn focus_search(cx: &mut App) {
-    ui(cx).focus_search = true;
+    // Only Shortcuts still has a filter input; Ctrl+F on the other four pages is a safe no-op.
+    ui(cx).focus_search = ui(cx).at.sub == Some(Sub::Shortcuts);
 }
 
 /// The name of the page shown, for the window's toolbar.
 pub(crate) fn toolbar_title(cx: &mut App) -> String {
     let u = ui(cx);
-    let page_shown = shows_page(&u.query_now, u.result_for.as_deref()) && !(u.query_now.is_empty() && u.filter.is_some());
-    if !page_shown {
-        let searchable = crate::settings_search::is_searchable(&u.query_now);
-        return match u.filter {
-            Some(f) if !searchable => f.heading_on(u.filter_page),
-            _ => t!("Arama sonuçları").to_string(),
-        };
+    if u.at.sub == Some(Sub::ContextMenu) {
+        return t!("Gizlediğiniz program komutları").to_string();
     }
     nav::CATS.iter().find(|c| c.0 == u.at.cat).map(|c| crate::i18n::t(c.2).to_string()).unwrap_or_default()
 }
@@ -329,27 +326,9 @@ fn compute_search_results(
 /// The search field and the list of categories, for the window's own sidebar: it fills the slot it is put in. The slot leaves the
 /// toolbar's height free at the top.
 pub(crate) fn render_sidebar(p: &Palette, window: &mut Window, cx: &mut App, _lens_owner: bool) -> AnyElement {
-    let search = ensure_search(window, cx);
-    let (query, page_shown, searchable, filter, filter_page) = update_query_state(&search, cx);
     let hosted = ui(cx).nav_hosted;
     let strip = !hosted && nav_is_strip(ui(cx).pane_w);
     let at = ui(cx).at;
-    let key = (query.clone(), filter, filter_page, crate::i18n::active());
-    let counts: Option<HashMap<nav::Cat, usize>> = if !page_shown && (searchable || filter.is_some()) {
-        if ui(cx).counts_key.as_ref() == Some(&key) {
-            ui(cx).search_counts.clone()
-        } else {
-            let s = cx.global::<Settings>().clone();
-            let (_, found) = compute_search_results(p, &s, &query, searchable, filter, filter_page, cx);
-            let m = counts_from_results(&found);
-            let u = ui(cx);
-            u.counts_key = Some(key);
-            u.search_counts = Some(m.clone());
-            Some(m)
-        }
-    } else {
-        None
-    };
     let scale = window.scale_factor();
     let cats: Vec<_> = nav::CATS.iter().copied().filter(|c| !nav::subs(c.0).is_empty()).collect();
     let mut nav = v_flex()
@@ -361,27 +340,10 @@ pub(crate) fn render_sidebar(p: &Palette, window: &mut Window, cx: &mut App, _le
         .px(px(10.))
         .pt(px(if hosted { 6. } else { 10. }))
         .pb(px(10.));
-    if !strip {
-        // (the page opens with the caret here: the ring comes with the first letter, not with the page)
-        let focused = search.read(cx).focus_handle(cx).is_focused(window) && !search.read(cx).value().is_empty();
-        let search_box = crate::text_menu::input(&search)
-            .prefix(Icon::new(L::Search).size(px(14.)).text_color(p.text_tertiary))
-            .clear_button(t!("Temizle"))
-            .filled(px(28.), p.finder_control())
-            .rounded(px(14.))
-            .when(focused, |d| d.shadow(focus_ring_shadow(p)))
-            .w_full()
-            .flex_shrink_0()
-            .mb(px(10.));
-        nav = nav.child(search_box);
-    }
     let pill_fill = settings_pill_fill(p);
     let hover_fill = p.finder_hover();
-    let count_ink = settings_count_color(p);
     for (i, (cat, _icon, label)) in cats.into_iter().enumerate() {
-        let selected = cat == at.cat;
-        let hits = counts.as_ref().map(|c| c.get(&cat).copied().unwrap_or(0));
-        let dim = !selected && hits == Some(0);
+        let selected = cat == at.cat && at.sub != Some(Sub::ContextMenu);
         let img = cat_icon_image(cat, scale);
         let row = h_flex()
             .id(("set-nav", i))
@@ -407,31 +369,14 @@ pub(crate) fn render_sidebar(p: &Palette, window: &mut Window, cx: &mut App, _le
                         .overflow_hidden()
                         .whitespace_nowrap()
                         .text_ellipsis()
-                        .when(dim, |d| d.text_color(p.text_tertiary))
-                        .when(!dim, |d| d.text_color(p.text))
+                        .text_color(p.text)
                         .child(crate::i18n::t(label)),
                 )
-                .when_some(hits.filter(|n| *n > 0), |d, n| {
-                    d.child(
-                        div()
-                            .flex_shrink_0()
-                            .whitespace_nowrap()
-                            .text_size(px(11.))
-                            .text_color(count_ink)
-                            .child(n.to_string()),
-                    )
-                })
             })
             .on_click({
-                let search = search.clone();
                 let place = Place::cat(cat);
                 move |_, window, cx| {
                     open_place(place, cx);
-                    let u = ui(cx);
-                    u.result_for = None;
-                    u.counts_key = None;
-                    u.search_counts = None;
-                    search.update(cx, |s, cx| s.set_value("", window, cx));
                     window.refresh();
                 }
             });
@@ -471,11 +416,14 @@ pub(crate) fn nav_is_strip(pane_w: f32) -> bool {
 
 fn ui(cx: &mut App) -> &mut Ui {
     if !cx.has_global::<Ui>() {
-        // the page shown last, kept across runs; the first time, the Overview (design 4.2, 6.14: it opened on Language every run)
+        // The page shown last, kept across runs; the first time (or if it was hidden), General.
         let last = cx.try_global::<Settings>().map(|s| s.settings_page.clone()).unwrap_or_default();
-        let at = nav::place_from_arg(&last).place.filter(|p| p.sub.is_some_and(nav::on_this_system)).unwrap_or(Place::sub(Sub::Overview));
-        let focus_search = at.sub == Some(Sub::Overview);
-        cx.set_global(Ui { at, query_now: String::new(), result_for: None, open: HashSet::new(), opened_by_switch: HashSet::new(), search: None, shortcut_box: None, shortcut_filter: ShortcutFilter::default(), hg_focus: Vec::new(), pane_w: 0.0, searched: None, link: None, focus_search, filter: None, filter_page: None, nav_hosted: false, counts_key: None, search_counts: None });
+        let at = match nav::place_from_arg(&last).place {
+            Some(p) if p.sub.is_some_and(nav::on_this_system) => p,
+            Some(p) => p.sub.map(|s| Place::sub(nav::simple_sub(s))).unwrap_or_else(|| nav::simple_place(p.cat)),
+            None => Place::sub(Sub::WindowsExplorer),
+        };
+        cx.set_global(Ui { at, query_now: String::new(), result_for: None, open: HashSet::new(), opened_by_switch: HashSet::new(), search: None, shortcut_box: None, shortcut_filter: ShortcutFilter::default(), hg_focus: Vec::new(), pane_w: 0.0, searched: None, link: None, focus_search: false, filter: None, filter_page: None, nav_hosted: false, counts_key: None, search_counts: None });
     }
     cx.global_mut::<Ui>()
 }
@@ -1217,29 +1165,34 @@ pub(crate) fn set_filter(filter: Option<crate::settings_changed::Filter>, page: 
     });
 }
 
+/// Opens the hidden context-menu commands page (reachable from the context menu itself, not from the sidebar).
+pub(crate) fn open_hidden_commands(cx: &mut App) {
+    PAGE_SCROLL.with(|s| {
+        if let Some(scroll) = s.borrow().as_ref() {
+            scroll.set_offset(Point::default());
+        }
+    });
+    let u = ui(cx);
+    u.at = Place::sub(Sub::ContextMenu);
+    u.focus_search = false;
+    u.shortcut_box = None;
+}
+
 pub fn open_place(place: Place, cx: &mut App) {
-    // (a page opened with no query in the box leaves a chip's list: with a query the chip stays, so Back finds the same results)
-    if ui(cx).query_now.is_empty() {
-        let u = ui(cx);
-        u.filter = None;
-        u.filter_page = None;
-    }
     let place = match place.sub {
-        // (a page this system leaves out, asked for by `--settings=dock` or a notice: its category instead)
-        Some(sub) if !nav::on_this_system(sub) && !waits_for_addons(sub, cx) => Place::cat(place.cat),
-        None => Place::cat(place.cat),
-        _ => place,
+        Some(sub) if nav::on_this_system(sub) => place,
+        Some(sub) => Place::sub(nav::simple_sub(sub)),
+        None => nav::simple_place(place.cat),
     };
     if ui(cx).at != place {
         DESC_OPEN.with(|o| o.borrow_mut().clear());
-        // Each page starts at its top (issue 335: the page picked next stood where the last one had been scrolled to). A setting
-        // picked from the search is scrolled to afterwards, at its first paint.
+        // Each page starts at its top (issue 335: the page picked next stood where the last one had been scrolled to).
         PAGE_SCROLL.with(|s| {
             if let Some(scroll) = s.borrow().as_ref() {
                 scroll.set_offset(Point::default());
             }
         });
-        ui(cx).focus_search = place.sub == Some(Sub::Overview);
+        ui(cx).focus_search = false;
         // (kept across runs, design 4.2: written after this draw, as the open may come from inside one)
         if let Some(addr) = place.sub.map(address_of) {
             if cx.try_global::<Settings>().is_some_and(|s| s.settings_page != addr) {
@@ -1248,8 +1201,7 @@ pub fn open_place(place: Place, cx: &mut App) {
         }
     }
     ui(cx).at = place;
-    // The shortcut list is whole again whenever a page is opened: a command picked from the search has its row there, whatever its
-    // filter box held (issue 5004).
+    // The shortcut list is whole again whenever a page is opened (issue 5004).
     ui(cx).shortcut_box = None;
 }
 
@@ -1328,6 +1280,10 @@ fn shows_results_again(ev: &rf_ui::input::InputEvent) -> bool {
 /// Back in Settings (the tab's Back, Alt+Left, the mouse's back button): from a page opened from the search back to its results;
 /// else one level up (`nav::up`: a later page of a category to its first page). False when the tab's own Back is to go on.
 pub fn go_up(cx: &mut App) -> bool {
+    if ui(cx).at.sub == Some(Sub::ContextMenu) {
+        open_place(Place::sub(Sub::FilesView), cx);
+        return true;
+    }
     let step = { let u = ui(cx); back_step(&u.query_now, u.result_for.as_deref(), u.at) };
     if step == BackStep::Results {
         show_results(cx);
@@ -2387,7 +2343,7 @@ fn group_heading(p: &Palette, title: &str) -> AnyElement {
         .into_any_element()
 }
 
-fn link_row(p: &Palette, id: &'static str, icon: L, title: &str, desc: Option<&str>, run: impl Fn(&mut Window, &mut App) + 'static) -> AnyElement {
+pub(crate) fn link_row(p: &Palette, id: &'static str, icon: L, title: &str, desc: Option<&str>, run: impl Fn(&mut Window, &mut App) + 'static) -> AnyElement {
     let grouped = in_settings_page();
     let hover_bg = if grouped { p.finder_control() } else { p.pressed };
     shell(p)
@@ -2418,122 +2374,32 @@ pub fn render(p: &Palette, window: &mut Window, cx: &mut App, lens_owner: bool, 
     use rf_ui::input::InputState;
     RENDER_SCALE.with(|c| c.set(window.scale_factor()));
     mark_link(p, window, cx);
-    // (which add-ons have a page: read again off this thread when one was installed or removed)
-    crate::addons_page::watch_pages(cx);
-    // (an add-on's page kept until that was read, or one whose add-on was removed meanwhile: the category, as `open_place` does
-    // with a page this system leaves out)
-    if let Some(sub) = ui(cx).at.sub.filter(|&sub| crate::addons_page::id_of_page(sub).is_some()) {
-        if crate::addons_page::pages_known() && !nav::on_this_system(sub) {
-            let cat = ui(cx).at.cat;
-            open_place(Place::cat(cat), cx);
-        }
-    }
     let at = ui(cx).at;
-    let page = at.sub.and_then(old_page_of);
     PAGE_SCROLL.with(|h| *h.borrow_mut() = Some(scroll.clone()));
-    if page == Some(Page::Addons) {
-        // (the store's theme search is an input, which needs the window)
-        crate::addons_page::ensure_search(window, cx);
-    }
-    if at.sub == Some(Sub::Shortcuts) && ui(cx).shortcut_box.is_none() {
-        // (the shortcut list's filter box is an input too)
-        let e = cx.new(|cx| InputState::new(window, cx).placeholder(t!("Ada veya tuşa göre filtrele")));
-        cx.observe(&e, |_, cx| cx.refresh_windows()).detach();
-        ui(cx).shortcut_box = Some(e);
-    }
-    let s = cx.global::<Settings>().clone();
-    // (what changed since the last draw goes into the Overview's "Recently changed")
-    crate::settings_overview::note_changes(&s, cx);
-    let search = ensure_search(window, cx);
-    let (query, page_shown, searchable, filter, filter_page) = update_query_state(&search, cx);
-    let hosted = ui(cx).nav_hosted;
-    let strip = !hosted && nav_is_strip(ui(cx).pane_w);
-    let (_, box_in_page) = search_box_places(strip, at.sub);
-    let results = (!page_shown && (searchable || filter.is_some())).then(|| {
-        let res = compute_search_results(p, &s, &query, searchable, filter, filter_page, cx);
-        let key = (query.clone(), filter, filter_page, crate::i18n::active());
-        let counts = counts_from_results(&res.1);
-        let u = ui(cx);
-        u.counts_key = Some(key);
-        u.search_counts = Some(counts);
-        res
-    });
-    if page_shown {
-        let u = ui(cx);
-        u.counts_key = None;
-        u.search_counts = None;
-    }
-    let nav = (!hosted).then(|| render_sidebar(p, window, cx, lens_owner));
-    // (Ferry's page on screen shows this PC to everyone while it is: `ferry::page_seen`)
-    if page_shown && page == Some(Page::Ferry) {
-        crate::ferry::page_seen(window.window_handle(), cx);
-    }
-    let cat_name = nav::CATS.iter().find(|c| c.0 == at.cat).map(|c| crate::i18n::t(c.2)).unwrap_or_default();
-    let (title, body): (String, Vec<AnyElement>) = if page_shown {
-        match at.sub {
-            // (a category with no sub-page on this system: the list does not show it, so nothing asks for it but an old link)
-            None => (cat_name.to_string(), Vec::new()),
-            Some(sub) => {
-                let info = nav::info(sub);
-                let title = if experimental_sub(sub) { format!("{cat_name} ({})", t!("deneysel")) } else { cat_name.to_string() };
-                let _ = info;
-                let mut body = Vec::new();
-                // Multi-page categories show a segmented control at the top of the page (no tree in the sidebar).
-                if nav::subs(at.cat).len() > 1 {
-                    body.push(page_pills(p, at));
-                }
-                // (where the page's settings stood before, for one version, design 4.14, M31)
-                if let Some(line) = crate::settings_spec::moved_line(sub) {
-                    body.push(typography::CAPTION.apply(div()).pb(space::SM).text_color(p.text_secondary).child(line).into_any_element());
-                }
-                if sub == Sub::Overview {
-                    // (no setting of its own: nothing to relate or to reset, design 4.10)
-                    if box_in_page {
-                        body.push(crate::text_menu::search(&search, p).w_full().into_any_element());
-                    }
-                    // (the filter segmented control: All, Changed, [New], Experimental, Needs admin — spec B8)
-                    body.push(crate::settings_changed::chips(p, None, None));
-                    body.extend(crate::settings_overview::page(p, &s, cx));
-                } else {
-                    body.extend(with_settings_page(|| {
-                        let mut b = build_sub(sub, p, &s, cx);
-                        b.extend(related_rows(p, sub));
-                        b
-                    }));
-                    // Every sub-page carries the changed link at left and "Reset Page…" at right (B6), except About (B5).
-                    if sub != Sub::About {
-                        body.push(reset_card(p, &s, sub));
-                    }
-                }
-                (title, body)
+    if at.sub == Some(Sub::Shortcuts) {
+        if ui(cx).shortcut_box.is_none() {
+            let e = cx.new(|cx| InputState::new(window, cx).placeholder(t!("Ada veya tuşa göre filtrele")));
+            cx.observe(&e, |_, cx| cx.refresh_windows()).detach();
+            ui(cx).shortcut_box = Some(e);
+        }
+        if std::mem::take(&mut ui(cx).focus_search) {
+            if let Some(box_e) = ui(cx).shortcut_box.clone() {
+                box_e.update(cx, |st, cx| st.focus(window, cx));
             }
         }
     } else {
-        let (all, found) = results.unwrap_or_default();
-        let mut rows: Vec<AnyElement> = if box_in_page { vec![crate::text_menu::search(&search, p).w_full().into_any_element()] } else { Vec::new() };
-        if searchable || filter.is_some() {
-            rows.push(crate::settings_changed::chips(p, filter, filter_page));
-        }
-        rows.extend(with_settings_page(|| {
-            if !searchable && filter == Some(crate::settings_changed::Filter::Changed) {
-                // (the Changed view, design 4.6: each row with its value, its default and its own reset)
-                crate::settings_changed::view(p, &s, filter_page)
-            } else if !searchable && filter.is_none() {
-                Vec::new()
-            } else if found.is_empty() && searchable {
-                no_results(p, &all, &query)
-            } else if found.is_empty() {
-                vec![div().pt_4().px_1().text_sm().text_color(p.text_secondary).child(t!("Burada gösterilecek ayar yok.")).into_any_element()]
-            } else {
-                result_rows(p, found, &query)
-            }
-        }));
-        let title = match filter {
-            Some(f) if !searchable => f.heading_on(filter_page),
-            _ => t!("Arama sonuçları").to_string(),
-        };
-        (title, rows)
+        ui(cx).focus_search = false;
+    }
+    let s = cx.global::<Settings>().clone();
+    let hosted = ui(cx).nav_hosted;
+    let nav = (!hosted).then(|| render_sidebar(p, window, cx, lens_owner));
+    let sub = at.sub.unwrap_or(Sub::WindowsExplorer);
+    let title = if sub == Sub::ContextMenu {
+        t!("Gizlediğiniz program komutları").to_string()
+    } else {
+        nav::CATS.iter().find(|c| c.0 == at.cat).map(|c| crate::i18n::t(c.2).to_string()).unwrap_or_default()
     };
+    let body = with_settings_page(|| crate::settings_simple::page(sub, p, &s, cx));
     h_flex()
         .size_full()
         .relative()
@@ -2788,7 +2654,7 @@ fn reset_look_page(sub: Sub, cx: &mut App) {
     }
 }
 
-fn confirm_reset_all(window: &mut Window, cx: &mut App) {
+pub(crate) fn confirm_reset_all(window: &mut Window, cx: &mut App) {
     use crate::prompt::{Button, Kind};
     let s = cx.global::<Settings>().clone();
     // (DirectLook's own file too: its two pages' fields)
@@ -4209,7 +4075,7 @@ fn more_hidden_row(p: &Palette, bar_hidden: &[String]) -> AnyElement {
     sub(p, t!("Diğer menüsünden gizlenenler"), Some(t!("Bir komuta tıklayınca Diğer menüsünde gösterilmez; yeniden tıklayınca yine gösterilir. Çubuktan kaldırılan komutlar Diğer'e düşer.")), row.into_any_element())
 }
 
-fn hidden_commands_card(p: &Palette, s: &Settings) -> AnyElement {
+pub(crate) fn hidden_commands_card(p: &Palette, s: &Settings) -> AnyElement {
     use crate::ctx_menu::CommandOrigin;
     let mut all: Vec<(String, String, Option<CommandOrigin>)> = crate::ctx_menu::seen_commands().into_iter().map(|(k, shown, o)| (k, shown, Some(o))).collect();
     for h in &s.menu.hidden_commands {
@@ -4362,7 +4228,7 @@ fn colour_wheel_dot(size_px: f32) -> AnyElement {
 /// The accent colour row (spec B7): one row of round swatches — Windows' own first (half accent, half grey),
 /// the preset colours, and a colour wheel last for a custom colour — with a ring around the chosen one and its
 /// name centred under that dot inside the row.
-fn accent_card(p: &Palette, s: &Settings) -> AnyElement {
+pub(crate) fn accent_card(p: &Palette, s: &Settings) -> AnyElement {
     const DOT: f32 = 16.;
     const SLOT: f32 = 24.; // 16 dot + 2*2 group gap + 2*2 ring
     const GAP: f32 = 1.;   // visual gap between dots = 4 + 1 + 4 = 9 px (matches solid-dark.html)
@@ -6707,6 +6573,7 @@ fn layout(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
                     (DefaultView::Columns, t!("Sütunlar").into()),
                     (DefaultView::List, t!("Liste").into()),
                     (DefaultView::Cards, t!("Kartlar").into()),
+                    (DefaultView::Photos, t!("Fotoğraflar").into()),
                     (DefaultView::Adaptive, t!("Uyarlanabilir").into()),
                 ],
                 |s, v| s.default_view = v,
@@ -7752,9 +7619,11 @@ fn shortcut_grid(p: &Palette, entries: Vec<(&'static str, &'static str, String)>
         let reset_act = action.clone();
         let row = h_flex()
                 .id(("kb", i))
-                .w(px(380.))
+                .w(px(300.))
+                .max_w_full()
                 .h(px(32.))
                 .px_2()
+                .gap_2()
                 .rounded(theme::RADIUS_SM)
                 .justify_between()
                 .items_center()
@@ -7766,7 +7635,7 @@ fn shortcut_grid(p: &Palette, entries: Vec<(&'static str, &'static str, String)>
                     crate::keymap_editor::start(act.clone(), cx);
                     window.refresh();
                 })
-                .child(named)
+                .child(div().flex_1().min_w_0().overflow_hidden().text_ellipsis().whitespace_nowrap().child(named))
                 .child(
                     h_flex()
                         .id(("kb-keys", i))
@@ -7832,7 +7701,7 @@ fn shortcut_grid(p: &Palette, entries: Vec<(&'static str, &'static str, String)>
         }
         out = out
             .child(typography::LABEL.apply(div()).pt_2().text_color(p.text_secondary).child(crate::i18n::t(name)))
-            .child(div().flex().flex_wrap().gap_x_6().gap_y_0p5().children(rows));
+            .child(div().flex().flex_wrap().gap_x_4().gap_y_0p5().children(rows));
     }
     out
 }
@@ -7959,6 +7828,31 @@ fn while_running(p: &Palette, id: &'static str, s: &Settings, row: AnyElement) -
 /// Keyboard and mouse › Shortcuts in rustyfiles, and Shortcuts everywhere (design 1.9.1 and 1.9.2, M20). WHY two pages: the keys that
 /// work only in a rustyfiles window were one grid with the system-wide ones (Win+V, Win+., the USB key) beside it, and the
 /// system-wide ones were on three pages (General, HyperSearch, the add-ons); people could not see all their shortcuts in one place.
+pub(crate) fn shortcut_card(p: &Palette, cx: &mut App) -> AnyElement {
+    let capturing = crate::keymap_editor::capturing(cx);
+    let entries = crate::command_palette::shortcut_entries();
+    let filter_box = ui(cx).shortcut_box.clone();
+    let mut filter = std::mem::take(&mut ui(cx).shortcut_filter);
+    filter.set_query(filter_box.as_ref().map(|e| e.read(cx).value()).unwrap_or_default().trim());
+    let grid = shortcut_grid(p, entries, capturing.as_deref(), &|a| crate::keymap_editor::custom_keys(a, cx), &mut filter);
+    ui(cx).shortcut_filter = filter;
+    shell(p)
+        .child(card_body(
+            p,
+            L::Keyboard,
+            t!("Klavye kısayolları").into(),
+            Some(crate::i18n::tx(
+                "Bir komuta tıklayıp yeni tuşlara basın (Esc: vazgeç, Delete: kaldır).",
+                "Click a command and press the new keys (Esc: cancel, Delete: clear).",
+            ).into()),
+            None,
+        ))
+        .child(div().h(px(1.)).bg(p.divider))
+        .children(filter_box.map(|e| shortcut_filter_box(p, &e)))
+        .child(grid)
+        .into_any_element()
+}
+
 fn actions(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
     let capturing = crate::keymap_editor::capturing(cx);
     let entries = crate::command_palette::shortcut_entries();
@@ -9044,7 +8938,7 @@ fn advanced(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
     let dfm_on = crate::DEFAULT_FM.load(std::sync::atomic::Ordering::Relaxed);
     let dialogs_on = crate::FILE_DIALOGS.load(std::sync::atomic::Ordering::Relaxed);
     // (only looks: the copy is made when the switch is turned on)
-    let has_dll = std::env::current_exe().is_ok_and(|e| e.with_file_name(rf_win::dialog_reg::DLL_NAME).exists());
+    let has_dll = crate::dialog_dll_available();
     // while rustyfiles is the default file manager: archives can be given to it too (only the
     // user can pick the default app, in Windows' own page). Otherwise the row is dimmed and says what it needs: it used to vanish,
     // and the Archives page did not say why it was not there (design 1.4.6).
@@ -9411,7 +9305,7 @@ fn advanced(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
             if let Err(e) = r {
                 log::warn!("file dialogs: {e:#}");
             }
-            crate::FILE_DIALOGS.store(rf_win::dialog_reg::is_enabled(classes), std::sync::atomic::Ordering::Relaxed);
+            // (`set_file_dialogs` leaves the switch as things are now: still on when Windows refused to take the registration back)
         });
     };
     let dialogs_title = t!("Aç / Kaydet pencerelerinde rustyfiles");
@@ -9867,7 +9761,7 @@ fn download_update_now(cx: &mut App) {
     .detach();
 }
 
-const REPO_URL: &str = "https://github.com/KangKimpor/kimpor-setup";
+pub(crate) const REPO_URL: &str = "https://github.com/KangKimpor/kimpor-setup";
 #[allow(dead_code)]
 const SITE_URL: &str = "https://github.com/KangKimpor/kimpor-setup";
 #[allow(dead_code)]
@@ -9937,7 +9831,7 @@ fn query_value(v: &str) -> String {
 const RELEASES_URL: &str = "https://github.com/KangKimpor/kimpor-setup/releases";
 
 /// Formats a unix timestamp as "30 Dec 2026" for the About page.
-fn about_build_date(raw: &str) -> String {
+pub(crate) fn about_build_date(raw: &str) -> String {
     use chrono::Datelike as _;
     let Some(secs) = raw.parse::<i64>().ok() else { return String::new() };
     let Some(dt) = chrono::DateTime::from_timestamp(secs, 0) else { return String::new() };
@@ -9946,7 +9840,7 @@ fn about_build_date(raw: &str) -> String {
 }
 
 /// The About page's top: the Finder folder icon at 96 px centred, name 24 px semibold, "Version 0.2.0" under it.
-fn about_hero(p: &Palette, ver: &str) -> AnyElement {
+pub(crate) fn about_hero(p: &Palette, ver: &str) -> AnyElement {
     use std::sync::{Arc, Mutex, OnceLock};
     const WIDTH: f32 = 96.0;
     let aspect = crate::brand::finder_folder_aspect();
@@ -9977,7 +9871,7 @@ fn about_hero(p: &Palette, ver: &str) -> AnyElement {
         .into_any_element()
 }
 
-fn about_info_row(p: &Palette, label: &str, value: String) -> AnyElement {
+pub(crate) fn about_info_row(p: &Palette, label: &str, value: String) -> AnyElement {
     shell(p)
         .child(
             h_flex()
@@ -9990,6 +9884,32 @@ fn about_info_row(p: &Palette, label: &str, value: String) -> AnyElement {
                 .child(div().ml_auto().text_size(px(13.)).text_color(p.text_secondary).child(value)),
         )
         .into_any_element()
+}
+
+pub(crate) fn about_licenses_row(p: &Palette, cx: &mut App) -> AnyElement {
+    expander(
+        "license-notices",
+        p,
+        L::ScrollText,
+        t!("Lisans ve üçüncü taraf bildirimleri"),
+        None,
+        None,
+        || {
+            const LICENSES: [&str; 4] = [
+                include_str!("../../../LICENSE"),
+                include_str!("../../../THIRD-PARTY-NOTICES.md"),
+                include_str!("../../rf-ui/assets/icons/LICENSE-LUCIDE"),
+                include_str!("../assets/fonts/OFL.txt"),
+            ];
+            LICENSES.into_iter().flat_map(|notice| {
+                notice.replace("\r\n", "\n").split("\n\n").map(|paragraph| {
+                    div().px(px(14.)).py_1().whitespace_normal().text_size(px(12.)).text_color(p.text_secondary)
+                        .child(paragraph.trim().replace('\n', " ")).into_any_element()
+                }).collect::<Vec<_>>()
+            }).collect()
+        },
+        cx,
+    )
 }
 
 fn about(p: &Palette, cx: &mut App) -> Vec<AnyElement> {
@@ -10158,7 +10078,7 @@ fn show_section(s: &mut Settings, key: &str, show: bool) {
     }
 }
 
-enum PickTarget {
+pub(crate) enum PickTarget {
     BackgroundImage,
     Ide,
     Export,
@@ -10183,7 +10103,7 @@ fn notice_on(origin: AnyWindowHandle, title: &str, message: String, cx: &mut App
 }
 
 /// Runs a Windows file dialog on the shell thread and applies the result.
-fn pick_into(window: &mut Window, cx: &mut App, title: &str, target: PickTarget) {
+pub(crate) fn pick_into(window: &mut Window, cx: &mut App, title: &str, target: PickTarget) {
     let origin = window.window_handle();
     let title = title.to_string();
     let (tx, rx) = futures::channel::oneshot::channel::<Option<std::path::PathBuf>>();
@@ -10684,6 +10604,13 @@ mod search_tests {
     use crate::settings::Settings;
     use crate::theme::Palette;
 
+    /// Pure search-engine check helper: deduplicates `(title, sub)` without filtering hidden pages.
+    fn matching_any(all: Vec<Found>, query: &str) -> Vec<Found> {
+        let mut seen = std::collections::HashSet::new();
+        let deduped: Vec<Found> = all.into_iter().filter(|f| seen.insert((f.title.clone(), f.sub))).collect();
+        super::ranked_in(&deduped, &super::index_of(&deduped), query).into_iter().map(|(f, _)| f).collect()
+    }
+
     #[test]
     fn settings_are_found_by_every_word_of_the_query() {
         let f = |title: &str, desc: Option<&str>, sub: Sub| Found { title: title.into(), desc: desc.map(str::to_string), sub, expander: None, experimental: false };
@@ -10693,7 +10620,7 @@ mod search_tests {
             f("Önizleme paneli", None, Sub::FilesPreview),
             f("İlerleme çubuğu", None, Sub::AppearanceTheme),
         ];
-        let titles = |q: &str| matching(all.clone(), q).into_iter().map(|f| f.title).collect::<Vec<_>>();
+        let titles = |q: &str| matching_any(all.clone(), q).into_iter().map(|f| f.title).collect::<Vec<_>>();
         assert_eq!(titles("arşiv"), vec!["Arşivleri klasör gibi aç"]);
         // a word of the description; every word must be there
         assert_eq!(titles("zip klasör"), vec!["Arşivleri klasör gibi aç"]);
@@ -10712,7 +10639,7 @@ mod search_tests {
         }
         let f = |title: &str| Found { title: title.into(), desc: None, sub: Sub::AppearanceTheme, expander: None, experimental: false };
         let all = vec![f("Düz Dock (camsız)"), f("Simge büyütme"), f("Klasör boyutlarını hesapla"), f("Önizleme paneli")];
-        let titles = |q: &str| matching(all.clone(), q).into_iter().map(|f| f.title).collect::<Vec<_>>();
+        let titles = |q: &str| matching_any(all.clone(), q).into_iter().map(|f| f.title).collect::<Vec<_>>();
         assert_eq!(titles("transparent"), vec!["Düz Dock (camsız)"]);
         assert_eq!(titles("zoom"), vec!["Simge büyütme"]);
         assert_eq!(titles("folder size"), vec!["Klasör boyutlarını hesapla"]);
@@ -10725,7 +10652,7 @@ mod search_tests {
     fn a_setting_that_names_the_words_comes_before_those_its_page_names() {
         let f = |title: &str| Found { title: title.into(), desc: None, sub: Sub::FilesDelete, expander: None, experimental: false };
         let all = vec![f("Silme onayı"), f("Yeniden adlandırma"), f("Geri Dönüşüm Kutusu")];
-        let titles = matching(all, "recycle").into_iter().map(|f| f.title).collect::<Vec<_>>();
+        let titles = matching_any(all, "recycle").into_iter().map(|f| f.title).collect::<Vec<_>>();
         assert_eq!(titles.first().map(String::as_str), Some("Geri Dönüşüm Kutusu"), "{titles:?}");
         assert_eq!(titles.len(), 3, "the page's other settings are still found: {titles:?}");
     }
@@ -10736,7 +10663,7 @@ mod search_tests {
     fn settings_are_found_by_the_name_of_their_page() {
         let f = |title: &str, sub: Sub| Found { title: title.into(), desc: None, sub, expander: None, experimental: false };
         let all = vec![f("Koyu arka plan", Sub::AppearanceGlass), f("Bulanıklık şiddeti", Sub::AppearanceGlass), f("Sürücü harfleri", Sub::AppearanceSidebar), f("Klavye kısayolları", Sub::Shortcuts)];
-        let titles = |q: &str| matching(all.clone(), q).into_iter().map(|f| f.title).collect::<Vec<_>>();
+        let titles = |q: &str| matching_any(all.clone(), q).into_iter().map(|f| f.title).collect::<Vec<_>>();
         assert_eq!(titles("Cam ve saydamlık"), vec!["Koyu arka plan", "Bulanıklık şiddeti"]);
         assert_eq!(titles("HyperGlass"), vec!["Koyu arka plan", "Bulanıklık şiddeti"]);
         assert_eq!(titles("Kenar çubuğu"), vec!["Sürücü harfleri"]);
@@ -10754,7 +10681,7 @@ mod search_tests {
             crate::i18n::set(lang);
             let entry = Found { title: crate::t!("Klasöre taşı").into(), desc: None, sub: Sub::ContextMenu, expander: Some("ctx"), experimental: false };
             for &q in queries {
-                assert_eq!(matching(vec![entry.clone()], q).len(), 1, "query {q:?} missed in {lang:?}");
+                assert_eq!(matching_any(vec![entry.clone()], q).len(), 1, "query {q:?} missed in {lang:?}");
             }
         }
         crate::i18n::set(crate::i18n::Lang::Tr);
@@ -10772,7 +10699,7 @@ mod search_tests {
                 experimental: false,
             };
             for q in ["rail", "sidebar", "icon rail"] {
-                assert_eq!(matching(vec![entry.clone()], q).len(), 1, "query {q:?} missed in {lang:?}");
+                assert_eq!(matching_any(vec![entry.clone()], q).len(), 1, "query {q:?} missed in {lang:?}");
             }
         }
         crate::i18n::set(crate::i18n::Lang::Tr);
@@ -11134,6 +11061,7 @@ mod hyperglass_tests {
         // (`glass_preview` in settings_cards.rs) may call `accent.opacity(`.
         let files: &[(&str, &str, usize)] = &[
             ("settings_view.rs", include_str!("settings_view.rs"), 2),
+            ("settings_simple.rs", include_str!("settings_simple.rs"), 0),
             ("settings_changed.rs", include_str!("settings_changed.rs"), 0),
             ("settings_overview.rs", include_str!("settings_overview.rs"), 0),
             ("settings_cards.rs", include_str!("settings_cards.rs"), 1),

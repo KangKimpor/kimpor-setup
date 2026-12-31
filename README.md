@@ -97,10 +97,10 @@ in **Settings → About**.
 Needs [Rust](https://rustup.rs) and the *Desktop development with C++* workload of the Visual Studio
 Build Tools.
 
-Run `./build-bundle.ps1` from PowerShell to produce `dist\kimporfiles.exe` with the Dock built in.
-Each successful build clears the other entries in `dist`. Use `-Fast` for the Files development
-profile. The Dock executable and optional Open/Save helper are available in `target\bundle` for
-`set-default-files.ps1`. Pass `-NoDialogs` to skip the helper.
+Run `./build-bundle.ps1` from PowerShell to produce `dist\kimporfiles.exe` with the Dock and Open/Save
+dialog helper built in. Each successful build clears the other entries in `dist`. Use `-Fast` for the
+Files development profile. The Dock executable and optional Open/Save helper are also copied to
+`target\bundle` for `set-default-files.ps1`. Pass `-NoDialogs` to skip building and embedding the helper.
 For the Dock alone, run
 
 ```

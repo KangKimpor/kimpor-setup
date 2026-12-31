@@ -155,6 +155,7 @@ mod settings_related;
 mod settings_reset;
 mod settings_risky;
 mod settings_search;
+mod settings_simple;
 mod settings_spec;
 mod spring_load;
 mod suggest;
@@ -362,15 +363,148 @@ pub(crate) enum DialogReg {
     Enable,
 }
 
-/// The Open / Save switch as the user sets it (Settings, the quick setup, a settings import): the registration, and beside the
-/// settings file a mark of a switch turned OFF by hand. Only that mark keeps a later Setup from turning the dialogs on again
-/// (`installer::dialogs_on_by_default`, issue 3007). An uninstall takes the registration away without it, so installing again
-/// starts with the dialogs on.
-pub(crate) fn set_file_dialogs(on: bool) -> anyhow::Result<()> {
-    let r = if on { dialog_registration(DialogReg::Enable).map(|_| ()) } else { rf_win::dialog_reg::disable(rf_win::dialog_reg::CLASSES) };
-    if r.is_ok() {
-        mark_file_dialogs_off(!on);
+/// Outcome of a dialog registration attempt that distinguishes lock contention from "nothing to do".
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DialogRegStatus {
+    Unchanged,
+    Changed,
+    Locked,
+}
+
+const DIALOG_LOCK_RETRIES: usize = 5;
+const DIALOG_LOCK_RETRY_DELAY: std::time::Duration = std::time::Duration::from_secs(10);
+/// Uninstall waits longer (300 * 50 ms = 15 s) before forcing our own HKCU deregistration anyway.
+const UNINSTALL_LOCK_TRIES: usize = 300;
+
+#[derive(Debug)]
+struct LockBusy(String);
+
+impl std::fmt::Display for LockBusy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
     }
+}
+
+impl std::error::Error for LockBusy {}
+
+fn retry_while_locked(
+    max_retries: usize,
+    mut attempt: impl FnMut() -> DialogRegStatus,
+    mut wait: impl FnMut(),
+) -> DialogRegStatus {
+    let mut status = attempt();
+    for _ in 0..max_retries {
+        if status != DialogRegStatus::Locked {
+            break;
+        }
+        wait();
+        status = attempt();
+    }
+    status
+}
+
+/// Shared rule for the Open/Save switch: stays "on" as long as any CLSID is ours
+/// (including half or dangling registrations) so Settings can always turn it off.
+fn file_dialogs_switch_on(classes_root: &str) -> bool {
+    rf_win::dialog_reg::any_ours(classes_root)
+}
+
+fn store_file_dialogs_state(classes_root: &str) {
+    FILE_DIALOGS.store(file_dialogs_switch_on(classes_root), std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Tiny timestamp file written next to `.lock` at the start of uninstall. It lives in
+/// `dialog_root()` (which uninstall does not delete) so processes started before the
+/// uninstall cannot re-register, while a new install or start afterwards can.
+const UNINSTALL_MARK: &str = "uninstalled-at";
+/// If the wall clock jumps backward after uninstall, stop honouring a mark far in the
+/// future so the user is not locked out indefinitely.
+const CLOCK_BACKWARD_GRACE_MS: i64 = 5_000;
+
+fn dialog_now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis().min(i64::MAX as u128) as i64)
+        .unwrap_or(0)
+}
+
+fn process_start_ms() -> i64 {
+    static START: std::sync::OnceLock<i64> = std::sync::OnceLock::new();
+    *START.get_or_init(|| {
+        #[cfg(windows)]
+        {
+            use windows::Win32::Foundation::FILETIME;
+            use windows::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
+            const WINDOWS_TO_UNIX_EPOCH_100NS: u64 = 116_444_736_000_000_000;
+            let (mut creation, mut exit, mut kernel, mut user) = (
+                FILETIME::default(),
+                FILETIME::default(),
+                FILETIME::default(),
+                FILETIME::default(),
+            );
+            // Kernel process creation time guarantees a pre-uninstall process is seen as older
+            // even if it never touched dialog registration until after uninstall started.
+            if unsafe { GetProcessTimes(GetCurrentProcess(), &mut creation, &mut exit, &mut kernel, &mut user) }.is_ok() {
+                let ticks = ((creation.dwHighDateTime as u64) << 32) | (creation.dwLowDateTime as u64);
+                if ticks >= WINDOWS_TO_UNIX_EPOCH_100NS {
+                    return ((ticks - WINDOWS_TO_UNIX_EPOCH_100NS) / 10_000).min(i64::MAX as u64) as i64;
+                }
+            }
+        }
+        dialog_now_ms()
+    })
+}
+
+fn blocked_by_uninstall_mark(mark_ms: Option<i64>, start_ms: i64, now_ms: i64) -> bool {
+    let Some(mark_ms) = mark_ms else { return false };
+    if mark_ms.saturating_sub(now_ms) > CLOCK_BACKWARD_GRACE_MS {
+        return false;
+    }
+    start_ms <= mark_ms
+}
+
+fn read_uninstall_mark(root: &std::path::Path) -> Option<i64> {
+    std::fs::read_to_string(root.join(UNINSTALL_MARK)).ok()?.trim().parse::<i64>().ok()
+}
+
+fn write_uninstall_mark(root: &std::path::Path, ms: i64) -> anyhow::Result<()> {
+    std::fs::create_dir_all(root)?;
+    let part = root.join(format!("{UNINSTALL_MARK}.{}.part", std::process::id()));
+    let mut f = std::fs::File::create(&part)?;
+    std::io::Write::write_all(&mut f, ms.to_string().as_bytes())?;
+    f.sync_all()?;
+    drop(f);
+    std::fs::rename(&part, root.join(UNINSTALL_MARK))?;
+    Ok(())
+}
+
+fn is_blocked_by_uninstall_mark(root: &std::path::Path, start_ms: i64, now_ms: i64) -> bool {
+    blocked_by_uninstall_mark(read_uninstall_mark(root), start_ms, now_ms)
+}
+
+/// The Open / Save switch as the user sets it (Settings, the quick setup, a settings import): the registration, and beside the
+/// settings file a mark of a switch turned OFF by hand. Only that mark keeps a later Setup or auto-enable from turning the dialogs
+/// on again (`installer::dialogs_on_by_default`, issue 3007). An uninstall takes the registration away without it, so installing
+/// again starts with the dialogs on.
+///
+/// Registration, staging, and the off mark all run under the same in-process and cross-process locks so a manual turn-off cannot
+/// race with auto-enable or Follow.
+pub(crate) fn set_file_dialogs(on: bool) -> anyhow::Result<()> {
+    let classes = rf_win::dialog_reg::CLASSES;
+    let _in_process = DIALOG_REG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let root = dialog_root()?;
+    std::fs::create_dir_all(&root)?;
+    let _lock = FileLock::take(&root.join(".lock"))?;
+    let r = if on {
+        dialog_registration_locked(DialogReg::Enable, &root).map(|_| ())
+    } else {
+        rf_win::dialog_reg::disable(classes)
+    };
+    let r = match r {
+        Ok(()) => try_mark_file_dialogs_off(!on),
+        Err(e) => Err(e),
+    };
+    store_file_dialogs_state(classes);
     r
 }
 
@@ -378,14 +512,108 @@ fn file_dialogs_off_mark() -> Option<std::path::PathBuf> {
     settings::path().and_then(|p| p.parent().map(|dir| dir.join("open-save-off")))
 }
 
-/// Writes or removes the mark of [`set_file_dialogs`] (an empty file; a failure only means the next Setup turns the dialogs on).
-pub(crate) fn mark_file_dialogs_off(off: bool) {
-    let Some(mark) = file_dialogs_off_mark() else { return };
+fn try_mark_file_dialogs_off(off: bool) -> anyhow::Result<()> {
+    let Some(mark) = file_dialogs_off_mark() else { return Ok(()) };
     if off {
-        let _ = std::fs::write(&mark, b"");
-    } else {
-        let _ = std::fs::remove_file(&mark);
+        if let Some(dir) = mark.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        std::fs::write(&mark, b"")?;
+    } else if let Err(e) = std::fs::remove_file(&mark)
+        && e.kind() != std::io::ErrorKind::NotFound
+    {
+        return Err(e.into());
     }
+    Ok(())
+}
+
+/// Under both registration locks, records the opt-out mark when the Open / Save dialogs are not enabled.
+/// Called on update so a pre-mark install that had dialogs off stays off (issue 3007).
+#[cfg(windows)]
+pub(crate) fn remember_file_dialogs_off_if_disabled() -> anyhow::Result<()> {
+    let classes = rf_win::dialog_reg::CLASSES;
+    let _in_process = DIALOG_REG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let root = dialog_root()?;
+    std::fs::create_dir_all(&root)?;
+    let _lock = FileLock::take(&root.join(".lock"))?;
+    if !rf_win::dialog_reg::is_enabled(classes) {
+        try_mark_file_dialogs_off(true)?;
+    }
+    Ok(())
+}
+
+/// Removes our Open / Save dialog registration under both locks without writing the opt-out mark,
+/// so a later reinstall starts with the dialogs eligible again. Writes [`UNINSTALL_MARK`] before
+/// waiting on lock contention (~15 s); if the lock still cannot be taken, removes our own HKCU
+/// registration anyway (safe direction) and any pre-uninstall writer sees the mark and takes its
+/// own registration back.
+#[cfg(windows)]
+pub(crate) fn disable_file_dialogs_for_uninstall() -> anyhow::Result<()> {
+    let classes = rf_win::dialog_reg::CLASSES;
+    match dialog_root() {
+        Ok(root) => {
+            let res = disable_file_dialogs_for_uninstall_in(classes, &root, UNINSTALL_LOCK_TRIES, dialog_now_ms(), rf_win::dialog_reg::disable);
+            store_file_dialogs_state(classes);
+            res
+        }
+        Err(e) => {
+            log::warn!("uninstall: no dialog root ({e:#}); removing our HKCU registration anyway");
+            let r = rf_win::dialog_reg::disable(classes);
+            let still_ours = rf_win::dialog_reg::any_ours(classes);
+            store_file_dialogs_state(classes);
+            if let Err(err) = r {
+                return Err(err);
+            }
+            anyhow::ensure!(!still_ours, "Open / Save dialog registration is still active in HKCU after uninstall cleanup");
+            Ok(())
+        }
+    }
+}
+
+#[cfg(windows)]
+fn disable_file_dialogs_for_uninstall_in(
+    classes: &str,
+    root: &std::path::Path,
+    lock_tries: usize,
+    mark_ms: i64,
+    disable_fn: impl FnOnce(&str) -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    let _in_process = DIALOG_REG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    // Leave the mark before waiting for `.lock` so any writer already holding the lock sees it before or right after writing.
+    if let Err(e) = write_uninstall_mark(root, mark_ms) {
+        log::warn!("uninstall: could not write uninstall mark ({e:#}); continuing deregistration");
+    }
+    let mut lock_note: Option<String> = None;
+    let _lock = if root.exists() {
+        match FileLock::take_with_tries(&root.join(".lock"), lock_tries) {
+            Ok(lock) => Some(lock),
+            Err(e) => {
+                log::warn!("uninstall: could not acquire dialog lock ({e:#}); removing our HKCU registration anyway");
+                lock_note = Some(format!("{e:#}"));
+                None
+            }
+        }
+    } else {
+        None
+    };
+    let disable_res = disable_fn(classes);
+    let still_ours = rf_win::dialog_reg::any_ours(classes);
+    if classes == rf_win::dialog_reg::CLASSES {
+        store_file_dialogs_state(classes);
+    }
+    if let Err(e) = disable_res {
+        return match lock_note {
+            Some(note) => Err(e.context(format!("dialog lock was unavailable ({note})"))),
+            None => Err(e),
+        };
+    }
+    if still_ours {
+        match lock_note {
+            Some(note) => anyhow::bail!("Open / Save dialog registration is still active after uninstall cleanup (lock: {note})"),
+            None => anyhow::bail!("Open / Save dialog registration is still active after uninstall cleanup"),
+        }
+    }
+    Ok(())
 }
 
 /// Whether the user turned the Open / Save dialogs off by hand (see [`set_file_dialogs`]).
@@ -394,53 +622,419 @@ pub(crate) fn file_dialogs_turned_off_by_hand() -> bool {
     file_dialogs_off_mark().is_some_and(|mark| mark.exists())
 }
 
-/// Brings the Open/Save dialog registration in line with this build. The registered DLL is a copy of the one next to this exe,
-/// kept at a stable path outside the install folder (`%LocalAppData%\rustyfiles\dialog\rustyfiles_dialog.dll`) so MSIX apps that
-/// cache COM registrations in private registry hives don't break when an update deletes the previous version's folder (issue 5600).
-/// On update, a previous DLL is renamed aside into a retired subfolder before the new one takes its place, so apps that still have
-/// it loaded don't block the update and still find `rustyfiles-exe.txt` beside it. Next to the copy, `rustyfiles-exe.txt` tells
-/// the DLL which rustyfiles to start.
-///
-/// The registration must never point at a missing DLL: every app's Open/Save dialog then fails and some apps crash (issue 82). So
-/// the copy registered now is never deleted, all of it runs under a lock every rustyfiles process takes (two builds starting
-/// together, as at an update, deleted each other's copy), and a registration of ours whose DLL is gone, with no copy to point it at
-/// instead, is removed. Returns whether the registration changed.
-pub(crate) fn dialog_registration(mode: DialogReg) -> anyhow::Result<bool> {
-    use rf_win::dialog_reg as reg;
-    let root = crate::settings::local_data_dir()
+#[cfg(all(windows, kimpor_dialog_embedded))]
+const EMBEDDED_DIALOG_DLL: &[u8] = include_bytes!(env!("KIMPOR_DIALOG_BINARY"));
+
+fn embedded_dialog_dll() -> Option<&'static [u8]> {
+    #[cfg(all(windows, kimpor_dialog_embedded))]
+    {
+        return Some(EMBEDDED_DIALOG_DLL);
+    }
+    #[cfg(not(all(windows, kimpor_dialog_embedded)))]
+    {
+        None
+    }
+}
+
+/// Whether the Open / Save dialog DLL is available beside this executable or embedded in it.
+pub(crate) fn dialog_dll_available() -> bool {
+    embedded_dialog_dll().is_some()
+        || std::env::current_exe().is_ok_and(|e| e.with_file_name(rf_win::dialog_reg::DLL_NAME).exists())
+}
+
+/// Pure decision for turning Open / Save dialogs on automatically when Files is already the default file manager.
+#[allow(clippy::too_many_arguments)]
+fn should_auto_enable_file_dialogs(
+    registers: bool,
+    default_fm_enabled: bool,
+    dll_available: bool,
+    dialogs_enabled: bool,
+    other_dialog_registered: bool,
+    turned_off_by_hand: bool,
+    smart_app_control_on: bool,
+) -> bool {
+    registers
+        && default_fm_enabled
+        && dll_available
+        && !dialogs_enabled
+        && !other_dialog_registered
+        && !turned_off_by_hand
+        && !smart_app_control_on
+}
+
+/// In-process lock serializing dialog staging and registration across the start-check thread and main services.
+static DIALOG_REG_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Whether the given config-dir environment values describe a test or isolated profile rather than the user's real one.
+/// `main.rs` always sets `RUSTYFILES_CONFIG_DIR` to `%LOCALAPPDATA%\KimporsDock\Files` for the real user and overrides it
+/// from `KIMPORS_FILES_CONFIG_DIR` for tests.
+fn is_test_profile_for(
+    kimpors_config_dir: Option<&std::ffi::OsStr>,
+    rustyfiles_config_dir: Option<&std::ffi::OsStr>,
+    local_app_data: Option<&std::ffi::OsStr>,
+) -> bool {
+    if kimpors_config_dir.is_some_and(|v| !v.is_empty()) {
+        return true;
+    }
+    let Some(rf_dir) = rustyfiles_config_dir.filter(|v| !v.is_empty()) else {
+        return false;
+    };
+    let Some(base) = local_app_data.filter(|v| !v.is_empty()) else {
+        return true;
+    };
+    let default_dir = std::path::Path::new(base).join("KimporsDock").join("Files");
+    let norm = |p: &std::path::Path| p.to_string_lossy().replace('/', "\\").trim_end_matches('\\').to_ascii_lowercase();
+    norm(std::path::Path::new(rf_dir)) != norm(&default_dir)
+}
+
+fn is_test_profile() -> bool {
+    let local = std::env::var_os("LOCALAPPDATA").or_else(|| dirs::data_local_dir().map(|d| d.into_os_string()));
+    is_test_profile_for(
+        std::env::var_os("KIMPORS_FILES_CONFIG_DIR").as_deref(),
+        std::env::var_os("RUSTYFILES_CONFIG_DIR").as_deref(),
+        local.as_deref(),
+    )
+}
+
+fn dialog_root() -> anyhow::Result<PathBuf> {
+    Ok(crate::settings::local_data_dir()
         .ok_or_else(|| anyhow::anyhow!("no local data dir"))?
-        .join("dialog");
+        .join("dialog"))
+}
+
+fn refresh_file_dialogs_state() {
+    let _in_process = DIALOG_REG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    store_file_dialogs_state(rf_win::dialog_reg::CLASSES);
+}
+
+/// Attempts auto-enable once, returning `Locked` if another process currently holds the dialog lock.
+/// Re-reads the profile mark and registry state while holding both locks so it cannot undo a manual turn-off
+/// or overwrite another program's COM registration.
+#[cfg(windows)]
+pub(crate) fn auto_enable_file_dialogs_once() -> DialogRegStatus {
+    if !can_auto_enable_file_dialogs() {
+        return DialogRegStatus::Unchanged;
+    }
+    let classes = rf_win::dialog_reg::CLASSES;
+    let _in_process = DIALOG_REG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let eligible = || {
+        should_auto_enable_file_dialogs(
+            true,
+            rf_win::default_fm::is_enabled(rf_win::default_fm::CLASSES),
+            dialog_dll_available(),
+            rf_win::dialog_reg::is_enabled(classes),
+            rf_win::dialog_reg::any_other(classes),
+            file_dialogs_turned_off_by_hand(),
+            rf_win::smart_app_control::is_on(),
+        )
+    };
+    if !eligible() {
+        store_file_dialogs_state(classes);
+        return DialogRegStatus::Unchanged;
+    }
+    let root = match dialog_root() {
+        Ok(r) => r,
+        Err(e) => {
+            log::warn!("file dialogs: auto-enable skipped: {e:#}");
+            return DialogRegStatus::Unchanged;
+        }
+    };
+    if let Err(e) = std::fs::create_dir_all(&root) {
+        log::warn!("file dialogs: auto-enable skipped: {e:#}");
+        return DialogRegStatus::Unchanged;
+    }
+    let _lock = match FileLock::take(&root.join(".lock")) {
+        Ok(lock) => lock,
+        Err(e) if e.is::<LockBusy>() => {
+            log::warn!("file dialogs: auto-enable deferred: {e:#}");
+            return DialogRegStatus::Locked;
+        }
+        Err(e) => {
+            log::warn!("file dialogs: auto-enable skipped: {e:#}");
+            return DialogRegStatus::Unchanged;
+        }
+    };
+    // Re-read every guard while holding both locks: another process may have changed the registry, off mark, or uninstall mark while we waited.
+    let status = if is_blocked_by_uninstall_mark(&root, process_start_ms(), dialog_now_ms()) {
+        log::info!("file dialogs: auto-enable skipped because uninstall ran");
+        DialogRegStatus::Unchanged
+    } else if eligible() {
+        match dialog_registration_locked(DialogReg::Enable, &root) {
+            Ok(true) => {
+                log::info!("file dialogs: enabled automatically for default file manager");
+                DialogRegStatus::Changed
+            }
+            Ok(false) => DialogRegStatus::Unchanged,
+            Err(e) => {
+                log::warn!("file dialogs: auto-enable failed: {e:#}");
+                DialogRegStatus::Unchanged
+            }
+        }
+    } else {
+        DialogRegStatus::Unchanged
+    };
+    store_file_dialogs_state(classes);
+    status
+}
+
+/// Runs [`auto_enable_file_dialogs_once`] with bounded retries when another process holds the dialog lock.
+#[cfg(windows)]
+pub(crate) fn auto_enable_file_dialogs_if_needed() {
+    let status = retry_while_locked(
+        DIALOG_LOCK_RETRIES,
+        auto_enable_file_dialogs_once,
+        || {
+            log::warn!("file dialogs: auto-enable waiting for another instance's lock");
+            std::thread::sleep(DIALOG_LOCK_RETRY_DELAY);
+        },
+    );
+    if status == DialogRegStatus::Locked {
+        log::warn!("file dialogs: auto-enable gave up after {DIALOG_LOCK_RETRIES} retries (lock still held)");
+    }
+}
+
+/// Whether this process may register the Open / Save dialogs automatically (never side processes, pickers, one-shot windows, or test copies).
+#[cfg(windows)]
+fn can_auto_enable_file_dialogs() -> bool {
+    let first = std::env::args().nth(1);
+    let pick = first.as_deref() == Some("--pick");
+    let preview = first.as_deref() == Some("--bar-preview")
+        || first.as_deref() == Some(shell::desktop::args::ARG)
+        || first.as_deref() == Some(shell::switcher::ARG)
+        || snip::is_arg(first.as_deref());
+    let portable_beside_installed = rf_win::portable::data_dir().is_some()
+        && std::env::var_os("LOCALAPPDATA").is_some_and(|d| std::path::Path::new(&d).join(r"rustyfiles\current\rustyfiles.exe").is_file());
+    !background::side_process()
+        && !background::one_shot()
+        && !pick
+        && !preview
+        && !portable_beside_installed
+        && !is_test_profile()
+        && std::env::var_os("RUSTYFILES_MULTI_INSTANCE").is_none()
+}
+
+/// Brings the Open/Save dialog registration in line with this build. Each build's DLL copy (from beside this exe, or embedded
+/// in the single-file build) is staged into its own immutable content-hashed directory under `%LocalAppData%\KimporsDock\Files\dialog`,
+/// verified, with `rustyfiles-exe.txt` written atomically beside it before any registry switch. A registered file is never moved or
+/// overwritten, so a kill between any two steps leaves every registered CLSID pointing at a complete DLL. Old copies that no class
+/// points at (and that no host still has loaded) are pruned only after the new registration is verified.
+///
+/// The registration must never point at a missing DLL: every app's Open/Save dialog then fails and some apps crash (issue 82). All
+/// of it runs under both an in-process and cross-process lock, and a registration of ours whose DLL is gone with no copy to point it
+/// at instead is removed. Returns whether the registration changed.
+pub(crate) fn dialog_registration(mode: DialogReg) -> anyhow::Result<bool> {
+    match dialog_registration_status(mode)? {
+        DialogRegStatus::Changed => Ok(true),
+        DialogRegStatus::Unchanged => Ok(false),
+        DialogRegStatus::Locked if mode == DialogReg::Follow => {
+            log::warn!("file dialogs: follow skipped because another instance holds the lock");
+            Ok(false)
+        }
+        DialogRegStatus::Locked => anyhow::bail!("file dialogs: busy (another instance holds the lock)"),
+    }
+}
+
+pub(crate) fn dialog_registration_status(mode: DialogReg) -> anyhow::Result<DialogRegStatus> {
+    use rf_win::dialog_reg as reg;
+    let _in_process = DIALOG_REG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let root = dialog_root()?;
     // nothing of ours registered and no copies kept: nothing to follow, and no folder is made (issue 657: the portable copy made
     // %LocalAppData%\rustyfiles at every start)
     if mode == DialogReg::Follow && !root.exists() && !reg::any_ours(reg::CLASSES) {
-        return Ok(false);
+        store_file_dialogs_state(reg::CLASSES);
+        return Ok(DialogRegStatus::Unchanged);
     }
-    let _ = std::fs::create_dir_all(&root);
-    let _lock = FileLock::take(&root.join(".lock"));
-    let dll = if mode == DialogReg::Enable || reg::any_ours(reg::CLASSES) { dialog_copy(&root) } else { None };
-    let mut changed = match (mode, &dll) {
-        (DialogReg::Enable, Some(dll)) => {
-            reg::enable(dll, reg::CLASSES)?;
-            true
-        }
-        (DialogReg::Enable, None) => anyhow::bail!("{} could not be copied from next to kimporfiles.exe", reg::DLL_NAME),
-        (DialogReg::Follow, Some(dll)) => reg::point_to(dll, reg::CLASSES),
-        (DialogReg::Follow, None) => false,
+    std::fs::create_dir_all(&root)?;
+    let _lock = match FileLock::take(&root.join(".lock")) {
+        Ok(lock) => lock,
+        Err(e) if e.is::<LockBusy>() => return Ok(DialogRegStatus::Locked),
+        Err(e) => return Err(e),
     };
-    if reg::drop_dangling(reg::CLASSES) {
-        log::warn!("file dialogs: the registered DLL is gone; Windows' own dialog is back");
-        changed = true;
-    }
-    let mut keep: Vec<PathBuf> = reg::registered_paths(reg::CLASSES).iter().filter_map(|p| std::path::Path::new(p).parent().map(PathBuf::from)).collect();
-    keep.extend(dll.as_deref().and_then(|d| std::path::Path::new(d).parent().map(PathBuf::from)));
-    delete_old_copies(&root, &keep);
-    Ok(changed)
+    let res = dialog_registration_locked(mode, &root);
+    store_file_dialogs_state(reg::CLASSES);
+    Ok(if res? {
+        DialogRegStatus::Changed
+    } else {
+        DialogRegStatus::Unchanged
+    })
 }
 
-/// Deletes the copies under `root` except those in `keep` (one registered now: another build may have just registered it). A copy
-/// whose DLL an app has loaded stays whole, so the loaded DLL still finds rustyfiles-exe.txt.
+/// Runs staging, registration, recovery (always, even on error), and old-copy pruning.
+/// Caller must hold `DIALOG_REG_LOCK` and `FileLock`.
+fn dialog_registration_locked(mode: DialogReg, root: &std::path::Path) -> anyhow::Result<bool> {
+    dialog_registration_in_classes_at(
+        mode,
+        root,
+        rf_win::dialog_reg::CLASSES,
+        process_start_ms(),
+        dialog_now_ms,
+        dialog_copy,
+        rf_win::dialog_reg::enable,
+        rf_win::dialog_reg::point_to,
+    )
+}
+
+#[cfg(test)]
+fn dialog_registration_in_classes(
+    mode: DialogReg,
+    root: &std::path::Path,
+    classes_root: &str,
+    copy_fn: impl FnOnce(&std::path::Path) -> Option<String>,
+    enable_fn: impl Fn(&str, &str) -> anyhow::Result<()>,
+) -> anyhow::Result<bool> {
+    dialog_registration_in_classes_at(
+        mode,
+        root,
+        classes_root,
+        process_start_ms(),
+        dialog_now_ms,
+        copy_fn,
+        enable_fn,
+        rf_win::dialog_reg::point_to,
+    )
+}
+
+fn blocked_reg_result(mode: DialogReg) -> anyhow::Result<bool> {
+    match mode {
+        DialogReg::Enable => Err(anyhow::anyhow!("Open / Save dialogs cannot be registered because uninstall has run")),
+        DialogReg::Follow => Ok(false),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn dialog_registration_in_classes_at(
+    mode: DialogReg,
+    root: &std::path::Path,
+    classes_root: &str,
+    start_ms: i64,
+    now_fn: impl Fn() -> i64,
+    copy_fn: impl FnOnce(&std::path::Path) -> Option<String>,
+    enable_fn: impl Fn(&str, &str) -> anyhow::Result<()>,
+    point_to_fn: impl Fn(&str, &str) -> bool,
+) -> anyhow::Result<bool> {
+    use rf_win::dialog_reg as reg;
+    if is_blocked_by_uninstall_mark(root, start_ms, now_fn()) {
+        return blocked_reg_result(mode);
+    }
+    let (mut result, staged, blocked) =
+        dialog_registration_inner(mode, root, classes_root, start_ms, &now_fn, copy_fn, &enable_fn, &point_to_fn);
+    if blocked {
+        return result;
+    }
+    // Recovery runs on every exit, including staging or registry write failures, so no CLSID is left pointing at a missing DLL.
+    // Never overwrite another program's COM registration or undo an uninstall mark.
+    if reg::any_dangling(classes_root) {
+        if reg::any_other(classes_root) {
+            if reg::drop_dangling(classes_root) {
+                log::warn!("file dialogs: removed our dangling half while another program owns the other class");
+                if let Ok(changed) = result.as_mut() {
+                    *changed = true;
+                }
+            } else {
+                log::error!("file dialogs: could not remove our dangling registration; some apps may fail to open file dialogs");
+            }
+        } else {
+            let mut repaired = false;
+            if let Some(dll) = staged.as_deref().filter(|p| std::path::Path::new(p).exists())
+                && !is_blocked_by_uninstall_mark(root, start_ms, now_fn())
+            {
+                repaired = match mode {
+                    DialogReg::Enable => enable_fn(dll, classes_root).is_ok() && !reg::any_dangling(classes_root),
+                    DialogReg::Follow => point_to_fn(dll, classes_root) && !reg::any_dangling(classes_root),
+                };
+                if repaired && is_blocked_by_uninstall_mark(root, start_ms, now_fn()) {
+                    let _ = reg::disable(classes_root);
+                    return blocked_reg_result(mode);
+                }
+                if repaired {
+                    log::warn!("file dialogs: registration repaired to {dll}");
+                    if let Ok(changed) = result.as_mut() {
+                        *changed = true;
+                    }
+                }
+            }
+            if !repaired {
+                if reg::drop_dangling(classes_root) {
+                    log::warn!("file dialogs: the registered DLL is gone; Windows' own dialog is back");
+                    if let Ok(changed) = result.as_mut() {
+                        *changed = true;
+                    }
+                } else {
+                    log::error!("file dialogs: the registered DLL is gone and could not be removed; some apps may fail to open file dialogs");
+                }
+            }
+        }
+    }
+    let keep: Vec<PathBuf> = reg::registered_paths(classes_root)
+        .iter()
+        .filter_map(|p| std::path::Path::new(p).parent().map(PathBuf::from))
+        .collect();
+    delete_old_copies(root, &keep);
+    result
+}
+
+#[allow(clippy::too_many_arguments)]
+fn dialog_registration_inner(
+    mode: DialogReg,
+    root: &std::path::Path,
+    classes_root: &str,
+    start_ms: i64,
+    now_fn: &impl Fn() -> i64,
+    copy_fn: impl FnOnce(&std::path::Path) -> Option<String>,
+    enable_fn: &impl Fn(&str, &str) -> anyhow::Result<()>,
+    point_to_fn: &impl Fn(&str, &str) -> bool,
+) -> (anyhow::Result<bool>, Option<String>, bool) {
+    use rf_win::dialog_reg as reg;
+    if reg::any_other(classes_root) {
+        return match mode {
+            DialogReg::Enable => (Err(anyhow::anyhow!("another program owns the Open / Save dialog registration")), None, false),
+            DialogReg::Follow => {
+                if reg::any_ours(classes_root) {
+                    match reg::disable(classes_root) {
+                        Ok(()) => {
+                            log::warn!("file dialogs: removed our half of a mixed registration; another program's half stayed");
+                            (Ok(true), None, false)
+                        }
+                        Err(e) => (Err(e), None, false),
+                    }
+                } else {
+                    (Ok(false), None, false)
+                }
+            }
+        };
+    }
+    if mode == DialogReg::Follow && !reg::any_ours(classes_root) {
+        return (Ok(false), None, false);
+    }
+    let staged = copy_fn(root);
+    // Check again right before writing: uninstall may have started while we were staging.
+    if is_blocked_by_uninstall_mark(root, start_ms, now_fn()) {
+        return (blocked_reg_result(mode), staged, true);
+    }
+    let result = match (mode, staged.as_deref()) {
+        (DialogReg::Enable, Some(dll)) => enable_fn(dll, classes_root).map(|()| true),
+        (DialogReg::Enable, None) => Err(anyhow::anyhow!("{} is not available (neither embedded nor next to kimporfiles.exe)", reg::DLL_NAME)),
+        (DialogReg::Follow, Some(dll)) => Ok(point_to_fn(dll, classes_root)),
+        (DialogReg::Follow, None) => Ok(false),
+    };
+    // Check again right after writing: if uninstall started during our write, take our registration back.
+    if is_blocked_by_uninstall_mark(root, start_ms, now_fn()) {
+        if let Err(e) = reg::disable(classes_root) {
+            log::error!("file dialogs: could not roll back registration after uninstall mark: {e:#}");
+        }
+        return (blocked_reg_result(mode), staged, true);
+    }
+    (result, staged, false)
+}
+
+/// Deletes the copies under `root` except those in `keep` (every folder currently registered by a CLSID). A copy whose DLL an app
+/// has loaded stays whole so the loaded DLL still finds `rustyfiles-exe.txt`. Also prunes the legacy fixed-path DLL directly under
+/// `root` once no class points at it and no host still holds it open.
 fn delete_old_copies(root: &std::path::Path, keep: &[PathBuf]) {
-    let same = |a: &std::path::Path, b: &std::path::Path| a.to_string_lossy().eq_ignore_ascii_case(&b.to_string_lossy());
+    let same = |a: &std::path::Path, b: &std::path::Path| {
+        let norm = |p: &std::path::Path| p.to_string_lossy().replace('/', "\\").trim_end_matches('\\').to_ascii_lowercase();
+        norm(a) == norm(b)
+    };
     let Ok(rd) = std::fs::read_dir(root) else { return };
     for e in rd.flatten() {
         let p = e.path();
@@ -450,6 +1044,14 @@ fn delete_old_copies(root: &std::path::Path, keep: &[PathBuf]) {
         let lib = p.join(rf_win::dialog_reg::DLL_NAME);
         if std::fs::remove_file(&lib).is_ok() || !lib.exists() {
             let _ = std::fs::remove_dir_all(&p);
+        }
+    }
+    // Legacy fixed-path copy directly inside `root`: remove only when no class is registered to `root`.
+    if !keep.iter().any(|k| same(k, root)) {
+        let legacy = root.join(rf_win::dialog_reg::DLL_NAME);
+        if !legacy.exists() || std::fs::remove_file(&legacy).is_ok() {
+            let _ = std::fs::remove_file(root.join("rustyfiles-exe.txt"));
+            let _ = std::fs::remove_file(root.join("rustyfiles_dialog.dll.part"));
         }
     }
 }
@@ -483,77 +1085,551 @@ mod dialog_copy_tests {
     }
 
     #[test]
-    fn updating_the_stable_dialog_copy_retires_a_loaded_dll() {
-        let root = std::env::temp_dir().join(format!("rf-dlgstable-{}", std::process::id()));
-        let src_dir = std::env::temp_dir().join(format!("rf-dlgsrc-{}", std::process::id()));
+    fn updating_stages_a_new_immutable_copy_and_leaves_loaded_copies_alone() {
+        let pid = std::process::id();
+        let root = std::env::temp_dir().join(format!("rf-dlg-immut-{pid}"));
+        let exe_dir = std::env::temp_dir().join(format!("rf-dlg-immut-exe-{pid}"));
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&exe_dir);
+        std::fs::create_dir_all(&exe_dir).unwrap();
+        let exe1 = exe_dir.join("kimporfiles-1.exe");
+        let exe2 = exe_dir.join("kimporfiles-2.exe");
+        std::fs::write(&exe1, b"exe1").unwrap();
+        std::fs::write(&exe2, b"exe2").unwrap();
+        let src = exe_dir.join(rf_win::dialog_reg::DLL_NAME);
+
+        // First install lands in its own content-hashed directory.
+        std::fs::write(&src, b"old-dll").unwrap();
+        let first = std::path::PathBuf::from(super::stage_dialog_dll(&root, &src, &exe1.display().to_string()).unwrap());
+        assert_ne!(first.parent().unwrap(), root, "must not place new DLL directly in root");
+        assert_eq!(std::fs::read(&first).unwrap(), b"old-dll");
+        assert_eq!(std::fs::read_to_string(first.with_file_name("rustyfiles-exe.txt")).unwrap(), exe1.display().to_string());
+
+        // Hold the first DLL without delete sharing (matching the other prune tests; a mapped DLL cannot be deleted).
+        let held = std::fs::OpenOptions::new().read(true).share_mode(1).open(&first).unwrap();
+
+        // Update stages into a DIFFERENT content-hashed directory without touching the first DLL or its sidecar.
+        std::fs::write(&src, b"new-dll-v2").unwrap();
+        let second = std::path::PathBuf::from(super::stage_dialog_dll(&root, &src, &exe2.display().to_string()).unwrap());
+        assert_ne!(second, first);
+        assert_eq!(std::fs::read(&first).unwrap(), b"old-dll");
+        assert_eq!(std::fs::read_to_string(first.with_file_name("rustyfiles-exe.txt")).unwrap(), exe1.display().to_string());
+        assert_eq!(std::fs::read(&second).unwrap(), b"new-dll-v2");
+        assert_eq!(std::fs::read_to_string(second.with_file_name("rustyfiles-exe.txt")).unwrap(), exe2.display().to_string());
+
+        // Identical update reuses the same directory and updates the sidecar atomically when the exe moved.
+        let third = std::path::PathBuf::from(super::stage_dialog_dll(&root, &src, &exe1.display().to_string()).unwrap());
+        assert_eq!(third, second);
+        assert_eq!(std::fs::read_to_string(second.with_file_name("rustyfiles-exe.txt")).unwrap(), exe1.display().to_string());
+
+        // Old loaded copy survives prune; once released, prune removes it cleanly.
+        let keep = vec![second.parent().unwrap().to_path_buf()];
+        super::delete_old_copies(&root, &keep);
+        assert!(first.exists() && first.with_file_name("rustyfiles-exe.txt").exists());
+        drop(held);
+        super::delete_old_copies(&root, &keep);
+        assert!(!first.parent().unwrap().exists());
+        assert_eq!(std::fs::read(&second).unwrap(), b"new-dll-v2");
+
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&exe_dir);
+    }
+
+    #[test]
+    fn mismatched_existing_hashed_copy_is_never_reused_or_overwritten() {
+        let pid = std::process::id();
+        let root = std::env::temp_dir().join(format!("rf-dlg-hash-{pid}"));
+        let exe_dir = std::env::temp_dir().join(format!("rf-dlg-hash-exe-{pid}"));
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&exe_dir);
+        std::fs::create_dir_all(&exe_dir).unwrap();
+        let exe = exe_dir.join("kimporfiles.exe");
+        std::fs::write(&exe, b"exe").unwrap();
+        let exe_s = exe.display().to_string();
+
+        // Plant a corrupt/tampered file at the expected content-hashed directory.
+        let good_bytes = b"authentic-dialog-dll";
+        let hash = super::bytes_sha256_hex(good_bytes);
+        let corrupt_dir = root.join(format!("{}-{}", env!("CARGO_PKG_VERSION"), &hash[..32]));
+        std::fs::create_dir_all(&corrupt_dir).unwrap();
+        let corrupt_dll = corrupt_dir.join(rf_win::dialog_reg::DLL_NAME);
+        std::fs::write(&corrupt_dll, b"corrupt-or-stale").unwrap();
+        let corrupt_sidecar = corrupt_dir.join("rustyfiles-exe.txt");
+        std::fs::write(&corrupt_sidecar, &exe_s).unwrap();
+
+        let staged = std::path::PathBuf::from(
+            super::stage_immutable_dialog_dll(&root, good_bytes, &exe_s, &|a, b| std::fs::rename(a, b), &mut |_| true).unwrap(),
+        );
+        assert_ne!(staged, corrupt_dll, "corrupt copy must never be reused");
+        assert_eq!(std::fs::read(&corrupt_dll).unwrap(), b"corrupt-or-stale", "corrupt/possibly-loaded copy must never be overwritten");
+        assert_eq!(std::fs::read(&staged).unwrap(), good_bytes);
+        assert_eq!(std::fs::read_to_string(staged.with_file_name("rustyfiles-exe.txt")).unwrap(), exe_s);
+
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&exe_dir);
+    }
+
+    #[test]
+    fn staging_uses_embedded_bytes_and_embedded_wins_over_side_by_side() {
+        let pid = std::process::id();
+        let root = std::env::temp_dir().join(format!("rf-dlgembed-{pid}"));
+        let src_dir = std::env::temp_dir().join(format!("rf-dlgembed-src-{pid}"));
         let _ = std::fs::remove_dir_all(&root);
         let _ = std::fs::remove_dir_all(&src_dir);
         std::fs::create_dir_all(&src_dir).unwrap();
-        let src = src_dir.join(rf_win::dialog_reg::DLL_NAME);
+        let exe = src_dir.join("kimporfiles.exe");
+        std::fs::write(&exe, b"exe").unwrap();
+        let exe_s = exe.display().to_string();
+        let missing = src_dir.join(rf_win::dialog_reg::DLL_NAME);
 
-        // First install lands at the stable path.
-        std::fs::write(&src, b"old-dll").unwrap();
-        let first = super::stage_dialog_dll(&root, &src, r"C:\rf-1\rustyfiles.exe").unwrap();
-        let stable = root.join(rf_win::dialog_reg::DLL_NAME);
-        assert_eq!(std::path::PathBuf::from(&first), stable);
-        assert_eq!(std::fs::read(&stable).unwrap(), b"old-dll");
-        assert_eq!(std::fs::read_to_string(root.join("rustyfiles-exe.txt")).unwrap(), r"C:\rf-1\rustyfiles.exe");
+        // No file beside exe and no embedded bytes: nothing staged.
+        assert!(super::stage_dialog_dll_from(&root, &missing, None, &exe_s).is_none());
 
-        // Hold the stable DLL the way the Windows loader does (read + delete share, so rename still works).
-        let held = std::fs::OpenOptions::new().read(true).share_mode(1 | 4).open(&stable).unwrap();
+        // Nonexistent exe path: refuse to stage a sidecar pointing at nothing.
+        let bad_exe = src_dir.join("does-not-exist.exe").display().to_string();
+        assert!(super::stage_dialog_dll_from(&root, &missing, Some(b"embedded-v1"), &bad_exe).is_none());
 
-        // Update replaces the stable path while retiring the loaded copy with its own sidecar.
-        std::fs::write(&src, b"new-dll-v2").unwrap();
-        let second = super::stage_dialog_dll(&root, &src, r"C:\rf-2\rustyfiles.exe").unwrap();
+        // Embedded bytes present without side-by-side DLL.
+        let first = std::path::PathBuf::from(super::stage_dialog_dll_from(&root, &missing, Some(b"embedded-v1"), &exe_s).unwrap());
+        assert_eq!(std::fs::read(&first).unwrap(), b"embedded-v1");
+        assert_eq!(std::fs::read_to_string(first.with_file_name("rustyfiles-exe.txt")).unwrap(), exe_s);
+
+        // Embedded bytes always win over a side-by-side DLL so a planted file beside the exe cannot be registered.
+        std::fs::write(&missing, b"side-by-side").unwrap();
+        let second = std::path::PathBuf::from(super::stage_dialog_dll_from(&root, &missing, Some(b"embedded-v1"), &exe_s).unwrap());
         assert_eq!(second, first);
-        assert_eq!(std::fs::read(&stable).unwrap(), b"new-dll-v2");
-        assert_eq!(std::fs::read_to_string(root.join("rustyfiles-exe.txt")).unwrap(), r"C:\rf-2\rustyfiles.exe");
+        assert_eq!(std::fs::read(&second).unwrap(), b"embedded-v1");
 
-        let retired: Vec<_> = std::fs::read_dir(&root).unwrap().flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect();
-        assert_eq!(retired.len(), 1);
-        assert_eq!(std::fs::read(retired[0].join(rf_win::dialog_reg::DLL_NAME)).unwrap(), b"old-dll");
-        assert_eq!(std::fs::read_to_string(retired[0].join("rustyfiles-exe.txt")).unwrap(), r"C:\rf-1\rustyfiles.exe");
-
-        // Identical update does not retire another copy.
-        let third = super::stage_dialog_dll(&root, &src, r"C:\rf-2\rustyfiles.exe").unwrap();
-        assert_eq!(third, first);
-        let retired_after: Vec<_> = std::fs::read_dir(&root).unwrap().flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect();
-        assert_eq!(retired_after.len(), 1);
-
-        // Once the app releases the old DLL, clean-up removes the retired folder and keeps the stable copy.
-        drop(held);
-        super::delete_old_copies(&root, &[root.clone()]);
-        assert!(!retired[0].exists());
-        assert_eq!(std::fs::read(&stable).unwrap(), b"new-dll-v2");
+        // Builds without embedded bytes still use the side-by-side DLL.
+        let third = std::path::PathBuf::from(super::stage_dialog_dll_from(&root, &missing, None, &exe_s).unwrap());
+        assert_ne!(third, first);
+        assert_eq!(std::fs::read(&third).unwrap(), b"side-by-side");
 
         let _ = std::fs::remove_dir_all(&root);
         let _ = std::fs::remove_dir_all(&src_dir);
     }
 
     #[test]
-    fn non_renamable_stable_dll_falls_back_to_versioned_copy() {
-        let root = std::env::temp_dir().join(format!("rf-dlgfallback-{}", std::process::id()));
-        let src_dir = std::env::temp_dir().join(format!("rf-dlgfallback-src-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        let _ = std::fs::remove_dir_all(&src_dir);
-        std::fs::create_dir_all(&src_dir).unwrap();
-        let src = src_dir.join(rf_win::dialog_reg::DLL_NAME);
+    fn auto_enable_file_dialogs_requires_every_condition() {
+        use super::should_auto_enable_file_dialogs;
+        assert!(should_auto_enable_file_dialogs(true, true, true, false, false, false, false));
+        assert!(!should_auto_enable_file_dialogs(false, true, true, false, false, false, false));
+        assert!(!should_auto_enable_file_dialogs(true, false, true, false, false, false, false));
+        assert!(!should_auto_enable_file_dialogs(true, true, false, false, false, false, false));
+        assert!(!should_auto_enable_file_dialogs(true, true, true, true, false, false, false));
+        assert!(!should_auto_enable_file_dialogs(true, true, true, false, true, false, false));
+        assert!(!should_auto_enable_file_dialogs(true, true, true, false, false, true, false));
+        assert!(!should_auto_enable_file_dialogs(true, true, true, false, false, false, true), "never auto-enable while Smart App Control is on (issue 4165)");
+    }
 
-        std::fs::write(&src, b"old-dll").unwrap();
-        let stable = root.join(rf_win::dialog_reg::DLL_NAME);
-        assert!(super::stage_dialog_dll(&root, &src, r"C:\rf-1\rustyfiles.exe").is_some());
+    #[test]
+    fn test_profile_detection_treats_default_config_dir_as_real_profile() {
+        use super::is_test_profile_for;
+        use std::ffi::OsStr;
+        let local = Some(OsStr::new(r"C:\Users\me\AppData\Local"));
+        let default = Some(OsStr::new(r"C:\Users\me\AppData\Local\KimporsDock\Files"));
+        let default_trailing = Some(OsStr::new(r"c:/users/me/appdata/local/kimporsdock/files\"));
+        let other = Some(OsStr::new(r"C:\Temp\test-profile"));
 
-        // Lock without delete sharing so renaming the stable DLL fails.
-        let held = std::fs::OpenOptions::new().read(true).share_mode(1).open(&stable).unwrap();
-        std::fs::write(&src, b"new-dll-v2").unwrap();
-        let fallback = std::path::PathBuf::from(super::stage_dialog_dll(&root, &src, r"C:\rf-2\rustyfiles.exe").unwrap());
-        assert_ne!(fallback, stable);
-        assert_eq!(std::fs::read(&fallback).unwrap(), b"new-dll-v2");
-        assert_eq!(std::fs::read_to_string(fallback.with_file_name("rustyfiles-exe.txt")).unwrap(), r"C:\rf-2\rustyfiles.exe");
+        assert!(!is_test_profile_for(None, default, local), "default profile set by main.rs is not a test profile");
+        assert!(!is_test_profile_for(None, default_trailing, local), "case and trailing separator do not make it a test profile");
+        assert!(!is_test_profile_for(Some(OsStr::new("")), default, local), "empty override is ignored");
+        assert!(!is_test_profile_for(None, None, local), "no config dir set is not a test profile");
+        assert!(is_test_profile_for(other, default, local), "KIMPORS_FILES_CONFIG_DIR marks a test profile");
+        assert!(is_test_profile_for(Some(default.unwrap()), default, local), "explicit non-empty KIMPORS_FILES_CONFIG_DIR marks a test profile");
+        assert!(is_test_profile_for(None, other, local), "non-default RUSTYFILES_CONFIG_DIR marks a test profile");
+        assert!(is_test_profile_for(None, default, None), "cannot verify default without LOCALAPPDATA");
+    }
 
+    #[test]
+    fn file_lock_returns_error_when_lock_is_already_held() {
+        let dir = std::env::temp_dir().join(format!("rf-dlglock-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let lock_path = dir.join(".lock");
+        let held = super::FileLock::take_with_tries(&lock_path, 1).unwrap();
+        let err = super::FileLock::take_with_tries(&lock_path, 2).err().unwrap();
+        assert!(err.is::<super::LockBusy>(), "sharing violation must report LockBusy: {err:#}");
         drop(held);
+        assert!(super::FileLock::take_with_tries(&lock_path, 1).is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn simulated_stop_after_every_step_preserves_complete_registered_dll_invariant() {
+        use rf_win::dialog_reg as reg;
+        use super::StageStep;
+        struct Guard(std::path::PathBuf, std::path::PathBuf, String);
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                let _ = windows_registry::CURRENT_USER.remove_tree(&self.2);
+                let _ = std::fs::remove_dir_all(&self.0);
+                let _ = std::fs::remove_dir_all(&self.1);
+            }
+        }
+        let pid = std::process::id();
+        let root = std::env::temp_dir().join(format!("rf-dlg-steps-{pid}"));
+        let exe_dir = std::env::temp_dir().join(format!("rf-dlg-steps-exe-{pid}"));
+        let reg_base = format!(r"Software\rustyfiles-dlg-steps-test-{pid}");
+        let classes = format!(r"{reg_base}\Classes");
+        let _guard = Guard(root.clone(), exe_dir.clone(), reg_base);
         let _ = std::fs::remove_dir_all(&root);
-        let _ = std::fs::remove_dir_all(&src_dir);
+        let _ = std::fs::remove_dir_all(&exe_dir);
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&exe_dir).unwrap();
+        let exe1 = exe_dir.join("kimporfiles-1.exe");
+        let exe2 = exe_dir.join("kimporfiles-2.exe");
+        std::fs::write(&exe1, b"exe1").unwrap();
+        std::fs::write(&exe2, b"exe2").unwrap();
+        let exe1_s = exe1.display().to_string();
+        let exe2_s = exe2.display().to_string();
+
+        // Start from a legacy fixed-path install directly under `root`.
+        let legacy_dll = root.join(reg::DLL_NAME);
+        let legacy_sidecar = root.join("rustyfiles-exe.txt");
+        std::fs::write(&legacy_dll, b"legacy-v1").unwrap();
+        std::fs::write(&legacy_sidecar, &exe1_s).unwrap();
+        reg::enable(&legacy_dll.display().to_string(), &classes).unwrap();
+
+        let assert_invariant = |label: &str| {
+            let paths = reg::registered_paths(&classes);
+            assert_eq!(paths.len(), 2, "{label}: both CLSIDs must stay registered");
+            for p in paths {
+                let path = std::path::Path::new(&p);
+                let data = std::fs::read(path).unwrap_or_else(|e| panic!("{label}: registered {p} unreadable: {e}"));
+                assert!(data == b"legacy-v1" || data == b"new-v2", "{label}: incomplete DLL bytes in {p}: {data:?}");
+                let sc = std::fs::read_to_string(path.with_file_name("rustyfiles-exe.txt"))
+                    .unwrap_or_else(|e| panic!("{label}: sidecar beside {p} unreadable: {e}"));
+                assert!(std::path::Path::new(sc.trim()).exists(), "{label}: sidecar points at missing exe {sc}");
+            }
+        };
+
+        // Simulate a kill after every staging step.
+        for stop_at in [StageStep::DirCreated, StageStep::SidecarWritten, StageStep::PartWritten, StageStep::DllRenamed] {
+            let res = super::dialog_registration_in_classes(
+                super::DialogReg::Follow,
+                &root,
+                &classes,
+                |r| {
+                    super::stage_immutable_dialog_dll(
+                        r,
+                        b"new-v2",
+                        &exe2_s,
+                        &|a, b| std::fs::rename(a, b),
+                        &mut |step| step != stop_at,
+                    )
+                },
+                reg::enable,
+            );
+            assert!(res.is_ok());
+            assert_invariant(&format!("stop at {stop_at:?}"));
+            // Because Follow never switched registrations yet, legacy copy must still be registered and intact.
+            assert!(legacy_dll.exists(), "stop at {stop_at:?}: legacy DLL must survive until switched");
+        }
+
+        // Complete migration from legacy fixed path to content-hashed directory.
+        let migrated = super::dialog_registration_in_classes(
+            super::DialogReg::Follow,
+            &root,
+            &classes,
+            |r| super::stage_immutable_dialog_dll(r, b"new-v2", &exe2_s, &|a, b| std::fs::rename(a, b), &mut |_| true),
+            reg::enable,
+        )
+        .unwrap();
+        assert!(migrated);
+        assert_invariant("after migration");
+        assert!(!legacy_dll.exists(), "legacy fixed-path copy should be pruned once unreferenced");
+        assert!(!legacy_sidecar.exists(), "legacy sidecar should be pruned with legacy DLL");
+
+        // When a host holds the legacy DLL, pruning must leave it and its sidecar intact.
+        std::fs::write(&legacy_dll, b"legacy-v1").unwrap();
+        std::fs::write(&legacy_sidecar, &exe1_s).unwrap();
+        let held = std::fs::OpenOptions::new().read(true).share_mode(1).open(&legacy_dll).unwrap();
+        let paths = reg::registered_paths(&classes);
+        let keep: Vec<_> = paths.iter().filter_map(|p| std::path::Path::new(p).parent().map(std::path::PathBuf::from)).collect();
+        super::delete_old_copies(&root, &keep);
+        assert!(legacy_dll.exists() && legacy_sidecar.exists(), "loaded legacy DLL and sidecar must survive");
+        drop(held);
+        super::delete_old_copies(&root, &keep);
+        assert!(!legacy_dll.exists() && !legacy_sidecar.exists());
+
+        // When the registered file vanishes externally and no replacement exists, drop_dangling clears the CLSIDs.
+        for p in reg::registered_paths(&classes) {
+            let _ = std::fs::remove_file(p);
+        }
+        let res2 = super::dialog_registration_in_classes(super::DialogReg::Enable, &root, &classes, |_| None, |_, _| {
+            Err(anyhow::anyhow!("registry write failed"))
+        });
+        assert!(res2.is_err());
+        assert!(!reg::any_dangling(&classes) && !reg::any_ours(&classes), "dangling registration must be dropped on every exit");
+    }
+
+    #[test]
+    fn uninstall_forces_deregistration_when_lock_is_busy_and_reports_remaining_registration() {
+        use rf_win::dialog_reg as reg;
+        struct Guard(std::path::PathBuf, String);
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                let _ = windows_registry::CURRENT_USER.remove_tree(&self.1);
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let pid = std::process::id();
+        let root = std::env::temp_dir().join(format!("rf-dlg-uninst-{pid}"));
+        let reg_base = format!(r"Software\rustyfiles-dlg-uninst-test-{pid}");
+        let classes = format!(r"{reg_base}\Classes");
+        let _guard = Guard(root.clone(), reg_base);
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let dll = root.join(reg::DLL_NAME);
+        std::fs::write(&dll, b"x").unwrap();
+        reg::enable(&dll.display().to_string(), &classes).unwrap();
+
+        // Hold `.lock` to simulate lock contention during uninstall: deregistration must STILL succeed.
+        let held = super::FileLock::take_with_tries(&root.join(".lock"), 1).unwrap();
+        super::disable_file_dialogs_for_uninstall_in(&classes, &root, 2, 2_000, reg::disable).unwrap();
+        assert!(!reg::any_ours(&classes), "uninstall must remove our HKCU registration even when lock stays busy");
+        assert_eq!(super::read_uninstall_mark(&root), Some(2_000));
+
+        // If disable itself fails, uninstall must surface the error with the lock note when lock was busy.
+        reg::enable(&dll.display().to_string(), &classes).unwrap();
+        let err = super::disable_file_dialogs_for_uninstall_in(&classes, &root, 2, 2_000, |_| Err(anyhow::anyhow!("access denied"))).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("access denied") && msg.contains("lock"), "{msg}");
+        drop(held);
+        reg::disable(&classes).unwrap();
+    }
+
+    #[test]
+    fn file_dialogs_switch_on_treats_half_registration_as_on() {
+        use rf_win::dialog_reg as reg;
+        struct Guard(std::path::PathBuf, String);
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                let _ = windows_registry::CURRENT_USER.remove_tree(&self.1);
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let pid = std::process::id();
+        let dir = std::env::temp_dir().join(format!("rf-dlg-half-{pid}"));
+        let reg_base = format!(r"Software\rustyfiles-dlg-half-test-{pid}");
+        let classes = format!(r"{reg_base}\Classes");
+        let _guard = Guard(dir.clone(), reg_base);
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let dll = dir.join(reg::DLL_NAME);
+        std::fs::write(&dll, b"x").unwrap();
+        let dll_s = dll.to_string_lossy().into_owned();
+
+        assert!(!super::file_dialogs_switch_on(&classes));
+        let k = windows_registry::CURRENT_USER
+            .create(format!(r"{classes}\CLSID\{{DC1C5A9C-E88A-4dde-A5A1-60F82A20AEF7}}\InprocServer32"))
+            .unwrap();
+        k.set_string("", &dll_s).unwrap();
+        assert!(reg::any_ours(&classes) && !reg::is_enabled(&classes));
+        assert!(super::file_dialogs_switch_on(&classes), "half registration must stay on so Settings can turn it off");
+        reg::disable(&classes).unwrap();
+        assert!(!super::file_dialogs_switch_on(&classes));
+    }
+
+    #[test]
+    fn uninstall_mark_blocks_only_older_processes_and_handles_backward_clock() {
+        use super::blocked_by_uninstall_mark;
+        assert!(!blocked_by_uninstall_mark(None, 1_000, 2_000));
+        assert!(blocked_by_uninstall_mark(Some(2_000), 1_000, 2_000));
+        assert!(blocked_by_uninstall_mark(Some(2_000), 2_000, 2_000));
+        assert!(!blocked_by_uninstall_mark(Some(2_000), 2_001, 2_500));
+        // Forward clock jump: older process stays blocked.
+        assert!(blocked_by_uninstall_mark(Some(2_000), 1_000, 999_000));
+        // Small backward drift within grace still blocks.
+        assert!(blocked_by_uninstall_mark(Some(2_000), 1_000, 500));
+        // Large backward jump past grace must not lock the user out forever.
+        assert!(!blocked_by_uninstall_mark(Some(100_000), 1_000, 50_000));
+    }
+
+    #[test]
+    fn uninstall_interleaved_with_staging_writer_cannot_be_undone_and_new_install_works() {
+        use rf_win::dialog_reg as reg;
+        use std::sync::mpsc;
+        struct Guard(std::path::PathBuf, String);
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                let _ = windows_registry::CURRENT_USER.remove_tree(&self.1);
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let pid = std::process::id();
+        let root = std::env::temp_dir().join(format!("rf-dlg-race-{pid}"));
+        let reg_base = format!(r"Software\rustyfiles-dlg-race-test-{pid}");
+        let classes = format!(r"{reg_base}\Classes");
+        let _guard = Guard(root.clone(), reg_base);
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let dll = root.join(reg::DLL_NAME);
+        std::fs::write(&dll, b"x").unwrap();
+        let dll_s = dll.to_string_lossy().into_owned();
+
+        // Interleaving A: writer (start=1000) holds `.lock` and pauses during staging; uninstall (t=2000) writes mark,
+        // times out on lock, and removes any registration; writer resumes and must NOT register.
+        let (staged_tx, staged_rx) = mpsc::channel();
+        let (go_tx, go_rx) = mpsc::channel();
+        let root_w = root.clone();
+        let classes_w = classes.clone();
+        let dll_w = dll_s.clone();
+        let writer = std::thread::spawn(move || {
+            let _lock = super::FileLock::take_with_tries(&root_w.join(".lock"), 1).unwrap();
+            super::dialog_registration_in_classes_at(
+                super::DialogReg::Enable,
+                &root_w,
+                &classes_w,
+                1_000,
+                || 2_100,
+                |_| {
+                    staged_tx.send(()).unwrap();
+                    go_rx.recv().unwrap();
+                    Some(dll_w)
+                },
+                reg::enable,
+                reg::point_to,
+            )
+        });
+        staged_rx.recv().unwrap();
+        super::disable_file_dialogs_for_uninstall_in(&classes, &root, 2, 2_000, reg::disable).unwrap();
+        go_tx.send(()).unwrap();
+        assert!(writer.join().unwrap().is_err(), "pre-uninstall writer must fail after seeing uninstall mark");
+        assert!(!reg::any_ours(&classes), "uninstall must not be undone by pre-uninstall writer");
+
+        // Interleaving B: writer passes pre-write check, uninstall lands mid-write, post-write check takes registration back.
+        let root_b = root.clone();
+        let res_b = super::dialog_registration_in_classes_at(
+            super::DialogReg::Enable,
+            &root_b,
+            &classes,
+            1_000,
+            || 2_200,
+            |_| {
+                let _ = std::fs::remove_file(root_b.join(super::UNINSTALL_MARK));
+                Some(dll_s.clone())
+            },
+            |d, c| {
+                reg::enable(d, c)?;
+                super::write_uninstall_mark(&root_b, 2_000)?;
+                Ok(())
+            },
+            reg::point_to,
+        );
+        assert!(res_b.is_err(), "post-write check must reject and roll back");
+        assert!(!reg::any_ours(&classes), "post-write rollback must leave nothing registered");
+
+        // Follow (point_to) pre-write skip honours the mark without writing.
+        reg::enable(&dll_s, &classes).unwrap();
+        let dll2 = root.join("v2").join(reg::DLL_NAME);
+        std::fs::create_dir_all(dll2.parent().unwrap()).unwrap();
+        std::fs::write(&dll2, b"v2").unwrap();
+        let dll2_s = dll2.to_string_lossy().into_owned();
+        let _ = std::fs::remove_file(root.join(super::UNINSTALL_MARK));
+        let root_f = root.clone();
+        let res_f = super::dialog_registration_in_classes_at(
+            super::DialogReg::Follow,
+            &root_f,
+            &classes,
+            1_000,
+            || 2_300,
+            |_| {
+                super::write_uninstall_mark(&root_f, 2_000).unwrap();
+                Some(dll2_s.clone())
+            },
+            reg::enable,
+            reg::point_to,
+        );
+        assert!(!res_f.unwrap());
+        assert_eq!(reg::registered_paths(&classes), vec![dll_s.clone(), dll_s.clone()], "pre-write Follow skip must not switch DLL");
+
+        // Follow (point_to) post-write rollback removes our registration when uninstall lands during point_to.
+        let _ = std::fs::remove_file(root.join(super::UNINSTALL_MARK));
+        let root_fp = root.clone();
+        let res_fp = super::dialog_registration_in_classes_at(
+            super::DialogReg::Follow,
+            &root_fp,
+            &classes,
+            1_000,
+            || 2_400,
+            |_| Some(dll2_s.clone()),
+            reg::enable,
+            |d, c| {
+                let changed = reg::point_to(d, c);
+                super::write_uninstall_mark(&root_fp, 2_000).unwrap();
+                changed
+            },
+        );
+        assert!(!res_fp.unwrap());
+        assert!(!reg::any_ours(&classes), "post-write Follow rollback must remove our registration");
+
+        // A process started after uninstall (start=2500 > mark=2000) may Follow and Install cleanly.
+        reg::enable(&dll_s, &classes).unwrap();
+        let res_f_post = super::dialog_registration_in_classes_at(
+            super::DialogReg::Follow,
+            &root,
+            &classes,
+            2_500,
+            || 2_600,
+            |_| Some(dll2_s.clone()),
+            reg::enable,
+            reg::point_to,
+        );
+        assert!(res_f_post.unwrap(), "a process started after uninstall may Follow");
+        assert_eq!(reg::registered_paths(&classes), vec![dll2_s.clone(), dll2_s.clone()]);
+
+        // Normal new install after uninstall (start=2500 > mark=2000) registers cleanly.
+        reg::disable(&classes).unwrap();
+        let res_new = super::dialog_registration_in_classes_at(
+            super::DialogReg::Enable,
+            &root,
+            &classes,
+            2_500,
+            || 2_600,
+            |_| Some(dll2_s.clone()),
+            reg::enable,
+            reg::point_to,
+        );
+        assert!(res_new.unwrap());
+        assert!(reg::is_enabled(&classes), "post-uninstall install must register cleanly");
+    }
+
+    #[test]
+    fn retry_while_locked_is_bounded_and_stops_when_resolved() {
+        let mut calls = 0;
+        let mut waits = 0;
+        let out = super::retry_while_locked(
+            5,
+            || {
+                calls += 1;
+                if calls < 3 { super::DialogRegStatus::Locked } else { super::DialogRegStatus::Changed }
+            },
+            || waits += 1,
+        );
+        assert_eq!(out, super::DialogRegStatus::Changed);
+        assert_eq!(calls, 3);
+        assert_eq!(waits, 2);
+
+        let mut always_calls = 0;
+        let mut always_waits = 0;
+        let out2 = super::retry_while_locked(
+            5,
+            || {
+                always_calls += 1;
+                super::DialogRegStatus::Locked
+            },
+            || always_waits += 1,
+        );
+        assert_eq!(out2, super::DialogRegStatus::Locked);
+        assert_eq!(always_calls, 6);
+        assert_eq!(always_waits, 5);
+
+        let mut unchanged_waits = 0;
+        let out3 = super::retry_while_locked(5, || super::DialogRegStatus::Unchanged, || unchanged_waits += 1);
+        assert_eq!(out3, super::DialogRegStatus::Unchanged);
+        assert_eq!(unchanged_waits, 0);
     }
 }
 
@@ -573,124 +1649,195 @@ fn store_leaves_something() -> bool {
         || crate::addons::root().is_some_and(|r| r.exists())
 }
 
-/// This build's copy of the dialog DLL at the stable path under `root`, with `rustyfiles-exe.txt` beside it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StageStep {
+    DirCreated,
+    SidecarWritten,
+    PartWritten,
+    DllRenamed,
+}
+
+/// This build's copy of the dialog DLL in its own immutable content-hashed folder under `root`, with `rustyfiles-exe.txt` beside it.
 fn dialog_copy(root: &std::path::Path) -> Option<String> {
     let exe = std::env::current_exe().ok()?;
     let src = exe.with_file_name(rf_win::dialog_reg::DLL_NAME);
     let exe_text = rf_win::package::launch_path(&exe).display().to_string();
-    stage_dialog_dll(root, &src, &exe_text)
+    stage_dialog_dll_from(root, &src, embedded_dialog_dll(), &exe_text)
 }
 
-fn files_identical(a: &std::path::Path, b: &std::path::Path) -> bool {
-    let (Ok(ma), Ok(mb)) = (std::fs::metadata(a), std::fs::metadata(b)) else {
-        return false;
-    };
-    ma.len() == mb.len() && matches!((std::fs::read(a), std::fs::read(b)), (Ok(ba), Ok(bb)) if ba == bb)
-}
-
-fn write_exe_sidecar(path: &std::path::Path, exe_text: &str) {
-    if std::fs::read_to_string(path).ok().as_deref() != Some(exe_text) {
-        let _ = std::fs::write(path, exe_text);
+fn stage_dialog_dll_from(root: &std::path::Path, src: &std::path::Path, embedded: Option<&[u8]>, exe_text: &str) -> Option<String> {
+    // Embedded bytes win whenever this build has them so an exe launched from Downloads cannot pick up a stale or planted DLL beside it.
+    if let Some(bytes) = embedded {
+        return stage_immutable_dialog_dll(root, bytes, exe_text, &|from, to| std::fs::rename(from, to), &mut |_| true);
     }
-}
-
-fn unique_retired_dir(root: &std::path::Path, len: u64, stamp: u64) -> PathBuf {
-    let base = root.join(format!("old-{len:x}-{stamp:x}"));
-    if !base.exists() {
-        return base;
+    if src.exists() {
+        return stage_dialog_dll(root, src, exe_text);
     }
-    for n in 1u32.. {
-        let candidate = root.join(format!("old-{len:x}-{stamp:x}-{n}"));
-        if !candidate.exists() {
-            return candidate;
-        }
-    }
-    base
-}
-
-fn stage_versioned_dialog_dll(root: &std::path::Path, src: &std::path::Path, exe_text: &str, len: u64, stamp: u64) -> Option<String> {
-    let dir = root.join(format!("{}-{len:x}-{stamp:x}", env!("CARGO_PKG_VERSION")));
-    let dst = dir.join(rf_win::dialog_reg::DLL_NAME);
-    if !dst.exists() {
-        std::fs::create_dir_all(&dir).ok()?;
-        grant_app_packages(&dir);
-        let part = dir.join("rustyfiles_dialog.dll.part");
-        std::fs::copy(src, &part).ok()?;
-        std::fs::rename(&part, &dst).ok()?;
-    }
-    write_exe_sidecar(&dir.join("rustyfiles-exe.txt"), exe_text);
-    Some(dst.display().to_string())
+    None
 }
 
 fn stage_dialog_dll(root: &std::path::Path, src: &std::path::Path, exe_text: &str) -> Option<String> {
-    let meta = std::fs::metadata(src).ok()?;
-    let stamp = meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs());
-    let dst = root.join(rf_win::dialog_reg::DLL_NAME);
-    let sidecar = root.join("rustyfiles-exe.txt");
-
-    if !files_identical(src, &dst) {
-        std::fs::create_dir_all(root).ok()?;
-        // Grant on root itself so upgrades from versioned subfolders still let PickerHost/MSIX read the stable DLL.
-        grant_app_packages(root);
-        let part = root.join("rustyfiles_dialog.dll.part");
-        std::fs::copy(src, &part).ok()?;
-        let mut moved_old = None;
-        if dst.exists() {
-            let old_meta = std::fs::metadata(&dst).ok();
-            let old_len = old_meta.as_ref().map_or(0, std::fs::Metadata::len);
-            let old_stamp = old_meta.and_then(|m| m.modified().ok()).and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs());
-            let retired = unique_retired_dir(root, old_len, old_stamp);
-            if std::fs::create_dir_all(&retired).is_err() {
-                let _ = std::fs::remove_file(&part);
-                return stage_versioned_dialog_dll(root, src, exe_text, meta.len(), stamp);
-            }
-            let retired_sidecar = retired.join("rustyfiles-exe.txt");
-            if sidecar.exists() {
-                let _ = std::fs::copy(&sidecar, &retired_sidecar);
-            } else {
-                let _ = std::fs::write(&retired_sidecar, exe_text);
-            }
-            let retired_dll = retired.join(rf_win::dialog_reg::DLL_NAME);
-            if std::fs::rename(&dst, &retired_dll).is_err() {
-                let _ = std::fs::remove_file(&part);
-                let _ = std::fs::remove_dir_all(&retired);
-                return stage_versioned_dialog_dll(root, src, exe_text, meta.len(), stamp);
-            }
-            moved_old = Some((retired, retired_dll));
-        }
-        if std::fs::rename(&part, &dst).is_err() {
-            let _ = std::fs::remove_file(&part);
-            if let Some((retired, retired_dll)) = moved_old {
-                let _ = std::fs::rename(&retired_dll, &dst);
-                let _ = std::fs::remove_dir_all(&retired);
-            }
-            return stage_versioned_dialog_dll(root, src, exe_text, meta.len(), stamp);
-        }
-    }
-    write_exe_sidecar(&sidecar, exe_text);
-    Some(dst.display().to_string())
+    let bytes = std::fs::read(src).ok()?;
+    stage_immutable_dialog_dll(root, &bytes, exe_text, &|from, to| std::fs::rename(from, to), &mut |_| true)
 }
 
-/// A lock across processes: a file held open with no sharing. Waits up to three seconds for it, then goes on without it (better
-/// than never registering).
-struct FileLock(#[allow(dead_code)] Option<std::fs::File>);
+fn bytes_sha256_hex(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(bytes);
+    let mut out = String::with_capacity(64);
+    for b in digest {
+        use std::fmt::Write as _;
+        let _ = write!(out, "{b:02x}");
+    }
+    out
+}
+
+fn file_matches_bytes(path: &std::path::Path, bytes: &[u8]) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    meta.len() == bytes.len() as u64 && matches!(std::fs::read(path), Ok(existing) if existing == bytes)
+}
+
+fn write_file_synced(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write as _;
+    let mut f = std::fs::File::create(path)?;
+    f.write_all(bytes)?;
+    f.sync_all()
+}
+
+fn write_exe_sidecar_atomic(
+    dir: &std::path::Path,
+    exe_text: &str,
+    rename_fn: &dyn Fn(&std::path::Path, &std::path::Path) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    if !std::path::Path::new(exe_text).exists() {
+        return Err(std::io::Error::new(std::io::ErrorKind::NotFound, format!("sidecar exe does not exist: {exe_text}")));
+    }
+    let sidecar = dir.join("rustyfiles-exe.txt");
+    if std::fs::read_to_string(&sidecar).ok().as_deref() == Some(exe_text) {
+        return Ok(());
+    }
+    let part = dir.join(format!("rustyfiles-exe.txt.{}.part", std::process::id()));
+    write_file_synced(&part, exe_text.as_bytes())?;
+    if !file_matches_bytes(&part, exe_text.as_bytes()) {
+        let _ = std::fs::remove_file(&part);
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "sidecar verification failed"));
+    }
+    if let Err(e) = rename_fn(&part, &sidecar) {
+        let _ = std::fs::remove_file(&part);
+        return Err(e);
+    }
+    if std::fs::read_to_string(&sidecar).ok().as_deref() != Some(exe_text) {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "sidecar read-back mismatch"));
+    }
+    Ok(())
+}
+
+/// Stages `bytes` into an immutable content-hashed directory under `root`.
+/// Never overwrites or moves an existing DLL (it may be registered or loaded).
+/// `on_step` lets tests simulate a stop after each step and verify the registration invariant.
+fn stage_immutable_dialog_dll(
+    root: &std::path::Path,
+    bytes: &[u8],
+    exe_text: &str,
+    rename_fn: &dyn Fn(&std::path::Path, &std::path::Path) -> std::io::Result<()>,
+    on_step: &mut dyn FnMut(StageStep) -> bool,
+) -> Option<String> {
+    if !std::path::Path::new(exe_text).exists() {
+        log::warn!("file dialogs: refusing to stage sidecar for missing exe {exe_text}");
+        return None;
+    }
+    let hash = bytes_sha256_hex(bytes);
+    let base = format!("{}-{}", env!("CARGO_PKG_VERSION"), &hash[..32]);
+    for n in 0u32.. {
+        let dir = if n == 0 { root.join(&base) } else { root.join(format!("{base}-{n}")) };
+        let dst = dir.join(rf_win::dialog_reg::DLL_NAME);
+        if dst.exists() {
+            if file_matches_bytes(&dst, bytes) {
+                if let Err(e) = write_exe_sidecar_atomic(&dir, exe_text, rename_fn) {
+                    log::warn!("file dialogs: could not update sidecar in {}: {e}", dir.display());
+                    return None;
+                }
+                return Some(dst.display().to_string());
+            }
+            // Content mismatch (corruption or collision): never overwrite a file that may be loaded; stage a fresh directory.
+            log::warn!("file dialogs: existing copy at {} did not match expected bytes; staging a fresh copy", dst.display());
+            continue;
+        }
+        std::fs::create_dir_all(&dir).ok()?;
+        grant_app_packages(&dir);
+        if !on_step(StageStep::DirCreated) {
+            return None;
+        }
+        // Write the sidecar before the DLL becomes visible so a complete DLL always has a valid sidecar beside it.
+        if let Err(e) = write_exe_sidecar_atomic(&dir, exe_text, rename_fn) {
+            log::warn!("file dialogs: could not write sidecar in {}: {e}", dir.display());
+            return None;
+        }
+        if !on_step(StageStep::SidecarWritten) {
+            return None;
+        }
+        let part = dir.join(format!("{}.part", rf_win::dialog_reg::DLL_NAME));
+        if write_file_synced(&part, bytes).is_err() || !file_matches_bytes(&part, bytes) {
+            let _ = std::fs::remove_file(&part);
+            return None;
+        }
+        if !on_step(StageStep::PartWritten) {
+            return None;
+        }
+        if rename_fn(&part, &dst).is_err() || !file_matches_bytes(&dst, bytes) {
+            let _ = std::fs::remove_file(&part);
+            return None;
+        }
+        if !on_step(StageStep::DllRenamed) {
+            return None;
+        }
+        return Some(dst.display().to_string());
+    }
+    None
+}
+
+/// A lock across processes: a file held open with no sharing. Waits up to three seconds for it, then returns an error so two
+/// writers never race on the staging folder or COM registrations.
+struct FileLock(#[allow(dead_code)] std::fs::File);
 
 impl FileLock {
+    fn take(path: &std::path::Path) -> anyhow::Result<FileLock> {
+        Self::take_with_tries(path, 60)
+    }
+
     #[cfg(windows)]
-    fn take(path: &std::path::Path) -> FileLock {
+    fn take_with_tries(path: &std::path::Path, tries: usize) -> anyhow::Result<FileLock> {
         use std::os::windows::fs::OpenOptionsExt as _;
-        for _ in 0..60 {
-            if let Ok(f) = std::fs::OpenOptions::new().create(true).truncate(false).write(true).share_mode(0).open(path) {
-                return FileLock(Some(f));
+        let mut last_err = None;
+        for attempt in 0..tries.max(1) {
+            match std::fs::OpenOptions::new().create(true).truncate(false).write(true).share_mode(0).open(path) {
+                Ok(f) => return Ok(FileLock(f)),
+                Err(e) => last_err = Some(e),
             }
-            std::thread::sleep(std::time::Duration::from_millis(50));
+            if attempt + 1 < tries {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
         }
-        FileLock(None)
+        match last_err {
+            Some(e) if matches!(e.raw_os_error(), Some(32 | 33)) => {
+                Err(anyhow::Error::new(LockBusy(format!("could not lock {}: {e}", path.display()))))
+            }
+            Some(e) => Err(anyhow::anyhow!("could not lock {}: {e}", path.display())),
+            None => Err(anyhow::Error::new(LockBusy(format!("could not lock {}: timed out", path.display())))),
+        }
     }
 
     #[cfg(not(windows))]
-    fn take(_path: &std::path::Path) -> FileLock {
-        FileLock(None)
+    fn take_with_tries(path: &std::path::Path, _tries: usize) -> anyhow::Result<FileLock> {
+        let f = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(path)
+            .map_err(|e| anyhow::anyhow!("could not lock {}: {e}", path.display()))?;
+        Ok(FileLock(f))
     }
 }
 
@@ -835,6 +1982,20 @@ pub(crate) fn activate_main_services(cx: &mut App) {
     if s.kimpor_dock_enabled {
         kimpor_dock::set_enabled(true);
     }
+    // Enable Open / Save dialogs by default once the user has made Files the default file manager,
+    // without touching another program's COM registration or overriding a manual opt-out.
+    #[cfg(windows)]
+    if can_auto_enable_file_dialogs() {
+        cx.spawn(async move |cx| {
+            cx.background_executor()
+                .spawn(async {
+                    auto_enable_file_dialogs_if_needed();
+                })
+                .await;
+            let _ = cx.update(|cx| cx.refresh_windows());
+        })
+        .detach();
+    }
     // Kimpor's Files leaves Win+E and Explorer to Windows (Kimpor's Dock handles the desktop shell).
     // the folder organizer's watchers (only if a rule runs by itself); not in helper processes
     organizer::init(cx);
@@ -927,11 +2088,20 @@ mod main_window_min_size_tests {
     }
 }
 
+/// What an end of the app has to wait for: running operations, and Open/Save pickers whose window is not up yet. The user's own
+/// "Exit" does not wait for those: such a window would come up after it and keep the app. Pure.
+fn work_before_quit(operations: usize, pickers_loading: usize, user_quits: bool) -> usize {
+    operations + if user_quits { 0 } else { pickers_loading }
+}
+
 /// Quits now, or once running copy/move/delete operations finish (closing the window must not
 /// cut a copy in half). A window opened meanwhile (second launch) cancels the quit.
 pub(crate) fn quit_when_idle(cx: &mut App) {
     // (an app or file the quick search is still starting counts as running work)
-    let running = |cx: &App| cx.try_global::<status_center::OpsGlobal>().map_or(0, |g| g.0.read(cx).running()) + quick_search::launching();
+    let running = |cx: &App| {
+        let operations = cx.try_global::<status_center::OpsGlobal>().map_or(0, |g| g.0.read(cx).running()) + quick_search::launching();
+        work_before_quit(operations, picker::loading(), background::quitting())
+    };
     if running(cx) == 0 {
         save_and_quit(cx);
         return;
@@ -1741,6 +2911,12 @@ pub fn main() {
     let portable_beside_installed = rf_win::portable::data_dir().is_some()
         && std::env::var_os("LOCALAPPDATA").is_some_and(|d| std::path::Path::new(&d).join(r"rustyfiles\current\rustyfiles.exe").is_file());
     let registers = pick.is_none() && !dock && !switcher_preview && std::env::var_os("RUSTYFILES_CONFIG_DIR").is_none() && !portable_beside_installed;
+    let dialog_follow = pick.is_none()
+        && !dock
+        && !switcher_preview
+        && !is_test_profile()
+        && std::env::var_os("RUSTYFILES_MULTI_INSTANCE").is_none()
+        && !portable_beside_installed;
     let _ = std::thread::Builder::new().name("rf-start-checks".into()).spawn(move || {
         // copies opened/copied out of archives days ago, and drops from archivers a transfer never finished with
         if !dock {
@@ -1767,14 +2943,30 @@ pub fn main() {
         }
         // Open/Save dialogs: a registration of another build is pointed at this one's copy, one whose DLL is gone is removed
         // (not from tests; Windows only: on Linux it warned "no LOCALAPPDATA" at every start, issue 5838's log)
-        if registers && cfg!(windows) {
-            match dialog_registration(DialogReg::Follow) {
-                Ok(true) => log::warn!("file dialogs: registration updated"),
-                Ok(false) => {}
-                Err(e) => log::warn!("file dialogs: {e:#}"),
+        if dialog_follow && cfg!(windows) {
+            let status = retry_while_locked(
+                DIALOG_LOCK_RETRIES,
+                || match dialog_registration_status(DialogReg::Follow) {
+                    Ok(DialogRegStatus::Changed) => {
+                        log::warn!("file dialogs: registration updated");
+                        DialogRegStatus::Changed
+                    }
+                    Ok(s) => s,
+                    Err(e) => {
+                        log::warn!("file dialogs: {e:#}");
+                        DialogRegStatus::Unchanged
+                    }
+                },
+                || {
+                    log::warn!("file dialogs: follow waiting for another instance's lock");
+                    std::thread::sleep(DIALOG_LOCK_RETRY_DELAY);
+                },
+            );
+            if status == DialogRegStatus::Locked {
+                log::warn!("file dialogs: follow gave up after {DIALOG_LOCK_RETRIES} retries (lock still held)");
             }
         }
-        FILE_DIALOGS.store(rf_win::dialog_reg::is_enabled(rf_win::dialog_reg::CLASSES), std::sync::atomic::Ordering::Relaxed);
+        refresh_file_dialogs_state();
         DEFAULT_FM.store(
             rf_win::default_fm::is_enabled(rf_win::default_fm::CLASSES),
             std::sync::atomic::Ordering::Relaxed,

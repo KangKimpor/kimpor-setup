@@ -23,13 +23,16 @@ use windows::Win32::UI::Accessibility::{
     UIA_ClassNamePropertyId, UIA_ControlTypePropertyId, UIA_EditControlTypeId, UIA_InvokePatternId, UIA_IsEnabledPropertyId,
     UIA_IsInvokePatternAvailablePropertyId, UIA_IsKeyboardFocusablePropertyId, UIA_IsValuePatternAvailablePropertyId,
     UIA_NamePropertyId, UIA_PATTERN_ID, UIA_PROPERTY_ID, UIA_ValuePatternId, UIA_WindowControlTypeId, UiaAppendRuntimeId,
-    UiaDisconnectProvider, UiaHostProviderFromHwnd, UiaRect, UiaReturnRawElementProvider, UiaRootObjectId,
+    UiaClientsAreListening, UiaDisconnectProvider, UiaHostProviderFromHwnd, UiaRaiseAutomationPropertyChangedEvent, UiaRect,
+    UiaReturnRawElementProvider, UiaRootObjectId,
 };
 use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{GetWindowRect, WM_GETOBJECT, WM_NCDESTROY};
 use windows::core::{BSTR, IUnknown, IUnknownImpl, Interface, PCWSTR, Result, implement};
 
 const SUBCLASS_ID: usize = 0x5246_5549; // "RFUI"
+/// `UIA_E_ELEMENTNOTENABLED` from `UIAutomationCore.h`: returned by `IInvokeProvider::Invoke` while the accept button is disabled.
+const UIA_E_ELEMENTNOTENABLED: windows::core::HRESULT = windows::core::HRESULT(0x8004_0200_u32 as i32);
 
 /// Commands sent from UIA clients back to the GPUI picker window.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -48,6 +51,13 @@ pub struct PickerUiaConfig {
     /// The Cancel button's name in the interface's language (it was always "Cancel").
     pub cancel_label: String,
     pub initial_name: String,
+    pub initial_ok_enabled: bool,
+}
+
+#[derive(Debug, Clone)]
+struct AcceptState {
+    label: String,
+    enabled: bool,
 }
 
 /// The parts of the picker a UIA client sees, for [`PickerUiaHandle::set_bounds`].
@@ -62,7 +72,7 @@ struct SharedState {
     hwnd: isize,
     title: String,
     edit_label: String,
-    ok_label: String,
+    accept: Mutex<AcceptState>,
     cancel_label: String,
     name: Mutex<String>,
     /// Where each part was last drawn, in the window's client pixels (left, top, width, height), in `ChildKind::index` order: what a
@@ -362,17 +372,21 @@ impl IRawElementProviderSimple_Impl for ButtonProvider_Impl {
     }
 
     fn GetPropertyValue(&self, propertyid: UIA_PROPERTY_ID) -> Result<VARIANT> {
-        let (auto_id, name) = match self.kind {
-            ChildKind::Accept => ("1", self.state.ok_label.as_str()),
-            ChildKind::Cancel => ("2", self.state.cancel_label.as_str()),
+        let (auto_id, name, enabled) = match self.kind {
+            ChildKind::Accept => {
+                let st = self.state.accept.lock().unwrap_or_else(|p| p.into_inner());
+                ("1", st.label.clone(), st.enabled)
+            }
+            ChildKind::Cancel => ("2", self.state.cancel_label.clone(), true),
             ChildKind::Edit => unreachable!(),
         };
         match propertyid {
             UIA_ControlTypePropertyId => Ok(VARIANT::from(UIA_ButtonControlTypeId.0)),
-            UIA_NamePropertyId => Ok(VARIANT::from(BSTR::from(name))),
+            UIA_NamePropertyId => Ok(VARIANT::from(BSTR::from(name.as_str()))),
             UIA_AutomationIdPropertyId => Ok(VARIANT::from(BSTR::from(auto_id))),
             UIA_ClassNamePropertyId => Ok(VARIANT::from(BSTR::from("Button"))),
-            UIA_IsEnabledPropertyId | UIA_IsKeyboardFocusablePropertyId | UIA_IsInvokePatternAvailablePropertyId => Ok(VARIANT::from(true)),
+            UIA_IsEnabledPropertyId | UIA_IsKeyboardFocusablePropertyId => Ok(VARIANT::from(enabled)),
+            UIA_IsInvokePatternAvailablePropertyId => Ok(VARIANT::from(true)),
             _ => Ok(VARIANT::default()),
         }
     }
@@ -412,7 +426,12 @@ impl IRawElementProviderFragment_Impl for ButtonProvider_Impl {
 impl IInvokeProvider_Impl for ButtonProvider_Impl {
     fn Invoke(&self) -> Result<()> {
         let cmd = match self.kind {
-            ChildKind::Accept => PickerUiaCmd::Accept,
+            ChildKind::Accept => {
+                if !self.state.accept.lock().unwrap_or_else(|p| p.into_inner()).enabled {
+                    return Err(windows::core::Error::from_hresult(UIA_E_ELEMENTNOTENABLED));
+                }
+                PickerUiaCmd::Accept
+            }
             ChildKind::Cancel => PickerUiaCmd::Cancel,
             ChildKind::Edit => return Ok(()),
         };
@@ -481,6 +500,45 @@ impl PickerUiaHandle {
         *self.state.name.lock().unwrap_or_else(|p| p.into_inner()) = name.to_string();
     }
 
+    /// Publishes the accept button's current caption and enabled state, raising UIA property-changed events when they change.
+    pub fn set_accept_state(&self, label: &str, enabled: bool) {
+        let (old_label, old_enabled) = {
+            let mut st = self.state.accept.lock().unwrap_or_else(|p| p.into_inner());
+            let old = (st.label.clone(), st.enabled);
+            if st.label != label {
+                st.label = label.to_string();
+            }
+            st.enabled = enabled;
+            old
+        };
+        let label_changed = old_label != label;
+        let enabled_changed = old_enabled != enabled;
+        if (!label_changed && !enabled_changed) || !unsafe { UiaClientsAreListening().as_bool() } {
+            return;
+        }
+        let provider: IRawElementProviderSimple = ButtonProvider { state: self.state.clone(), kind: ChildKind::Accept }.into();
+        if label_changed {
+            let _ = unsafe {
+                UiaRaiseAutomationPropertyChangedEvent(
+                    &provider,
+                    UIA_NamePropertyId,
+                    &VARIANT::from(BSTR::from(old_label.as_str())),
+                    &VARIANT::from(BSTR::from(label)),
+                )
+            };
+        }
+        if enabled_changed {
+            let _ = unsafe {
+                UiaRaiseAutomationPropertyChangedEvent(
+                    &provider,
+                    UIA_IsEnabledPropertyId,
+                    &VARIANT::from(old_enabled),
+                    &VARIANT::from(enabled),
+                )
+            };
+        }
+    }
+
     /// Where `part` was drawn, in the window's client pixels: UIA clients get its real place on the screen.
     pub fn set_bounds(&self, part: PickerPart, rect: (i32, i32, i32, i32)) {
         let i = match part {
@@ -516,7 +574,7 @@ pub fn attach(hwnd: isize, cfg: PickerUiaConfig, on_cmd: impl Fn(PickerUiaCmd) +
         hwnd,
         title: cfg.title,
         edit_label: cfg.edit_label,
-        ok_label: cfg.ok_label,
+        accept: Mutex::new(AcceptState { label: cfg.ok_label, enabled: cfg.initial_ok_enabled }),
         cancel_label: cfg.cancel_label,
         name: Mutex::new(cfg.initial_name),
         drawn: Mutex::new([None; 3]),
@@ -549,7 +607,7 @@ mod tests {
             hwnd: 0,
             title: "Save As".into(),
             edit_label: "File name:".into(),
-            ok_label: "Save".into(),
+            accept: Mutex::new(AcceptState { label: "Save".into(), enabled: true }),
             cancel_label: "Cancel".into(),
             name: Mutex::new("initial.txt".into()),
             drawn: Mutex::new([None; 3]),
@@ -581,6 +639,48 @@ mod tests {
         let cancel_inv: IInvokeProvider = cancel.cast().unwrap();
         unsafe { cancel_inv.Invoke() }.unwrap();
         assert_eq!(rx.try_recv().unwrap(), PickerUiaCmd::Cancel);
+    }
+
+    #[test]
+    fn accept_button_tracks_enabled_and_label_and_refuses_invoke_when_disabled() {
+        let (tx, rx) = mpsc::channel();
+        let state = Arc::new(SharedState {
+            hwnd: 0,
+            title: "Open".into(),
+            edit_label: "File name:".into(),
+            accept: Mutex::new(AcceptState { label: "Open".into(), enabled: false }),
+            cancel_label: "Cancel".into(),
+            name: Mutex::new(String::new()),
+            drawn: Mutex::new([None; 3]),
+            on_cmd: Mutex::new(Some(Box::new(move |cmd| {
+                let _ = tx.send(cmd);
+            }))),
+        });
+        let root: IRawElementProviderSimple = RootProvider { state: state.clone() }.into();
+        let handle = PickerUiaHandle { hwnd: 0, state: state.clone(), root, subclass_ptr: 0 };
+        let accept: IRawElementProviderSimple = ButtonProvider { state: state.clone(), kind: ChildKind::Accept }.into();
+        let accept_inv: IInvokeProvider = accept.cast().unwrap();
+        let cancel_inv: IInvokeProvider = ButtonProvider { state: state.clone(), kind: ChildKind::Cancel }.into();
+
+        let as_bool = |prop| bool::try_from(&unsafe { accept.GetPropertyValue(prop) }.unwrap()).unwrap();
+        assert_eq!(unsafe { accept.GetPropertyValue(UIA_NamePropertyId) }.unwrap().to_string(), "Open");
+        assert!(!as_bool(UIA_IsEnabledPropertyId));
+        assert!(!as_bool(UIA_IsKeyboardFocusablePropertyId));
+        let err = unsafe { accept_inv.Invoke() }.expect_err("disabled accept must refuse invoke");
+        assert_eq!(err.code(), UIA_E_ELEMENTNOTENABLED);
+        assert!(rx.try_recv().is_err(), "disabled accept must not emit command");
+
+        // Cancel stays enabled and invokable while Accept is disabled.
+        unsafe { cancel_inv.Invoke() }.unwrap();
+        assert_eq!(rx.try_recv().unwrap(), PickerUiaCmd::Cancel);
+
+        // Changing caption (e.g. host folder_label) and enabling updates properties and allows Invoke.
+        handle.set_accept_state("Select Folder", true);
+        assert_eq!(unsafe { accept.GetPropertyValue(UIA_NamePropertyId) }.unwrap().to_string(), "Select Folder");
+        assert!(as_bool(UIA_IsEnabledPropertyId));
+        assert!(as_bool(UIA_IsKeyboardFocusablePropertyId));
+        unsafe { accept_inv.Invoke() }.unwrap();
+        assert_eq!(rx.try_recv().unwrap(), PickerUiaCmd::Accept);
     }
 
     #[test]
@@ -622,6 +722,7 @@ mod tests {
                     ok_label: "Save".into(),
                     cancel_label: "Cancel".into(),
                     initial_name: "a.txt".into(),
+                    initial_ok_enabled: true,
                 },
                 move |cmd| {
                     let _ = tx.send(cmd);

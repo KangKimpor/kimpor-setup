@@ -133,6 +133,26 @@ pub fn profile() -> String {
     std::env::var("USERPROFILE").unwrap_or_default()
 }
 
+/// What an import asks to do with the Open / Save dialog registration and its opt-out mark.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ImportDialogs {
+    /// Absent preference or already matching: leave registration and opt-out mark untouched so auto-enable still works.
+    Leave,
+    /// Explicit `open_save_dialogs = false`: record the opt-out mark under lock even when already disabled.
+    Disable,
+    /// Explicit `open_save_dialogs = true` with programs allowed: enable when not already enabled.
+    Enable,
+}
+
+pub(crate) fn import_dialogs_action(dialogs: Option<bool>, take_programs: bool, currently_enabled: bool) -> ImportDialogs {
+    match dialogs {
+        None => ImportDialogs::Leave,
+        Some(false) => ImportDialogs::Disable,
+        Some(true) if take_programs && !currently_enabled => ImportDialogs::Enable,
+        Some(true) => ImportDialogs::Leave,
+    }
+}
+
 /// Puts an imported settings text in place. `take_programs` false keeps this PC's programs ([`PROGRAM_KEYS`]) and leaves the Open /
 /// Save dialogs off when they are off. This PC's window, session and private things always stay.
 ///
@@ -140,17 +160,38 @@ pub fn profile() -> String {
 /// False when the text could not be read as settings at all so the caller can say so instead of leaving the old settings in
 /// place without a word (issue 2635).
 pub fn apply_import(text: String, dialogs: Option<bool>, take_programs: bool, cx: &mut gpui::App) -> bool {
-    let classes = rf_win::dialog_reg::CLASSES;
-    // the file's Open / Save dialog choice, when it has one (issue 432); switching them on only when the programs were taken
+    // Run the dialog registration off the UI thread so waiting on the cross-process lock never freezes the window.
     if let Some(want) = dialogs
-        && want != rf_win::dialog_reg::is_enabled(classes)
         && (!want || take_programs)
     {
-        let r = crate::set_file_dialogs(want);
-        if let Err(e) = r {
-            log::warn!("import: Open / Save dialogs: {e:#}");
-        }
-        crate::FILE_DIALOGS.store(rf_win::dialog_reg::is_enabled(classes), std::sync::atomic::Ordering::Relaxed);
+        cx.spawn(async move |cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let action = import_dialogs_action(Some(want), take_programs, rf_win::dialog_reg::is_enabled(rf_win::dialog_reg::CLASSES));
+                    match action {
+                        ImportDialogs::Leave => Ok(()),
+                        ImportDialogs::Enable => crate::set_file_dialogs(true),
+                        ImportDialogs::Disable => crate::set_file_dialogs(false),
+                    }
+                    .map_err(|e| format!("{e:#}"))
+                })
+                .await;
+            let _ = cx.update(|cx| {
+                if let Err(err) = result {
+                    log::warn!("import: Open / Save dialogs: {err}");
+                    if let Some(w) = cx.active_window().or_else(|| cx.windows().first().copied()) {
+                        let msg = format!(
+                            "{}: {err}",
+                            crate::i18n::tx("Aç / Kaydet pencereleri güncellenemedi", "Could not update Open / Save dialogs")
+                        );
+                        let _ = w.update(cx, |_, window, cx| crate::prompt::notice(crate::t!("Ayarları içe aktar"), msg, window, cx));
+                    }
+                }
+                cx.refresh_windows();
+            });
+        })
+        .detach();
     }
     match crate::settings::Settings::parse_lenient_pub(&text) {
         Err(e) => {
@@ -334,5 +375,17 @@ show_hidden = true",
     fn an_older_export_has_no_dialog_choice() {
         let (_, dialogs) = import_text("theme = \"dark\"", r"C:\Users\x").unwrap();
         assert_eq!(dialogs, None);
+    }
+
+    #[test]
+    fn import_dialogs_action_distinguishes_absent_from_explicit_false() {
+        assert_eq!(import_dialogs_action(None, true, false), ImportDialogs::Leave);
+        assert_eq!(import_dialogs_action(None, false, true), ImportDialogs::Leave);
+        assert_eq!(import_dialogs_action(Some(false), true, false), ImportDialogs::Disable, "explicit false writes opt-out even when already off");
+        assert_eq!(import_dialogs_action(Some(false), false, false), ImportDialogs::Disable, "explicit false still records opt-out without take_programs");
+        assert_eq!(import_dialogs_action(Some(false), true, true), ImportDialogs::Disable);
+        assert_eq!(import_dialogs_action(Some(true), true, false), ImportDialogs::Enable);
+        assert_eq!(import_dialogs_action(Some(true), true, true), ImportDialogs::Leave);
+        assert_eq!(import_dialogs_action(Some(true), false, false), ImportDialogs::Leave);
     }
 }

@@ -6,6 +6,9 @@
 //! anywhere, with an Undo. Nothing here is reset, and the search does not note it (it finds each setting at its home only): the
 //! rows are plain elements, not the cards that note themselves.
 
+// Kept for `dock_page::go_button` and legacy Overview tests; Settings no longer shows Overview.
+#![allow(dead_code)]
+
 use std::cell::RefCell;
 
 use gpui::{App, AnyElement, InteractiveElement as _, IntoElement, ParentElement, StatefulInteractiveElement as _, Styled, Window, div, px};

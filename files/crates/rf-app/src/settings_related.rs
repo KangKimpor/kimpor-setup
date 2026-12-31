@@ -5,6 +5,9 @@
 //!
 //! The titles are the Turkish source texts the settings are drawn with (`t!`), the key the search marks a row by.
 
+// Kept for legacy related-settings placement tests; Settings no longer shows related links.
+#![allow(dead_code)]
+
 use crate::settings_nav::Sub;
 
 /// The start-at-sign-in switch's title, as `settings_view` draws it on this system.

@@ -36,6 +36,8 @@ pub(crate) fn log(line: &str) {
 
 #[cfg(windows)]
 pub use com::*;
+#[cfg(windows)]
+pub use ipc::{advertise_ack_v1, host_withdrew, notify_picker_ready, pipe_is_open, should_reenable_owner_after_write_error};
 
 #[cfg(windows)]
 mod com {
@@ -356,6 +358,7 @@ mod com {
                 app: exe_name(),
                 folder_label: String::new(),
                 folder_from_app: Some(folder_from_app),
+                ack_version: crate::proto::ACK_VERSION,
             }
         }
     }
@@ -437,10 +440,29 @@ mod com {
                 let front = unsafe { GetForegroundWindow() } == owner;
                 crate::log(&format!("show: {:?}, owner {:?} of process {pid}, owner in front: {front}", req.mode, owner.0));
             }
+            /// Re-enables `owner` however Show returns (normal answer, fallback, WM_QUIT, error, or unwind).
+            struct OwnerGuard(Option<HWND>);
+            impl OwnerGuard {
+                fn restore(&mut self) {
+                    if let Some(owner) = self.0.take() {
+                        unsafe {
+                            let _ = EnableWindow(owner, true);
+                            let _ = SetForegroundWindow(owner);
+                        }
+                    }
+                }
+            }
+            impl Drop for OwnerGuard {
+                fn drop(&mut self) {
+                    self.restore();
+                }
+            }
+            let mut owner_guard = OwnerGuard(None);
             if has_owner {
                 unsafe {
                     let _ = EnableWindow(owner, false);
                 }
+                owner_guard.0 = Some(owner);
             }
             // Windows' dialog tells its event sinks that its first folder is in place (OnFolderChange) as it opens. Firefox's input
             // protection (FileDialogInputProtector) refuses any OnFileOk that comes before that, or within its delay after it, with
@@ -464,12 +486,7 @@ mod com {
             let answer = tests::CANNED.with(|c| c.borrow_mut().take());
             #[cfg(not(test))]
             let answer = crate::ipc::pick(&req, owner);
-            if has_owner {
-                unsafe {
-                    let _ = EnableWindow(owner, true);
-                    let _ = SetForegroundWindow(owner);
-                }
-            }
+            owner_guard.restore();
             let Some(resp) = answer else {
                 // rustyfiles couldn't help: Windows' dialog, set up as the app asked
                 crate::log(&format!("show: no answer from rustyfiles ({:?}), Windows' dialog", req.mode));
@@ -1480,7 +1497,8 @@ mod com {
         unsafe { f.query(iid, out) }
     }
 
-    /// Kept loaded: the app may still hold objects, and loading is cheap.
+    /// Kept loaded: COM callers may still hold objects, and an unanswered `SendMessageCallbackW`
+    /// ping (`ipc::Pinger`) may still call back into this module.
     #[unsafe(no_mangle)]
     pub extern "system" fn DllCanUnloadNow() -> HRESULT {
         S_FALSE

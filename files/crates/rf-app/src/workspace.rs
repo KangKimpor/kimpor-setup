@@ -270,19 +270,72 @@ fn tab_bar_snap_hit(cursor: (i32, i32), client_rect: [i32; 4], scale: f32, butto
     }
 }
 
-/// Whether `cursor` (device px) is over the column of tabs, `column_w` logical px wide, down the left of a window that draws its
-/// tabs there (issue 1790): such a window has no tabs along its top, so a tab dragged from another window snaps in over the column
-/// (issue 4285; before, only its top band took the tab).
-/// `already_snapped` adds hysteresis as [`tab_bar_snap_hit`] does: 16 px around, and 20 px more into the window, as the strip's
-/// band reaches 20 px further down, so the tab tears back out once the pointer is over the file list.
-fn finder_tab_snap_hit(cursor: (i32, i32), rect: [i32; 4], scale: f32, buttons: f32, tabs: bool, snapped: bool) -> bool {
+/// Logical x from the leading edge of a Finder top tab row (left in LTR, right in RTL) so snap entry, caption-button
+/// guard, insertion slot, and release all share one coordinate system.
+fn finder_tab_strip_x(cursor_x: i32, rect: [i32; 4], scale: f32, rtl: bool) -> f32 {
+    let scale = scale.max(0.01);
+    if rtl {
+        // Mirror the half-open [left, right) pixel interval so boundary pixels match LTR exactly.
+        (rect[2] - 1 - cursor_x) as f32 / scale
+    } else {
+        (cursor_x - rect[0]) as f32 / scale
+    }
+}
+
+/// Whether `cursor` (device px) is over the caption buttons in a Finder top tab row (right in LTR, left in RTL).
+fn finder_tab_buttons_hit(cursor: (i32, i32), rect: [i32; 4], scale: f32, buttons_w: f32, titlebar_h: f32, rtl: bool) -> bool {
+    let buttons_w = buttons_w.max(0.0);
+    let bar_h = titlebar_h.max(0.0);
+    if buttons_w <= 0.0 || bar_h <= 0.0 {
+        return false;
+    }
+    let scale = scale.max(0.01);
+    let width = (rect[2] - rect[0]) as f32 / scale;
+    let strip_x = finder_tab_strip_x(cursor.0, rect, scale, rtl);
     let y = (cursor.1 - rect[1]) as f32 / scale;
-    let x = (cursor.0 - rect[0]) as f32 / scale;
-    let toolbar = f32::from(finder::TOOLBAR);
-    let bottom = toolbar + if tabs { 42. } else { 0. };
-    let left = if snapped { -16. } else { 0. };
-    let right = (rect[2] - rect[0]) as f32 / scale - if y < toolbar { buttons } else { 0. };
-    y >= left && y < bottom - left && x >= left && x < right - left
+    let buttons_start = (width - buttons_w).max(0.0);
+    strip_x >= buttons_start && strip_x < width && y >= 0.0 && y < bar_h
+}
+
+/// [`tab_release_action`] for a Finder top tab row, using leading-edge coordinates so RTL matches the mirrored strip.
+fn finder_tab_release_action(
+    cursor: (i32, i32),
+    client_rect: [i32; 4],
+    scale: f32,
+    buttons_w: f32,
+    titlebar_h: f32,
+    already_snapped: bool,
+    strip_end_x: f32,
+    rtl: bool,
+) -> TabReleaseAction {
+    if finder_tab_buttons_hit(cursor, client_rect, scale, buttons_w, titlebar_h, rtl) {
+        return TabReleaseAction::Cancel;
+    }
+    let strip_x = finder_tab_strip_x(cursor.0, client_rect, scale, rtl);
+    let snap_to_end = already_snapped && strip_x >= strip_end_x;
+    TabReleaseAction::Commit { snap_to_end }
+}
+
+/// Whether `cursor` (device px) is over a Finder window's top tab row (excludes the full-height sidebar and caption buttons).
+/// In right-to-left layout the sidebar sits on the right and caption buttons on the left.
+/// Matches [`tab_bar_snap_hit`]'s hysteresis on entry, wobble tolerance over the caption buttons, and bottom tear-out edge.
+fn finder_tab_snap_hit(
+    cursor: (i32, i32), rect: [i32; 4], scale: f32, side_w: f32, buttons: f32, rtl: bool, snapped: bool,
+) -> bool {
+    let scale = scale.max(0.01);
+    let y = (cursor.1 - rect[1]) as f32 / scale;
+    let strip_x = finder_tab_strip_x(cursor.0, rect, scale, rtl);
+    let width = (rect[2] - rect[0]) as f32 / scale;
+    let bar = f32::from(finder::TAB_BAR);
+    let strip_start = side_w.max(0.0).min(width);
+    let buttons = buttons.max(0.0);
+    let strip_end = (width - buttons).max(strip_start);
+    if snapped {
+        let max_x = if buttons > 0.0 { (strip_end + 16.0).min(width) } else { strip_end + 16.0 };
+        strip_x >= strip_start - 16.0 && strip_x < max_x && y >= -16.0 && y < bar + 20.0
+    } else {
+        strip_x >= strip_start && strip_x < strip_end && y >= 0.0 && y < bar
+    }
 }
 
 fn tab_column_snap_hit(
@@ -411,28 +464,39 @@ fn reorder_snapped_tab(snap: &mut SnappedTab, cursor: (i32, i32), cx: &mut App) 
     let Some(ws) = snap.ws.upgrade() else { return };
     let _ = snap.handle.update(cx, |_, w, cx| {
         snap.scale = w.scale_factor().max(0.01);
-        let rel_x = (cursor.0 - snap.rect[0]) as f32 / snap.scale;
         let rel_y = (cursor.1 - snap.rect[1]) as f32 / snap.scale;
         ws.update(cx, |ws, cx| {
-            if !tab_bar_can_reorder(cursor, snap.rect, snap.scale, ws.tab_bar_buttons_w, ws.tab_bar_h) {
+            let vertical = ws.tab_column_w(cx).is_some();
+            let finder_top = !vertical && ws.finder_window(cx);
+            let rtl = gpui::layout_rtl();
+            let can_reorder = if finder_top {
+                !finder_tab_buttons_hit(cursor, snap.rect, snap.scale, ws.tab_bar_buttons_w, ws.tab_bar_h, rtl)
+            } else {
+                tab_bar_can_reorder(cursor, snap.rect, snap.scale, ws.tab_bar_buttons_w, ws.tab_bar_h)
+            };
+            if !can_reorder {
                 return;
             }
+            let rel_x = if finder_top {
+                finder_tab_strip_x(cursor.0, snap.rect, snap.scale, rtl)
+            } else {
+                (cursor.0 - snap.rect[0]) as f32 / snap.scale
+            };
             let pinned = ws.tabs.iter().take_while(|t| t.pinned).count();
             let scroll = ws.tab_scroll.offset();
-            let slot = match ws.tab_column_w(cx) {
-                Some(_) => vtab_snap_slot(rel_y, f32::from(theme::titlebar_h()), ws.tabs.len(), Some(snap.tab_ix), pinned, f32::from(scroll.y)),
-                None => {
-                    tab_snap_slot_from_widths(
-                        rel_x,
-                        &ws.tab_widths,
-                        ws.tab_strip_start_x,
-                        ws.tab_strip_end_x,
-                        ws.tab_strip_gap,
-                        Some(snap.tab_ix),
-                        pinned,
-                        f32::from(scroll.x),
-                    )
-                }
+            let slot = if vertical {
+                vtab_snap_slot(rel_y, f32::from(theme::titlebar_h()), ws.tabs.len(), Some(snap.tab_ix), pinned, f32::from(scroll.y))
+            } else {
+                tab_snap_slot_from_widths(
+                    rel_x,
+                    &ws.tab_widths,
+                    ws.tab_strip_start_x,
+                    ws.tab_strip_end_x,
+                    ws.tab_strip_gap,
+                    Some(snap.tab_ix),
+                    pinned,
+                    f32::from(scroll.x),
+                )
             };
             if slot != snap.tab_ix && snap.tab_ix < ws.tabs.len() && slot < ws.tabs.len() {
                 ws.move_tab(snap.tab_ix, slot, w, cx);
@@ -690,7 +754,7 @@ fn show_tab_drag_popup(
                         let ws = t_ws.read(cx);
                         let keep = match ws.tab_column_w(cx) {
                             Some(column_w) => tab_column_snap_hit(c, r, scale, column_w, ws.tab_bar_buttons_w, ws.tab_bar_h, true),
-                            None if ws.finder_window(cx) => finder_tab_snap_hit(c, r, scale, ws.tab_bar_buttons_w, ws.tabs.len() > 1, true),
+                            None if ws.finder_window(cx) => finder_tab_snap_hit(c, r, scale, ws.tab_bar_side_w, ws.tab_bar_buttons_w, gpui::layout_rtl(), true),
                             None => tab_bar_snap_hit(c, r, scale, ws.tab_bar_buttons_w, true),
                         };
                         if keep {
@@ -725,17 +789,22 @@ fn show_tab_drag_popup(
                     });
                     if let Some((t_handle, t_ws_weak, t_ws, t_scale)) = target {
                         let column_w = t_ws.read(cx).tab_column_w(cx);
-                        let (buttons_w, bar_h) = {
+                        let (finder_top, side_w, buttons_w, bar_h) = {
                             let ws = t_ws.read(cx);
-                            (ws.tab_bar_buttons_w, ws.tab_bar_h)
+                            (column_w.is_none() && ws.finder_window(cx), ws.tab_bar_side_w, ws.tab_bar_buttons_w, ws.tab_bar_h)
                         };
+                        let rtl = gpui::layout_rtl();
                         let over_tabs = match column_w {
                             Some(w) => tab_column_snap_hit(c, r, t_scale, w, buttons_w, bar_h, false),
-                            None if t_ws.read(cx).finder_window(cx) => finder_tab_snap_hit(c, r, t_scale, buttons_w, t_ws.read(cx).tabs.len() > 1, false),
+                            None if finder_top => finder_tab_snap_hit(c, r, t_scale, side_w, buttons_w, rtl, false),
                             None => tab_bar_snap_hit(c, r, t_scale, buttons_w, false),
                         };
                         if over_tabs {
-                            let rel_x = (c.0 - r[0]) as f32 / t_scale;
+                            let rel_x = if finder_top {
+                                finder_tab_strip_x(c.0, r, t_scale, rtl)
+                            } else {
+                                (c.0 - r[0]) as f32 / t_scale
+                            };
                             let rel_y = (c.1 - r[1]) as f32 / t_scale;
                             let loc_clone = loc.clone();
                             let snap_info = t_handle
@@ -1224,9 +1293,11 @@ pub struct Workspace {
     tab_strip_start_x: f32,
     tab_strip_end_x: f32,
     tab_strip_gap: f32,
-    /// Last rendered width (logical px) of the right-side caption buttons on Windows (`0` in full screen), and drawn title bar height.
+    /// Last rendered width (logical px) of the right-side caption buttons on Windows (`0` in full screen), drawn title bar height,
+    /// and full-height sidebar width beside the Finder top tab row.
     tab_bar_buttons_w: f32,
     tab_bar_h: f32,
+    tab_bar_side_w: f32,
     /// True while a tab dragged from another RustyFiles window is hovering over this window's body.
     ext_tab_drag_over: bool,
     tab_strip_w: f32,
@@ -1284,6 +1355,8 @@ pub struct Workspace {
     /// The address box's width for the path as last laid out (logical px; 0 before the first layout): what the breadcrumb folds its
     /// leading folders to fit (issue 164: a guess from the window's width folded them with room to spare).
     crumb_room: std::rc::Rc<std::cell::Cell<f32>>,
+    /// Each dual-pane path strip's measured width for steps (logical px; 0 before first layout).
+    pane_strip_room: [std::rc::Rc<std::cell::Cell<f32>>; 2],
     /// HyperDownload is installed: the sidebar has its row (looked at on start and when the Add-ons page changes something).
     hd_installed: bool,
     /// The tab being opened now stays a single pane whatever "Open new tabs in dual pane" says (`open_tab_selecting`).
@@ -3398,6 +3471,7 @@ impl Workspace {
             tab_strip_gap: 4.0,
             tab_bar_buttons_w: titlebar_buttons_width(false),
             tab_bar_h: f32::from(theme::titlebar_h()),
+            tab_bar_side_w: 0.,
             ext_tab_drag_over: false,
             tab_strip_w: 0.,
             tab_anim: None,
@@ -3428,6 +3502,7 @@ impl Workspace {
             picker_size_gen: 0,
             viewport_w: 1300.,
             crumb_room: Default::default(),
+            pane_strip_room: [Default::default(), Default::default()],
             hd_installed: crate::addons::installed(crate::hyperdownload::ID).is_some(),
             single_pane_once: false,
             hd_seen: crate::addons::CHANGES.load(std::sync::atomic::Ordering::Relaxed),
@@ -3515,7 +3590,9 @@ impl Workspace {
         }
         if self.picker.is_some() {
             self.preview_open = v;
-            crate::settings::update(cx, |s| s.picker_preview_open = v);
+            if !self.finder_chrome(cx) {
+                crate::settings::update(cx, |s| s.picker_preview_open = v);
+            }
             cx.notify();
         } else {
             self.preview_open = v;
@@ -3581,11 +3658,20 @@ impl Workspace {
             .detach();
         })
         .detach();
-        // the preview pane helps picking (Windows' dialogs have one too): on until it is closed in a dialog, which the next dialogs
-        // remember (issue 87); the sidebar starts as a strip of icons (it opens over the list while hovered)
-        self.preview_open = cx.global::<crate::settings::Settings>().picker_preview_open;
+        // the preview pane helps picking (Windows' dialogs have one too): in Finder look it follows `preview_open`
+        // and starts with the full named sidebar; in Explorer/compact look it keeps `picker_preview_open` / `picker_sidebar_rail`.
+        let finder = self.finder_chrome(cx);
+        self.preview_open = if finder {
+            cx.global::<crate::settings::Settings>().preview_open
+        } else {
+            cx.global::<crate::settings::Settings>().picker_preview_open
+        };
         self.details_open = false;
-        self.sidebar_rail = cx.global::<crate::settings::Settings>().picker_sidebar_rail;
+        self.sidebar_rail = if finder {
+            false
+        } else {
+            cx.global::<crate::settings::Settings>().picker_sidebar_rail
+        };
         // closing the window (X, Alt+F4) cancels; it is not the user's session
         let ws = cx.entity().downgrade();
         // A second registration replaces the one from `Workspace::new` (GPUI keeps one should-close callback per window),
@@ -3634,6 +3720,10 @@ impl Workspace {
 
     pub(crate) fn active_view(&self) -> Entity<FolderView> {
         self.active_tab().clone()
+    }
+
+    pub(crate) fn preview_open_now(&self) -> bool {
+        self.preview_open
     }
 
     /// Settings → "dual_pane_tab_card": the pointer came onto (`on`) or left a dual-pane tab (`key`: its left pane). Coming from
@@ -3929,7 +4019,7 @@ impl Workspace {
         if self.editing_address {
             self.finish_address_edit();
         }
-        let top_tabs = !self.tabs_vertical && (!self.finder_window(cx) || self.tabs.len() > 1);
+        let top_tabs = !self.tabs_vertical;
         match next_ring(here, forward, top_tabs, tree.is_some(), places, dual) {
             Ring::Tabs => {
                 self.tabbar_cursor = self.active;
@@ -4081,6 +4171,9 @@ impl Workspace {
             // (and for the front: the new tab is the one shown)
             FolderEvent::OpenInFrontTab(loc) => this.open_tab_beside(loc.clone(), None, true, window, cx),
             FolderEvent::OpenInNewWindow(loc) => {
+                if this.picker.is_some() {
+                    return;
+                }
                 let loc = loc.clone();
                 let mut b = window.bounds();
                 b.origin.x += px(36.);
@@ -4161,6 +4254,9 @@ impl Workspace {
             FolderEvent::FtpQuestion(q) => crate::ftp_ask::ask(q.clone(), emitter.downgrade(), window, cx),
             FolderEvent::BulkRename(paths) => this.open_bulk_rename(paths.clone(), window, cx),
             FolderEvent::AddToShelf(paths) => {
+                if this.picker.is_some() {
+                    return;
+                }
                 let paths = paths.clone();
                 this.shelf.update(cx, |s, cx| {
                     s.add(paths, cx);
@@ -5647,6 +5743,9 @@ impl Workspace {
     }
 
     fn navigate(&mut self, loc: Location, window: &mut Window, cx: &mut Context<Self>) {
+        if self.picker.is_some() && matches!(loc, Location::Settings | Location::RecycleBin) {
+            return;
+        }
         if matches!(loc, Location::Settings) && let Some(ix) = self.settings_tab_elsewhere(cx) {
             self.activate(ix, window, cx);
             return;
@@ -6461,33 +6560,69 @@ impl Workspace {
         crate::fluent_menu::is_open(cx) || crate::flyout::is_open(cx) || self.ops.read(cx).open
     }
 
-    fn finder_window(&self, cx: &App) -> bool {
+    /// True when the window uses the Finder look (main windows and Open/Save pickers; false in Explorer look and compact mode).
+    fn finder_chrome(&self, cx: &App) -> bool {
         let prefs = cx.global::<crate::settings::Settings>();
-        !prefs.windows_file_explorer_theme && !prefs.compact_window && self.compact.is_none() && self.picker.is_none()
+        !prefs.windows_file_explorer_theme && !prefs.compact_window && self.compact.is_none()
+    }
+
+    fn finder_window(&self, cx: &App) -> bool {
+        self.finder_chrome(cx) && self.picker.is_none()
     }
 
     fn render_finder_tabs(&mut self, p: &Palette, side_used: f32, window: &Window, cx: &mut Context<Self>) -> Option<AnyElement> {
-        self.tab_bar_buttons_w = if cfg!(target_os = "windows") && !window.is_fullscreen() { 46. * 3. } else { 0. };
-        self.tab_bar_h = f32::from(finder::TOOLBAR);
-        self.tab_strip_start_x = side_used;
-        self.tab_strip_end_x = side_used;
-        if self.tabs_vertical || self.tabs.len() < 2 {
+        let is_picker = self.picker.is_some();
+        let caption_w = if cfg!(target_os = "windows") && !window.is_fullscreen() {
+            if is_picker { FINDER_TAB_CAPTION_BTN_W } else { FINDER_TAB_CAPTION_BTN_W * 3. }
+        } else {
+            0.
+        };
+        self.tab_bar_buttons_w = caption_w;
+        self.tab_bar_side_w = side_used;
+        if self.tabs_vertical {
+            // When tabs stand vertically, the toolbar below becomes the title bar and carries the caption buttons.
+            self.tab_bar_h = f32::from(finder::TOOLBAR);
+            self.tab_strip_start_x = side_used;
+            self.tab_strip_end_x = side_used;
             self.tab_widths.clear();
             return None;
         }
-        let width = (self.viewport_w - side_used - 40. - 8. - 32. - 4.).max(0.);
-        self.tab_strip_start_x = side_used + 22.;
-        self.tab_strip_end_x = self.tab_strip_start_x + width;
-        self.tab_strip_gap = 0.;
-        let (tabs, plus) = self.render_top_tab_strip(p, width, 0., window, cx);
-        Some(h_flex().id("finder-tabs").h(px(42.)).flex_shrink_0().min_w_0().items_center()
-            .px(px(20.)).pt(px(2.)).pb(px(8.)).gap(px(8.))
-            .child(tabs).child(plus)
+        self.tab_bar_h = f32::from(finder::TAB_BAR);
+        if let Some(pk) = self.picker.clone().filter(|_| self.tabs.len() == 1) {
+            self.tab_strip_start_x = side_used;
+            self.tab_strip_end_x = side_used;
+            self.tab_widths.clear();
+            let body = h_flex().id("finder-picker-title").w_full().h_full().min_w_0().items_center()
+                .pl(px(FINDER_TAB_LEAD_PAD))
+                .pr(px(12.))
+                .child(crate::picker::finder_title_content(&pk, p))
+                .child(div().flex_1().min_w(px(24.)).h_full());
+            return Some(p.finder_dialog_title_bar(finder::TAB_BAR, px(FINDER_TAB_CAPTION_BTN_W), body).into_any_element());
+        }
+        let content_w = (self.viewport_w - side_used - caption_w).max(0.);
+        let drag_w = if content_w >= FINDER_TAB_DRAG_FROM_W { FINDER_TAB_DRAG_W } else { 0. };
+        let avail_tabs_w = (content_w - FINDER_TAB_LEAD_PAD - FINDER_TAB_PLUS_GAP - FINDER_TAB_PLUS_SIZE - drag_w).max(0.);
+        let start_x = side_used + FINDER_TAB_LEAD_PAD;
+        self.tab_strip_start_x = start_x;
+        self.tab_strip_gap = FINDER_TAB_GAP;
+        let (tabs, plus) = self.render_top_tab_strip(p, avail_tabs_w, FINDER_TAB_GAP, window, cx);
+        self.tab_strip_end_x = finder_tab_strip_end_x(start_x, FINDER_TAB_GAP, avail_tabs_w, &self.tab_widths);
+        let body = h_flex().id("finder-tabs").w_full().h_full().min_w_0().items_center()
+            .pl(px(FINDER_TAB_LEAD_PAD))
+            .child(div().flex_shrink(1.).min_w_0().max_w(px(avail_tabs_w)).h_full().flex().items_center().child(tabs))
+            .child(plus)
+            // Keep bare drag space after "+" so the window stays movable and double-click maximises.
+            .child(div().flex_1().min_w(px(drag_w)).h_full())
             .on_drop(cx.listener(|this, drag: &TabDrag, window, cx| {
                 hide_tab_drag_popup(cx);
                 let last = this.tabs.len().saturating_sub(1);
                 this.move_tab(drag.ix, last, window, cx);
-            })).into_any_element())
+            }));
+        if is_picker {
+            Some(p.finder_dialog_title_bar(finder::TAB_BAR, px(FINDER_TAB_CAPTION_BTN_W), body).into_any_element())
+        } else {
+            Some(p.finder_title_bar(finder::TAB_BAR, px(FINDER_TAB_CAPTION_BTN_W), body).into_any_element())
+        }
     }
 
     /// The strip of tabs across the title bar (issue 1790: not built while the tabs stand in the column at the left).
@@ -6499,7 +6634,7 @@ impl Workspace {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> (AnyElement, AnyElement) {
-        let finder_tabs = self.finder_window(cx);
+        let finder_tabs = self.finder_chrome(cx);
         let popups_open = self.popups_open(cx);
         let mut tabs = h_flex()
             .id("tabs")
@@ -6515,8 +6650,7 @@ impl Workspace {
             .pl(px(control_margin))
             .overflow_x_scroll()
             .track_scroll(&self.tab_scroll)
-            .when(finder_tabs, |d| d.flex_1().h(px(32.)).items_center().px(px(2.))
-                .rounded_full().bg(p.finder_track()))
+            .when(finder_tabs, |d| d.items_center().pl(px(0.)))
             // Keep TitleBar's WindowControlArea::Drag from making tabs HTCAPTION on Windows (which skips SetCapture and breaks tab drag-out).
             .occlude();
         if should_scroll_active_tab(self.tab_scrolled_to, self.active, self.tab_strip_w, tab_strip_w) {
@@ -6544,7 +6678,7 @@ impl Workspace {
             .collect();
         let pinned_total: f32 = self.tabs.iter().zip(&pinned_ws).filter(|(t, _)| t.pinned).map(|(_, w)| w + control_margin).sum();
         let tab_w = if finder_tabs {
-            (tab_strip_w / self.tabs.len().max(1) as f32).max(44.)
+            finder_tab_width((tab_strip_w - pinned_total).max(0.), self.tabs.len().saturating_sub(pinned_n), control_margin)
         } else {
             equal_tab_width((tab_strip_w - pinned_total).max(0.), self.tabs.len().saturating_sub(pinned_n), control_margin)
         };
@@ -6573,7 +6707,7 @@ impl Workspace {
             .then(|| self.tabbar_cursor.min(self.tabs.len().saturating_sub(1)));
         // Maximized: the strip above the tabs is theirs (Settings > "Tabs reach the top of the screen"), so the pointer thrown to the top
         // edge lands on a tab, as in browsers. How high that strip is: the row's height less the tab and the 2 px under it.
-        let reach_top = window.is_maximized() && !self.finder_window(cx) && cx.global::<crate::settings::Settings>().tabs_reach_top;
+        let reach_top = window.is_maximized() && !self.finder_chrome(cx) && cx.global::<crate::settings::Settings>().tabs_reach_top;
         let row_h = f32::from(theme::titlebar_h());
         // tabs of folders with the same name: each gets a folder above it that tells them apart (issue 243)
         let hints = tab_hints(&self.tabs.iter().map(|t| t.view().read(cx).location().path().map(Path::to_path_buf)).collect::<Vec<_>>());
@@ -6596,7 +6730,7 @@ impl Workspace {
             let term_dir = tab_terminal.then(|| tab_terminal_dir(&location)).flatten().filter(|_| !pinned);
             // A path on a tab is shortened from the front by hand (issue 3323): the text layout only cuts at the end, which hid
             // the folder the tab is in and left tabs under one parent reading the same.
-            let outer_w = if finder_tabs { tab_w } else if pinned { pinned_ws[i] } else if fit_names { TAB_MAX_W } else { tab_w };
+            let outer_w = if finder_tabs { if pinned { pinned_ws[i] } else { tab_w } } else if pinned { pinned_ws[i] } else if fit_names { TAB_MAX_W } else { tab_w };
             // the room after the title of a tab with no button at its end (see TAB_END_ROOM)
             let end_room = if !close_buttons && !pinned && term_dir.is_none() { TAB_END_ROOM } else { 0. };
             let chrome_w = TAB_CHROME_W - if close_buttons && !pinned { 0. } else { TAB_CLOSE_W } + end_room - if roomy { 0. } else { 22. } + if term_dir.is_some() && roomy { TAB_TERMINAL_W } else { 0. };
@@ -6627,7 +6761,7 @@ impl Workspace {
                 Some((l, r, _)) => format!("{l} | {r}").into(),
                 None => path_title.clone().unwrap_or_else(|| title.clone().into()),
             };
-            let tab_w = if finder_tabs { tab_w } else if pinned {
+            let tab_w = if finder_tabs { if pinned { pinned_ws[i] } else { tab_w } } else if pinned {
                 pinned_ws[i]
             } else if fit_names {
                 let measured = match &hint {
@@ -6676,7 +6810,7 @@ impl Workspace {
             }
             // (one closed shape over glass too: a selected tab open at its bottom looked cut off where nothing under the strip
             // continued it, the owner, 2026-12-25, as issue 168 said of the plain one)
-            let tab_h = 28.;
+            let tab_h = if finder_tabs { 32. } else { 28. };
             let drag = TabDrag {
                 ix: i,
                 title: shown.clone(),
@@ -6718,8 +6852,11 @@ impl Workspace {
                     .rounded(if windows_theme { theme::RADIUS } else { px(7.) })
                     .mb(px(2.))
                     .text_sm()
-                    .when(finder_tabs, |d| d.relative().h(px(28.)).rounded_full().mb(px(0.)).gap(px(4.))
-                        .px(px(10.)).text_size(px(12.5)).font_weight(FontWeight::MEDIUM)
+                    .when(finder_tabs, |d| d.relative().h(px(tab_h)).rounded(px(8.)).mb(px(0.))
+                        .gap(px(if tab_w < 110. { 4. } else { 6. }))
+                        .pl(px(if tab_w < 110. { 8. } else { 10. })).pr(px(6.))
+                        .text_size(px(12.5)).font_weight(FontWeight::MEDIUM)
+                        .when(pinned && !named_pin, |d| d.px(px(0.)).justify_center())
                         .when(!active, |d| d.active(|s| s.bg(p.finder_control_strong()))))
                     // while the tab moves (tabs open or close beside it, the window is resized) the scene paints the fill itself: the
                     // engine's lens would trail the tab (see glass::LensPhase)
@@ -6756,7 +6893,7 @@ impl Workspace {
                         d.relative().child(
                             div()
                                 .absolute()
-                                .right_0()
+                                .right(px(if finder_tabs { -(FINDER_TAB_GAP * 0.5 + 0.5) } else { 0. }))
                                 .top(px((tab_h - 16.) / 2.))
                                 .w(px(thickness))
                                 .h(px(16.))
@@ -6767,12 +6904,13 @@ impl Workspace {
                     })
                     // the ring of Tab's round on the tab bar: laid over the tab, not a border of it, so nothing in it moves
                     .when(ringed == Some(i), |d| {
-                        d.child(div().absolute().inset_0().rounded(if finder_tabs { px(99.) } else { theme::RADIUS }).border_2().border_color(p.accent))
+                        d.child(div().absolute().inset_0().rounded(if finder_tabs { px(8.) } else { theme::RADIUS }).border_2().border_color(p.accent))
                     })
                     // a narrow tab gives its icon's room to its name (issue 279: at the narrowest a tab showed only its icon and "…";
                     // the path is in its tip)
-                    .when(finder_tabs && pinned, |d| {
-                        d.justify_center().child(places::finder_sidebar_icon(icon, p.text_secondary, icon::SM))
+                    .when(finder_tabs && (pinned || tab_w >= 96.), |d| {
+                        d.child(div().flex_shrink_0().flex().items_center()
+                            .child(places::finder_sidebar_icon(icon, if active { p.text } else { p.text_secondary }, icon::SM)))
                     })
                     .when(!finder_tabs && roomy, |d| {
                         d.child(match shell_tab_icon {
@@ -6790,10 +6928,6 @@ impl Workspace {
                             .overflow_hidden()
                             .whitespace_nowrap()
                             .text_ellipsis()
-                            .when(finder_tabs, |d| d.text_center()
-                                .when(close_buttons && !pinned && active, |d| d.px(px(14.)))
-                                .when(close_buttons && !pinned && !active, |d|
-                                    d.group_hover("tab", |s| s.px(px(14.)))))
                             .when(pinned && !named_pin, |d| d.hidden())
                             .when(path_title.is_some(), |d| d.text_xs())
                             .map(|d| match hint.clone() {
@@ -6862,18 +6996,18 @@ impl Workspace {
                     .when(close_buttons && !pinned, |d| {
                         let close = div()
                             .id(("tab-close", i))
-                            .size(px(if finder_tabs { 18. } else { 20. }))
+                            .size(px(20.))
                             .flex_shrink_0()
                             .flex()
                             .items_center()
                             .justify_center()
                             .map(|d| if windows_theme { d.rounded(theme::RADIUS_SM) } else { d.rounded_full() })
-                            // Finder: left end, 18 px round, on selected and hovered tabs only; Explorer: every tab while there is room
+                            // Finder: right end, visible on active and hovered tabs only; Explorer: every tab while there is room
                             .when(finder_tabs && !active, |d| d.invisible())
                             .when(!finder_tabs && !roomy && !active, |d| d.invisible())
-                            .group_hover("tab", |s| if finder_tabs && !active { s.visible().bg(p.divider) } else { s.visible() })
-                            .hover(|s| s.bg(p.pressed))
-                            .child(Icon::new(L::X).size(if finder_tabs { px(11.) } else { icon::XS }))
+                            .group_hover("tab", |s| s.visible())
+                            .hover(|s| s.bg(if finder_tabs { p.finder_control_strong() } else { p.pressed }))
+                            .child(Icon::new(L::X).size(icon::XS))
                             // the press stays with the x: the tab's own press would bring the tab forward first, so closing a tab in the
                             // back showed it for a moment (#145)
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -6881,11 +7015,7 @@ impl Workspace {
                                 cx.stop_propagation();
                                 this.close_tab(i, window, cx);
                             }));
-                        if finder_tabs {
-                            d.child(div().absolute().left(px(5.)).top_0().bottom_0().flex().items_center().child(close))
-                        } else {
-                            d.child(close)
-                        }
+                        d.child(close)
                     })
                     .on_mouse_down(
                         MouseButton::Left,
@@ -7008,8 +7138,10 @@ impl Workspace {
             .size(px(TITLEBAR_NEW_TAB_SIZE))
             // (level with the tabs and the tab actions button in both looks: issue 168)
             .mb(px(2.))
-            .when(finder_tabs, |d| d.size(px(32.)).rounded_full().mb(px(0.)).ml(px(0.))
+            .when(finder_tabs, |d| d.size(px(FINDER_TAB_PLUS_SIZE)).rounded_full().mb(px(0.)).ml(px(FINDER_TAB_PLUS_GAP))
                 .bg(p.finder_control())
+                .cursor_pointer()
+                .occlude()
                 .active(|s| s.bg(p.finder_control_strong())))
             .flex()
             .items_center()
@@ -8445,9 +8577,19 @@ impl Workspace {
             let target = t_ws.as_ref().and_then(|t_ws| {
                 let scale = snap.handle.update(cx, |_, w, _| w.scale_factor().max(0.01)).ok()?;
                 let ws = t_ws.read(cx);
-                Some((scale, ws.tab_column_w(cx).is_some(), ws.tab_bar_buttons_w, ws.tab_bar_h, ws.tab_strip_end_x))
+                let vertical = ws.tab_column_w(cx).is_some();
+                let finder_top = !vertical && ws.finder_window(cx);
+                Some((scale, vertical, finder_top, ws.tab_bar_buttons_w, ws.tab_bar_h, ws.tab_strip_end_x))
             });
-            let action = snapped_tab_release_action(release_screen, snap_rect, target);
+            let action = match (release_screen, snap_rect, target) {
+                (Some(cursor), Some(rect), Some((scale, false, true, buttons_w, bar_h, strip_end_x))) => {
+                    finder_tab_release_action(cursor, rect, scale, buttons_w, bar_h, true, strip_end_x, gpui::layout_rtl())
+                }
+                (cursor, rect, Some((scale, vertical, false, buttons_w, bar_h, strip_end_x))) => {
+                    snapped_tab_release_action(cursor, rect, Some((scale, vertical, buttons_w, bar_h, strip_end_x)))
+                }
+                _ => TabReleaseAction::Cancel,
+            };
             match action {
                 TabReleaseAction::Cancel => {
                     revert_snapped_tab(snap, cx);
@@ -8510,16 +8652,31 @@ impl Workspace {
                     Some((handle, ws, t_scale)) => {
                         let Some(r) = under_rect else { return };
                         let target_ws = ws.read(cx);
-                        if tab_release_action(
-                            at,
-                            r,
-                            t_scale,
-                            target_ws.tab_column_w(cx).is_some(),
-                            target_ws.tab_bar_buttons_w,
-                            target_ws.tab_bar_h,
-                            false,
-                            target_ws.tab_strip_end_x,
-                        ) == TabReleaseAction::Cancel
+                        let vertical = target_ws.tab_column_w(cx).is_some();
+                        let release_action = if !vertical && target_ws.finder_window(cx) {
+                            finder_tab_release_action(
+                                at,
+                                r,
+                                t_scale,
+                                target_ws.tab_bar_buttons_w,
+                                target_ws.tab_bar_h,
+                                false,
+                                target_ws.tab_strip_end_x,
+                                gpui::layout_rtl(),
+                            )
+                        } else {
+                            tab_release_action(
+                                at,
+                                r,
+                                t_scale,
+                                vertical,
+                                target_ws.tab_bar_buttons_w,
+                                target_ws.tab_bar_h,
+                                false,
+                                target_ws.tab_strip_end_x,
+                            )
+                        };
+                        if release_action == TabReleaseAction::Cancel
                         {
                             return;
                         }
@@ -8682,6 +8839,8 @@ impl Workspace {
             self.active_tab().clone().update(cx, |v, cx| v.bin_view(cx)).update(cx, |v, cx| v.search_box(window, cx))
         });
         let suggestions = if bin_search.is_some() { None } else if searching { self.render_search_history(p, cx) } else { self.render_suggestions(p, cx) };
+        let breadcrumb: Option<AnyElement> = (finder_mode && !searching && !self.editing_address)
+            .then(|| self.render_breadcrumb(&loc, true, p, window, cx).into_any_element());
         let field: AnyElement = if let Some(search) = &bin_search {
             crate::text_menu::bin_search(search, p).into_any_element()
         } else if searching {
@@ -8760,7 +8919,7 @@ impl Workspace {
             .pr_1()
             .gap_1()
             .items_center()
-            .rounded(if finder_mode { px(99.) } else { theme::RADIUS })
+            .rounded(if finder_mode && searching { px(99.) } else if finder_mode { px(8.) } else { theme::RADIUS })
             .bg({
                 let base = if finder_mode { p.finder_control() } else { p.address_bar_fill() };
                 if !finder_mode && cx.global::<crate::settings::Settings>().accent_address_bar { theme::wash(base, p.accent, theme::accent_wash_amount(p)) } else { base }
@@ -8822,7 +8981,8 @@ impl Workspace {
             }));
 
         if finder_mode {
-            return self.render_finder_toolbar(available_width, sidebar_visible, show_commands, settings_title, p, window, cx, omnibar.into_any_element());
+            let crumb = breadcrumb.unwrap_or_else(|| self.render_breadcrumb(&loc, true, p, window, cx).into_any_element());
+            return self.render_finder_toolbar(available_width, sidebar_visible, show_commands, settings_title, p, window, cx, omnibar.into_any_element(), crumb);
         }
 
         let nav_px = chrome.nav_button_px;
@@ -9592,11 +9752,31 @@ impl Workspace {
             .into_any_element()
     }
 
-    fn render_breadcrumb(&mut self, loc: &Location, footer: bool, p: &Palette, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    fn render_breadcrumb(&mut self, loc: &Location, finder_bar: bool, p: &Palette, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let drop_bg = p.selection;
+        let seg_h = px(if finder_bar { 26. } else { CRUMB_H });
+        let seg_radius = px(if finder_bar { 5. } else { f32::from(theme::RADIUS_SM) });
+        let pair_hover = if finder_bar { if p.dark { p.finder_control() } else { p.finder_segment() } } else { p.hover };
+        let part_hover = if finder_bar { p.finder_control_strong() } else { p.hover };
+        let crumb_font = if finder_bar { px(13.) } else { px(f32::from(window.rem_size()) * 0.875) };
+        let real_names = cx.global::<crate::settings::Settings>().address_real_names;
+        let this_pc_opens_home = cx.global::<crate::settings::Settings>().this_pc_opens_home;
+        let this_pc_target = if this_pc_opens_home { Location::Home } else { Location::this_pc() };
+        let this_pc_label = t!("Bu bilgisayar").to_string();
+        let kind = classify_crumb(loc);
+        let is_cloud_or_ftp = kind == CrumbKind::CloudOrFtp;
+        let is_empty_search = matches!(loc, Location::Search { root, .. } if root.as_os_str().is_empty());
+        let under_this_pc = finder_bar && kind == CrumbKind::UnderThisPc;
+        let is_shell = kind == CrumbKind::Shell;
+        let is_this_pc = loc.is_this_pc();
+        let is_pathless = finder_bar && kind == CrumbKind::Pathless;
         // (the row fills the box; its own width, measured as it is laid out, is the room the segments have)
         let room = self.crumb_room.clone();
-        let mut row = h_flex().flex_1().min_w_0().relative().gap_0p5().items_center().map(|d| if footer { d.text_size(finder::LABEL).text_color(p.text_secondary) } else { d.text_sm() }).overflow_hidden().child(
+        let mut row = h_flex().flex_1().min_w_0().relative()
+            .gap(px(if finder_bar { 0. } else { 2. }))
+            .items_center()
+            .map(|d| if finder_bar { d.text_size(crumb_font).text_color(p.text_secondary) } else { d.text_sm() })
+            .overflow_hidden().child(
             canvas(
                 move |bounds, window, _| {
                     let w = f32::from(bounds.size.width);
@@ -9610,8 +9790,25 @@ impl Workspace {
             .absolute()
             .size_full(),
         );
-        let crumbs: Vec<(String, Location)> = match loc {
-            Location::Path(path) | Location::Search { root: path, .. } => breadcrumbs(path, cx.global::<crate::settings::Settings>().address_real_names),
+        let mut crumbs: Vec<(String, Location)> = match loc {
+            Location::Path(path) | Location::Search { root: path, .. } => {
+                if is_empty_search {
+                    vec![(self.active_tab().read(cx).title(cx), loc.clone())]
+                } else {
+                    let mut list = breadcrumbs(path, real_names);
+                    // Show Explorer-style drive names (e.g. "Local Disk (C:)") in the Finder breadcrumb unless raw names are asked for.
+                    if finder_bar && !real_names && !is_cloud_or_ftp
+                        && let Some((_, Location::Path(root))) = list.first()
+                        && let Some(drive) = cached_local_drive(root, &self.places.read(cx).drives)
+                    {
+                        list[0].0 = crate::places::drive_name(drive);
+                    }
+                    if under_this_pc {
+                        list.insert(0, (this_pc_label.clone(), this_pc_target.clone()));
+                    }
+                    list
+                }
+            }
             // the shell's own name for the folder (the location may carry none)
             Location::Shell { .. } => {
                 let tab = self.active_tab().read(cx);
@@ -9628,58 +9825,80 @@ impl Workspace {
             Location::Tag(_) => vec![(self.active_tab().read(cx).title(cx), loc.clone())],
             other => vec![(crate::i18n::td(&other.title()), other.clone())],
         };
-        // Too long for the address box: hide leading segments after the drive behind "…"
+        let cloud_root = is_cloud_or_ftp.then(|| crumbs.first().map(|(_, target)| target.clone())).flatten();
+        // Too long for the address box: hide leading segments after the drive (or This PC) behind "…"
         // (the current folder must stay visible). Each name is measured as it is drawn: counting
         // letters at one width let wide letters through at half their size and the last folder
         // was cut (issue 895).
         let measured = self.crumb_room.get();
         let budget = if measured > 0. { measured } else { self.viewport_w - 260. - 4. * 36. - 9. * 36. - 90. };
-        let sm = if footer { finder::LABEL } else { px(f32::from(window.rem_size()) * 0.875) };
         let font = window.text_style().font();
         let ts = window.text_system();
-        let est = |l: &str| {
-            let run = TextRun { len: l.len(), font: font.clone(), color: Hsla::default(), background_color: None, underline: None, strikethrough: None };
-            crumb_width(f32::from(ts.layout_line(l, sm, &[run], None).width))
+        // (the folder shown is drawn heavier than the ones above it, and measured so: at their weight it was a few pixels short and
+        // lost its last letters with room to spare)
+        let est_text = |l: &str, shown: bool| {
+            let mut font = font.clone();
+            if shown && finder_bar {
+                font.weight = FontWeight::MEDIUM;
+            }
+            let run = TextRun { len: l.len(), font, color: Hsla::default(), background_color: None, underline: None, strikethrough: None };
+            f32::from(ts.layout_line(l, crumb_font, &[run], None).width).ceil() + if finder_bar { 1. } else { 0. }
         };
-        let mut crumbs = crumbs;
         let mut hidden: Option<Location> = None;
-        while crumbs.len() > 2 && crumbs.iter().map(|(l, _)| est(l)).sum::<f32>() + 60. > budget {
-            let (_, loc) = crumbs.remove(1);
-            hidden = Some(loc);
+        let show_pc_prefix = finder_bar && (under_this_pc || is_shell || is_cloud_or_ftp);
+        let pc_w = if !show_pc_prefix { 0. } else if is_cloud_or_ftp || is_this_pc { 28. } else { 48. };
+        let sum_crumbs = |cs: &[(String, Location)]| {
+            let len = cs.len();
+            cs.iter().enumerate().map(|(i, (l, target))| {
+                let text_w = est_text(l, i + 1 == len);
+                if finder_bar {
+                    let is_last = i + 1 == len;
+                    let is_this_pc_seg = target.is_this_pc() || (under_this_pc && i == 0);
+                    let sep_w = if finder_crumb_has_trailing_sep(is_pathless, is_cloud_or_ftp, target.path().is_some(), is_this_pc_seg, is_last) { 18. } else { 0. };
+                    text_w + 14. + sep_w
+                } else {
+                    crumb_width(text_w)
+                }
+            }).sum::<f32>()
+        };
+        if finder_bar {
+            // Only reserve room for "…" once the full path actually overflows.
+            if sum_crumbs(&crumbs) + pc_w > budget {
+                let ellipsis_w = 38.;
+                while crumbs.len() > 2 && sum_crumbs(&crumbs) + pc_w + ellipsis_w > budget {
+                    let (_, removed) = crumbs.remove(1);
+                    hidden = Some(removed);
+                }
+            }
+        } else {
+            while crumbs.len() > 2 && sum_crumbs(&crumbs) + 60. > budget {
+                let (_, removed) = crumbs.remove(1);
+                hidden = Some(removed);
+            }
+        }
+        // In a very narrow Finder bar, fold "This PC" into "…" too so the current folder stays visible.
+        let mut folded_first = false;
+        let ellipsis_w = if hidden.is_some() { 38. } else { 0. };
+        if under_this_pc && crumbs.len() == 2 && sum_crumbs(&crumbs) + pc_w + ellipsis_w > budget {
+            let (_, removed) = crumbs.remove(0);
+            if hidden.is_none() {
+                hidden = Some(removed);
+            }
+            folded_first = true;
         }
         let n = crumbs.len();
         let windows_theme = cx.global::<crate::settings::Settings>().windows_file_explorer_theme;
-        let home_icon = (!footer).then(|| div()
-            .id("crumb-home")
-            .role(Role::Button)
-            .aria_label(crate::i18n::td(&Location::Home.title()).to_string())
-            // every part of the path is as tall as the row's text parts, so the whole of what lights up can be clicked
-            .h(px(CRUMB_H))
-            .flex()
-            .items_center()
-            .px_1()
-            .rounded(theme::RADIUS_SM)
-            .hover(|s| s.bg(p.hover))
-            .child(if windows_theme {
-                crate::icons::windows_home_icon(icon::SM)
-            } else {
-                Icon::new(L::House).size(icon::SM).text_color(p.text_secondary).into_any_element()
-            })
-            .on_click(cx.listener(|this, _, window, cx| {
-                cx.stop_propagation();
-                this.navigate(Location::Home, window, cx);
-            })));
-        row = row.children(home_icon);
-        let chevron = |id: (&'static str, usize), dir: Option<PathBuf>, p: &Palette, cx: &mut Context<Self>| {
+        let chevron = |id: (&'static str, usize), dir: Option<PathBuf>, in_pair: bool, p: &Palette, cx: &mut Context<Self>| {
             let cloud = loc.cloud_address().is_some();
             div()
                 .id(id)
-                .h(px(CRUMB_H))
+                .h(seg_h)
                 .flex()
                 .items_center()
-                .px_0p5()
-                .rounded(theme::RADIUS_SM)
-                .hover(|s| s.bg(p.hover))
+                .justify_center()
+                .when(finder_bar, |d| d.w(px(18.)).flex_shrink_0().rounded(seg_radius).cursor_pointer())
+                .when(!finder_bar, |d| d.px_0p5().rounded(theme::RADIUS_SM))
+                .hover(move |s| s.bg(if in_pair { part_hover } else { p.hover }).text_color(p.text))
                 .child(Icon::new(L::ChevronRight).size(icon::XS).text_color(p.text_tertiary))
                 .on_hover({
                     let dir = dir.clone();
@@ -9696,44 +9915,162 @@ impl Workspace {
                     }
                 }))
         };
+        if finder_bar {
+            if is_pathless {
+                let icon_el: AnyElement = match loc {
+                    Location::Home => places::finder_sidebar_icon(L::House, p.text_secondary, icon::SM),
+                    Location::RecycleBin => places::finder_sidebar_icon(L::Trash, p.text_secondary, icon::SM),
+                    Location::Gallery => places::finder_sidebar_icon(L::Images, p.text_secondary, icon::SM),
+                    Location::Library { .. } => places::finder_sidebar_icon(L::Folder, p.text_secondary, icon::SM),
+                    Location::Tag(_) => Icon::new(L::Tag).size(icon::SM).text_color(p.text_secondary).into_any_element(),
+                    Location::DiskUsage(_) => Icon::new(L::HardDrive).size(icon::SM).text_color(p.text_secondary).into_any_element(),
+                    Location::Search { .. } => Icon::new(L::Search).size(icon::SM).text_color(p.text_secondary).into_any_element(),
+                    _ => Icon::new(L::Folder).size(icon::SM).text_color(p.text_secondary).into_any_element(),
+                };
+                row = row.child(
+                    div().id("crumb-place-icon").h(seg_h).w(px(26.)).flex().items_center().justify_center().flex_shrink_0()
+                        .rounded(seg_radius).child(icon_el),
+                );
+            } else if show_pc_prefix {
+                if is_cloud_or_ftp {
+                    let icon_el = Icon::new(L::Cloud).size(icon::SM).text_color(p.text_secondary);
+                    let cloud_el = match cloud_root.clone() {
+                        Some(root) => div().id("crumb-home").role(Role::Button)
+                            .aria_label(crate::i18n::td(&loc.title()).to_string())
+                            .h(seg_h).w(px(26.)).flex().items_center().justify_center().flex_shrink_0()
+                            .rounded(seg_radius).cursor_pointer()
+                            .hover(move |s| s.bg(part_hover).text_color(p.text))
+                            .child(icon_el)
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                cx.stop_propagation();
+                                this.go_by_crumb(root.clone(), window, cx);
+                            }))
+                            .into_any_element(),
+                        None => div().id("crumb-place-icon")
+                            .h(seg_h).w(px(26.)).flex().items_center().justify_center().flex_shrink_0()
+                            .rounded(seg_radius).child(icon_el)
+                            .into_any_element(),
+                    };
+                    row = row.child(cloud_el);
+                } else {
+                    let prefix_target = this_pc_target.clone();
+                    let icon_btn = div().id("crumb-home").role(Role::Button)
+                        .aria_label(this_pc_label.clone())
+                        .h(seg_h).w(px(26.)).flex().items_center().justify_center().flex_shrink_0()
+                        .rounded(seg_radius).cursor_pointer()
+                        .hover(move |s| s.bg(part_hover).text_color(p.text))
+                        .child(Icon::new(L::Monitor).size(icon::SM).text_color(p.text_secondary))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            cx.stop_propagation();
+                            this.navigate(prefix_target.clone(), window, cx);
+                        }));
+                    if is_this_pc {
+                        row = row.child(icon_btn);
+                    } else {
+                        row = row.child(
+                            h_flex().id("crumb-pair-pc").flex_shrink_0().h(seg_h).items_center().rounded(seg_radius)
+                                .hover(move |s| s.bg(pair_hover))
+                                .child(icon_btn)
+                                .child(chevron(("crumb-chev-pc", 0), None, true, p, cx)),
+                        );
+                    }
+                }
+            }
+        } else {
+            let home_icon = div()
+                .id("crumb-home")
+                .role(Role::Button)
+                .aria_label(crate::i18n::td(&Location::Home.title()).to_string())
+                // every part of the path is as tall as the row's text parts, so the whole of what lights up can be clicked
+                .h(px(CRUMB_H))
+                .flex()
+                .items_center()
+                .px_1()
+                .rounded(theme::RADIUS_SM)
+                .hover(|s| s.bg(p.hover))
+                .child(if windows_theme {
+                    crate::icons::windows_home_icon(icon::SM)
+                } else {
+                    Icon::new(L::House).size(icon::SM).text_color(p.text_secondary).into_any_element()
+                })
+                .on_click(cx.listener(|this, _, window, cx| {
+                    cx.stop_propagation();
+                    this.navigate(Location::Home, window, cx);
+                }));
+            row = row.child(home_icon);
+        }
         // Settings → "drive_menu_on_path_click": the first segment opens the list of drives under itself (see `drive_picker`)
         let drive_menu = cx.global::<crate::settings::Settings>().drive_menu_on_path_click;
         let first_bounds: std::rc::Rc<std::cell::Cell<Bounds<Pixels>>> = Default::default();
         let mut prev_dir: Option<PathBuf> = None;
         let last_dir = crumbs.last().and_then(|(_, t)| t.path().map(Path::to_path_buf));
+        let ellipsis_pair = |h: Location, chev_dir: Option<PathBuf>, p: &Palette, cx: &mut Context<Self>| {
+            let btn = div()
+                .id("crumb-ellipsis")
+                .h(seg_h)
+                .flex()
+                .items_center()
+                .px_1p5()
+                .rounded(seg_radius)
+                .cursor_pointer()
+                .text_color(p.text_secondary)
+                .hover(move |s| s.bg(part_hover).text_color(p.text))
+                .child("…")
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    cx.stop_propagation();
+                    this.navigate(h.clone(), window, cx);
+                }));
+            if is_cloud_or_ftp || chev_dir.is_none() {
+                h_flex().flex_shrink_0().h(seg_h).items_center().child(btn).child(crumb_separator(p)).into_any_element()
+            } else {
+                h_flex().id("crumb-pair-ellipsis").flex_shrink_0().h(seg_h).items_center().rounded(seg_radius)
+                    .hover(move |s| s.bg(pair_hover))
+                    .child(btn)
+                    .child(chevron(("crumb-chev-h", 0), chev_dir, true, p, cx))
+                    .into_any_element()
+            }
+        };
         for (i, (label, target)) in crumbs.into_iter().enumerate() {
-            if i == 1 {
+            if (!folded_first && i == 1) || (folded_first && i == 0) {
                 if let Some(h) = hidden.clone() {
-                    // "…" stands for the hidden segments and opens the deepest of them
-                    row = row.child(chevron(("crumb-chev-h", 0), prev_dir.clone(), p, cx));
-                    prev_dir = h.path().map(Path::to_path_buf);
-                    row = row.child(
-                        div()
-                            .id("crumb-ellipsis")
-                            .h(px(CRUMB_H))
-                            .flex()
-                            .items_center()
-                            .px_1p5()
-                            .rounded(theme::RADIUS_SM)
-                            .text_color(p.text_secondary)
-                            .hover(|s| s.bg(p.hover).text_color(p.text))
-                            .child("…")
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                cx.stop_propagation();
-                                this.navigate(h.clone(), window, cx);
-                            })),
-                    );
+                    if finder_bar {
+                        let chev_dir = h.path().map(Path::to_path_buf);
+                        row = row.child(ellipsis_pair(h, chev_dir.clone(), p, cx));
+                        prev_dir = chev_dir;
+                    } else {
+                        // "…" stands for the hidden segments and opens the deepest of them
+                        row = row.child(chevron(("crumb-chev-h", 0), prev_dir.clone(), false, p, cx));
+                        prev_dir = h.path().map(Path::to_path_buf);
+                        row = row.child(
+                            div()
+                                .id("crumb-ellipsis")
+                                .h(px(CRUMB_H))
+                                .flex()
+                                .items_center()
+                                .px_1p5()
+                                .rounded(theme::RADIUS_SM)
+                                .text_color(p.text_secondary)
+                                .hover(|s| s.bg(p.hover).text_color(p.text))
+                                .child("…")
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    cx.stop_propagation();
+                                    this.navigate(h.clone(), window, cx);
+                                })),
+                        );
+                    }
                 }
             }
-            if !footer || i > 0 {
-                row = row.child(chevron(("crumb-chev", i), prev_dir.clone(), p, cx));
+            if !finder_bar {
+                row = row.child(chevron(("crumb-chev", i), prev_dir.clone(), false, p, cx));
             }
-            prev_dir = target.path().map(Path::to_path_buf);
+            let target_dir = target.path().map(Path::to_path_buf);
+            let is_this_pc_crumb = target.is_this_pc() || (under_this_pc && i == 0 && !folded_first);
+            prev_dir = target_dir.clone();
             let last = i + 1 == n;
-            let opens_drives = drive_picker::path_click_opens_drives(drive_menu, self.editing_address, i, target.path().is_some_and(drive_picker::is_drive_path));
+            let drive_ix = if under_this_pc { 1 } else { 0 };
+            let opens_drives = drive_picker::path_click_opens_drives(drive_menu, self.editing_address, if i == drive_ix { 0 } else { i + 1 }, target.path().is_some_and(drive_picker::is_drive_path));
             let seg_bounds = first_bounds.clone();
-            row = row.child(
-                div()
+            let seg_btn = div()
                     .id(("crumb", i))
                     .relative()
                     .when(opens_drives, |d| {
@@ -9745,19 +10082,20 @@ impl Workspace {
                     })
                     .role(Role::Button)
                     .aria_label(label.clone())
-                    .h(px(CRUMB_H))
+                    .h(seg_h)
                     .flex()
                     .items_center()
-                    .when(footer && i == 0, |d| d.pl_0().pr_1p5())
-                    .when(!footer || i > 0, |d| d.px_1p5())
-                    .rounded(theme::RADIUS_SM)
+                    .px(px(if finder_bar { 7. } else { 6. }))
+                    .rounded(seg_radius)
+                    .cursor_pointer()
                     .whitespace_nowrap()
-                    .when(footer && last, |d| d.min_w_0().truncate())
-                    .when(!footer && last, |d| d.font_weight(if windows_theme { FontWeight::MEDIUM } else { FontWeight::SEMIBOLD }))
+                    .when(finder_bar && last, |d| d.min_w_0().truncate().text_color(p.text).font_weight(FontWeight::MEDIUM))
+                    .when(!finder_bar && last, |d| d.font_weight(if windows_theme { FontWeight::MEDIUM } else { FontWeight::SEMIBOLD }))
                     .when(!last, |d| d.text_color(p.text_secondary))
-                    .hover(|s| s.bg(p.hover).text_color(p.text))
-                    .child(crate::rtl::display_text(&label))
-                    .when_some(target.path().map(Path::to_path_buf), |d, dir| {
+                    .hover(move |s| s.bg(part_hover).text_color(p.text))
+                    // (the name itself must be able to shrink: as a bare text child it kept its full width and was cut without "…")
+                    .child(div().when(finder_bar && last, |d| d.min_w_0().truncate()).child(crate::rtl::display_text(&label)))
+                    .when_some(target_dir.clone(), |d, dir| {
                         let (cue_dir, accent) = (dir.clone(), p.accent);
                         let slot = crate::spring_load::Slot::Crumb(cx.entity().entity_id(), i);
                         d.drag_over::<ExternalPaths>(move |s, _, _, cx| s.bg(crate::spring_load::cue(slot, &cue_dir, drop_bg, accent, cx)))
@@ -9777,7 +10115,7 @@ impl Workspace {
                     })
                     // a folder of the path is a place like the sidebar's: the middle button opens it in a tab of its own and the
                     // right one shows the same menu (issue 331)
-                    .when_some(target.path().map(Path::to_path_buf), |d, dir| {
+                    .when_some(target_dir.clone(), |d, dir| {
                         d.on_mouse_down(
                             MouseButton::Right,
                             cx.listener(move |this, _: &MouseDownEvent, window, cx| {
@@ -9814,11 +10152,34 @@ impl Workspace {
                                 this.go_by_crumb(target.clone(), window, cx);
                             }
                         })
-                    }),
-            );
+                    });
+            if finder_bar {
+                let has_dir = target_dir.is_some();
+                let has_sep = finder_crumb_has_trailing_sep(is_pathless, is_cloud_or_ftp, has_dir, is_this_pc_crumb, last);
+                let want_chev = !is_pathless && !is_cloud_or_ftp && (has_dir || is_this_pc_crumb);
+                if want_chev {
+                    let chev_dir = if is_this_pc_crumb { None } else { target_dir };
+                    row = row.child(
+                        h_flex().id(("crumb-pair", i))
+                            .when(last, |d| d.min_w_0().flex_shrink_1())
+                            .when(!last, |d| d.flex_shrink_0())
+                            .h(seg_h).items_center().rounded(seg_radius)
+                            .hover(move |s| s.bg(pair_hover))
+                            .child(seg_btn)
+                            .child(chevron(("crumb-chev", i), chev_dir, true, p, cx)),
+                    );
+                } else if has_sep {
+                    // nothing to list here (cloud, FTP, the shell's own folders): the names still need a mark between them
+                    row = row.child(h_flex().flex_shrink_0().h(seg_h).items_center().child(seg_btn).child(crumb_separator(p)));
+                } else {
+                    row = row.child(seg_btn);
+                }
+            } else {
+                row = row.child(seg_btn);
+            }
         }
-        if let Some(d) = last_dir.filter(|_| !footer) {
-            row = row.child(chevron(("crumb-chev", 999), Some(d), p, cx));
+        if let Some(d) = last_dir.filter(|_| !finder_bar) {
+            row = row.child(chevron(("crumb-chev", 999), Some(d), false, p, cx));
         }
         row
     }
@@ -10025,7 +10386,7 @@ impl Workspace {
         theme_names: &'static [&'static str],
         shell_icon: Option<&str>,
     ) -> impl IntoElement + use<> {
-        let finder = !crate::settings::windows_file_explorer_theme() && self.picker.is_none();
+        let finder = self.finder_chrome(cx);
         let target2 = target.clone();
         let target3 = target.clone();
         let spring_to = target.clone();
@@ -10596,7 +10957,7 @@ impl Workspace {
         // (the pins and drives are read off the UI thread and are there a moment after the window: see the tags below)
         let places_loaded = places.loaded;
         let rail = self.sidebar_rail;
-        let finder = self.picker.is_none() && !cx.global::<crate::settings::Settings>().windows_file_explorer_theme;
+        let finder = self.finder_chrome(cx);
         let explorer_look = cx.global::<crate::settings::Settings>().windows_file_explorer_theme;
         // the compact sidebar (Settings > Appearance) also closes up the room under a section's divider and above its heading: the
         // heading's small grey text reads as farther off than it is, so the line keeps no room of its own under it
@@ -10779,7 +11140,7 @@ impl Workspace {
             let named: Vec<(String, &std::path::Path)> = pinned.iter().map(|f| (crate::places::pin_title(f, names), f.path.as_path())).collect();
             crate::places::pin_labels(&named)
         };
-        let mut recycle_item = bin_layout.recycle_in_pinned.then(|| self.pinned_recycle_item(p, cx).into_any_element());
+        let mut recycle_item = (bin_layout.recycle_in_pinned && !(finder && self.picker.is_some())).then(|| self.pinned_recycle_item(p, cx).into_any_element());
         for (i, f) in pinned.into_iter().enumerate() {
             if recycle_position == Some(i) {
                 head = head.children(recycle_item.take());
@@ -10917,7 +11278,7 @@ impl Workspace {
         shown_elsewhere |= group_shown;
         if finder {
             col = col.child(header(t!("Konumlar"))).child(home(self, cx));
-            if cx.global::<crate::settings::Settings>().show_gallery {
+            if self.picker.is_none() && cx.global::<crate::settings::Settings>().show_gallery {
                 col = col.child(self.sidebar_item(
                     "sb-gallery".into(), L::Images, p.accent, t!("Galeri").into(),
                     Location::Gallery, cur == Location::Gallery, false, None, p, cx, &["folder-pictures"],
@@ -11254,7 +11615,7 @@ impl Workspace {
             }
             col = col.children(net_drive_rows);
         }
-        if finder && bin_layout.recycle_in_list {
+        if finder && self.picker.is_none() && bin_layout.recycle_in_list {
             col = col.child(self.sidebar_item(
                 "sb-recycle".into(), L::Trash, p.accent, t!("Geri Dönüşüm Kutusu").into(),
                 Location::RecycleBin, cur == Location::RecycleBin, false, None, p, cx, &["user-trash"],
@@ -11338,7 +11699,7 @@ impl Workspace {
                 bottom.push(row.into_any_element());
             }
         }
-        if bin_layout.recycle_at_bottom || (bin_layout.recycle_in_list && !finder) {
+        if (bin_layout.recycle_at_bottom && !(finder && self.picker.is_some())) || (bin_layout.recycle_in_list && !finder) {
             let row = self.sidebar_item(
                 "sb-recycle".into(), L::Trash, p.text_secondary, t!("Geri Dönüşüm Kutusu").into(),
                 Location::RecycleBin, cur == Location::RecycleBin, false, None, p, cx, &["user-trash"],
@@ -11438,8 +11799,8 @@ impl Workspace {
                             .children(bottom),
                     )
             })
-            // (not while Settings is the command bar's button: issue 295)
-            .when(finder || !settings_on_bar, |d| {
+            // (not while Settings is the command bar's button: issue 295; and never in the Finder-look Open/Save picker)
+            .when(if finder { self.picker.is_none() } else { !settings_on_bar }, |d| {
                 d.when(!finder, |d| d.child(div().when(!explorer_look, |d| d.mx_2()).h(px(1.)).when(explorer_look, |d| d.flex_shrink_0()).bg(p.divider)))
                     // (in the Explorer look with the list's own insets, so that its row lines up with the places above it: 8 px in at
                     // the left, it stood 6 px right of them and ran past their right edge; on the rail, 2 px a side like the list there)
@@ -11481,7 +11842,7 @@ impl Workspace {
             return heading.into_any_element();
         }
         let explorer_look = cx.global::<crate::settings::Settings>().windows_file_explorer_theme;
-        let finder = self.finder_window(cx);
+        let finder = self.finder_chrome(cx);
         let group: SharedString = format!("sb-fold-{key}").into();
         let hover_text = p.text_secondary;
         div()
@@ -11532,7 +11893,7 @@ impl Workspace {
             .into_any_element()
     }
 
-    fn render_statusbar(&mut self, p: &Palette, finder_path: Option<AnyElement>, show_status: bool, strip_bar_w: Option<f32>, window: AnyWindowHandle, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    fn render_statusbar(&mut self, p: &Palette, finder_footer: bool, show_status: bool, strip_bar_w: Option<f32>, window: AnyWindowHandle, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let in_folder = {
             let loc = self.active_tab().read(cx).location();
             // (a search started on Home has no folder, and its results had no count, issue 5208)
@@ -11573,20 +11934,12 @@ impl Workspace {
                     .on_click(move |_, _, _| open_in_ide(dir.clone(), ide.clone()))
             })
         };
-        let finder_footer = finder_path.is_some();
         let mut left = h_flex().gap_3();
-        let mut summary = None;
         let mut busy = false;
         let mut has_dur = false;
         if in_folder {
-            if finder_footer {
-                summary = Some(if sel == 0 { crate::i18n::items(count) } else {
-                    t!("{total} öğeden {selected} seçili").replace("{total}", &count.to_string()).replace("{selected}", &sel.to_string())
-                });
-            } else {
-                left = left.child(crate::i18n::items(count));
-            }
-            if sel > 0 && (!finder_footer || sel_dur.is_some()) {
+            left = left.child(crate::i18n::items(count));
+            if sel > 0 {
                 let (s, dur_shown) = format_selection_status(sel, sel_size, has_dir, sel_dur);
                 has_dur = dur_shown;
                 left = left.child(div().text_color(p.text).child(s));
@@ -11633,10 +11986,6 @@ impl Workspace {
                 if finder_footer { t!("{size} kullanılabilir").replace("{size}", &format::size(drive.free)) } else { free_space_text(drive.free) }
             })
         }).flatten();
-        let summary = match (summary, free.as_ref()) {
-            (Some(summary), Some(free)) => Some(format!("{summary}, {free}")),
-            (summary, _) => summary,
-        };
         let views = (in_folder && prefs.statusbar_view_toggles && !finder_footer).then(|| {
             let colors = p.toggle_colors(p.text_secondary);
             let button = |id, name: &'static str, glyph, selected, action: Box<dyn Action>| {
@@ -11674,8 +12023,7 @@ impl Workspace {
             .border_color(if finder_footer { p.finder_edge() } else { p.divider })
             .map(|d| if finder_footer { d.text_size(finder::LABEL).gap_2() } else { d.text_xs() })
             .text_color(p.text_secondary)
-            .children(finder_path.map(|path| div().flex().flex_1().min_w_0().overflow_hidden().child(path)))
-            .when(show_status && !finder_footer, |d| d.child(left))
+            .when(show_status, |d| d.child(left))
             // a running operation's progress (Settings → Aktarım ilerlemesi → Durum çubuğu)
             .children(strip)
             .when(show_status, |d| d.child(
@@ -11762,8 +12110,7 @@ impl Workspace {
                     }))
                     .children(ms.filter(|_| in_folder && perf).map(|ms| format!("{ms} ms")))
                     .children(perf.then(|| render_backend_badge(p)))
-                    .children(free.filter(|_| !finder_footer).map(|text| div().flex_shrink_0().whitespace_nowrap().child(text)))
-                    .children(summary.map(|text| div().whitespace_nowrap().child(text)))
+                    .children(free.map(|text| div().flex_shrink_0().whitespace_nowrap().child(text)))
                     .children(views),
             ))
     }
@@ -11846,6 +12193,16 @@ const TAB_PINNED_W: f32 = 36.;
 const TAB_PINNED_NAMED_CHROME_W: f32 = 8. + 14. + 8. + 8.;
 const TAB_PINNED_NAMED_MAX_W: f32 = 160.;
 const TAB_MAX_W: f32 = 220.;
+/// Finder top tab bar layout (title bar row, always shown while tabs are horizontal).
+const FINDER_TAB_MAX_W: f32 = 240.;
+const FINDER_TAB_MIN_W: f32 = 72.;
+const FINDER_TAB_GAP: f32 = 4.;
+const FINDER_TAB_LEAD_PAD: f32 = 20.;
+const FINDER_TAB_PLUS_SIZE: f32 = 28.;
+const FINDER_TAB_PLUS_GAP: f32 = 6.;
+const FINDER_TAB_CAPTION_BTN_W: f32 = 46.;
+const FINDER_TAB_DRAG_W: f32 = 40.;
+const FINDER_TAB_DRAG_FROM_W: f32 = 400.;
 /// The column of tabs at the left (issue 1790): its width when collapsed, and the limits of the width its edge is dragged to.
 const VTAB_COLLAPSED_W: f32 = 56.;
 const VTAB_MIN_W: f32 = 160.;
@@ -12386,6 +12743,19 @@ fn session_label_natural_width(text_width: f32, padding: f32, gap: f32) -> f32 {
 
 fn equal_tab_width(strip_width: f32, tabs: usize, gap: f32) -> f32 {
     (strip_width / tabs.max(1) as f32 - gap).clamp(TAB_MIN_W, TAB_MAX_W)
+}
+
+fn finder_tab_width(strip_width: f32, unpinned_tabs: usize, gap: f32) -> f32 {
+    ((strip_width + gap) / unpinned_tabs.max(1) as f32 - gap).clamp(FINDER_TAB_MIN_W, FINDER_TAB_MAX_W)
+}
+
+fn finder_tab_strip_end_x(strip_start_x: f32, gap: f32, avail_tabs_w: f32, widths: &[f32]) -> f32 {
+    let natural_w = if widths.is_empty() {
+        0.0
+    } else {
+        widths.iter().sum::<f32>() + gap * widths.len().saturating_sub(1) as f32
+    };
+    strip_start_x + natural_w.min(avail_tabs_w.max(0.0))
 }
 
 fn titlebar_tabs_width(viewport_width: f32, session_label_width: Option<f32>, control_margin: f32, reserved: f32) -> f32 {
@@ -13315,6 +13685,57 @@ fn render_backend_badge(p: &Palette) -> impl IntoElement + use<> {
         })
 }
 
+/// The mark between two names of the Finder breadcrumb whose subfolders cannot be listed: as wide as the chevron button, but not one.
+fn finder_crumb_has_trailing_sep(
+    is_pathless: bool, is_cloud_or_ftp: bool, has_dir: bool, is_this_pc_crumb: bool, is_last: bool,
+) -> bool {
+    if is_pathless {
+        return false;
+    }
+    let want_chev = !is_cloud_or_ftp && (has_dir || is_this_pc_crumb);
+    want_chev || !is_last
+}
+
+fn crumb_separator(p: &Palette) -> impl IntoElement + use<> {
+    h_flex().w(px(18.)).flex_shrink_0().justify_center().child(Icon::new(L::ChevronRight).size(icon::XS).text_color(p.text_tertiary))
+}
+
+/// Breadcrumb layout kind, independent of `Location::path()` (which returns `None` for cloud locations on Windows).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CrumbKind {
+    /// Local or UNC filesystem folder/search under "This PC".
+    UnderThisPc,
+    /// Cloud (HyperDrive) or FTP/SFTP remote location.
+    CloudOrFtp,
+    /// Windows shell namespace folder (e.g. This PC, phone, Control Panel).
+    Shell,
+    /// Place without a browsable path (Home, Recycle Bin, Tag, Gallery, empty-root search).
+    Pathless,
+}
+
+fn classify_crumb(loc: &Location) -> CrumbKind {
+    match loc {
+        Location::Path(p) => {
+            if rf_core::hyperdrive::is_cloud(p) || rf_win::ftp::is_remote(p) {
+                CrumbKind::CloudOrFtp
+            } else {
+                CrumbKind::UnderThisPc
+            }
+        }
+        Location::Search { root, .. } => {
+            if root.as_os_str().is_empty() {
+                CrumbKind::Pathless
+            } else if rf_core::hyperdrive::is_cloud(root) || rf_win::ftp::is_remote(root) {
+                CrumbKind::CloudOrFtp
+            } else {
+                CrumbKind::UnderThisPc
+            }
+        }
+        Location::Shell { .. } => CrumbKind::Shell,
+        _ => CrumbKind::Pathless,
+    }
+}
+
 /// "C:\Users\x" → [("C:", C:\), ("Users", C:\Users), ("x", C:\Users\x)]
 /// The address bar's crumbs: one per folder of `path`, named as Explorer names them, or with `real` as on the disk (issue 442).
 fn breadcrumbs(path: &Path, real: bool) -> Vec<(String, Location)> {
@@ -13794,6 +14215,7 @@ impl Render for Workspace {
         };
         // the accent wash of the selected tab (Settings › Appearance › Theme): only that colour changes, so the rest of the title bar is
         // drawn as before
+        let finder_chrome = self.finder_chrome(cx);
         let finder_window = self.finder_window(cx);
         let side_w = if self.sidebar_rail { RAIL_W } else { self.sidebar_w };
         let on_settings = matches!(self.active_tab().read(cx).location(), Location::Settings);
@@ -13815,7 +14237,7 @@ impl Render for Workspace {
             if cx.global::<crate::settings::Settings>().accent_active_tab {
                 hp.tab_active = theme::wash(p.tab_active, p.accent, theme::accent_wash_amount(&p) * 2.);
             }
-            if finder_window {
+            if finder_chrome {
                 (None, self.render_finder_tabs(&hp, side_used, window, cx))
             } else {
                 (Some(self.render_titlebar(&hp, window, cx).into_any_element()), None)
@@ -13823,12 +14245,12 @@ impl Render for Workspace {
         };
         self.tab_lens = false;
         let strip_frame = crate::glass::StripFrame {
-            on_screen: !finder_window || finder_tabs.is_some(),
+            on_screen: !finder_chrome || finder_tabs.is_some(),
             tab_claimed: self.tab_lens_claimed,
             plus_claimed: self.plus_lens_claimed,
         };
-        let toolbar_w = self.viewport_w - vtab_w - if finder_window { side_used } else { 0. };
-        let toolbar = self.render_toolbar(toolbar_w.max(0.), finder_window, show_sidebar, show_toolbar, settings_title, &p, window, cx);
+        let toolbar_w = self.viewport_w - vtab_w - if finder_chrome { side_used } else { 0. };
+        let toolbar = self.render_toolbar(toolbar_w.max(0.), finder_chrome, show_sidebar, show_toolbar, settings_title, &p, window, cx);
         let bookmarks_bar = self.render_bookmarks_bar(&p, window, cx);
         // the command bar acts on the tab's list: not in Settings, nor on Home's shelves…
         // (the Windows look keeps it on Home too by default, greyed out as Explorer's is: it went away and the page jumped up,
@@ -13840,7 +14262,7 @@ impl Render for Workspace {
         };
         let shows_files = matches!(self.active_tab().read(cx).location(), Location::Path(_) | Location::Search { .. } | Location::Library { .. } | Location::Tag(_) | Location::Shell { .. } | Location::RecycleBin | Location::Gallery);
         let show_commandbar = shows_files || (on_home && matches!(self.active_tab().read(cx).location(), Location::Home));
-        let commandbar = (!finder_window && show_commandbar && show_toolbar).then(|| self.render_commandbar(&p, window, cx).into_any_element());
+        let commandbar = (!finder_chrome && show_commandbar && show_toolbar).then(|| self.render_commandbar(&p, window, cx).into_any_element());
         // (Settings › "The command bar over the list only" keeps it over the list in the Windows look too, clear of the sidebar)
         let over_list = cx.global::<crate::settings::Settings>().commandbar_over_list;
         let top_search_options = windows_theme && !over_list;
@@ -13855,7 +14277,7 @@ impl Render for Workspace {
         // (at the right this is the old rule, `viewport_w >= preview_w + LIST_MIN + sidebar`; at the bottom the height decides)
         let preview_bottom = self.preview_at_bottom(cx) && !self.details_open;
         // The content card keeps its outer margin on both sides when there is no sidebar.
-        let left_inset = if !finder_window && !windows_theme && !compact && !show_sidebar { 8. } else { 0. };
+        let left_inset = if !finder_chrome && !windows_theme && !compact && !show_sidebar { 8. } else { 0. };
         let content_side_used = side_used + left_inset + vtab_w;
         // (the height and the split's shape matter only to the bottom position: the right one reads nothing else)
         let (viewport_h, preview_stacked) = if preview_bottom { (f32::from(window.viewport_size().height), self.preview_stacked(cx)) } else { (0., false) };
@@ -13871,8 +14293,9 @@ impl Render for Workspace {
         // (Settings → "tab_focus_cycle": the sidebar's places have the keyboard, and their row Up and Down came to wears a ring)
         self.sidebar_kb_ring = (cx.global::<crate::settings::Settings>().tab_focus_cycle && self.sidebar_focus.is_focused(window)).then_some(self.sidebar_kb);
         let sidebar = settings_sidebar.or_else(|| show_sidebar.then(|| self.render_sidebar(&p, cx).into_any_element()));
-        let sidebar_top = (finder_window && show_sidebar).then(|| {
-            h_flex().id("finder-sidebar-top").h(finder::TOOLBAR).flex_shrink_0()
+        let finder_top_h = if self.tabs_vertical { finder::TOOLBAR } else { finder::TAB_BAR };
+        let sidebar_top = (finder_chrome && show_sidebar).then(|| {
+            h_flex().id("finder-sidebar-top").h(finder_top_h).flex_shrink_0()
                 .items_center().px(px(10.))
                 .window_control_area(WindowControlArea::Drag)
                 .map(|d| if self.sidebar_rail { d.justify_center().px(px(0.)) } else { d.justify_end() })
@@ -13962,7 +14385,7 @@ impl Render for Workspace {
                     cx.notify();
                 }))
                 .child(v_flex().h_full().w(px(full_w)).when(rtl, |d| d.ml(px(-1.))).flex_shrink_0()
-                    .when(finder_window, |d| d.child(div().h(finder::TOOLBAR).flex_shrink_0()))
+                    .when(finder_chrome, |d| d.child(div().h(finder_top_h).flex_shrink_0()))
                     .child(div().flex_1().min_h_0().child(full)))
                 // the rail's own handle lies under this panel while it is out: the panel's edge sizes the sidebar too, so a rail made by
                 // dragging can be dragged wide again (a user on Discord, 2026-11-20: "now seems impossible")
@@ -13988,15 +14411,18 @@ impl Render for Workspace {
         // (the status bar is the content panel's: the window less the sidebar when it is shown, and the panel's margin)
         let strip_bar_w = (surface == crate::transfer_view::Surface::Strip).then(|| (f32::from(window.viewport_size().width) - content_side_used - 10.0).max(0.0));
         let cards = (surface == crate::transfer_view::Surface::Card)
-            .then(|| crate::transfer_view::cards(&self.ops, &p, if finder_window && shows_files { 42.0 } else if show_statusbar { 44.0 } else { 12.0 }, handle, cx))
+            .then(|| crate::transfer_view::cards(&self.ops, &p, if show_statusbar { if finder_chrome { 42.0 } else { 44.0 } } else { 12.0 }, handle, cx))
             .flatten();
-        let finder_path = (finder_window && shows_files).then(|| {
-            let loc = self.active_tab().read(cx).location().clone();
-            self.render_breadcrumb(&loc, true, &p, window, cx).into_any_element()
+        let finder_footer = finder_window && shows_files;
+        let show_footer = show_statusbar && !(finder_chrome && self.picker.is_some());
+        let status = self.render_statusbar(&p, finder_footer, show_statusbar, strip_bar_w, handle, cx);
+        let picker_footer = self.picker.clone().map(|pk| {
+            if finder_chrome {
+                crate::picker::finder_footer(self, &pk, (self.viewport_w - side_used - vtab_w).max(0.), &p, window, cx)
+            } else {
+                crate::picker::footer(self, &pk, &p, window, cx)
+            }
         });
-        let show_footer = show_statusbar || finder_path.is_some();
-        let status = self.render_statusbar(&p, finder_path, show_statusbar, strip_bar_w, handle, cx);
-        let picker_footer = self.picker.clone().map(|pk| crate::picker::footer(self, &pk, &p, window, cx));
         let star_strip = (self.picker.is_none() && crate::installer::star_due(cx.global::<crate::settings::Settings>())).then(|| {
             let action = |id: &'static str, label: &'static str, star: bool| {
                 div()
@@ -14124,6 +14550,10 @@ impl Render for Workspace {
                 // (a share the file holds that is no number, or out of range, is the middle)
                 let split = Some(cx.global::<crate::settings::Settings>().dual_pane_split).filter(|s| s.is_finite()).map_or(0.5, |s| s.clamp(SPLIT_MIN, SPLIT_MAX));
                 let show_paths = cx.global::<crate::settings::Settings>().dual_pane_paths;
+                // The Finder look marks the pane in front as it marks the chosen tab: a neutral rounded fill and stronger text on the
+                // pane's own path, never a line of the accent across the pane. The strip is therefore always there (with the paths off
+                // it holds the folder's name alone): without it nothing would say which pane the toolbar acts on.
+                let finder_panes = self.finder_window(cx);
                 let pane = |view: Entity<FolderView>, is_right: bool, active: bool, cx: &mut Context<Self>| {
                     // the pane's own folder above it (Discussion 732): the address bar shows only the active pane's
                     // Each folder of the path is a step to click, as in the address bar (issue 1619): a folder above the one shown is
@@ -14135,7 +14565,7 @@ impl Render for Workspace {
                     // pane), as the first segment of the address bar does
                     let drive_menu = cx.global::<crate::settings::Settings>().drive_menu_on_path_click;
                     let drive_bounds: std::rc::Rc<std::cell::Cell<Bounds<Pixels>>> = Default::default();
-                    let path_strip = (show_paths || pane_buttons).then(|| {
+                    let path_strip = (show_paths || pane_buttons || finder_panes).then(|| {
                         let v = view.read(cx);
                         let (can_back, can_up) = (v.history.can_back(), v.location().parent().is_some());
                         let steps: Vec<(String, PathBuf)> = match v.location().path().filter(|_| show_paths) {
@@ -14148,16 +14578,56 @@ impl Render for Workspace {
                         };
                         let title = steps.is_empty().then(|| v.title(cx));
                         // a deep path keeps its drive and its last three folders, the ones between fold into "…", which goes up to the
-                        // last of them: the strip is a pane wide, and its end (the folder shown) must not be the part that is cut off
-                        let steps: Vec<(String, PathBuf)> = if steps.len() > 5 {
+                        // last of them: the strip is a pane wide, and its end (the folder shown) must not be the part that is cut off.
+                        // In Finder look, drop steps dynamically from the measured widths down to the current folder alone so it never squeezes.
+                        let pane_ix = usize::from(is_right);
+                        let (display_steps, strip_room_cell): (Vec<(String, PathBuf, bool, bool)>, Option<std::rc::Rc<std::cell::Cell<f32>>>) = if finder_panes && !steps.is_empty() {
+                            let room_cell = self.pane_strip_room[pane_ix].clone();
+                            let measured = room_cell.get();
+                            let buttons_w = if pane_buttons { 46. } else { 0. };
+                            let base_w = (self.viewport_w - content_side_used).max(0.);
+                            let est_pane_w = if side_by_side {
+                                if is_right { base_w * (1. - split) } else { base_w * split }
+                            } else {
+                                base_w
+                            };
+                            let budget = if measured > 0. { measured } else { (est_pane_w - 52. - buttons_w).max(0.) };
+                            let font = window.text_style().font();
+                            let ts = window.text_system();
+                            let measure = |label: &str, shown: bool| {
+                                let mut f = font.clone();
+                                if shown {
+                                    f.weight = FontWeight::SEMIBOLD;
+                                }
+                                let run = TextRun { len: label.len(), font: f, color: Hsla::default(), background_color: None, underline: None, strikethrough: None };
+                                f32::from(ts.layout_line(label, px(12.), &[run], None).width).ceil() + 1.
+                            };
                             let n = steps.len();
-                            let mut kept = vec![steps[0].clone(), ("…".to_string(), steps[n - 4].1.clone())];
-                            kept.extend(steps[n - 3..].iter().cloned());
-                            kept
+                            let widths: Vec<f32> = steps.iter().enumerate().map(|(i, (name, _))| measure(name, i + 1 == n)).collect();
+                            let ellipsis_w = measure("…", false);
+                            let (kept, folded) = fit_finder_pane_steps(&widths, ellipsis_w, budget);
+                            let mut out = Vec::with_capacity(kept.len() + usize::from(folded.is_some()));
+                            let mut inserted_ellipsis = false;
+                            for (pos, &orig_i) in kept.iter().enumerate() {
+                                if let Some(fold_i) = folded && !inserted_ellipsis && ((pos == 0 && orig_i > 0) || (pos == 1 && orig_i > 1)) {
+                                    out.push(("…".to_string(), steps[fold_i].1.clone(), true, false));
+                                    inserted_ellipsis = true;
+                                }
+                                out.push((steps[orig_i].0.clone(), steps[orig_i].1.clone(), false, orig_i == 0));
+                            }
+                            (out, Some(room_cell))
                         } else {
-                            steps
+                            let steps: Vec<(String, PathBuf)> = if steps.len() > 5 {
+                                let n = steps.len();
+                                let mut kept = vec![steps[0].clone(), ("…".to_string(), steps[n - 4].1.clone())];
+                                kept.extend(steps[n - 3..].iter().cloned());
+                                kept
+                            } else {
+                                steps
+                            };
+                            (steps.into_iter().enumerate().map(|(i, (n, d))| (n, d, false, i == 0)).collect(), None)
                         };
-                        let last = steps.len().saturating_sub(1);
+                        let last = display_steps.len().saturating_sub(1);
                         let color = if active { p.text } else { p.text_secondary };
                         // this pane's own Back and Up (the buttons of the toolbar act on the pane in front): small, greyed out when
                         // there is nowhere to go
@@ -14193,55 +14663,105 @@ impl Render for Workspace {
                                 .child(nav_button("pane-back", L::ArrowLeft, can_back, t!("Geri"), |v, cx| v.back(cx), cx))
                                 .child(nav_button("pane-up", L::ArrowUp, can_up, t!("Yukarı"), |v, cx| v.up(cx), cx))
                         });
-                        div()
-                            .flex_none()
-                            .h(px(24.))
-                            .px_2()
+                        // (the folder shown is the title, the ones above it are the quieter way to it)
+                        let above = if !finder_panes { color } else if active { p.text_secondary } else { p.text_tertiary };
+                        let steps_el = display_steps.into_iter().enumerate().map(|(i, (name, dir, is_ellipsis, is_drive))| {
+                            let view = view.clone();
+                            let opens_drives = !is_ellipsis && drive_picker::path_click_opens_drives(drive_menu, false, usize::from(!is_drive), drive_picker::is_drive_path(&dir));
+                            let (seg_bounds, click_bounds) = (drive_bounds.clone(), drive_bounds.clone());
+                            h_flex()
+                                .items_center()
+                                .map(|d| {
+                                    if finder_panes {
+                                        if i == last { d.min_w_0().flex_shrink(1.) } else { d.flex_none() }
+                                    } else {
+                                        d.flex_none()
+                                    }
+                                })
+                                .when(i > 0 && !finder_panes, |d| d.child(div().px_0p5().text_color(p.text_tertiary).child("›")))
+                                .when(i > 0 && finder_panes, |d| {
+                                    d.child(div().flex_none().child(Icon::new(L::ChevronRight).size(px(10.)).text_color(p.text_tertiary)))
+                                })
+                                .child(
+                                    div()
+                                        .id(("pane-step", usize::from(is_right) * 4096 + i))
+                                        .relative()
+                                        .px_1()
+                                        .rounded(px(3.))
+                                        .when(finder_panes, |d| d.min_w_0().rounded(px(5.)).overflow_hidden().text_ellipsis())
+                                        .when(i == last, |d| d.font_weight(if finder_panes { FontWeight::SEMIBOLD } else { FontWeight::MEDIUM }))
+                                        .when(i < last, |d| d.text_color(above))
+                                        .when(i < last || opens_drives, |d| {
+                                            d.cursor_pointer().hover(|s| s.bg(if finder_panes { p.finder_control_strong() } else { p.hover }).text_color(p.text))
+                                        })
+                                        .when(opens_drives, |d| {
+                                            d.child(canvas(move |bounds, _, _| seg_bounds.set(bounds), |_, _, _, _| ()).absolute().size_full())
+                                        })
+                                        .child(name)
+                                        .when(opens_drives, |d| {
+                                            // the list of drives under the step, for this pane; the current drive in it is the way to its root
+                                            d.on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                                                cx.stop_propagation();
+                                                let b = click_bounds.get();
+                                                this.open_drive_picker_at(Some(is_right), Some(point(b.left(), b.bottom() + px(2.))), window, cx);
+                                            }))
+                                        })
+                                        .when(i < last && !opens_drives, |d| {
+                                            d.on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
+                                                view.update(cx, |v, cx| v.go_up_to(Location::Path(dir.clone()), cx));
+                                            }))
+                                        }),
+                                )
+                        });
+                        let row = div()
                             .flex()
                             .items_center()
-                            .border_b_1()
-                            .border_color(p.divider)
-                            .text_xs()
                             .text_color(color)
                             .overflow_hidden()
                             .whitespace_nowrap()
+                            .map(|d| {
+                                if finder_panes {
+                                    d.w_full()
+                                        .h(px(26.))
+                                        .px(px(6.))
+                                        .rounded(px(8.))
+                                        .text_size(px(12.))
+                                        .when(active, |d| d.bg(p.finder_control()))
+                                        .when(!active, |d| d.hover(|s| s.bg(p.finder_hover())))
+                                } else {
+                                    d.flex_none().h(px(24.)).px_2().border_b_1().border_color(p.divider).text_xs()
+                                }
+                            })
                             .children(buttons)
-                            .when_some(title, |d, t| d.px_3().text_ellipsis().child(t))
-                            .children(steps.into_iter().enumerate().map(|(i, (name, dir))| {
-                                let view = view.clone();
-                                let opens_drives = drive_picker::path_click_opens_drives(drive_menu, false, i, drive_picker::is_drive_path(&dir));
-                                let (seg_bounds, click_bounds) = (drive_bounds.clone(), drive_bounds.clone());
-                                h_flex()
-                                    .flex_none()
-                                    .items_center()
-                                    .when(i > 0, |d| d.child(div().px_0p5().text_color(p.text_tertiary).child("›")))
-                                    .child(
-                                        div()
-                                            .id(("pane-step", usize::from(is_right) * 4096 + i))
+                            .when_some(title, |d, t| {
+                                if finder_panes {
+                                    d.child(div().min_w_0().px_1().overflow_hidden().text_ellipsis().font_weight(FontWeight::SEMIBOLD).child(t))
+                                } else {
+                                    d.px_3().text_ellipsis().child(t)
+                                }
+                            })
+                            .map(|d| {
+                                if let Some(room_cell) = strip_room_cell {
+                                    d.child(
+                                        h_flex()
                                             .relative()
-                                            .px_1()
-                                            .rounded(px(3.))
-                                            .when(i == last, |d| d.font_weight(FontWeight::MEDIUM))
-                                            .when(i < last || opens_drives, |d| d.cursor_pointer().hover(|s| s.bg(p.hover)))
-                                            .when(opens_drives, |d| {
-                                                d.child(canvas(move |bounds, _, _| seg_bounds.set(bounds), |_, _, _, _| ()).absolute().size_full())
-                                            })
-                                            .child(name)
-                                            .when(opens_drives, |d| {
-                                                // the list of drives under the step, for this pane; the current drive in it is the way to its root
-                                                d.on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                                                    cx.stop_propagation();
-                                                    let b = click_bounds.get();
-                                                    this.open_drive_picker_at(Some(is_right), Some(point(b.left(), b.bottom() + px(2.))), window, cx);
-                                                }))
-                                            })
-                                            .when(i < last && !opens_drives, |d| {
-                                                d.on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
-                                                    view.update(cx, |v, cx| v.go_up_to(Location::Path(dir.clone()), cx));
-                                                }))
-                                            }),
+                                            .flex_1()
+                                            .min_w_0()
+                                            .items_center()
+                                            .overflow_hidden()
+                                            .child(canvas(move |b, _, _| room_cell.set(f32::from(b.size.width)), |_, _, _, _| {}).absolute().size_full())
+                                            .children(steps_el),
                                     )
-                            }))
+                                } else {
+                                    d.children(steps_el)
+                                }
+                            });
+                        if finder_panes {
+                            // (from the edge the toolbar and the rows start at, with air under it instead of a line: the headers have theirs)
+                            div().flex_none().w_full().px(px(20.)).pb(px(6.)).child(row)
+                        } else {
+                            row
+                        }
                     });
                     let has_strip = path_strip.is_some();
                     div()
@@ -14265,7 +14785,7 @@ impl Render for Workspace {
                         }))
                         .when_some(path_strip, |d, strip| d.flex().flex_col().child(strip).child(div().flex_1().min_h_0().child(view.clone())))
                         .when(!has_strip, |d| d.child(view.clone()))
-                        .when(active, |d| {
+                        .when(active && !finder_panes, |d| {
                             d.child(div().absolute().top_0().left_0().right_0().h(px(2.)).bg(p.accent))
                         })
                 };
@@ -14541,8 +15061,18 @@ impl Render for Workspace {
             // On a thread of their own, as every other Windows dialog here (`settings_view::pick_into`): run here, inside the
             // action, the dialog's modal loop handed our windows their messages while the app was borrowed, and the app closed
             // (issue 46: "Clicking on map network drive crashes and closes the explorer window").
-            .on_action(cx.listener(|_, _: &RestartApp, _, cx| crate::restart(cx)))
-            .on_action(cx.listener(|this, _: &SaveSession, window, cx| this.save_named_session(window, cx)))
+            .on_action(cx.listener(|this, _: &RestartApp, _, cx| {
+                if this.picker.is_some() {
+                    return;
+                }
+                crate::restart(cx);
+            }))
+            .on_action(cx.listener(|this, _: &SaveSession, window, cx| {
+                if this.picker.is_some() {
+                    return;
+                }
+                this.save_named_session(window, cx);
+            }))
             .on_action(cx.listener(|_, _: &MapNetworkDrive, window, _| {
                 let owner = Self::hwnd(window).unwrap_or(0);
                 std::thread::spawn(move || rf_win::network::map_drive_dialog(owner));
@@ -14558,6 +15088,13 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &ToggleHidden, _, cx| this.with_tab(cx, |v, cx| v.toggle_hidden(cx))))
             .on_action(cx.listener(|this, _: &NewTab, window, cx| this.open_new_tab(window, cx)))
             .on_action(cx.listener(|this, _: &NewWindow, window, cx| {
+                if let Some(s) = this.picker() {
+                    let loc = this.active_tab().read(cx).location();
+                    if picker_makes_folders(s.req.mode) && (loc.path().is_some() || loc.cloud_address().is_some()) {
+                        this.with_tab(cx, |v, cx| v.create_new(true, window, cx));
+                    }
+                    return;
+                }
                 // New window at the current folder, offset from this one.
                 let loc = this.active_tab().read(cx).location().clone();
                 let mut b = window.bounds();
@@ -14628,12 +15165,18 @@ impl Render for Workspace {
                 crate::settings::update(cx, |s| s.theme = if dark { ThemePref::Light } else { ThemePref::Dark });
             }))
             .on_action(cx.listener(|this, _: &OrganizeFolder, window, cx| {
+                if this.picker.is_some() {
+                    return;
+                }
                 match this.active_tab().read(cx).location().path().map(Path::to_path_buf) {
                     Some(dir) => crate::organizer::organize_folder(dir, window, cx),
                     None => crate::organizer::not_a_folder(window, cx),
                 }
             }))
             .on_action(cx.listener(|this, _: &OpenIconThemesFolder, window, cx| {
+                if this.picker.is_some() {
+                    return;
+                }
                 if let Some(d) = crate::settings::app_dir() {
                     let d = d.join("icon-themes");
                     let _ = std::fs::create_dir_all(&d);
@@ -14652,7 +15195,10 @@ impl Render for Workspace {
                     open_in_ide(dir, ide);
                 }
             }))
-            .on_action(cx.listener(|_, _: &ToggleToolbar, _, cx| {
+            .on_action(cx.listener(|this, _: &ToggleToolbar, _, cx| {
+                if this.picker.is_some() {
+                    return;
+                }
                 let v = !cx.global::<crate::settings::Settings>().show_toolbar;
                 crate::settings::update(cx, |s| s.show_toolbar = v);
             }))
@@ -14661,15 +15207,55 @@ impl Render for Workspace {
                 crate::settings::update(cx, |s| s.sidebar_open = v);
             }))
             .on_action(cx.listener(|this, _: &ToggleDualPane, window, cx| this.toggle_dual_pane(window, cx)))
-            .on_action(cx.listener(|this, _: &ComparePanes, window, cx| this.toggle_compare(window, cx)))
-            .on_action(cx.listener(|this, _: &CompareContents, window, cx| this.compare_contents(window, cx)))
-            .on_action(cx.listener(|this, _: &CompareSubfolders, window, cx| this.compare_subfolders(window, cx)))
-            .on_action(cx.listener(|this, _: &SelectCompareDifferences, window, cx| this.select_compare_differences(window, cx)))
-            .on_action(cx.listener(|this, _: &ToggleShelf, _, cx| this.toggle_shelf(cx)))
-            .on_action(cx.listener(|_, _: &ToggleBookmarksBar, _, cx| crate::settings::update(cx, |s| s.bookmarks_bar = !s.bookmarks_bar)))
-            .on_action(cx.listener(|_, _: &ToggleFullscreen, window, _| window.toggle_fullscreen()))
+            .on_action(cx.listener(|this, _: &ComparePanes, window, cx| {
+                if this.picker.is_some() {
+                    return;
+                }
+                this.toggle_compare(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &CompareContents, window, cx| {
+                if this.picker.is_some() {
+                    return;
+                }
+                this.compare_contents(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &CompareSubfolders, window, cx| {
+                if this.picker.is_some() {
+                    return;
+                }
+                this.compare_subfolders(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &SelectCompareDifferences, window, cx| {
+                if this.picker.is_some() {
+                    return;
+                }
+                this.select_compare_differences(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ToggleShelf, _, cx| {
+                if this.picker.is_some() {
+                    return;
+                }
+                this.toggle_shelf(cx);
+            }))
+            .on_action(cx.listener(|this, _: &ToggleBookmarksBar, _, cx| {
+                if this.picker.is_some() {
+                    return;
+                }
+                crate::settings::update(cx, |s| s.bookmarks_bar = !s.bookmarks_bar);
+            }))
+            .on_action(cx.listener(|this, _: &ToggleFullscreen, window, _| {
+                if this.picker.is_some() {
+                    return;
+                }
+                window.toggle_fullscreen();
+            }))
             .on_action(cx.listener(|this, _: &ToggleAlwaysOnTop, window, _| this.toggle_always_on_top(window)))
-            .on_action(cx.listener(|this, _: &ToggleCompactOverlay, window, cx| this.toggle_compact(window, cx)))
+            .on_action(cx.listener(|this, _: &ToggleCompactOverlay, window, cx| {
+                if this.picker.is_some() {
+                    return;
+                }
+                this.toggle_compact(window, cx);
+            }))
             // Alt+F1 / Alt+F2: the list of drives for the left / right pane (see `drive_picker`)
             .on_action(cx.listener(|this, _: &DrivePickerLeft, window, cx| this.open_drive_picker(false, window, cx)))
             .on_action(cx.listener(|this, _: &DrivePickerRight, window, cx| this.open_drive_picker(true, window, cx)))
@@ -14688,8 +15274,18 @@ impl Render for Workspace {
             }))
             .on_action(cx.listener(|this, _: &SearchTabs, window, cx| this.toggle_palette(crate::command_palette::PaletteMode::Tabs, window, cx)))
             .on_action(cx.listener(|this, _: &QuickJump, window, cx| this.toggle_quick_jump(window, cx)))
-            .on_action(cx.listener(|this, _: &GoSettings, window, cx| this.navigate(Location::Settings, window, cx)))
-            .on_action(cx.listener(|this, _: &GoRecycleBin, window, cx| this.navigate(Location::RecycleBin, window, cx)))
+            .on_action(cx.listener(|this, _: &GoSettings, window, cx| {
+                if this.picker.is_some() {
+                    return;
+                }
+                this.navigate(Location::Settings, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &GoRecycleBin, window, cx| {
+                if this.picker.is_some() {
+                    return;
+                }
+                this.navigate(Location::RecycleBin, window, cx);
+            }))
             .on_action(cx.listener(|this, _: &SwitchPane, window, cx| {
                 let r = !this.tabs[this.active].right_active;
                 this.set_active_pane(r, window, cx);
@@ -14744,10 +15340,10 @@ impl Render for Workspace {
                             .relative()
                             .flex_shrink_0()
                             .when(windows_theme && !glass_peek, |d| d.border_r_1().border_color(p.divider))
-                            .when(finder_window && !glass_peek, |d| {
+                            .when(finder_chrome && !glass_peek, |d| {
                                 (if gpui::layout_rtl() { d.border_l_1() } else { d.border_r_1() }).border_color(p.finder_edge())
                             })
-                            .when(finder_window, |d| d.w(px(side_w)).bg(p.sidebar_bg))
+                            .when(finder_chrome, |d| d.w(px(side_w)).bg(p.sidebar_bg))
                             .child(v_flex().h_full().when(glass_peek, |d| d.opacity(0.)).children(sidebar_top).child(div().flex_1().min_h_0().child(s)))
                             .child(resize_handle("sidebar-resize", ResizeSidebar, false, gpui::layout_rtl()))
                             // on the rail, a pointer that RESTS opens the full sidebar over the content: a pointer only passing over
@@ -14805,26 +15401,26 @@ impl Render for Workspace {
                     .on_drag_move(cx.listener(|this, e: &DragMoveEvent<ResizePreview>, _, cx| {
                         let s = cx.global::<crate::settings::Settings>();
                         // (the content card's right margin and border: none in the Explorer look, none at the right when compact)
-                        let margin = if this.finder_window(cx) || s.windows_file_explorer_theme || s.compact_window { 0. } else { 9. };
+                        let margin = if this.finder_chrome(cx) || s.windows_file_explorer_theme || s.compact_window { 0. } else { 9. };
                         // (right to left the docked pane stands at the left; the floating one stays at the right, beyond the sidebar)
                         let (rtl, floating) = (gpui::layout_rtl(), this.floating_preview_row.is_some());
                         let margin = if rtl && floating { if !this.sidebar_open { 0. } else if this.sidebar_rail { RAIL_W } else { this.sidebar_w } } else { margin };
                         let w = pane_drag_width(f32::from(e.event.position.x), f32::from(e.bounds.left()), f32::from(e.bounds.right()), !rtl || floating) - margin;
                         this.set_pane_width(false, w, cx);
                     }))
-                    .children(if finder_window { None } else { sidebar_slot.take() })
+                    .children(if finder_chrome { None } else { sidebar_slot.take() })
                     .child({
                         let content_card = div()
                             .flex_1()
                             .min_w_0()
                             .h_full()
-                            .when(!finder_window, |d| d.bg(p.content_bg))
+                            .when(!finder_chrome, |d| d.bg(p.content_bg))
                             .overflow_hidden()
                             .flex()
                             .flex_col()
                             // (compact: no margin and no round corners at the right and the bottom, only the edges that face the
                             // sidebar and the bars)
-                            .when(!finder_window && !windows_theme && !compact, |d| d.mr_2().rounded(px(10.)).border_1().border_color(p.border))
+                            .when(!finder_chrome && !windows_theme && !compact, |d| d.mr_2().rounded(px(10.)).border_1().border_color(p.border))
                             .when(left_inset > 0., |d| d.ml_2())
                             .when(!windows_theme && compact, |d| d.rounded_tl(px(10.)).border_l_1().border_t_1().border_color(p.border))
                             .children(content_commandbar)
@@ -14933,15 +15529,15 @@ impl Render for Workspace {
                     .flex_1()
                     .min_w_0()
                     .min_h_0()
-                    .when(finder_window, |d| d.bg(p.content_bg))
+                    .when(finder_chrome, |d| d.bg(p.content_bg))
                     .children(titlebar)
-                    .child(toolbar)
                     .children(finder_tabs)
+                    .child(toolbar)
                     .children(bookmarks_bar)
                     .children(top_commandbar)
                     .children(search_options_top)
                     .child(content_area)
-                    .when(!finder_window && !windows_theme && !compact, |d| d.child(div().h(px(8.))));
+                    .when(!finder_chrome && !windows_theme && !compact, |d| d.child(div().h(px(8.))));
                 let row = h_flex().flex_1().min_h_0().min_w_0().items_stretch()
                     .on_drag_move(cx.listener(|this, e: &DragMoveEvent<ResizeSidebar>, _, cx| {
                         let w = pane_drag_width(f32::from(e.event.position.x), f32::from(e.bounds.left()), f32::from(e.bounds.right()), gpui::layout_rtl());
@@ -14970,7 +15566,11 @@ impl Render for Workspace {
             .children(crate::status_center::render_flyout(
                 &self.ops,
                 &p,
-                if finder_window { finder::TOOLBAR } else { theme::titlebar_h() + px(if windows_theme { 60. } else { theme::address_row_h(false) - 4. }) },
+                if finder_chrome {
+                    if self.tabs_vertical { finder::TOOLBAR } else { finder::TAB_BAR + finder::TOOLBAR }
+                } else {
+                    theme::titlebar_h() + px(if windows_theme { 60. } else { theme::address_row_h(false) - 4. })
+                },
                 cx,
             ))
             .children(crate::status_center::update_toast(&p, self.picker.is_some(), cx.global::<crate::settings::Settings>().dismissed_update.as_deref()))
@@ -16270,13 +16870,57 @@ mod address_edit_tests {
     }
 }
 
+/// Whether Ctrl+N in a picker makes a folder: where something is saved or a folder is chosen. (In a main window it opens another
+/// window, which has no place in front of a dialog the calling app waits for.)
+fn picker_makes_folders(mode: rustyfiles_dialog::proto::Mode) -> bool {
+    !matches!(mode, rustyfiles_dialog::proto::Mode::Open)
+}
+
+/// Chooses which folders to show in a Finder-look dual-pane path strip from the measured label widths (`widths`, with the shown
+/// folder measured at SEMIBOLD 12 px) and the available step width `budget`. Drops folders above first behind `"…"`, down to
+/// the current folder alone so it can end with `"…"` instead of squeezing every segment.
+pub(crate) fn fit_finder_pane_steps(widths: &[f32], ellipsis_w: f32, budget: f32) -> (Vec<usize>, Option<usize>) {
+    let n = widths.len();
+    if n == 0 {
+        return (Vec::new(), None);
+    }
+    const STEP_PAD: f32 = 8.;
+    const SEP_W: f32 = 10.;
+    let total = |kept: &[usize], folded: bool| -> f32 {
+        let count = kept.len() + usize::from(folded);
+        let text_sum: f32 = kept.iter().map(|&i| widths[i] + STEP_PAD).sum();
+        let ell_sum = if folded { ellipsis_w + STEP_PAD } else { 0. };
+        let seps = count.saturating_sub(1) as f32 * SEP_W;
+        text_sum + ell_sum + seps
+    };
+    let mut kept: Vec<usize> = (0..n).collect();
+    if total(&kept, false) <= budget {
+        return (kept, None);
+    }
+    let mut folded: Option<usize> = None;
+    while kept.len() > 2 && total(&kept, folded.is_some()) > budget {
+        let removed = kept.remove(1);
+        folded = Some(removed);
+    }
+    if kept.len() == 2 && total(&kept, folded.is_some()) > budget {
+        let removed = kept.remove(0);
+        if folded.is_none() {
+            folded = Some(removed);
+        }
+    }
+    if folded.is_some() && total(&kept, true) > budget {
+        folded = None;
+    }
+    (kept, folded)
+}
+
 fn dual_pane_allowed(is_picker: bool, is_settings: bool) -> bool {
     !is_picker && !is_settings
 }
 
 /// Whether the Sort & Group menu and the Filter bar apply to `loc`: disk folders and virtual shell folders such as a connected phone
 /// (issue 1084).
-fn can_sort_or_filter(loc: &Location) -> bool {
+pub(crate) fn can_sort_or_filter(loc: &Location) -> bool {
     loc.path().is_some() || loc.cloud_address().is_some() || matches!(loc, Location::Shell { .. })
 }
 
@@ -16312,6 +16956,31 @@ mod picker_single_pane_tests {
         assert!(!dual_pane_allowed(true, false));
         assert!(!dual_pane_allowed(false, true));
         assert!(!dual_pane_allowed(true, true));
+    }
+
+    #[test]
+    fn ctrl_n_makes_a_folder_only_where_one_can_be_used() {
+        use rustyfiles_dialog::proto::Mode;
+        assert!(super::picker_makes_folders(Mode::Folder));
+        assert!(super::picker_makes_folders(Mode::Save));
+        assert!(!super::picker_makes_folders(Mode::Open));
+    }
+
+    #[test]
+    fn finder_pane_path_drops_folders_above_before_truncating_current() {
+        use super::fit_finder_pane_steps;
+        let widths = [20., 40., 60., 120.];
+        // Full room: keeps all steps without ellipsis.
+        assert_eq!(fit_finder_pane_steps(&widths, 12., 400.), (vec![0, 1, 2, 3], None));
+        // Drops folders after drive one by one behind "…".
+        assert_eq!(fit_finder_pane_steps(&widths, 12., 280.), (vec![0, 2, 3], Some(1)));
+        assert_eq!(fit_finder_pane_steps(&widths, 12., 200.), (vec![0, 3], Some(2)));
+        // When drive + "…" + shown overflows, drops drive first so "…" + shown stays.
+        assert_eq!(fit_finder_pane_steps(&widths, 12., 165.), (vec![3], Some(2)));
+        // When even "…" + shown overflows, keeps only the current folder (which then ellipsizes).
+        assert_eq!(fit_finder_pane_steps(&widths, 12., 150.), (vec![3], None));
+        assert_eq!(fit_finder_pane_steps(&widths, 12., 80.), (vec![3], None));
+        assert_eq!(fit_finder_pane_steps(&[], 12., 100.), (Vec::<usize>::new(), None));
     }
 
     #[test]
@@ -16564,6 +17233,127 @@ mod picker_single_pane_tests {
         );
         assert_eq!(
             tab_release_action((400, 70), client, 1.0, false, 102.0, 40.0, true, strip_end_x),
+            TabReleaseAction::Commit { snap_to_end: false },
+        );
+    }
+
+    #[test]
+    fn crumb_classification_handles_local_unc_cloud_ftp_search_and_shell() {
+        use super::{CrumbKind, classify_crumb};
+        use std::path::PathBuf;
+
+        let cloud = PathBuf::from("rclone:gdrive:Projects/Y2026");
+        let ftp = PathBuf::from("ftp://example.com/public/docs");
+        let sftp = PathBuf::from("sftp://user@example.com/srv");
+        assert_eq!(classify_crumb(&Location::Path(PathBuf::from(r"C:\Users\me"))), CrumbKind::UnderThisPc);
+        assert_eq!(classify_crumb(&Location::Path(PathBuf::from(r"\\192.168.10.5\Share\Folder"))), CrumbKind::UnderThisPc);
+        assert_eq!(classify_crumb(&Location::Path(cloud.clone())), CrumbKind::CloudOrFtp);
+        assert_eq!(classify_crumb(&Location::Path(ftp.clone())), CrumbKind::CloudOrFtp);
+        assert_eq!(classify_crumb(&Location::Path(sftp)), CrumbKind::CloudOrFtp);
+        assert_eq!(classify_crumb(&Location::Search { root: PathBuf::from(r"C:\Users"), query: "a".into() }), CrumbKind::UnderThisPc);
+        assert_eq!(classify_crumb(&Location::Search { root: cloud, query: "a".into() }), CrumbKind::CloudOrFtp);
+        assert_eq!(classify_crumb(&Location::Search { root: ftp, query: "a".into() }), CrumbKind::CloudOrFtp);
+        assert_eq!(classify_crumb(&Location::Search { root: PathBuf::new(), query: "a".into() }), CrumbKind::Pathless);
+        assert_eq!(classify_crumb(&Location::this_pc()), CrumbKind::Shell);
+        assert_eq!(classify_crumb(&Location::Home), CrumbKind::Pathless);
+        assert_eq!(classify_crumb(&Location::RecycleBin), CrumbKind::Pathless);
+        assert_eq!(classify_crumb(&Location::Gallery), CrumbKind::Pathless);
+        assert_eq!(classify_crumb(&Location::Tag(1)), CrumbKind::Pathless);
+
+        // Trailing separator matches the drawing rule: last passive cloud/FTP/shell/pathless segment has none.
+        assert!(super::finder_crumb_has_trailing_sep(false, false, true, false, true));
+        assert!(super::finder_crumb_has_trailing_sep(false, false, false, true, true));
+        assert!(super::finder_crumb_has_trailing_sep(false, true, false, false, false));
+        assert!(!super::finder_crumb_has_trailing_sep(false, true, true, false, true));
+        assert!(!super::finder_crumb_has_trailing_sep(false, false, false, false, true));
+        assert!(super::finder_crumb_has_trailing_sep(false, false, false, false, false));
+        assert!(!super::finder_crumb_has_trailing_sep(true, false, false, false, true));
+    }
+
+    #[test]
+    fn finder_top_tab_bar_geometry_and_snap_hit() {
+        use super::{
+            FINDER_TAB_GAP, FINDER_TAB_MAX_W, FINDER_TAB_MIN_W, TabReleaseAction, finder_tab_buttons_hit,
+            finder_tab_release_action, finder_tab_snap_hit, finder_tab_strip_end_x, finder_tab_strip_x,
+            finder_tab_width, tab_bar_buttons_hit, tab_bar_can_reorder, tab_snap_slot_from_widths,
+        };
+
+        let bar_h = f32::from(rf_ui::tokens::finder::TAB_BAR);
+        assert_eq!(bar_h, 44.0);
+        assert_eq!(f32::from(rf_ui::tokens::finder::TOOLBAR), 48.0);
+
+        // Equal width capped at 240 px, shrinks equally when narrow, bottoms out at 72 px before scrolling.
+        assert_eq!(finder_tab_width(900.0, 1, FINDER_TAB_GAP), FINDER_TAB_MAX_W);
+        assert_eq!(finder_tab_width(900.0, 3, FINDER_TAB_GAP), FINDER_TAB_MAX_W);
+        let three_narrow = finder_tab_width(308.0, 3, FINDER_TAB_GAP);
+        assert!((three_narrow - 100.0).abs() < 0.01);
+        assert_eq!(finder_tab_width(200.0, 8, FINDER_TAB_GAP), FINDER_TAB_MIN_W);
+
+        // Strip end uses natural width while room remains, capped at viewport width when overflowing.
+        assert_eq!(finder_tab_strip_end_x(240.0, 4.0, 700.0, &[240.0, 240.0]), 724.0);
+        assert_eq!(finder_tab_strip_end_x(240.0, 4.0, 400.0, &[240.0, 240.0, 240.0]), 640.0);
+        assert_eq!(finder_tab_strip_end_x(240.0, 4.0, 400.0, &[]), 240.0);
+
+        // Midpoint slot math matches rendered positions with 4 px gap.
+        let ws = [240.0, 240.0];
+        let end_x = finder_tab_strip_end_x(240.0, 4.0, 700.0, &ws);
+        assert_eq!(tab_snap_slot_from_widths(350.0, &ws, 240.0, end_x, 4.0, None, 0, 0.0), 0);
+        assert_eq!(tab_snap_slot_from_widths(370.0, &ws, 240.0, end_x, 4.0, None, 0, 0.0), 1);
+        assert_eq!(tab_snap_slot_from_widths(730.0, &ws, 240.0, end_x, 4.0, None, 0, 0.0), 2);
+
+        // LTR: sidebar [0..220), strip [220..862), caption buttons [862..1000) in client coords (rect x = 100..1100).
+        let rect = [100, 50, 1100, 750];
+        let side = 220.0;
+        let buttons = 46.0 * 3.0; // 138 px -> buttons start at client 862 (screen 962)
+        // Sidebar rejected on entry, allowed 16 px wobble when already snapped.
+        assert!(!finder_tab_snap_hit((200, 70), rect, 1.0, side, buttons, false, false));
+        assert!(!finder_tab_snap_hit((319, 70), rect, 1.0, side, buttons, false, false));
+        assert!(finder_tab_snap_hit((320, 70), rect, 1.0, side, buttons, false, false));
+        assert!(finder_tab_snap_hit((305, 70), rect, 1.0, side, buttons, false, true));
+        assert!(!finder_tab_snap_hit((303, 70), rect, 1.0, side, buttons, false, true));
+        // Vertical bounds and caption button bounds.
+        assert!(finder_tab_snap_hit((400, 93), rect, 1.0, side, buttons, false, false));
+        assert!(!finder_tab_snap_hit((400, 94), rect, 1.0, side, buttons, false, false));
+        assert!(finder_tab_snap_hit((400, 110), rect, 1.0, side, buttons, false, true));
+        assert!(!finder_tab_snap_hit((400, 120), rect, 1.0, side, buttons, false, true));
+        assert!(finder_tab_snap_hit((961, 70), rect, 1.0, side, buttons, false, false));
+        assert!(!finder_tab_snap_hit((962, 70), rect, 1.0, side, buttons, false, false));
+        assert!(finder_tab_snap_hit((970, 70), rect, 1.0, side, buttons, false, true));
+        assert!(!finder_tab_snap_hit((980, 70), rect, 1.0, side, buttons, false, true));
+        assert!(tab_bar_buttons_hit((962, 70), rect, 1.0, buttons, bar_h));
+        assert!(!tab_bar_can_reorder((962, 70), rect, 1.0, buttons, bar_h));
+        assert!(!tab_bar_buttons_hit((962, 94), rect, 1.0, buttons, bar_h));
+        // Full screen (buttons == 0) accepts right edge, still rejects sidebar.
+        assert!(!finder_tab_snap_hit((319, 70), rect, 1.0, side, 0.0, false, false));
+        assert!(finder_tab_snap_hit((1095, 70), rect, 1.0, side, 0.0, false, false));
+        // Hidden sidebar (side == 0) starts strip at left edge.
+        assert!(finder_tab_snap_hit((105, 70), rect, 1.0, 0.0, buttons, false, false));
+        // RTL: caption buttons [0..138), strip [138..780), sidebar [780..1000) in client coords (rect x = 100..1100).
+        // Leading-edge coordinates measure from rect[2] (1100) leftward: tab 0 starts at 240 (screen 860).
+        assert!(!finder_tab_snap_hit((237, 70), rect, 1.0, side, buttons, true, false));
+        assert!(finder_tab_snap_hit((238, 70), rect, 1.0, side, buttons, true, false));
+        assert!(finder_tab_snap_hit((879, 70), rect, 1.0, side, buttons, true, false));
+        assert!(!finder_tab_snap_hit((880, 70), rect, 1.0, side, buttons, true, false));
+        assert!(finder_tab_snap_hit((225, 70), rect, 1.0, side, buttons, true, true));
+        assert!(finder_tab_snap_hit((895, 70), rect, 1.0, side, buttons, true, true));
+        assert!(!finder_tab_snap_hit((897, 70), rect, 1.0, side, buttons, true, true));
+        // RTL caption button guard cancels release and blocks reorder; right side (sidebar) is NOT caption buttons.
+        assert!(finder_tab_buttons_hit((237, 70), rect, 1.0, buttons, bar_h, true));
+        assert!(!finder_tab_buttons_hit((238, 70), rect, 1.0, buttons, bar_h, true));
+        assert!(!finder_tab_buttons_hit((962, 70), rect, 1.0, buttons, bar_h, true));
+        assert_eq!(finder_tab_release_action((200, 70), rect, 1.0, buttons, bar_h, true, end_x, true), TabReleaseAction::Cancel);
+        assert_eq!(finder_tab_release_action((200, 70), rect, 1.0, buttons, bar_h, false, end_x, true), TabReleaseAction::Cancel);
+        // RTL slot math uses leading-edge x: tab 0 is [240..480] (screen [620..860]), tab 1 is [484..724] (screen [376..616]),
+        // past end_x=724 is screen < 376 (snaps to end on commit).
+        assert_eq!(tab_snap_slot_from_widths(finder_tab_strip_x(750, rect, 1.0, true), &ws, 240.0, end_x, 4.0, None, 0, 0.0), 0);
+        assert_eq!(tab_snap_slot_from_widths(finder_tab_strip_x(500, rect, 1.0, true), &ws, 240.0, end_x, 4.0, None, 0, 0.0), 1);
+        assert_eq!(tab_snap_slot_from_widths(finder_tab_strip_x(300, rect, 1.0, true), &ws, 240.0, end_x, 4.0, None, 0, 0.0), 2);
+        assert_eq!(
+            finder_tab_release_action((300, 70), rect, 1.0, buttons, bar_h, true, end_x, true),
+            TabReleaseAction::Commit { snap_to_end: true },
+        );
+        assert_eq!(
+            finder_tab_release_action((500, 70), rect, 1.0, buttons, bar_h, true, end_x, true),
             TabReleaseAction::Commit { snap_to_end: false },
         );
     }

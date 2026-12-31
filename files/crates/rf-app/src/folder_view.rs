@@ -2851,6 +2851,7 @@ impl FolderView {
             let s = cx.global::<crate::settings::Settings>();
             (s.default_row_size, s.default_grid_size)
         };
+        let mut default_view_seen = cx.global::<crate::settings::Settings>().default_view;
         // the folder order as this view last saw it: the switch in Settings reaches the folder
         // already open and every remembered layout (issue 2949: turning Folders first off
         // changed nothing, also after a restart, in a folder shown before)
@@ -2874,6 +2875,11 @@ impl FolderView {
             let before = std::mem::replace(&mut default_sizes, sizes);
             if sizes != before {
                 this.default_sizes_changed(before, sizes, cx);
+            }
+            let view = cx.global::<crate::settings::Settings>().default_view;
+            let before_view = std::mem::replace(&mut default_view_seen, view);
+            if view != before_view {
+                this.default_view_changed(before_view, view, cx);
             }
             let s = cx.global::<crate::settings::Settings>();
             // (following the direction or not moves the folders of every list in descending order: issue 5179)
@@ -2913,6 +2919,10 @@ impl FolderView {
         })
         .detach();
         let prefs = cx.global::<crate::settings::Settings>().clone();
+        let (init_view_mode, init_grid_style) = view_from_default(prefs.default_view);
+        let init_is_photos = init_view_mode == ViewMode::Grid && init_grid_style == GridStyle::Photos;
+        let (init_group, init_photo_group, _) =
+            photo_group_transition(false, init_is_photos, GroupBy::None, false, false);
         let mut this = Self {
             history: History::new(location),
             dual: false,
@@ -2921,12 +2931,7 @@ impl FolderView {
             library_save: None,
             places,
             images,
-            view_mode: match prefs.default_view {
-                // Adaptive starts in details and switches once the listing shows a media folder
-                crate::settings::DefaultView::Details | crate::settings::DefaultView::Adaptive => ViewMode::Details,
-                crate::settings::DefaultView::Grid | crate::settings::DefaultView::List | crate::settings::DefaultView::Cards => ViewMode::Grid,
-                crate::settings::DefaultView::Columns => ViewMode::Columns,
-            },
+            view_mode: init_view_mode,
             grid_cols: 1,
             list_rows: 0,
             parts_shown: std::cell::Cell::new(false),
@@ -2948,7 +2953,7 @@ impl FolderView {
             view_gen: 0,
             photo_aspects: HashMap::new(),
             photo_aspect_gen: 0,
-            photo_group: false,
+            photo_group: init_photo_group,
             photo_group_off: false,
             name_live: None,
             location_live: None,
@@ -2962,7 +2967,7 @@ impl FolderView {
             col_save_gen: 0,
             auto_cols: Default::default(),
             auto_key: None,
-            grid_style: GridStyle::Tiles,
+            grid_style: init_grid_style,
             // the width last measured: a new tab drawn first at a made-up width laid Home's tiles out in other columns for one frame,
             // and they jumped to their size on the next (issue 607)
             content_width: LAST_CONTENT_WIDTH.with(|w| w.get()),
@@ -2997,7 +3002,7 @@ impl FolderView {
                 files_first: folder_order(&prefs, prefs.default_sort_desc).1,
             },
             sort_then: SortThen::from_list(prefs.default_sort, &prefs.default_sort_then),
-            group: GroupBy::None,
+            group: init_group,
             collapsed: HashSet::new(),
             tag_snap: Default::default(),
             win_tags: Default::default(),
@@ -5009,7 +5014,7 @@ impl FolderView {
             self.load_started = Instant::now();
             let generation = self.generation;
             let cancel = self.cancel.clone();
-            let finder_dates = finder_dates_default() && !self.picking;
+            let finder_dates = finder_dates_default();
             self._load_task = Some(cx.spawn(async move |this, cx| {
                 let result = if !crate::hyperdrive::enabled() {
                     Err(cx.background_spawn(async { crate::hyperdrive::unavailable() }).await)
@@ -5928,7 +5933,7 @@ impl FolderView {
         self.view_job += 1;
         let (job, entries_gen) = (self.view_job, self.entries_gen);
         let (entries, filter, sort, then, group) = (self.entries.clone(), self.narrow(), self.sort, self.sort_then, self.group);
-        let finder_dates = finder_dates_default() && !self.picking;
+        let finder_dates = finder_dates_default();
         self.view_task = Some(cx.spawn(async move |this, cx| {
             let view = cx.background_spawn(async move { compute_view_ranked_mode(&entries, &filter, sort, then, group, None, None, finder_dates) }).await;
             let _ = this.update(cx, |v, cx| {
@@ -5969,7 +5974,7 @@ impl FolderView {
             };
             let extra: Extra = if group.needs_extra() { Some(&key) } else { None };
             let narrow = self.narrow();
-            let finder_dates = finder_dates_default() && !self.picking;
+            let finder_dates = finder_dates_default();
             match &self.sorted_cache {
                 _ if self.gallery_months() => gallery::view(&self.entries, narrow, self.sort, self.sort_then),
                 // the same entries in the same order: only the filter or grouping changed
@@ -6127,9 +6132,6 @@ impl FolderView {
 
     /// Uses a view computed elsewhere if it still matches the current entries and settings.
     fn try_install_view(&mut self, view: Option<View>) -> bool {
-        if self.picking && matches!(self.group, GroupBy::Modified) {
-            return false;
-        }
         match view {
             // (a grouping that needs the tag store or the parents was not computed off this thread)
             Some(v) if v.len == self.entries.len() && v.spec == (self.narrow(), self.sort, self.group, self.sort_then) && !self.group.needs_extra() && !self.gallery_months() => {
@@ -6185,13 +6187,11 @@ impl FolderView {
     pub fn set_group(&mut self, g: GroupBy, cx: &mut Context<Self>) {
         self.props_drop_group();
         self.group = g;
-        // a grouping chosen in Photos is the user's own (issue 3848): None stays off on the way back in,
-        // and a Month picked by hand is no longer the one Photos put on, so leaving Photos keeps it
+        // Any grouping picked by hand replaces the automatic Photos month grouping.
+        // In Photos, None stays off on the way back in (issue 3848), and Month picked by hand stays on leaving.
+        self.photo_group = false;
         if self.photos() {
             self.photo_group_off = g == GroupBy::None;
-            if g != GroupBy::None {
-                self.photo_group = false;
-            }
         }
         self.collapsed.clear();
         if g == GroupBy::Tag {
@@ -6222,7 +6222,7 @@ impl FolderView {
             files_first: self.sort.files_first,
             row_size: self.row_size,
             grid_size: self.grid_size,
-            group: self.group.index(),
+            group: stored_group_for_layout(self.group, self.photo_group).index(),
             then: self.sort_then,
             // a property sort or group the folder was opened with is restored once the listing
             // is in: until then it is only pending, and saving the layout now (a size or view
@@ -6236,17 +6236,10 @@ impl FolderView {
     /// "Make this the default for all folders": the folder's view, sort and grouping become the
     /// Settings defaults (folders with their own remembered layout keep it).
     pub fn make_layout_default(&mut self, cx: &mut Context<Self>) {
-        use crate::settings::DefaultView;
         let l = self.layout_now();
         let group = GroupBy::ALL[GroupBy::from_index(l.group).index() as usize].1.to_string();
         crate::settings::update(cx, move |s| {
-            s.default_view = match l.view {
-                1 => DefaultView::Grid,
-                3 => DefaultView::Cards,
-                4 => DefaultView::List,
-                2 => DefaultView::Columns,
-                _ => DefaultView::Details,
-            };
+            s.default_view = default_view_from_code(l.view);
             // (the keys added later - tag, path, sync - belong to one folder's layout; the settings file
             // keeps only the keys every build reads, so the default stays as it was)
             if !l.sort.is_extra() {
@@ -6294,6 +6287,31 @@ impl FolderView {
         }
         self.row_size = row;
         self.grid_size = grid;
+    }
+
+    /// Settings › the global view changed (either from another tab/pane or the Settings page).
+    fn default_view_changed(&mut self, before: crate::settings::DefaultView, now: crate::settings::DefaultView, cx: &mut Context<Self>) {
+        let Some((mode, style)) = default_view_to_follow(
+            matches!(self.location(), Location::Gallery),
+            before,
+            now,
+            (self.view_mode, self.grid_style),
+        ) else {
+            return;
+        };
+        // Explicit global view choice overrides any automatic template layout held on this tab.
+        self.layout_before_auto = None;
+        self.adaptive_pending = false;
+        self.apply_view_only(mode, style, cx);
+    }
+
+    /// Saves `(m, style)` as the single global `default_view` when it changed and this is not the Gallery.
+    fn save_default_view(&self, m: ViewMode, style: GridStyle, cx: &mut Context<Self>) {
+        let chosen = default_view_for_layout(m, style);
+        let current = cx.global::<crate::settings::Settings>().default_view;
+        if should_save_default_view(matches!(self.location(), Location::Gallery), current, chosen) {
+            crate::settings::update(cx, move |s| s.default_view = chosen);
+        }
     }
 
     /// Settings › Folders first was flipped: this folder takes the new order now and every
@@ -6426,28 +6444,42 @@ impl FolderView {
             // the tab keeps its own from folder to folder; a new tab (and every tab at a start) begins with the shared one
             if first {
                 match crate::layouts::get(std::path::Path::new(SHARED_LAYOUT), cx) {
-                    Some(l) => self.apply_layout_values(l, false, cx),
+                    Some(l) => self.apply_layout_values(apply_global_view_to_layout(l, s.default_view), false, cx),
                     // nothing shared yet: the default sizes of Settings, as without sharing (issue 878)
                     None => {
                         self.row_size = s.default_row_size.min(ROW_SIZES.len() as u8 - 1);
                         self.grid_size = s.default_grid_size.min(GRID_SIZES.len() as u8 - 1);
+                        let (mode, style) = view_from_default(s.default_view);
+                        self.apply_view_only(mode, style, cx);
                     }
                 }
             } else {
                 self.pending_layout_properties = Some((self.props.stored_sort().map(|(name, _)| name), self.props.stored_group()));
+                if s.default_view != crate::settings::DefaultView::Adaptive {
+                    let (mode, style) = view_from_default(s.default_view);
+                    self.apply_view_only(mode, style, cx);
+                }
             }
             return;
         }
-        // search results: as the last search was sorted and laid out (else as the folder searched in, the tab's)
+        // search results: as the last search was sorted and grouped, in the global view
         if matches!(self.location(), Location::Search { .. }) {
-            if let Some(l) = crate::layouts::get(std::path::Path::new(SEARCH_LAYOUT), cx) {
-                self.apply_layout_values(l, false, cx);
+            match crate::layouts::get(std::path::Path::new(SEARCH_LAYOUT), cx) {
+                Some(l) => self.apply_layout_values(apply_global_view_to_layout(l, s.default_view), false, cx),
+                None => {
+                    let (mode, style) = view_from_default(s.default_view);
+                    self.apply_view_only(mode, style, cx);
+                }
             }
             return;
         }
         if let Location::Tag(id) = self.location() {
-            if let Some(l) = crate::layouts::get(&tag_layout_key(*id), cx) {
-                self.apply_layout_values(l, false, cx);
+            match crate::layouts::get(&tag_layout_key(*id), cx) {
+                Some(l) => self.apply_layout_values(apply_global_view_to_layout(l, s.default_view), false, cx),
+                None => {
+                    let (mode, style) = view_from_default(s.default_view);
+                    self.apply_view_only(mode, style, cx);
+                }
             }
             return;
         }
@@ -6493,6 +6525,7 @@ impl FolderView {
         if self.group == GroupBy::Tag {
             self.refresh_tag_snap(cx);
         }
+        self.sync_photo_group(false);
         self.adaptive_pending = adaptive;
     }
 
@@ -6557,22 +6590,132 @@ enum KnownKind {
     Downloads,
 }
 
+/// Maps `DefaultView` to its `FolderLayout::view` code.
+fn default_view_code(v: crate::settings::DefaultView) -> u8 {
+    use crate::settings::DefaultView;
+    match v {
+        DefaultView::Details | DefaultView::Adaptive => 0,
+        DefaultView::Grid => 1,
+        DefaultView::Columns => 2,
+        DefaultView::Cards => 3,
+        DefaultView::List => 4,
+        DefaultView::Photos => 5,
+    }
+}
+
+/// Maps a `FolderLayout::view` code back to `DefaultView`.
+fn default_view_from_code(view: u8) -> crate::settings::DefaultView {
+    use crate::settings::DefaultView;
+    match view {
+        1 => DefaultView::Grid,
+        2 => DefaultView::Columns,
+        3 => DefaultView::Cards,
+        4 => DefaultView::List,
+        5 => DefaultView::Photos,
+        _ => DefaultView::Details,
+    }
+}
+
+/// Converts a global `DefaultView` setting into the initial `(ViewMode, GridStyle)`.
+fn view_from_default(v: crate::settings::DefaultView) -> (ViewMode, GridStyle) {
+    use crate::settings::DefaultView;
+    match v {
+        DefaultView::Details | DefaultView::Adaptive => (ViewMode::Details, GridStyle::Tiles),
+        DefaultView::Grid => (ViewMode::Grid, GridStyle::Tiles),
+        DefaultView::Columns => (ViewMode::Columns, GridStyle::Tiles),
+        DefaultView::Cards => (ViewMode::Grid, GridStyle::Cards),
+        DefaultView::List => (ViewMode::Grid, GridStyle::List),
+        DefaultView::Photos => (ViewMode::Grid, GridStyle::Photos),
+    }
+}
+
+/// Converts the active `(ViewMode, GridStyle)` into the `DefaultView` to store globally.
+fn default_view_for_layout(m: ViewMode, style: GridStyle) -> crate::settings::DefaultView {
+    use crate::settings::DefaultView;
+    match m {
+        ViewMode::Details => DefaultView::Details,
+        ViewMode::Columns => DefaultView::Columns,
+        ViewMode::Grid => match style {
+            GridStyle::Tiles => DefaultView::Grid,
+            GridStyle::Cards => DefaultView::Cards,
+            GridStyle::List => DefaultView::List,
+            GridStyle::Photos => DefaultView::Photos,
+        },
+    }
+}
+
+/// Replaces only the `view` of a stored per-folder layout with the global `DefaultView`.
+fn apply_global_view_to_layout(mut l: crate::layouts::FolderLayout, v: crate::settings::DefaultView) -> crate::layouts::FolderLayout {
+    l.view = default_view_code(v);
+    l
+}
+
+/// True when a user view pick should update `Settings::default_view`.
+fn should_save_default_view(is_gallery: bool, current: crate::settings::DefaultView, chosen: crate::settings::DefaultView) -> bool {
+    !is_gallery && current != chosen
+}
+
+/// Pure grouping transition when entering or leaving Photos.
+/// Returns `(group, photo_group, changed)`.
+///
+/// - Entering Photos with `GroupBy::None` and `!photo_group_off` turns on automatic Month grouping (`photo_group = true`).
+/// - Leaving Photos turns off automatic Month grouping (`photo_group = false`) when `group == GroupBy::Month`.
+/// - User-chosen groupings (including Month picked by hand, where `photo_group == false`) stay unchanged.
+/// - A user-chosen `GroupBy::None` in Photos (`photo_group_off == true`) stays `None` (issue 3848).
+fn photo_group_transition(
+    was_photos: bool,
+    now_photos: bool,
+    group: GroupBy,
+    photo_group: bool,
+    photo_group_off: bool,
+) -> (GroupBy, bool, bool) {
+    if !was_photos && now_photos {
+        if group == GroupBy::None && !photo_group_off {
+            (GroupBy::Month, true, true)
+        } else {
+            (group, photo_group, false)
+        }
+    } else if !now_photos && photo_group {
+        let next = if group == GroupBy::Month { GroupBy::None } else { group };
+        (next, false, next != group)
+    } else if was_photos && !now_photos {
+        (group, false, false)
+    } else {
+        (group, photo_group, false)
+    }
+}
+
+/// The grouping written to a stored folder layout: automatic Photos Month grouping is never persisted.
+fn stored_group_for_layout(group: GroupBy, photo_group: bool) -> GroupBy {
+    if photo_group { GroupBy::None } else { group }
+}
+
+/// Returns the `(ViewMode, GridStyle)` an open tab should switch to when `default_view` changes.
+fn default_view_to_follow(
+    is_gallery: bool,
+    before: crate::settings::DefaultView,
+    now: crate::settings::DefaultView,
+    current: (ViewMode, GridStyle),
+) -> Option<(ViewMode, GridStyle)> {
+    if is_gallery || before == now || now == crate::settings::DefaultView::Adaptive {
+        return None;
+    }
+    let target = view_from_default(now);
+    let effective_style = if target.0 == ViewMode::Grid { target.1 } else { current.1 };
+    (current != (target.0, effective_style)).then_some((target.0, effective_style))
+}
+
 /// Pictures and Videos (and folders inside them), or Downloads itself.
-/// The layout a folder opens with when every folder keeps its own: the one remembered for it, the adaptive one (Pictures and
-/// Videos as a grid, Downloads newest first in date groups), else the defaults of Settings. True: adaptive, decided once listed.
+/// The layout a folder opens with when every folder keeps its own: sort, grouping and sizes remembered for it,
+/// with the view taken from the global `default_view` (or adaptive layout when explicitly set to Adaptive). True: adaptive, decided once listed.
 fn folder_layout_for(p: &Path, s: &crate::settings::Settings, cx: &mut App) -> (crate::layouts::FolderLayout, bool) {
     match crate::layouts::get(p, cx) {
-            Some(l) => (l, false),
-            // Finder look: Downloads defaults to Icon view grouped by date (newest first) unless the user saved a layout.
+            // Sorting, grouping and sizes stay per folder, while the view itself is one global choice.
+            Some(l) => (apply_global_view_to_layout(l, s.default_view), false),
+            // Finder look: Downloads defaults to newest-first date grouping in the global view unless the user saved a layout.
             None if !s.windows_file_explorer_theme && !s.compact_window && known_kind(p) == Some(KnownKind::Downloads) => {
                 let base = crate::layouts::FolderLayout {
-                    view: match s.default_view {
-                        crate::settings::DefaultView::Grid | crate::settings::DefaultView::Adaptive => 1,
-                        crate::settings::DefaultView::Columns => 2,
-                        crate::settings::DefaultView::List => 4,
-                        crate::settings::DefaultView::Cards => 3,
-                        _ => 0,
-                    },
+                    view: default_view_code(s.default_view),
                     sort: s.default_sort,
                     desc: s.default_sort_desc,
                     dirs_first: folder_order(s, true).0,
@@ -6630,13 +6773,7 @@ fn folder_layout_for(p: &Path, s: &crate::settings::Settings, cx: &mut App) -> (
             }
             None => (
                 crate::layouts::FolderLayout {
-                    view: match s.default_view {
-                        crate::settings::DefaultView::Grid => 1,
-                        crate::settings::DefaultView::Columns => 2,
-                        crate::settings::DefaultView::List => 4,
-                        crate::settings::DefaultView::Cards => 3,
-                        _ => 0,
-                    },
+                    view: default_view_code(s.default_view),
                     sort: s.default_sort,
                     desc: s.default_sort_desc,
                     dirs_first: folder_order(s, s.default_sort_desc).0,
@@ -6788,7 +6925,7 @@ impl FolderView {
     /// Slices per row of tiles in the grouped Grid, and a slice's height (a group header's).
     fn grid_slices(&self) -> (usize, Pixels) {
         let rh = f32::from(self.grid_row_h());
-        let step = if finder_dates_default() && !self.picking { 37. } else { 30. };
+        let step = if finder_dates_default() { 37. } else { 30. };
         let m = (rh / step).round().max(2.) as usize;
         (m, px(rh / m as f32))
     }
@@ -7311,10 +7448,10 @@ impl FolderView {
         cx.notify();
     }
 
-    /// True when this pane renders in the Finder glass look (matches `Workspace::finder_window`).
+    /// True when this pane renders in the Finder glass look (matches `Workspace::finder_chrome`).
     fn finder_mode(&self, cx: &App) -> bool {
         let prefs = cx.global::<crate::settings::Settings>();
-        !prefs.windows_file_explorer_theme && !prefs.compact_window && !self.picking
+        !prefs.windows_file_explorer_theme && !prefs.compact_window
     }
 
     fn grid_gap_x(&self, finder: bool) -> Pixels {
@@ -7450,7 +7587,7 @@ impl FolderView {
         }
     }
     fn grid_tile_w(&self) -> Pixels {
-        self.grid_tile_w_mode(finder_dates_default() && !self.picking)
+        self.grid_tile_w_mode(finder_dates_default())
     }
     /// The width a tile of the Grid or the Cards is drawn with: the chosen size's, or with Settings › "Tiles fill the row" an equal
     /// share of the row, so that no empty strip is left at the right until one more tile fits (issue 3845).
@@ -7473,7 +7610,7 @@ impl FolderView {
         }
     }
     fn grid_cols_now(&self) -> usize {
-        self.grid_cols_now_mode(finder_dates_default() && !self.picking)
+        self.grid_cols_now_mode(finder_dates_default())
     }
     fn grid_row_h_mode(&self, finder: bool) -> Pixels {
         match self.grid_style {
@@ -7490,7 +7627,7 @@ impl FolderView {
         }
     }
     fn grid_row_h(&self) -> Pixels {
-        self.grid_row_h_mode(finder_dates_default() && !self.picking)
+        self.grid_row_h_mode(finder_dates_default())
     }
     fn grid_thumb_px_mode(&self, finder: bool) -> u32 {
         match self.grid_style {
@@ -7502,7 +7639,7 @@ impl FolderView {
         }
     }
     fn grid_thumb_px(&self) -> u32 {
-        self.grid_thumb_px_mode(finder_dates_default() && !self.picking)
+        self.grid_thumb_px_mode(finder_dates_default())
     }
 
     /// The details list's empty strip on its right, for this list's width (see [`details_gutter`]).
@@ -7511,7 +7648,7 @@ impl FolderView {
     }
 
     pub fn row_h(&self) -> Pixels {
-        if finder_dates_default() && !self.picking {
+        if finder_dates_default() {
             return rf_ui::tokens::finder::FILE_ROW;
         }
         let sizes = if crate::settings::compact_items() {
@@ -7909,30 +8046,56 @@ impl FolderView {
         self.set_layout(m, GridStyle::Tiles, cx)
     }
 
-    /// View + grid look (Cards and List are grid styles).
+    /// Applies the single Photos automatic-month-grouping rule using `was_photos` as the prior state.
+    /// Returns `true` when the grouping changed and `rebuild_visible()` ran.
+    fn sync_photo_group(&mut self, was_photos: bool) -> bool {
+        let (group, photo_group, changed) =
+            photo_group_transition(was_photos, self.photos(), self.group, self.photo_group, self.photo_group_off);
+        self.group = group;
+        self.photo_group = photo_group;
+        if changed {
+            self.rebuild_visible();
+        }
+        changed
+    }
+
+    /// Applies `(m, style)` to this tab in memory without writing settings or per-folder layout.
+    /// Returns `true` when the view actually changed.
+    fn apply_view_only(&mut self, m: ViewMode, style: GridStyle, cx: &mut Context<Self>) -> bool {
+        let style = if m == ViewMode::Grid { style } else { self.grid_style };
+        if self.view_mode == m && self.grid_style == style {
+            return false;
+        }
+        let was_photos = self.photos();
+        self.view_mode = m;
+        self.grid_style = style;
+        // (folding is the details list's: every item is back in the other views)
+        let had_collapsed = !self.collapsed.is_empty();
+        if had_collapsed {
+            self.collapsed.clear();
+        }
+        let regrouped = self.sync_photo_group(was_photos);
+        if had_collapsed && !regrouped {
+            self.rebuild_visible();
+        }
+        let _ = cx;
+        true
+    }
+
+    /// View + grid look (Cards, List and Photos are grid styles). Saves the choice as the single global view.
     pub fn set_layout(&mut self, m: ViewMode, style: GridStyle, cx: &mut Context<Self>) {
         let style = if m == ViewMode::Grid { style } else { self.grid_style };
-        if self.view_mode != m || self.grid_style != style {
-            let was_photos = self.photos();
-            self.view_mode = m;
-            self.grid_style = style;
-            // Photos groups by month (the headers are its months); what it put on it takes off again on leaving, one the user chose stays.
-            // A None the user chose in Photos stays None (issue 3848): it is not the same as never having chosen.
-            if self.photos() && self.group == GroupBy::None && !self.photo_group_off {
-                self.group = GroupBy::Month;
-                self.photo_group = true;
-                self.rebuild_visible();
-            } else if was_photos && !self.photos() && std::mem::take(&mut self.photo_group) && self.group == GroupBy::Month {
-                self.group = GroupBy::None;
-                self.rebuild_visible();
-            }
-            // (folding is the details list's: every item is back in the other views)
-            if !self.collapsed.is_empty() {
-                self.collapsed.clear();
-                self.rebuild_visible();
-            }
+        let changed = self.apply_view_only(m, style, cx);
+        if !matches!(self.location(), Location::Gallery) {
+            self.adaptive_pending = false;
+            self.layout_before_auto = None;
+        }
+        if changed {
             self.scroll.scroll_to_item(0, ScrollStrategy::Top);
             self.remember_layout(cx);
+        }
+        self.save_default_view(m, style, cx);
+        if changed {
             cx.notify();
         }
     }
@@ -14423,7 +14586,8 @@ impl FolderView {
                     .gap_4()
                     .when(!self.picking, |d| d.children(crate::suggest::invitation(p, now_ms, cx)))
                     // what makes the most of rustyfiles, until closed (suggest.rs)
-                    .when(crate::suggest::quick_setup_shown(cx), |d| d.child(crate::suggest::quick_setup(p, avail, scale, cx)).child(div().h_2()))
+                    // (not in the Open / Save window: there another program waits for a file)
+                    .when(!self.picking && crate::suggest::quick_setup_shown(cx), |d| d.child(crate::suggest::quick_setup(p, avail, scale, cx)).child(div().h_2()))
                     .when(shown("quick"), |d| d.child(section(t!("Hızlı Erişim"))).child(pinned_grid).child(div().h_2()))
                     .children(drive_sections)
                     .when(has_devices, |d| d.child(div().h_2()).child(section(t!("Cihazlar"))).child(device_grid))
@@ -14633,7 +14797,7 @@ fn finder_pin_picture(sign: L, scale: f32) -> AnyElement {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .child(crate::places::finder_sidebar_icon(sign, rgb(0x2F4FB8).into(), px(16.))),
+                    .child(crate::places::finder_sidebar_icon(sign, rgb(0x9A6200).into(), px(16.))),
             )
         })
         .into_any_element()
@@ -19589,8 +19753,114 @@ mod search_narrow_tests {
         let other = super::downloads_default_layout(base.clone(), true, false);
         assert_eq!(other.group, super::GroupBy::None.index(), "other folders stay ungrouped");
 
-        let explorer = super::downloads_default_layout(base, false, true);
+        let explorer = super::downloads_default_layout(base.clone(), false, true);
         assert_eq!(explorer.group, super::GroupBy::None.index(), "Explorer look unchanged");
+
+        let details_base = crate::layouts::FolderLayout { view: 0, ..base };
+        let dl_details = super::downloads_default_layout(details_base, true, true);
+        assert_eq!(dl_details.view, 0, "Downloads stays Details when base view is Details");
+        assert_eq!(dl_details.sort, rf_core::SortKey::Modified);
+        assert!(dl_details.desc);
+        assert_eq!(dl_details.group, super::GroupBy::Modified.index());
+    }
+
+    #[test]
+    fn global_view_helpers_round_trip_and_guard_auto_views() {
+        use crate::settings::DefaultView;
+        use super::{GridStyle, ViewMode};
+        for (v, code, pair) in [
+            (DefaultView::Details, 0, (ViewMode::Details, GridStyle::Tiles)),
+            (DefaultView::Grid, 1, (ViewMode::Grid, GridStyle::Tiles)),
+            (DefaultView::Columns, 2, (ViewMode::Columns, GridStyle::Tiles)),
+            (DefaultView::Cards, 3, (ViewMode::Grid, GridStyle::Cards)),
+            (DefaultView::List, 4, (ViewMode::Grid, GridStyle::List)),
+            (DefaultView::Photos, 5, (ViewMode::Grid, GridStyle::Photos)),
+        ] {
+            assert_eq!(super::default_view_code(v), code);
+            assert_eq!(super::default_view_from_code(code), v);
+            assert_eq!(super::view_from_default(v), pair);
+            assert_eq!(super::default_view_for_layout(pair.0, pair.1), v);
+        }
+        assert_eq!(super::default_view_code(DefaultView::Adaptive), 0);
+        assert_eq!(super::view_from_default(DefaultView::Adaptive), (ViewMode::Details, GridStyle::Tiles));
+        assert_eq!(super::default_view_for_layout(ViewMode::Columns, GridStyle::Cards), DefaultView::Columns);
+
+        let stored = crate::layouts::FolderLayout {
+            view: 1,
+            sort: rf_core::SortKey::Size,
+            desc: true,
+            dirs_first: true,
+            files_first: false,
+            row_size: 2,
+            grid_size: 3,
+            group: super::GroupBy::Type.index(),
+            then: rf_core::SortThen::NONE,
+            sort_property: None,
+            group_property: None,
+            photo_group_off: false,
+        };
+        let overridden = super::apply_global_view_to_layout(stored.clone(), DefaultView::Photos);
+        assert_eq!(overridden.view, 5);
+        assert_eq!(overridden.sort, stored.sort);
+        assert_eq!(overridden.desc, stored.desc);
+        assert_eq!(overridden.row_size, stored.row_size);
+        assert_eq!(overridden.grid_size, stored.grid_size);
+        assert_eq!(overridden.group, stored.group);
+
+        assert!(!super::should_save_default_view(true, DefaultView::Details, DefaultView::Photos), "Gallery never saves");
+        assert!(!super::should_save_default_view(false, DefaultView::Grid, DefaultView::Grid), "unchanged view does not write");
+        assert!(super::should_save_default_view(false, DefaultView::Details, DefaultView::Grid));
+        assert!(super::should_save_default_view(false, DefaultView::Adaptive, DefaultView::Details));
+
+        assert_eq!(super::default_view_to_follow(true, DefaultView::Details, DefaultView::Grid, (ViewMode::Grid, GridStyle::Photos)), None);
+        assert_eq!(super::default_view_to_follow(false, DefaultView::Details, DefaultView::Details, (ViewMode::Grid, GridStyle::Tiles)), None);
+        assert_eq!(super::default_view_to_follow(false, DefaultView::Details, DefaultView::Adaptive, (ViewMode::Details, GridStyle::Tiles)), None);
+        assert_eq!(super::default_view_to_follow(false, DefaultView::Details, DefaultView::Columns, (ViewMode::Columns, GridStyle::Cards)), None);
+        assert_eq!(
+            super::default_view_to_follow(false, DefaultView::Details, DefaultView::Columns, (ViewMode::Details, GridStyle::Cards)),
+            Some((ViewMode::Columns, GridStyle::Cards))
+        );
+        assert_eq!(
+            super::default_view_to_follow(false, DefaultView::Details, DefaultView::Photos, (ViewMode::Details, GridStyle::Tiles)),
+            Some((ViewMode::Grid, GridStyle::Photos))
+        );
+    }
+
+    #[test]
+    fn photo_group_transition_and_storage_never_leak_auto_month() {
+        use super::{GroupBy, photo_group_transition, stored_group_for_layout};
+
+        // Entering Photos on an ungrouped folder enables automatic Month grouping, which is never stored.
+        let (g, auto, changed) = photo_group_transition(false, true, GroupBy::None, false, false);
+        assert_eq!((g, auto, changed), (GroupBy::Month, true, true));
+        assert_eq!(stored_group_for_layout(g, auto), GroupBy::None);
+
+        // Round-trip defect: after saving Photos layout, leaving, picking Details, and returning,
+        // the restored layout holds None so Details stays ungrouped.
+        let saved_group = stored_group_for_layout(g, auto);
+        assert_eq!(photo_group_transition(false, false, saved_group, false, false), (GroupBy::None, false, false));
+
+        // Leaving Photos turns off automatic Month grouping.
+        assert_eq!(photo_group_transition(true, false, GroupBy::Month, true, false), (GroupBy::None, false, true));
+
+        // User-chosen grouping (including Month picked by hand) stays on enter, save, and leave.
+        assert_eq!(photo_group_transition(false, true, GroupBy::Type, false, false), (GroupBy::Type, false, false));
+        assert_eq!(photo_group_transition(true, false, GroupBy::Type, false, false), (GroupBy::Type, false, false));
+        assert_eq!(photo_group_transition(false, true, GroupBy::Month, false, false), (GroupBy::Month, false, false));
+        assert_eq!(photo_group_transition(true, false, GroupBy::Month, false, false), (GroupBy::Month, false, false));
+        assert_eq!(stored_group_for_layout(GroupBy::Month, false), GroupBy::Month);
+
+        // User-chosen None in Photos stays None (issue 3848).
+        assert_eq!(photo_group_transition(false, true, GroupBy::None, false, true), (GroupBy::None, false, false));
+
+        // Entering Photos through apply_layout_values / FolderView::new with a fresh ungrouped layout applies auto Month.
+        assert_eq!(photo_group_transition(false, true, GroupBy::None, false, false), (GroupBy::Month, true, true));
+
+        // Gallery already specifies Month explicitly (photo_group = false): no redundant rebuild.
+        assert_eq!(photo_group_transition(false, true, GroupBy::Month, false, false), (GroupBy::Month, false, false));
+
+        // Defensive cleanup if automatic photo grouping ever remained outside Photos.
+        assert_eq!(photo_group_transition(false, false, GroupBy::Month, true, false), (GroupBy::None, false, true));
     }
 
     #[test]

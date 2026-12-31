@@ -104,9 +104,41 @@ fn ticks_dialogs(already_on: bool, turned_off_by_hand: bool) -> bool {
 /// An update of an installed copy that finds the dialogs off: the user turned them off (or did not take them at the first start's
 /// question), perhaps in a version that left no mark of that yet. The mark is written now (issue 3007).
 fn remember_dialogs_turned_off() {
-    if !rf_win::dialog_reg::is_enabled(rf_win::dialog_reg::CLASSES) {
-        crate::mark_file_dialogs_off(true);
+    if let Err(e) = crate::remember_file_dialogs_off_if_disabled() {
+        log::warn!("file dialogs: could not record opt-out on update: {e:#}");
     }
+}
+
+fn uninstall_dialog_error_notice(err: &str, ours: &[(&str, String)]) -> (&'static str, String) {
+    let title = crate::i18n::tx("Kimpor's Files kaldırma", "Kimpor's Files uninstall");
+    let action = if ours.is_empty() {
+        crate::i18n::tx(
+            "Diğer uygulamaları kapatıp tekrar deneyin.",
+            "Close other running apps and retry.",
+        )
+        .to_string()
+    } else {
+        let keys = ours
+            .iter()
+            .map(|(clsid, path)| format!("• HKCU\\Software\\Classes\\CLSID\\{clsid} -> {path}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        format!(
+            "{}\n{keys}",
+            crate::i18n::tx(
+                "Diğer uygulamaları kapatıp tekrar deneyin. Gerekirse aşağıdaki anahtarı yalnızca hâlâ bu DLL yolunu gösteriyorsa silin:",
+                "Close other running apps and retry. If needed, delete a key below only if it still points to that DLL path:",
+            ),
+        )
+    };
+    let body = format!(
+        "{}\n\n{action}\n\n{err}",
+        crate::i18n::tx(
+            "Aç / Kaydet penceresi kaydı otomatik olarak kaldırılamadı.",
+            "Could not automatically remove the Open / Save dialog registration.",
+        ),
+    );
+    (title, body)
 }
 
 /// Everything rustyfiles changed in Windows goes back (settings in %APPDATA% stay).
@@ -115,7 +147,12 @@ fn before_uninstall() {
     if rf_win::default_fm::is_enabled(classes) {
         let _ = rf_win::default_fm::disable(classes);
     }
-    let _ = rf_win::dialog_reg::disable(rf_win::dialog_reg::CLASSES);
+    if let Err(e) = crate::disable_file_dialogs_for_uninstall() {
+        log::error!("uninstall: could not remove Open / Save dialog registration: {e:#}");
+        let ours = rf_win::dialog_reg::our_registrations(rf_win::dialog_reg::CLASSES);
+        let (title, body) = uninstall_dialog_error_notice(&format!("{e:#}"), &ours);
+        rf_win::single_instance::notice(title, &body);
+    }
     // "rustyfiles as the Windows shell": the next sign-in starts Explorer again, and so does this session when we were its shell
     // (issue 1086: the value stayed and named a file the uninstall had deleted)
     if rf_win::shell_switch::undo_for_uninstall() {
@@ -949,6 +986,21 @@ mod tests {
     use super::{DAY_MS, RATE_LIMIT_WAIT, State, progress_state, build_stamp, donate_answered, donate_due, is_beta, is_rate_limit, rate_limit_left, star_due, newer_than_waiting, asks_at_first_start, ticks_dialogs, window_counts_as_a_start, within};
 
     #[test]
+    fn uninstall_dialog_error_notice_names_registered_clsids_and_error() {
+        let dll = r"C:\Users\me\AppData\Local\KimporsDock\Files\dialog\v1\kimpors_files_dialog.dll";
+        let ours = [
+            ("{DC1C5A9C-E88A-4dde-A5A1-60F82A20AEF7}", dll.to_string()),
+            ("{C0B4E2F3-BA21-4773-8DBA-335EC946EB8B}", dll.to_string()),
+        ];
+        let (title, body) = super::uninstall_dialog_error_notice("access denied", &ours);
+        assert!(!title.is_empty());
+        assert!(body.contains("{DC1C5A9C-E88A-4dde-A5A1-60F82A20AEF7}"), "{body}");
+        assert!(body.contains("{C0B4E2F3-BA21-4773-8DBA-335EC946EB8B}"), "{body}");
+        assert!(body.contains(dll), "{body}");
+        assert!(body.contains("access denied"), "{body}");
+    }
+
+    #[test]
     fn the_first_question_ticks_the_open_save_dialogs_unless_the_user_turned_them_off() {
         assert!(ticks_dialogs(false, false), "a first install");
         assert!(!ticks_dialogs(false, true), "someone who turned them off (issue 3007)");
@@ -1274,5 +1326,35 @@ mod waiting_tests {
             "1.4.0-nightly.20261218.f123",
             "1.4.0-nightly.20261218.e999"
         ));
+    }
+}
+
+#[cfg(test)]
+mod uninstall_notice_tests {
+    use super::uninstall_dialog_error_notice;
+
+    const OPEN: &str = "{DC1C5A9C-E88A-4dde-A5A1-60F82A20AEF7}";
+    const SAVE: &str = "{C0B4E2F3-BA21-4773-8DBA-335EC946EB8B}";
+
+    #[test]
+    fn notice_omits_clsid_keys_when_none_are_ours() {
+        let (_, body) = uninstall_dialog_error_notice("access denied", &[]);
+        assert!(!body.contains(OPEN), "{body}");
+        assert!(!body.contains(SAVE), "{body}");
+        assert!(body.contains("access denied"));
+    }
+
+    #[test]
+    fn notice_names_only_our_keys_with_their_dll_paths() {
+        let dll = r"C:\Users\me\AppData\Local\KimporsDock\Files\dialog\v1\kimpors_files_dialog.dll";
+        let (_, body) = uninstall_dialog_error_notice("access denied", &[(OPEN, dll.to_string())]);
+        assert!(body.contains(OPEN) && body.contains(dll), "{body}");
+        assert!(!body.contains(SAVE), "foreign or absent Save key must not be named: {body}");
+        assert!(body.contains("only if it still points") || body.contains("yalnızca hâlâ"), "{body}");
+
+        let dll2 = r"C:\Users\me\AppData\Local\KimporsDock\Files\dialog\v2\kimpors_files_dialog.dll";
+        let (_, both) = uninstall_dialog_error_notice("access denied", &[(OPEN, dll.to_string()), (SAVE, dll2.to_string())]);
+        assert!(both.contains(OPEN) && both.contains(dll), "{both}");
+        assert!(both.contains(SAVE) && both.contains(dll2), "{both}");
     }
 }

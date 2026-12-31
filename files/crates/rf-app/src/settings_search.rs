@@ -8,6 +8,9 @@
 //! verbs of wanting something on or off are not required, a typo is forgiven, the words people use for a setting count, and
 //! the symptoms people report point at the setting that answers them.
 
+// Kept for legacy settings search tests; Settings no longer shows a sidebar search field.
+#![allow(dead_code)]
+
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 

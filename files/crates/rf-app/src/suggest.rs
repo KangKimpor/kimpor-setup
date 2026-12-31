@@ -347,7 +347,7 @@ fn slow_facts() -> (bool, bool) {
 /// Reads them now (off the interface's thread): also right after a switch changed one, so the row shows the new state at once.
 fn read_slow_facts() {
     // (only looks, as Settings does: the copy is made when the switch is turned on)
-    let dll = std::env::current_exe().is_ok_and(|e| e.with_file_name(rf_win::dialog_reg::DLL_NAME).exists());
+    let dll = crate::dialog_dll_available();
     let start = rf_win::dialogs::starts_with_windows();
     *SLOW.lock().unwrap_or_else(|e| e.into_inner()) = Some((std::time::Instant::now(), dll, start));
 }
@@ -518,12 +518,10 @@ fn turn(item: Item, on: bool, cx: &mut App) {
             });
         }
         Item::Dialogs => in_background(cx, move || {
-            let classes = rf_win::dialog_reg::CLASSES;
             let r = crate::set_file_dialogs(on);
             if let Err(e) = r {
                 log::warn!("file dialogs: {e:#}");
             }
-            crate::FILE_DIALOGS.store(rf_win::dialog_reg::is_enabled(classes), Relaxed);
         }),
         Item::Background => settings::update(cx, |s| s.run_in_background = on),
         Item::StartWithWindows => in_background(cx, move || {
@@ -554,10 +552,41 @@ fn turn_asked(item: Item, on: bool, window: &mut Window, cx: &mut App) {
 /// The first start's question answered with Yes (`installer::ask_first_start`): what the rows of Quick setup do, in one go.
 #[cfg(windows)]
 pub(crate) fn open_folders_in_rustyfiles(dialogs: bool, window: &mut Window, cx: &mut App) {
-    turn_asked(Item::FileManager, true, window, cx);
     if dialogs {
+        turn_asked(Item::FileManager, true, window, cx);
         turn(Item::Dialogs, true, cx);
+        return;
     }
+    let was_on = crate::DEFAULT_FM.load(Relaxed);
+    window
+        .spawn(cx, async move |cx| {
+            // Persist the explicit opt-out under both locks before queueing default_fm(Fm::On),
+            // otherwise auto-enable triggered after enabling the default file manager would undo it.
+            let off_result = cx
+                .background_executor()
+                .spawn(async move { crate::set_file_dialogs(false).map_err(|e| format!("{e:#}")) })
+                .await;
+            let _ = cx.update(|window, cx| {
+                if let Err(err) = off_result {
+                    log::warn!("first start: could not record Open / Save dialogs opt-out: {err}");
+                    let msg = format!(
+                        "{}: {err}",
+                        crate::i18n::tx("Aç / Kaydet tercihi kaydedilemedi", "Could not save Open / Save dialog preference")
+                    );
+                    crate::prompt::notice(crate::t!("Aç / Kaydet pencerelerinde rustyfiles"), msg, window, cx);
+                    return;
+                }
+                let done = crate::settings_risky::default_fm(crate::settings_risky::Fm::On);
+                in_background(cx, move || {
+                    let _ = done.recv();
+                });
+                if !was_on {
+                    crate::settings_risky::ask_default_fm(false, window, cx);
+                }
+                cx.refresh_windows();
+            });
+        })
+        .detach();
 }
 
 /// Whether Home shows Quick setup: not when it was closed, nor when it would be empty (on Linux, with running in the

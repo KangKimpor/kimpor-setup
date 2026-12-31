@@ -765,17 +765,17 @@ mod tests {
 
     #[test]
     fn details_moves_to_adaptive_once() {
-        // a file from before the move (already past the Finder layout migration): details becomes adaptive
-        let mut s = super::Settings::parse_lenient("default_view = \"details\"\nfinder_layout_migrated = true\n").unwrap();
+        // a file from before the move (already past the Finder layout and Details default migrations): details becomes adaptive
+        let mut s = super::Settings::parse_lenient("default_view = \"details\"\nfinder_layout_migrated = true\ndetails_default_migrated = true\n").unwrap();
         s.migrate();
         assert_eq!(s.default_view, super::DefaultView::Adaptive);
         assert!(s.adaptive_offered);
         // chosen afterwards: stays
-        let mut s = super::Settings::parse_lenient("default_view = \"details\"\nadaptive_offered = true\nfinder_layout_migrated = true\n").unwrap();
+        let mut s = super::Settings::parse_lenient("default_view = \"details\"\nadaptive_offered = true\nfinder_layout_migrated = true\ndetails_default_migrated = true\n").unwrap();
         s.migrate();
         assert_eq!(s.default_view, super::DefaultView::Details);
         // grid was a real choice
-        let mut s = super::Settings::parse_lenient("default_view = \"grid\"\nfinder_layout_migrated = true\n").unwrap();
+        let mut s = super::Settings::parse_lenient("default_view = \"grid\"\nfinder_layout_migrated = true\ndetails_default_migrated = true\n").unwrap();
         s.migrate();
         assert_eq!(s.default_view, super::DefaultView::Grid);
     }

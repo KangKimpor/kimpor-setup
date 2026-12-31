@@ -59,28 +59,34 @@ try {
     }
     $bundleDir = Join-Path $PSScriptRoot 'target\bundle'
     $dockExe = Join-Path $PSScriptRoot "target\$Target\release\kimpors-dock.exe"
+    $dialogBuilt = Join-Path $PSScriptRoot "files\target\$Target\$profileName\rustyfiles_dialog.dll"
     cargo build --locked --release --target $Target --target-dir target
     if ($LASTEXITCODE) { throw 'Dock build failed' }
     # Cargo only reads the Files workspace's .cargo/config.toml from inside it.
     $previousDockBinary = $env:KIMPOR_DOCK_BINARY
+    $previousDialogBinary = $env:KIMPOR_DIALOG_BINARY
     Push-Location files
     try {
         $env:KIMPOR_DOCK_BINARY = $dockExe
-        cargo build --locked --profile $profileName --target $Target --target-dir target -p rf-app --bin rustyfiles
-        if ($LASTEXITCODE) { throw 'Files build failed' }
         if (-not $NoDialogs) {
             cargo build --locked --profile $profileName --target $Target --target-dir target -p rf-dialog --lib
             if ($LASTEXITCODE) { throw 'File dialog build failed' }
+            $env:KIMPOR_DIALOG_BINARY = $dialogBuilt
+        } else {
+            Remove-Item Env:KIMPOR_DIALOG_BINARY -ErrorAction SilentlyContinue
         }
+        cargo build --locked --profile $profileName --target $Target --target-dir target -p rf-app --bin rustyfiles
+        if ($LASTEXITCODE) { throw 'Files build failed' }
     } finally {
         $env:KIMPOR_DOCK_BINARY = $previousDockBinary
+        $env:KIMPOR_DIALOG_BINARY = $previousDialogBinary
         Pop-Location
     }
     New-Item -ItemType Directory -Path $bundleDir -Force | Out-Null
     Copy-BundleFile $dockExe (Join-Path $bundleDir 'kimpors-dock.exe')
     $dialog = Join-Path $bundleDir 'kimpors_files_dialog.dll'
     if (-not $NoDialogs) {
-        Copy-BundleFile "files\target\$Target\$profileName\rustyfiles_dialog.dll" $dialog
+        Copy-BundleFile $dialogBuilt $dialog
     } elseif (Test-Path -LiteralPath $dialog) {
         Remove-Item -LiteralPath $dialog -Force
     }

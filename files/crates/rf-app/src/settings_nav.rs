@@ -103,9 +103,8 @@ pub const CATS: [(Cat, L, &str); 13] = [
     // (design 1.H, 4.10, M26: where Settings opens the first time; the most asked settings, the last changes and the features, no
     // setting of its own)
     (Cat::Overview, L::Grid2x2, "Genel bakış"),
-    // (design 1.1, M14: what was "Windows ile bütünleşme" under the Dock, and the start and background switches of General: asked
-    // first and most, R1, and the old page was named after the Dock and shell, not after Explorer, I1537)
-    (Cat::Windows, L::AppWindow, "rustyfiles ve Windows"),
+    // (design 1.1, M14: displayed as "General" in the simplified five-page Settings sidebar)
+    (Cat::Windows, L::Settings, "Genel"),
     (Cat::Appearance, L::Palette, "Görünüm"),
     // (design 2.2: FAQ #13, people asked for "new window" and "separate windows", and looked for them under General)
     (Cat::Tabs, L::PanelTop, "Sekmeler ve pencereler"),
@@ -242,34 +241,93 @@ pub fn cat_of(sub: Sub) -> Cat {
     info(sub).cat
 }
 
-/// Whether a sub-page is shown in Kimpor's Files. Upstream RustyFiles shell/dock/desktop pages, the upstream Add-on store,
-/// Velopack updater, non-bundled elevated helper, rustyfiles.com speed test, seasonal decor, and other unaligned upstream
-/// pages stay hidden so Settings stays focused on Kimpor's Files' actual features.
+/// Whether a sub-page is shown in Kimpor's Files Settings sidebar.
+/// Settings is cut down to five pages: General, Appearance, Files, Shortcuts, About.
 pub fn on_this_system(sub: Sub) -> bool {
     matches!(
         sub,
-        Sub::Overview
-            | Sub::WindowsExplorer
-            | Sub::WindowsStartup
+        Sub::WindowsExplorer
             | Sub::AppearanceTheme
-            | Sub::AppearanceGlass
-            | Sub::AppearanceWindow
-            | Sub::AppearanceSidebar
-            | Sub::TabsOpening
-            | Sub::Tabs
-            | Sub::TwinPane
             | Sub::FilesView
-            | Sub::FilesLayout
-            | Sub::FilesBehaviour
-            | Sub::FilesDelete
-            | Sub::ContextMenu
             | Sub::Shortcuts
-            | Sub::FileSearch
-            | Sub::FilesPreview
-            | Sub::GeneralLanguage
-            | Sub::GeneralBackup
             | Sub::About
     )
+}
+
+/// Maps any sub-page (from old links, `--settings=`, notices, what's new, etc.)
+/// to the closest of the five visible Settings pages.
+pub fn simple_sub(sub: Sub) -> Sub {
+    match sub {
+        Sub::AppearanceTheme
+        | Sub::AppearanceGlass
+        | Sub::AppearanceText
+        | Sub::AppearanceWindow
+        | Sub::AppearanceBars
+        | Sub::AppearanceSidebar
+        | Sub::AppearanceHome
+        | Sub::GeneralSeasonal => Sub::AppearanceTheme,
+        Sub::FilesView
+        | Sub::FilesLayout
+        | Sub::FilesBehaviour
+        | Sub::FilesDelete
+        | Sub::FilesCopy
+        | Sub::FilesArchives
+        | Sub::FilesSizes
+        | Sub::FilesPreview
+        | Sub::Tags
+        | Sub::Aliases
+        | Sub::FileTypes
+        | Sub::ContextMenu
+        | Sub::LookWindow
+        | Sub::LookContent
+        | Sub::HyperSearch
+        | Sub::FileSearch => Sub::FilesView,
+        Sub::Shortcuts
+        | Sub::ShortcutsGlobal
+        | Sub::Scrolling
+        | Sub::HyperMouse => Sub::Shortcuts,
+        Sub::About | Sub::Updates | Sub::GeneralBackup => Sub::About,
+        Sub::Overview
+        | Sub::WindowsExplorer
+        | Sub::WindowsStartup
+        | Sub::WindowsDialogs
+        | Sub::TabsOpening
+        | Sub::Tabs
+        | Sub::TwinPane
+        | Sub::GeneralLanguage
+        | Sub::GeneralStartup
+        | Sub::DockGeneral
+        | Sub::DockLook
+        | Sub::DockLeft
+        | Sub::DockMiddle
+        | Sub::DockRight
+        | Sub::DockAltTab
+        | Sub::Desktop
+        | Sub::Addons
+        | Sub::AddonHyperDownload
+        | Sub::AddonHyperTask
+        | Sub::AddonInalterm
+        | Sub::AddonHypersnip
+        | Sub::AddonHyperdrive
+        | Sub::Ferry
+        | Sub::Organizer
+        | Sub::Performance
+        | Sub::Admin
+        | Sub::Developer
+        | Sub::Diagnostics
+        | Sub::Privacy => Sub::WindowsExplorer,
+    }
+}
+
+/// Maps any category to the closest of the five visible Settings pages.
+pub fn simple_place(cat: Cat) -> Place {
+    Place::sub(match cat {
+        Cat::Appearance => Sub::AppearanceTheme,
+        Cat::Files | Cat::ContextMenu | Cat::Look | Cat::Search => Sub::FilesView,
+        Cat::Input => Sub::Shortcuts,
+        Cat::About => Sub::About,
+        Cat::Overview | Cat::Windows | Cat::Tabs | Cat::Shell | Cat::Addons | Cat::Advanced => Sub::WindowsExplorer,
+    })
 }
 
 /// A category's sub-pages that are ready, in order.
@@ -378,15 +436,20 @@ fn place_of_name(name: &str) -> Place {
         "hypersearch" => Place::sub(Sub::HyperSearch),
         "advanced" => Place::cat(Cat::Advanced),
         "addons" => Place::sub(Sub::Addons),
+        "shortcuts" => Place::sub(Sub::Shortcuts),
         "about" => Place::sub(Sub::About),
         // (DirectLook's own "Settings": its page, as before the categories)
         "directlook" => Place::sub(Sub::LookWindow),
         // (the Overview's other name)
         "home" => Place::sub(drawn_on(New::Overview)),
         other => {
-            // an old category's own name: its first page
+            // an old category's own name: its first page (if any is shown on this system)
             if let Some(c) = CATS.iter().find(|c| arg_of_cat(c.0) == other) {
-                return Place::cat(c.0);
+                if !subs(c.0).is_empty() {
+                    return Place::cat(c.0);
+                }
+                let prefix = format!("{other}/");
+                return New::ALL.iter().find(|p| p.address().starts_with(&prefix)).map_or_else(|| Place::cat(c.0), |p| Place::sub(drawn_on(*p)));
             }
             // a new category's name: its first page (`windows`, `preview`, `system`)
             let prefix = format!("{other}/");
@@ -590,10 +653,13 @@ mod tests {
             let want = MOVED.iter().find(|m| m.0 == pair).map_or(i.sub, |m| m.1);
             assert_eq!(place_from_arg(&pair).place, Some(Place::sub(want)), "{:?}", i.sub);
         }
-        // every category shown in Kimpor's Files has at least one sub-page that is ready; Shell and Addons are intentionally hidden
+        // Every category either has one visible sub-page (General, Appearance, Files, Shortcuts, About) or is hidden.
         for (cat, _, _) in CATS {
-            assert!(!subs(cat).is_empty() || matches!(cat, Cat::Tabs | Cat::ContextMenu | Cat::Shell | Cat::Addons), "{cat:?} has nothing ready");
+            let count = subs(cat).len();
+            assert!(count <= 1, "{cat:?} should have at most one visible page, got {count}");
         }
+        let shown: Vec<Cat> = CATS.iter().copied().filter(|c| !subs(c.0).is_empty()).map(|c| c.0).collect();
+        assert_eq!(shown, [Cat::Windows, Cat::Appearance, Cat::Files, Cat::Input, Cat::About]);
     }
 
     #[test]
@@ -603,17 +669,30 @@ mod tests {
         let addons: Vec<Sub> = subs(Cat::Addons).iter().map(|i| i.sub).collect();
         assert!(addons.is_empty(), "Cat::Addons should be hidden: {addons:?}");
         let windows: Vec<Sub> = subs(Cat::Windows).iter().map(|i| i.sub).collect();
-        assert_eq!(windows, [Sub::WindowsExplorer, Sub::WindowsStartup]);
+        assert_eq!(windows, [Sub::WindowsExplorer]);
     }
 
-    /// Previews shows only the Preview pane in Kimpor's Files (DirectLook is hidden), while old addresses still resolve.
+    #[test]
+    fn every_sub_page_falls_back_to_one_of_the_five_pages() {
+        for info in &SUBS {
+            let to = simple_sub(info.sub);
+            assert!(on_this_system(to), "{:?} mapped to hidden {:?}", info.sub, to);
+        }
+        for (cat, _, _) in CATS {
+            let to = simple_place(cat);
+            assert!(to.sub.is_some_and(on_this_system), "{cat:?} mapped to hidden {to:?}");
+        }
+    }
+
+    /// Previews is hidden in the five-page layout while old addresses still resolve and fall back to Files.
     #[test]
     fn previews_hold_the_pane_and_directlooks_pages() {
         let previews: Vec<Sub> = subs(Cat::Look).iter().map(|i| i.sub).collect();
-        assert_eq!(previews, [Sub::FilesPreview]);
+        assert!(previews.is_empty(), "Cat::Look should be hidden: {previews:?}");
         assert!(!subs(Cat::Files).iter().any(|i| i.sub == Sub::FilesPreview));
         for (arg, sub) in [("preview", Sub::FilesPreview), ("files/preview", Sub::FilesPreview), ("directlook", Sub::LookWindow), ("directlook/files", Sub::LookContent), ("preview/content", Sub::LookContent)] {
             assert_eq!(place_from_arg(arg).place, Some(Place::sub(sub)), "--settings={arg}");
+            assert_eq!(simple_sub(sub), Sub::FilesView, "--settings={arg} fallback");
         }
     }
 
