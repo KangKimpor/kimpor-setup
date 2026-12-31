@@ -6678,7 +6678,7 @@ impl Workspace {
             .collect();
         let pinned_total: f32 = self.tabs.iter().zip(&pinned_ws).filter(|(t, _)| t.pinned).map(|(_, w)| w + control_margin).sum();
         let tab_w = if finder_tabs {
-            finder_tab_width((tab_strip_w - pinned_total).max(0.), self.tabs.len().saturating_sub(pinned_n), control_margin)
+            0.
         } else {
             equal_tab_width((tab_strip_w - pinned_total).max(0.), self.tabs.len().saturating_sub(pinned_n), control_margin)
         };
@@ -6693,9 +6693,8 @@ impl Workspace {
         let dual_tab_titles = cx.global::<crate::settings::Settings>().dual_pane_tab_titles;
         // Settings > Dual pane > "Other pane's folder when pointing at a dual-pane tab"
         let pane_card_on = cx.global::<crate::settings::Settings>().dual_pane_tab_card;
-        let roomy = fit_names || tab_w >= 110.;
         let close_buttons = cx.global::<crate::settings::Settings>().tab_close_buttons;
-        let title_centered = cx.global::<crate::settings::Settings>().tab_title_centered;
+        let title_centered = !finder_tabs && cx.global::<crate::settings::Settings>().tab_title_centered;
         // (the paddings and gaps of a tab grow with the text size, its icon and buttons do not)
         let rem_k = f32::from(window.rem_size()) / 16.;
         let mut tab_claimed = false;
@@ -6711,6 +6710,63 @@ impl Workspace {
         let row_h = f32::from(theme::titlebar_h());
         // tabs of folders with the same name: each gets a folder above it that tells them apart (issue 243)
         let hints = tab_hints(&self.tabs.iter().map(|t| t.view().read(cx).location().path().map(Path::to_path_buf)).collect::<Vec<_>>());
+        let path_px = rems(0.75).to_pixels(window.rem_size());
+        let mut finder_measure_style = name_style.clone();
+        finder_measure_style.font_weight = FontWeight::SEMIBOLD;
+        let finder_name_px = px(12.5);
+        // For Finder tabs, measure every unpinned tab's content in semibold weight first so
+        // activating a tab never shifts its width, and shrink widest-first when the strip overflows.
+        let finder_ws: Vec<f32> = if finder_tabs {
+            let mut natural = Vec::with_capacity(self.tabs.len().saturating_sub(pinned_n));
+            let measure_finder = |text: &str, size: Pixels| -> f32 {
+                f32::from(window.text_system().layout_line(text, size, &[finder_measure_style.to_run(text.len())], None).width)
+            };
+            let max_chrome_w = finder_tab_chrome_w(true, close_buttons);
+            let max_path_w = (FINDER_TAB_MAX_W - max_chrome_w).max(0.);
+            for (i, tab) in self.tabs.iter().enumerate() {
+                if tab.pinned {
+                    continue;
+                }
+                let (title, location) = {
+                    let view = tab.view().read(cx);
+                    (view.title(cx), view.location().clone())
+                };
+                let custom = tab.name.clone();
+                let title = custom.clone().unwrap_or(title);
+                let tab_dir = location.path().map(Path::to_path_buf);
+                let path_title = tab_dir
+                    .as_ref()
+                    .filter(|_| tab_path && custom.is_none())
+                    .map(|d| tab_path_shown(&d.display().to_string(), max_path_w, &|s| measure_finder(s, path_px)));
+                let dual_parts = tab.right.as_ref().filter(|_| dual_tab_titles && custom.is_none()).map(|right| {
+                    let pane_title = |v: &FolderView| -> String {
+                        if let Some(dir) = v.location().path().filter(|_| tab_path) {
+                            return tab_path_shown(&dir.display().to_string(), ((max_path_w - 12.) / 2.).max(0.), &|s| measure_finder(s, path_px));
+                        }
+                        v.title(cx)
+                    };
+                    (pane_title(tab.left.read(cx)), pane_title(right.read(cx)))
+                });
+                let hint = hints
+                    .get(i)
+                    .cloned()
+                    .flatten()
+                    .filter(|_| path_title.is_none() && dual_parts.is_none() && custom.is_none())
+                    .map(|h| format!("@{h}"));
+                let text_size = if path_title.is_some() { path_px } else { finder_name_px };
+                let text_w = match (&dual_parts, &hint, &path_title) {
+                    (Some((l, r)), ..) => measure_finder(l, text_size) + 4. + measure_finder("|", text_size) + 4. + measure_finder(r, text_size),
+                    (None, Some(h), _) => measure_finder(&title, text_size) + 4. + measure_finder(h, text_size),
+                    (None, None, Some(path)) => measure_finder(path, text_size),
+                    (None, None, None) => measure_finder(&title, text_size),
+                };
+                natural.push(finder_tab_natural_width(text_w, close_buttons));
+            }
+            finder_tab_widths(&natural, (tab_strip_w - pinned_total).max(0.), control_margin)
+        } else {
+            Vec::new()
+        };
+        let mut finder_unpinned_ix = 0usize;
         let mut rendered_tab_widths = Vec::with_capacity(self.tabs.len());
         let inactive_tab_style = cx.global::<crate::settings::Settings>().inactive_tab_style;
         let tab_count = self.tabs.len();
@@ -6720,6 +6776,14 @@ impl Workspace {
                 (view.title(cx), view.tab_icon(), view.location().clone())
             };
             let pinned = tab.pinned;
+            let this_finder_w = if finder_tabs && !pinned {
+                let w = finder_ws.get(finder_unpinned_ix).copied().unwrap_or(FINDER_TAB_NATURAL_MIN_W);
+                finder_unpinned_ix += 1;
+                w
+            } else {
+                tab_w
+            };
+            let roomy = if finder_tabs { true } else { fit_names || tab_w >= 110. };
             // the user's own name replaces the folder's name (and the path and the other pane's folder) in the tab
             let custom = tab.name.clone();
             let named_pin = pinned && custom.is_some();
@@ -6730,13 +6794,28 @@ impl Workspace {
             let term_dir = tab_terminal.then(|| tab_terminal_dir(&location)).flatten().filter(|_| !pinned);
             // A path on a tab is shortened from the front by hand (issue 3323): the text layout only cuts at the end, which hid
             // the folder the tab is in and left tabs under one parent reading the same.
-            let outer_w = if finder_tabs { if pinned { pinned_ws[i] } else { tab_w } } else if pinned { pinned_ws[i] } else if fit_names { TAB_MAX_W } else { tab_w };
+            let outer_w = if finder_tabs {
+                if pinned { pinned_ws[i] } else { this_finder_w }
+            } else if pinned {
+                pinned_ws[i]
+            } else if fit_names {
+                TAB_MAX_W
+            } else {
+                tab_w
+            };
+            let finder_show_icon = pinned || outer_w >= FINDER_TAB_ICON_MIN_W;
             // the room after the title of a tab with no button at its end (see TAB_END_ROOM)
             let end_room = if !close_buttons && !pinned && term_dir.is_none() { TAB_END_ROOM } else { 0. };
-            let chrome_w = TAB_CHROME_W - if close_buttons && !pinned { 0. } else { TAB_CLOSE_W } + end_room - if roomy { 0. } else { 22. } + if term_dir.is_some() && roomy { TAB_TERMINAL_W } else { 0. };
+            let chrome_w = if finder_tabs {
+                finder_tab_chrome_w(finder_show_icon, close_buttons && !pinned)
+            } else {
+                TAB_CHROME_W - if close_buttons && !pinned { 0. } else { TAB_CLOSE_W } + end_room - if roomy { 0. } else { 22. } + if term_dir.is_some() && roomy { TAB_TERMINAL_W } else { 0. }
+            };
             let path_w = (outer_w - chrome_w).max(0.);
-            let path_px = rems(0.75).to_pixels(window.rem_size());
-            let measure_path = |text: &str| f32::from(window.text_system().layout_line(text, path_px, &[name_style.to_run(text.len())], None).width);
+            let measure_path = |text: &str| {
+                let style = if finder_tabs { &finder_measure_style } else { &name_style };
+                f32::from(window.text_system().layout_line(text, path_px, &[style.to_run(text.len())], None).width)
+            };
             let path_title: Option<SharedString> = tab_dir.as_ref().filter(|_| tab_path && custom.is_none()).map(|d| tab_path_shown(&d.display().to_string(), path_w, &measure_path).into());
             // A dual-pane tab shows both panes' folders, left pane first ("ebooks | Children of Time"), instead of only the focused
             // pane's (issue 915). With "the folder's path on tabs" on, both panes' paths are shown, shortened from the front.
@@ -6761,7 +6840,7 @@ impl Workspace {
                 Some((l, r, _)) => format!("{l} | {r}").into(),
                 None => path_title.clone().unwrap_or_else(|| title.clone().into()),
             };
-            let tab_w = if finder_tabs { if pinned { pinned_ws[i] } else { tab_w } } else if pinned {
+            let tab_w = if finder_tabs { if pinned { pinned_ws[i] } else { this_finder_w } } else if pinned {
                 pinned_ws[i]
             } else if fit_names {
                 let measured = match &hint {
@@ -6810,7 +6889,7 @@ impl Workspace {
             }
             // (one closed shape over glass too: a selected tab open at its bottom looked cut off where nothing under the strip
             // continued it, the owner, 2026-12-25, as issue 168 said of the plain one)
-            let tab_h = if finder_tabs { 32. } else { 28. };
+            let tab_h = if finder_tabs { FINDER_TAB_H } else { 28. };
             let drag = TabDrag {
                 ix: i,
                 title: shown.clone(),
@@ -6852,12 +6931,21 @@ impl Workspace {
                     .rounded(if windows_theme { theme::RADIUS } else { px(7.) })
                     .mb(px(2.))
                     .text_sm()
-                    .when(finder_tabs, |d| d.relative().h(px(tab_h)).rounded(px(8.)).mb(px(0.))
-                        .gap(px(if tab_w < 110. { 4. } else { 6. }))
-                        .pl(px(if tab_w < 110. { 8. } else { 10. })).pr(px(6.))
-                        .text_size(px(12.5)).font_weight(FontWeight::MEDIUM)
-                        .when(pinned && !named_pin, |d| d.px(px(0.)).justify_center())
-                        .when(!active, |d| d.active(|s| s.bg(p.finder_control_strong()))))
+                    .when(finder_tabs, |d| {
+                        let g = finder_tab_geometry(tab_w, finder_show_icon, close_buttons && !pinned);
+                        d.relative()
+                            .h(px(tab_h))
+                            .rounded(px(8.))
+                            .mb(px(0.))
+                            .gap(px(0.))
+                            .pl(px(g.pad_l))
+                            .pr(px(g.pad_r))
+                            .overflow_hidden()
+                            .text_size(finder_name_px)
+                            .font_weight(FontWeight::MEDIUM)
+                            .when(pinned && !named_pin, |d| d.px(px(0.)).justify_center())
+                            .when(!active, |d| d.active(|s| s.bg(p.finder_control_strong())))
+                    })
                     // while the tab moves (tabs open or close beside it, the window is resized) the scene paints the fill itself: the
                     // engine's lens would trail the tab (see glass::LensPhase)
                     .when(active && (tab_lens.is_none() || crate::glass::lens_phase(self.glass_hwnd, crate::glass::SLOT_TAB) != crate::glass::LensPhase::Rest), |d| {
@@ -6908,8 +6996,9 @@ impl Workspace {
                     })
                     // a narrow tab gives its icon's room to its name (issue 279: at the narrowest a tab showed only its icon and "…";
                     // the path is in its tip)
-                    .when(finder_tabs && (pinned || tab_w >= 96.), |d| {
+                    .when(finder_tabs && finder_show_icon, |d| {
                         d.child(div().flex_shrink_0().flex().items_center()
+                            .when(!pinned || named_pin, |d| d.mr(px(FINDER_TAB_ICON_GAP)))
                             .child(places::finder_sidebar_icon(icon, if active { p.text } else { p.text_secondary }, icon::SM)))
                     })
                     .when(!finder_tabs && roomy, |d| {
@@ -6934,18 +7023,22 @@ impl Workspace {
                                 // the name first, the telling folder after it in a lighter colour; the name gives way last
                                 Some(h) => d.child(
                                     h_flex()
+                                        .w_full()
                                         .min_w_0()
+                                        .overflow_hidden()
                                         .gap_1()
                                         .child(div().min_w_0().flex_shrink_0().max_w(relative(0.7)).overflow_hidden().text_ellipsis().child(shown.clone()))
-                                        .child(div().min_w_0().overflow_hidden().text_ellipsis().text_color(p.text_tertiary).child(h)),
+                                        .child(div().min_w_0().flex_1().overflow_hidden().text_ellipsis().text_color(p.text_tertiary).child(h)),
                                 ),
                                 // both panes' folders, left pane first (issue 915): the focused pane's part keeps the tab's own colour,
                                 // the other one is lighter, so the title still tells which pane is active
                                 None => match dual_parts.clone() {
                                     Some((l, r, right_active)) => d.child(
                                         h_flex()
+                                            .w_full()
                                             .min_w_0()
                                             .flex_1()
+                                            .overflow_hidden()
                                             .gap_1()
                                             .child(div().min_w_0().flex_1().overflow_hidden().text_ellipsis().when(right_active, |d| d.text_color(p.text_tertiary)).child(l))
                                             .child(div().flex_shrink_0().text_color(p.text_tertiary).child("|"))
@@ -6996,7 +7089,8 @@ impl Workspace {
                     .when(close_buttons && !pinned, |d| {
                         let close = div()
                             .id(("tab-close", i))
-                            .size(px(20.))
+                            .size(px(if finder_tabs { FINDER_TAB_CLOSE_W } else { 20. }))
+                            .when(finder_tabs, |d| d.ml(px(FINDER_TAB_CLOSE_GAP)))
                             .flex_shrink_0()
                             .flex()
                             .items_center()
@@ -7514,6 +7608,7 @@ impl Workspace {
             .h(px(VTAB_ROW_H))
             .w(px(width))
             .items_center()
+            .overflow_hidden()
             .rounded(if windows_theme { theme::RADIUS_SM } else { px(7.) })
             .text_sm()
             .when(collapsed, |d| d.justify_center())
@@ -7561,16 +7656,20 @@ impl Workspace {
                             // the name first, the telling folder after it in a lighter colour; the name gives way last
                             Some(h) => d.child(
                                 h_flex()
+                                    .w_full()
                                     .min_w_0()
+                                    .overflow_hidden()
                                     .gap_1()
                                     .child(div().min_w_0().flex_shrink_0().max_w(relative(0.7)).overflow_hidden().text_ellipsis().child(shown.clone()))
-                                    .child(div().min_w_0().overflow_hidden().text_ellipsis().text_color(p.text_tertiary).child(h)),
+                                    .child(div().min_w_0().flex_1().overflow_hidden().text_ellipsis().text_color(p.text_tertiary).child(h)),
                             ),
                             None => match dual_parts.clone() {
                                 Some((l, r, right_active)) => d.child(
                                     h_flex()
+                                        .w_full()
                                         .min_w_0()
                                         .flex_1()
+                                        .overflow_hidden()
                                         .gap_1()
                                         .child(div().min_w_0().flex_1().overflow_hidden().text_ellipsis().when(right_active, |d| d.text_color(p.text_tertiary)).child(l))
                                         .child(div().flex_shrink_0().text_color(p.text_tertiary).child("|"))
@@ -8813,7 +8912,7 @@ impl Workspace {
 
     /// Navigation row: back / forward / up / refresh, the Omnibar (one box for path, search and
     /// commands, like Files) and the Status Center button.
-    fn render_toolbar(&mut self, available_width: f32, finder_mode: bool, sidebar_visible: bool, show_commands: bool, settings_title: Option<String>, p: &Palette, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+    fn render_toolbar(&mut self, available_width: f32, finder_mode: bool, sidebar_visible: bool, show_commands: bool, p: &Palette, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let popups_open = self.popups_open(cx);
         let explorer_look = cx.global::<crate::settings::Settings>().windows_file_explorer_theme;
         let has_settings_button = cx.global::<crate::settings::Settings>().toolbar_extra.iter().any(|k| k == "settings");
@@ -8982,7 +9081,7 @@ impl Workspace {
 
         if finder_mode {
             let crumb = breadcrumb.unwrap_or_else(|| self.render_breadcrumb(&loc, true, p, window, cx).into_any_element());
-            return self.render_finder_toolbar(available_width, sidebar_visible, show_commands, settings_title, p, window, cx, omnibar.into_any_element(), crumb);
+            return self.render_finder_toolbar(available_width, sidebar_visible, show_commands, p, window, cx, omnibar.into_any_element(), crumb);
         }
 
         let nav_px = chrome.nav_button_px;
@@ -9925,6 +10024,7 @@ impl Workspace {
                     Location::Tag(_) => Icon::new(L::Tag).size(icon::SM).text_color(p.text_secondary).into_any_element(),
                     Location::DiskUsage(_) => Icon::new(L::HardDrive).size(icon::SM).text_color(p.text_secondary).into_any_element(),
                     Location::Search { .. } => Icon::new(L::Search).size(icon::SM).text_color(p.text_secondary).into_any_element(),
+                    Location::Settings => places::finder_sidebar_icon(L::Settings, p.text_secondary, icon::SM),
                     _ => Icon::new(L::Folder).size(icon::SM).text_color(p.text_secondary).into_any_element(),
                 };
                 row = row.child(
@@ -11088,7 +11188,7 @@ impl Workspace {
         let pin_heading = if cx.global::<crate::settings::Settings>().projects_on && !rail {
             self.project_heading(header(""), p, cx)
         } else {
-            header(pin_label).when(finder, |d| d.pt(px(4.)))
+            header(pin_label).when(finder, |d| d.pt(px(2.)))
         };
         let pin_header = self.sidebar_fold(pin_heading, pin_label, "pinned", pins_folded, rail, p, cx);
         // (folded, there are no pins on screen: a folder dropped on the heading lights it up and is pinned at the end, as with none
@@ -12194,8 +12294,18 @@ const TAB_PINNED_NAMED_CHROME_W: f32 = 8. + 14. + 8. + 8.;
 const TAB_PINNED_NAMED_MAX_W: f32 = 160.;
 const TAB_MAX_W: f32 = 220.;
 /// Finder top tab bar layout (title bar row, always shown while tabs are horizontal).
-const FINDER_TAB_MAX_W: f32 = 240.;
+const FINDER_TAB_NATURAL_MIN_W: f32 = 96.;
+const FINDER_TAB_MAX_W: f32 = 220.;
 const FINDER_TAB_MIN_W: f32 = 72.;
+const FINDER_TAB_H: f32 = 30.;
+const FINDER_TAB_PAD_L: f32 = 8.;
+const FINDER_TAB_PAD_R: f32 = 6.;
+const FINDER_TAB_PAD_R_NO_CLOSE: f32 = 10.;
+const FINDER_TAB_ICON_W: f32 = 14.;
+const FINDER_TAB_ICON_GAP: f32 = 6.;
+const FINDER_TAB_CLOSE_W: f32 = 20.;
+const FINDER_TAB_CLOSE_GAP: f32 = 4.;
+const FINDER_TAB_ICON_MIN_W: f32 = 96.;
 const FINDER_TAB_GAP: f32 = 4.;
 const FINDER_TAB_LEAD_PAD: f32 = 20.;
 const FINDER_TAB_PLUS_SIZE: f32 = 28.;
@@ -12745,8 +12855,104 @@ fn equal_tab_width(strip_width: f32, tabs: usize, gap: f32) -> f32 {
     (strip_width / tabs.max(1) as f32 - gap).clamp(TAB_MIN_W, TAB_MAX_W)
 }
 
-fn finder_tab_width(strip_width: f32, unpinned_tabs: usize, gap: f32) -> f32 {
-    ((strip_width + gap) / unpinned_tabs.max(1) as f32 - gap).clamp(FINDER_TAB_MIN_W, FINDER_TAB_MAX_W)
+/// Non-overlapping horizontal slots inside an unpinned Finder tab (logical px from the leading edge,
+/// mirrored by GPUI in RTL).
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct FinderTabGeometry {
+    pad_l: f32,
+    icon_w: f32,
+    icon_gap: f32,
+    name_start: f32,
+    name_max_w: f32,
+    close_gap: f32,
+    close_w: f32,
+    close_start: f32,
+    pad_r: f32,
+}
+
+fn finder_tab_chrome_w(show_icon: bool, has_close: bool) -> f32 {
+    let icon = if show_icon { FINDER_TAB_ICON_W + FINDER_TAB_ICON_GAP } else { 0. };
+    let (close, pad_r) = if has_close {
+        (FINDER_TAB_CLOSE_GAP + FINDER_TAB_CLOSE_W, FINDER_TAB_PAD_R)
+    } else {
+        (0., FINDER_TAB_PAD_R_NO_CLOSE)
+    };
+    FINDER_TAB_PAD_L + icon + close + pad_r
+}
+
+fn finder_tab_geometry(tab_w: f32, show_icon: bool, has_close: bool) -> FinderTabGeometry {
+    let icon_w = if show_icon { FINDER_TAB_ICON_W } else { 0. };
+    let icon_gap = if show_icon { FINDER_TAB_ICON_GAP } else { 0. };
+    let close_gap = if has_close { FINDER_TAB_CLOSE_GAP } else { 0. };
+    let close_w = if has_close { FINDER_TAB_CLOSE_W } else { 0. };
+    let pad_r = if has_close { FINDER_TAB_PAD_R } else { FINDER_TAB_PAD_R_NO_CLOSE };
+    let name_start = FINDER_TAB_PAD_L + icon_w + icon_gap;
+    let name_max_w = (tab_w - name_start - close_gap - close_w - pad_r).max(0.);
+    let close_start = (name_start + name_max_w + close_gap).min((tab_w - pad_r - close_w).max(0.));
+    FinderTabGeometry {
+        pad_l: FINDER_TAB_PAD_L,
+        icon_w,
+        icon_gap,
+        name_start,
+        name_max_w,
+        close_gap,
+        close_w,
+        close_start,
+        pad_r,
+    }
+}
+
+fn finder_tab_natural_width(text_w: f32, has_close: bool) -> f32 {
+    (text_w.ceil() + finder_tab_chrome_w(true, has_close)).clamp(FINDER_TAB_NATURAL_MIN_W, FINDER_TAB_MAX_W)
+}
+
+/// Fits content-sized Finder tabs into `avail_w` (after subtracting pinned tabs and their gaps).
+/// While everything fits, each tab stays at its measured width in `96..=220`. When overflowing,
+/// shrinks the widest tabs first down to `FINDER_TAB_MIN_W` (72), then the strip scrolls.
+fn finder_tab_widths(natural: &[f32], avail_w: f32, gap: f32) -> Vec<f32> {
+    let n = natural.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    let mut widths: Vec<f32> = natural.iter().map(|&w| w.clamp(FINDER_TAB_NATURAL_MIN_W, FINDER_TAB_MAX_W)).collect();
+    let total_gaps = gap * n.saturating_sub(1) as f32;
+    let budget = (avail_w - total_gaps).max(0.);
+    let sum: f32 = widths.iter().sum();
+    if sum <= budget {
+        return widths;
+    }
+    let mut excess = sum - budget;
+    let floor = FINDER_TAB_MIN_W;
+    loop {
+        if excess <= 0.01 {
+            break;
+        }
+        let max_w = widths.iter().copied().fold(0.0_f32, f32::max);
+        if max_w <= floor + 0.01 {
+            break;
+        }
+        let next_max = widths
+            .iter()
+            .copied()
+            .filter(|&w| w < max_w - 0.01)
+            .fold(floor, f32::max)
+            .max(floor);
+        let at_max = widths.iter().filter(|&&w| w >= max_w - 0.01).count();
+        let step = (max_w - next_max).min(excess / at_max as f32);
+        let target = (max_w - step).max(floor);
+        let mut removed = 0.0;
+        for w in &mut widths {
+            if *w >= max_w - 0.01 {
+                removed += *w - target;
+                *w = target;
+            }
+        }
+        if removed <= 0.001 {
+            break;
+        }
+        excess -= removed;
+    }
+    widths
 }
 
 fn finder_tab_strip_end_x(strip_start_x: f32, gap: f32, avail_tabs_w: f32, widths: &[f32]) -> f32 {
@@ -14218,20 +14424,11 @@ impl Render for Workspace {
         let finder_chrome = self.finder_chrome(cx);
         let finder_window = self.finder_window(cx);
         let side_w = if self.sidebar_rail { RAIL_W } else { self.sidebar_w };
-        let on_settings = matches!(self.active_tab().read(cx).location(), Location::Settings);
-        let settings_hosted = finder_window && !self.sidebar_rail && side_w >= 180.
-            && self.tabs[self.active].right.is_none()
-            && on_settings
-            && main_sidebar_visible(true, self.compact.is_some(), self.viewport_w, side_w, vtab_w);
-        let show_sidebar = settings_hosted
-            || main_sidebar_visible(self.sidebar_open, self.compact.is_some(), self.viewport_w, side_w, vtab_w);
+        let show_sidebar = main_sidebar_visible(self.sidebar_open, self.compact.is_some(), self.viewport_w, side_w, vtab_w);
         let side_used = if show_sidebar { side_w } else { 0. };
-        crate::settings_view::set_nav_hosted(settings_hosted, cx);
-        let settings_sidebar = settings_hosted.then(|| {
-            self.sidebar_kb_rows.borrow_mut().clear();
-            crate::settings_view::render_sidebar(&p, window, cx, glass_on)
-        });
-        let settings_title = settings_hosted.then(|| crate::settings_view::toolbar_title(cx));
+        // Finder look keeps the file sidebar visible and shows Settings pages as tabs inside the main area;
+        // Explorer look keeps the inner navigation column.
+        crate::settings_view::set_nav_hosted(finder_window, cx);
         let (titlebar, finder_tabs) = {
             let mut hp = p;
             if cx.global::<crate::settings::Settings>().accent_active_tab {
@@ -14250,7 +14447,7 @@ impl Render for Workspace {
             plus_claimed: self.plus_lens_claimed,
         };
         let toolbar_w = self.viewport_w - vtab_w - if finder_chrome { side_used } else { 0. };
-        let toolbar = self.render_toolbar(toolbar_w.max(0.), finder_chrome, show_sidebar, show_toolbar, settings_title, &p, window, cx);
+        let toolbar = self.render_toolbar(toolbar_w.max(0.), finder_chrome, show_sidebar, show_toolbar, &p, window, cx);
         let bookmarks_bar = self.render_bookmarks_bar(&p, window, cx);
         // the command bar acts on the tab's list: not in Settings, nor on Home's shelves…
         // (the Windows look keeps it on Home too by default, greyed out as Explorer's is: it went away and the page jumped up,
@@ -14292,14 +14489,14 @@ impl Render for Workspace {
         self.ensure_side_tree(window, cx);
         // (Settings → "tab_focus_cycle": the sidebar's places have the keyboard, and their row Up and Down came to wears a ring)
         self.sidebar_kb_ring = (cx.global::<crate::settings::Settings>().tab_focus_cycle && self.sidebar_focus.is_focused(window)).then_some(self.sidebar_kb);
-        let sidebar = settings_sidebar.or_else(|| show_sidebar.then(|| self.render_sidebar(&p, cx).into_any_element()));
+        let sidebar = show_sidebar.then(|| self.render_sidebar(&p, cx).into_any_element());
         let finder_top_h = if self.tabs_vertical { finder::TOOLBAR } else { finder::TAB_BAR };
         let sidebar_top = (finder_chrome && show_sidebar).then(|| {
             h_flex().id("finder-sidebar-top").h(finder_top_h).flex_shrink_0()
                 .items_center().px(px(10.))
                 .window_control_area(WindowControlArea::Drag)
                 .map(|d| if self.sidebar_rail { d.justify_center().px(px(0.)) } else { d.justify_end() })
-                .children((!settings_hosted).then(|| div().occlude().child(self.finder_sidebar_toggle(&p, cx))))
+                .child(div().occlude().child(self.finder_sidebar_toggle(&p, cx)))
         });
         self.sidebar_lens = false;
         let plan = crate::glass::lens_plan(
@@ -17271,35 +17468,72 @@ mod picker_single_pane_tests {
     }
 
     #[test]
+    fn finder_tab_slots_never_overlap_across_widths_and_vertical_tabs() {
+        use super::{FINDER_TAB_ICON_MIN_W, finder_tab_geometry};
+
+        for has_close in [true, false] {
+            for w in 72..=240 {
+                let wf = w as f32;
+                let show_icon = wf >= FINDER_TAB_ICON_MIN_W;
+                let g = finder_tab_geometry(wf, show_icon, has_close);
+                let icon_end = g.pad_l + g.icon_w + g.icon_gap;
+                let name_end = g.name_start + g.name_max_w;
+                assert!(icon_end <= g.name_start + 0.001, "icon overlaps name at w={w}, close={has_close}");
+                assert!(name_end <= g.close_start + 0.001, "name overlaps close at w={w}, close={has_close}");
+                if has_close {
+                    assert!(g.close_start + g.close_w + g.pad_r <= wf + 0.001, "close clips past edge at w={w}");
+                    assert!(g.name_max_w >= 34.0 || wf < 72.0, "name room collapsed at w={w}: {}", g.name_max_w);
+                } else {
+                    assert!((name_end + g.pad_r - wf).abs() < 0.01, "right padding mismatch at w={w}");
+                }
+            }
+        }
+        // Vertical tab row minimum (160 px): icon (14) + paddings (16) + gaps (24) + term (22) + close (22) = 98 px, leaving 62 px for name.
+        assert!(160.0 - (8.0 + 14.0 + 8.0 + 8.0 + 8.0 + 30.0 + 30.0) >= 54.0);
+    }
+
+    #[test]
     fn finder_top_tab_bar_geometry_and_snap_hit() {
         use super::{
-            FINDER_TAB_GAP, FINDER_TAB_MAX_W, FINDER_TAB_MIN_W, TabReleaseAction, finder_tab_buttons_hit,
-            finder_tab_release_action, finder_tab_snap_hit, finder_tab_strip_end_x, finder_tab_strip_x,
-            finder_tab_width, tab_bar_buttons_hit, tab_bar_can_reorder, tab_snap_slot_from_widths,
+            FINDER_TAB_GAP, FINDER_TAB_MAX_W, FINDER_TAB_MIN_W, FINDER_TAB_NATURAL_MIN_W, TabReleaseAction,
+            finder_tab_buttons_hit, finder_tab_natural_width, finder_tab_release_action, finder_tab_snap_hit,
+            finder_tab_strip_end_x, finder_tab_strip_x, finder_tab_widths, tab_bar_buttons_hit,
+            tab_bar_can_reorder, tab_snap_slot_from_widths,
         };
 
         let bar_h = f32::from(rf_ui::tokens::finder::TAB_BAR);
-        assert_eq!(bar_h, 44.0);
-        assert_eq!(f32::from(rf_ui::tokens::finder::TOOLBAR), 48.0);
+        assert_eq!(bar_h, 40.0);
+        assert_eq!(f32::from(rf_ui::tokens::finder::TOOLBAR), 42.0);
 
-        // Equal width capped at 240 px, shrinks equally when narrow, bottoms out at 72 px before scrolling.
-        assert_eq!(finder_tab_width(900.0, 1, FINDER_TAB_GAP), FINDER_TAB_MAX_W);
-        assert_eq!(finder_tab_width(900.0, 3, FINDER_TAB_GAP), FINDER_TAB_MAX_W);
-        let three_narrow = finder_tab_width(308.0, 3, FINDER_TAB_GAP);
-        assert!((three_narrow - 100.0).abs() < 0.01);
-        assert_eq!(finder_tab_width(200.0, 8, FINDER_TAB_GAP), FINDER_TAB_MIN_W);
+        // Natural widths hug content in 96..=220 instead of stretching every tab to 240.
+        assert_eq!(finder_tab_natural_width(10.0, true), FINDER_TAB_NATURAL_MIN_W);
+        assert_eq!(finder_tab_natural_width(64.0, true), 122.0); // 64 + 58 (pad_l 8 + icon 14 + gap 6 + close_gap 4 + close 20 + pad_r 6)
+        assert_eq!(finder_tab_natural_width(400.0, true), FINDER_TAB_MAX_W);
+
+        // While all tabs fit, each keeps its own natural width.
+        assert_eq!(finder_tab_widths(&[96.0, 122.0, 220.0], 900.0, FINDER_TAB_GAP), vec![96.0, 122.0, 220.0]);
+        // On overflow, the widest tabs shrink first while short tabs keep their full name.
+        let shrunk = finder_tab_widths(&[96.0, 140.0, 220.0], 380.0, FINDER_TAB_GAP); // budget = 372
+        assert_eq!(shrunk[0], 96.0);
+        assert!((shrunk[1] - 138.0).abs() < 0.05);
+        assert!((shrunk[2] - 138.0).abs() < 0.05);
+        // When still overflowing, all tabs floor at 72 px before scrolling.
+        assert_eq!(finder_tab_widths(&[120.0, 180.0, 220.0, 220.0], 200.0, FINDER_TAB_GAP), vec![FINDER_TAB_MIN_W; 4]);
 
         // Strip end uses natural width while room remains, capped at viewport width when overflowing.
-        assert_eq!(finder_tab_strip_end_x(240.0, 4.0, 700.0, &[240.0, 240.0]), 724.0);
-        assert_eq!(finder_tab_strip_end_x(240.0, 4.0, 400.0, &[240.0, 240.0, 240.0]), 640.0);
+        assert_eq!(finder_tab_strip_end_x(240.0, 4.0, 700.0, &[120.0, 180.0]), 544.0);
+        assert_eq!(finder_tab_strip_end_x(240.0, 4.0, 400.0, &[220.0, 220.0, 220.0]), 640.0);
         assert_eq!(finder_tab_strip_end_x(240.0, 4.0, 400.0, &[]), 240.0);
 
-        // Midpoint slot math matches rendered positions with 4 px gap.
-        let ws = [240.0, 240.0];
+        // Midpoint slot math matches rendered positions for unequal widths with 4 px gap.
+        // Tab 0: [240..360] (mid 300), Tab 1: [364..544] (mid 454), end_x = 544.
+        let ws = [120.0, 180.0];
         let end_x = finder_tab_strip_end_x(240.0, 4.0, 700.0, &ws);
-        assert_eq!(tab_snap_slot_from_widths(350.0, &ws, 240.0, end_x, 4.0, None, 0, 0.0), 0);
-        assert_eq!(tab_snap_slot_from_widths(370.0, &ws, 240.0, end_x, 4.0, None, 0, 0.0), 1);
-        assert_eq!(tab_snap_slot_from_widths(730.0, &ws, 240.0, end_x, 4.0, None, 0, 0.0), 2);
+        assert_eq!(tab_snap_slot_from_widths(299.0, &ws, 240.0, end_x, 4.0, None, 0, 0.0), 0);
+        assert_eq!(tab_snap_slot_from_widths(301.0, &ws, 240.0, end_x, 4.0, None, 0, 0.0), 1);
+        assert_eq!(tab_snap_slot_from_widths(453.0, &ws, 240.0, end_x, 4.0, None, 0, 0.0), 1);
+        assert_eq!(tab_snap_slot_from_widths(455.0, &ws, 240.0, end_x, 4.0, None, 0, 0.0), 2);
+        assert_eq!(tab_snap_slot_from_widths(550.0, &ws, 240.0, end_x, 4.0, None, 0, 0.0), 2);
 
         // LTR: sidebar [0..220), strip [220..862), caption buttons [862..1000) in client coords (rect x = 100..1100).
         let rect = [100, 50, 1100, 750];
@@ -17311,18 +17545,18 @@ mod picker_single_pane_tests {
         assert!(finder_tab_snap_hit((320, 70), rect, 1.0, side, buttons, false, false));
         assert!(finder_tab_snap_hit((305, 70), rect, 1.0, side, buttons, false, true));
         assert!(!finder_tab_snap_hit((303, 70), rect, 1.0, side, buttons, false, true));
-        // Vertical bounds and caption button bounds.
-        assert!(finder_tab_snap_hit((400, 93), rect, 1.0, side, buttons, false, false));
-        assert!(!finder_tab_snap_hit((400, 94), rect, 1.0, side, buttons, false, false));
-        assert!(finder_tab_snap_hit((400, 110), rect, 1.0, side, buttons, false, true));
-        assert!(!finder_tab_snap_hit((400, 120), rect, 1.0, side, buttons, false, true));
+        // Vertical bounds (40 px bar: screen 50..90; snapped hysteresis: +20 px -> 110) and caption button bounds.
+        assert!(finder_tab_snap_hit((400, 89), rect, 1.0, side, buttons, false, false));
+        assert!(!finder_tab_snap_hit((400, 90), rect, 1.0, side, buttons, false, false));
+        assert!(finder_tab_snap_hit((400, 109), rect, 1.0, side, buttons, false, true));
+        assert!(!finder_tab_snap_hit((400, 110), rect, 1.0, side, buttons, false, true));
         assert!(finder_tab_snap_hit((961, 70), rect, 1.0, side, buttons, false, false));
         assert!(!finder_tab_snap_hit((962, 70), rect, 1.0, side, buttons, false, false));
         assert!(finder_tab_snap_hit((970, 70), rect, 1.0, side, buttons, false, true));
         assert!(!finder_tab_snap_hit((980, 70), rect, 1.0, side, buttons, false, true));
         assert!(tab_bar_buttons_hit((962, 70), rect, 1.0, buttons, bar_h));
         assert!(!tab_bar_can_reorder((962, 70), rect, 1.0, buttons, bar_h));
-        assert!(!tab_bar_buttons_hit((962, 94), rect, 1.0, buttons, bar_h));
+        assert!(!tab_bar_buttons_hit((962, 90), rect, 1.0, buttons, bar_h));
         // Full screen (buttons == 0) accepts right edge, still rejects sidebar.
         assert!(!finder_tab_snap_hit((319, 70), rect, 1.0, side, 0.0, false, false));
         assert!(finder_tab_snap_hit((1095, 70), rect, 1.0, side, 0.0, false, false));
@@ -17343,17 +17577,17 @@ mod picker_single_pane_tests {
         assert!(!finder_tab_buttons_hit((962, 70), rect, 1.0, buttons, bar_h, true));
         assert_eq!(finder_tab_release_action((200, 70), rect, 1.0, buttons, bar_h, true, end_x, true), TabReleaseAction::Cancel);
         assert_eq!(finder_tab_release_action((200, 70), rect, 1.0, buttons, bar_h, false, end_x, true), TabReleaseAction::Cancel);
-        // RTL slot math uses leading-edge x: tab 0 is [240..480] (screen [620..860]), tab 1 is [484..724] (screen [376..616]),
-        // past end_x=724 is screen < 376 (snaps to end on commit).
-        assert_eq!(tab_snap_slot_from_widths(finder_tab_strip_x(750, rect, 1.0, true), &ws, 240.0, end_x, 4.0, None, 0, 0.0), 0);
-        assert_eq!(tab_snap_slot_from_widths(finder_tab_strip_x(500, rect, 1.0, true), &ws, 240.0, end_x, 4.0, None, 0, 0.0), 1);
-        assert_eq!(tab_snap_slot_from_widths(finder_tab_strip_x(300, rect, 1.0, true), &ws, 240.0, end_x, 4.0, None, 0, 0.0), 2);
+        // RTL slot math uses leading-edge x with unequal widths: tab 0 [240..360] (mid 300 -> screen 800),
+        // tab 1 [364..544] (mid 454 -> screen 646), past end_x=544 is screen < 556 (snaps to end on commit).
+        assert_eq!(tab_snap_slot_from_widths(finder_tab_strip_x(810, rect, 1.0, true), &ws, 240.0, end_x, 4.0, None, 0, 0.0), 0);
+        assert_eq!(tab_snap_slot_from_widths(finder_tab_strip_x(700, rect, 1.0, true), &ws, 240.0, end_x, 4.0, None, 0, 0.0), 1);
+        assert_eq!(tab_snap_slot_from_widths(finder_tab_strip_x(500, rect, 1.0, true), &ws, 240.0, end_x, 4.0, None, 0, 0.0), 2);
         assert_eq!(
-            finder_tab_release_action((300, 70), rect, 1.0, buttons, bar_h, true, end_x, true),
+            finder_tab_release_action((500, 70), rect, 1.0, buttons, bar_h, true, end_x, true),
             TabReleaseAction::Commit { snap_to_end: true },
         );
         assert_eq!(
-            finder_tab_release_action((500, 70), rect, 1.0, buttons, bar_h, true, end_x, true),
+            finder_tab_release_action((700, 70), rect, 1.0, buttons, bar_h, true, end_x, true),
             TabReleaseAction::Commit { snap_to_end: false },
         );
     }

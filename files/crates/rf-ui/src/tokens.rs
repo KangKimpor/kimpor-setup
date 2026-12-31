@@ -27,8 +27,8 @@ pub const BORDER: Pixels = px(1.);
 pub mod finder {
     use gpui::{Pixels, px};
 
-    pub const TAB_BAR: Pixels = px(44.);
-    pub const TOOLBAR: Pixels = px(48.);
+    pub const TAB_BAR: Pixels = px(40.);
+    pub const TOOLBAR: Pixels = px(42.);
     pub const SIDEBAR_ROW: Pixels = px(30.);
     pub const FILE_ROW: Pixels = px(28.);
     pub const FOOTER_ROW: Pixels = px(30.);
