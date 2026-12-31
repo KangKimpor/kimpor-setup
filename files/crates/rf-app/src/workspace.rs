@@ -8912,7 +8912,7 @@ impl Workspace {
 
     /// Navigation row: back / forward / up / refresh, the Omnibar (one box for path, search and
     /// commands, like Files) and the Status Center button.
-    fn render_toolbar(&mut self, available_width: f32, finder_mode: bool, sidebar_visible: bool, show_commands: bool, settings_title: Option<String>, p: &Palette, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+    fn render_toolbar(&mut self, available_width: f32, finder_mode: bool, sidebar_visible: bool, show_commands: bool, p: &Palette, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let popups_open = self.popups_open(cx);
         let explorer_look = cx.global::<crate::settings::Settings>().windows_file_explorer_theme;
         let has_settings_button = cx.global::<crate::settings::Settings>().toolbar_extra.iter().any(|k| k == "settings");
@@ -9081,7 +9081,7 @@ impl Workspace {
 
         if finder_mode {
             let crumb = breadcrumb.unwrap_or_else(|| self.render_breadcrumb(&loc, true, p, window, cx).into_any_element());
-            return self.render_finder_toolbar(available_width, sidebar_visible, show_commands, settings_title, p, window, cx, omnibar.into_any_element(), crumb);
+            return self.render_finder_toolbar(available_width, sidebar_visible, show_commands, p, window, cx, omnibar.into_any_element(), crumb);
         }
 
         let nav_px = chrome.nav_button_px;
@@ -10024,6 +10024,7 @@ impl Workspace {
                     Location::Tag(_) => Icon::new(L::Tag).size(icon::SM).text_color(p.text_secondary).into_any_element(),
                     Location::DiskUsage(_) => Icon::new(L::HardDrive).size(icon::SM).text_color(p.text_secondary).into_any_element(),
                     Location::Search { .. } => Icon::new(L::Search).size(icon::SM).text_color(p.text_secondary).into_any_element(),
+                    Location::Settings => places::finder_sidebar_icon(L::Settings, p.text_secondary, icon::SM),
                     _ => Icon::new(L::Folder).size(icon::SM).text_color(p.text_secondary).into_any_element(),
                 };
                 row = row.child(
@@ -14423,20 +14424,11 @@ impl Render for Workspace {
         let finder_chrome = self.finder_chrome(cx);
         let finder_window = self.finder_window(cx);
         let side_w = if self.sidebar_rail { RAIL_W } else { self.sidebar_w };
-        let on_settings = matches!(self.active_tab().read(cx).location(), Location::Settings);
-        let settings_hosted = finder_window && !self.sidebar_rail && side_w >= 180.
-            && self.tabs[self.active].right.is_none()
-            && on_settings
-            && main_sidebar_visible(true, self.compact.is_some(), self.viewport_w, side_w, vtab_w);
-        let show_sidebar = settings_hosted
-            || main_sidebar_visible(self.sidebar_open, self.compact.is_some(), self.viewport_w, side_w, vtab_w);
+        let show_sidebar = main_sidebar_visible(self.sidebar_open, self.compact.is_some(), self.viewport_w, side_w, vtab_w);
         let side_used = if show_sidebar { side_w } else { 0. };
-        crate::settings_view::set_nav_hosted(settings_hosted, cx);
-        let settings_sidebar = settings_hosted.then(|| {
-            self.sidebar_kb_rows.borrow_mut().clear();
-            crate::settings_view::render_sidebar(&p, window, cx, glass_on)
-        });
-        let settings_title = settings_hosted.then(|| crate::settings_view::toolbar_title(cx));
+        // Finder look keeps the file sidebar visible and shows Settings pages as tabs inside the main area;
+        // Explorer look keeps the inner navigation column.
+        crate::settings_view::set_nav_hosted(finder_window, cx);
         let (titlebar, finder_tabs) = {
             let mut hp = p;
             if cx.global::<crate::settings::Settings>().accent_active_tab {
@@ -14455,7 +14447,7 @@ impl Render for Workspace {
             plus_claimed: self.plus_lens_claimed,
         };
         let toolbar_w = self.viewport_w - vtab_w - if finder_chrome { side_used } else { 0. };
-        let toolbar = self.render_toolbar(toolbar_w.max(0.), finder_chrome, show_sidebar, show_toolbar, settings_title, &p, window, cx);
+        let toolbar = self.render_toolbar(toolbar_w.max(0.), finder_chrome, show_sidebar, show_toolbar, &p, window, cx);
         let bookmarks_bar = self.render_bookmarks_bar(&p, window, cx);
         // the command bar acts on the tab's list: not in Settings, nor on Home's shelves…
         // (the Windows look keeps it on Home too by default, greyed out as Explorer's is: it went away and the page jumped up,
@@ -14497,14 +14489,14 @@ impl Render for Workspace {
         self.ensure_side_tree(window, cx);
         // (Settings → "tab_focus_cycle": the sidebar's places have the keyboard, and their row Up and Down came to wears a ring)
         self.sidebar_kb_ring = (cx.global::<crate::settings::Settings>().tab_focus_cycle && self.sidebar_focus.is_focused(window)).then_some(self.sidebar_kb);
-        let sidebar = settings_sidebar.or_else(|| show_sidebar.then(|| self.render_sidebar(&p, cx).into_any_element()));
+        let sidebar = show_sidebar.then(|| self.render_sidebar(&p, cx).into_any_element());
         let finder_top_h = if self.tabs_vertical { finder::TOOLBAR } else { finder::TAB_BAR };
         let sidebar_top = (finder_chrome && show_sidebar).then(|| {
             h_flex().id("finder-sidebar-top").h(finder_top_h).flex_shrink_0()
                 .items_center().px(px(10.))
                 .window_control_area(WindowControlArea::Drag)
                 .map(|d| if self.sidebar_rail { d.justify_center().px(px(0.)) } else { d.justify_end() })
-                .children((!settings_hosted).then(|| div().occlude().child(self.finder_sidebar_toggle(&p, cx))))
+                .child(div().occlude().child(self.finder_sidebar_toggle(&p, cx)))
         });
         self.sidebar_lens = false;
         let plan = crate::glass::lens_plan(

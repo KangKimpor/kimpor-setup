@@ -50,7 +50,6 @@ impl Workspace {
         available_width: f32,
         sidebar_visible: bool,
         show_commands: bool,
-        settings_title: Option<String>,
         p: &Palette,
         window: &Window,
         cx: &mut Context<Self>,
@@ -60,7 +59,6 @@ impl Workspace {
         let tab = self.active_tab().read(cx);
         let can_back = tab.can_back(cx);
         let can_fwd = tab.can_forward(cx);
-        let title = settings_title.clone().unwrap_or_else(|| tab.title(cx));
         let location = tab.location().clone();
         let layout_now = (tab.view_mode, tab.grid_style);
         let picker_mode = self.picker.as_ref().map(|pk| pk.req.mode);
@@ -75,9 +73,9 @@ impl Workspace {
             0.
         };
         let inner_w = available_width - caption_w;
-        let search_field = self.search_mode;
+        let on_settings = matches!(location, Location::Settings);
+        let search_field = self.search_mode && !on_settings;
         let address_field = self.editing_address && !search_field;
-        let settings = settings_title.is_some();
         let views_min_w = if show_new_folder_btn {
             if search_field { 740. } else { 580. }
         } else if search_field {
@@ -87,27 +85,20 @@ impl Workspace {
         };
         let show_views = show_commands && can_sort_or_filter(&location) && inner_w >= views_min_w;
 
-        let back_label = if settings && !can_back { t!("Dosyalara dön") } else { t!("Geri  (Alt+←)") };
         let navigation = capsule(p).id("finder-nav").px_0p5()
-            .child(button("finder-back", L::ChevronLeft, back_label, can_back || settings, p)
+            .child(button("finder-back", L::ChevronLeft, t!("Geri  (Alt+←)"), can_back, p)
                 .on_mouse_down(MouseButton::Right, cx.listener(|this, _, window, cx| this.show_history_menu(true, window, cx)))
-                .when(can_back || settings, |d| d.on_click(cx.listener(move |this, _, window, cx| {
-                    if can_back { this.nav_history(window, cx, |v, cx| v.back(cx)); }
-                    else { this.navigate(Location::Home, window, cx); }
-                }))))
+                .when(can_back, |d| d.on_click(cx.listener(|this, _, window, cx| this.nav_history(window, cx, |v, cx| v.back(cx))))))
             .child(div().w(px(1.)).h(px(16.)).bg(p.finder_edge()))
             .child(button("finder-forward", L::ChevronRight, t!("İleri  (Alt+→)"), can_fwd, p)
                 .on_mouse_down(MouseButton::Right, cx.listener(|this, _, window, cx| this.show_history_menu(false, window, cx)))
                 .when(can_fwd, |d| d.on_click(cx.listener(|this, _, window, cx| this.nav_history(window, cx, |v, cx| v.forward(cx))))));
 
-        let (address, search) = if address_field && !settings { (Some(omnibar), None) }
-            else if search_field && !settings { (None, Some(omnibar)) }
+        let (address, search) = if address_field { (Some(omnibar), None) }
+            else if search_field { (None, Some(omnibar)) }
             else { (None, None) };
-        let title_button = div().id("finder-title").flex().items_center().h(px(32.)).min_w_0().ml(px(8.)).rounded(finder::ROW_RADIUS)
-            .text_size(finder::TITLE).font_weight(FontWeight::SEMIBOLD).truncate()
-            .child(title);
         let address_desc = location.path().map(|p| p.display().to_string()).unwrap_or_else(|| crate::i18n::td(&location.title()).to_string());
-        let address_track = (!settings && address.is_none()).then(|| {
+        let address_track = address.is_none().then(|| {
             h_flex().id("finder-address-bar").role(Role::Group)
                 .aria_label(t!("Adres")).aria_description(address_desc)
                 .flex_1().min_w_0().h(px(32.)).px(px(6.)).items_center()
@@ -121,7 +112,7 @@ impl Workspace {
                 }))
                 .child(breadcrumb)
         });
-        let views = (show_views && !settings).then(|| {
+        let views = show_views.then(|| {
             let (track, seg, hover_bg, strong) = (p.finder_track(), p.finder_segment(), p.finder_hover(), p.finder_control_strong());
             h_flex().id("finder-views").h(px(32.)).flex_shrink_0().rounded_full().bg(track).p(px(2.)).items_center().occlude()
                 .children(VIEWS.into_iter().enumerate().map(|(ix, (label, glyph, mode, style))| {
@@ -151,13 +142,12 @@ impl Workspace {
         };
         let end_pad = if has_title_bar { px(12.) } else { px(20.) };
         let body = h_flex().id("finder-toolbar").w_full().h_full().min_w_0().gap(px(8.)).pl(px(20.)).pr(end_pad).items_center()
-            .when(!sidebar_visible && !settings, |d| d.child(div().id("finder-sidebar-control").occlude().child(self.finder_sidebar_toggle(p, cx))))
+            .when(!sidebar_visible, |d| d.child(div().id("finder-sidebar-control").occlude().child(self.finder_sidebar_toggle(p, cx))))
             .child(navigation)
-            .when(settings, |d| d.child(title_button).child(div().flex_1().min_w_0()))
             .children(address_track)
             .children(address.map(|address| div().id("finder-address").flex_1().min_w_0().occlude().child(address)))
             .children(views)
-            .when(show_new_folder_btn && !settings, |d| {
+            .when(show_new_folder_btn, |d| {
                 d.child(
                     round_button("finder-new-folder", L::FolderPlus, t!("Yeni klasör  (Ctrl+Shift+N)"), p)
                         .aria_disabled(!can_new_folder)
@@ -165,15 +155,15 @@ impl Workspace {
                         .when(can_new_folder, |d| d.on_click(cx.listener(|_, _, window, cx| window.dispatch_action(Box::new(NewFolder), cx)))),
                 )
             })
-            .when(!settings, |d| d.child(round_button("finder-more", L::Ellipsis, t!("Diğer"), p)
+            .child(round_button("finder-more", L::Ellipsis, t!("Diğer"), p)
                 .on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| {
                     let top = if this.tabs_vertical { finder::TOOLBAR } else { finder::TAB_BAR + finder::TOOLBAR };
                     this.finder_more(point(ev.position().x, top - px(2.)), show_views, window, cx);
-                }))))
+                })))
             .children(search.map(|search| div().id("finder-search-edit").w(px((inner_w * 0.35).clamp(110., 280.))).min_w_0().occlude().child(search)))
-            .when(!search_field && !settings, |d| d.child(round_button("finder-search", L::Search, t!("Ara  (Ctrl+F)"), p)
+            .when(!search_field, |d| d.child(round_button("finder-search", L::Search, t!("Ara  (Ctrl+F)"), p)
                 .on_click(cx.listener(|this, _, window, cx| this.enter_search(window, cx)))))
-            .when(ops_visible && !settings && !is_picker, |d| d.child(div().id("finder-operations").occlude().child(crate::status_center::render_button(&self.ops, p, cx))));
+            .when(ops_visible && !is_picker, |d| d.child(div().id("finder-operations").occlude().child(crate::status_center::render_button(&self.ops, p, cx))));
         if has_title_bar {
             if is_picker {
                 p.finder_dialog_title_bar(finder::TOOLBAR, px(46.), body).into_any_element()

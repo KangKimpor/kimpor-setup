@@ -126,8 +126,10 @@ struct Ui {
     filter: Option<crate::settings_changed::Filter>,
     /// The Changed view for one page alone (that page's "Changed N" chip).
     filter_page: Option<Sub>,
-    /// The window draws the list of pages in its own sidebar and the page's name in its toolbar ([`set_nav_hosted`]).
+    /// Finder look keeps the file sidebar visible and renders Settings pages as centred top tabs ([`set_nav_hosted`]).
     nav_hosted: bool,
+    /// Focus handle for the Finder-look Settings page tab strip so Tab reaches it and Left/Right switch pages.
+    tabs_focus: Option<FocusHandle>,
     /// Cached per-category search hit counts matching `counts_key`, so `render_sidebar` and `render` share them.
     counts_key: Option<(String, Option<crate::settings_changed::Filter>, Option<Sub>, Lang)>,
     search_counts: Option<HashMap<nav::Cat, usize>>,
@@ -216,9 +218,9 @@ fn cat_icon_bytes(cat: Cat) -> &'static [u8] {
     }
 }
 
-fn cat_icon_image(cat: Cat, scale_factor: f32) -> Option<std::sync::Arc<gpui::RenderImage>> {
+fn cat_icon_image(cat: Cat, size: f32, scale_factor: f32) -> Option<std::sync::Arc<gpui::RenderImage>> {
     use std::sync::{Arc, Mutex, OnceLock};
-    let size_px = (20.0 * scale_factor).round().max(1.0) as u32;
+    let size_px = (size * scale_factor).round().max(1.0) as u32;
     static CACHE: OnceLock<Mutex<HashMap<(Cat, u32), Option<Arc<gpui::RenderImage>>>>> = OnceLock::new();
     let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     let mut map = cache.lock().unwrap_or_else(|e| e.into_inner());
@@ -230,8 +232,9 @@ fn cat_icon_image(cat: Cat, scale_factor: f32) -> Option<std::sync::Arc<gpui::Re
     img
 }
 
-/// The window tells, before its content is drawn, whether it hosts the list of pages ([`render_sidebar`]) and the page's name
-/// ([`toolbar_title`]) itself: then [`render`] draws the page alone.
+/// The window tells, before its content is drawn, whether it uses the Finder look (file sidebar stays visible and
+/// Settings renders its pages as a centred segmented control at the top of the right pane) or the Explorer look
+/// (inner navigation column).
 pub(crate) fn set_nav_hosted(hosted: bool, cx: &mut App) {
     if ui(cx).nav_hosted != hosted {
         ui(cx).nav_hosted = hosted;
@@ -241,15 +244,6 @@ pub(crate) fn set_nav_hosted(hosted: bool, cx: &mut App) {
 pub(crate) fn focus_search(cx: &mut App) {
     // Only Shortcuts still has a filter input; Ctrl+F on the other four pages is a safe no-op.
     ui(cx).focus_search = ui(cx).at.sub == Some(Sub::Shortcuts);
-}
-
-/// The name of the page shown, for the window's toolbar.
-pub(crate) fn toolbar_title(cx: &mut App) -> String {
-    let u = ui(cx);
-    if u.at.sub == Some(Sub::ContextMenu) {
-        return t!("Gizlediğiniz program komutları").to_string();
-    }
-    nav::CATS.iter().find(|c| c.0 == u.at.cat).map(|c| crate::i18n::t(c.2).to_string()).unwrap_or_default()
 }
 
 fn ensure_search(window: &mut Window, cx: &mut App) -> Entity<rf_ui::input::InputState> {
@@ -323,28 +317,29 @@ fn compute_search_results(
     (all, found)
 }
 
-/// The search field and the list of categories, for the window's own sidebar: it fills the slot it is put in. The slot leaves the
-/// toolbar's height free at the top.
+/// The list of categories for the Explorer look's inner navigation column.
 pub(crate) fn render_sidebar(p: &Palette, window: &mut Window, cx: &mut App, _lens_owner: bool) -> AnyElement {
-    let hosted = ui(cx).nav_hosted;
-    let strip = !hosted && nav_is_strip(ui(cx).pane_w);
+    let strip = nav_is_strip(ui(cx).pane_w);
     let at = ui(cx).at;
     let scale = window.scale_factor();
     let cats: Vec<_> = nav::CATS.iter().copied().filter(|c| !nav::subs(c.0).is_empty()).collect();
     let mut nav = v_flex()
         .id("settings-nav")
-        .when(hosted, |d| d.size_full())
         // No opaque background of its own: the window's washes show through.
-        .when(!hosted, |d| d.w(px(if strip { NAV_STRIP_W } else { NAV_W })).flex_shrink_0().h_full().border_r_1().border_color(settings_glass_edge(p)))
+        .w(px(if strip { NAV_STRIP_W } else { NAV_W }))
+        .flex_shrink_0()
+        .h_full()
+        .border_r_1()
+        .border_color(settings_glass_edge(p))
         .overflow_y_scroll()
         .px(px(10.))
-        .pt(px(if hosted { 6. } else { 10. }))
+        .pt(px(10.))
         .pb(px(10.));
     let pill_fill = settings_pill_fill(p);
     let hover_fill = p.finder_hover();
     for (i, (cat, _icon, label)) in cats.into_iter().enumerate() {
         let selected = cat == at.cat && at.sub != Some(Sub::ContextMenu);
-        let img = cat_icon_image(cat, scale);
+        let img = cat_icon_image(cat, 20.0, scale);
         let row = h_flex()
             .id(("set-nav", i))
             .h(px(28.))
@@ -423,16 +418,23 @@ fn ui(cx: &mut App) -> &mut Ui {
             Some(p) => p.sub.map(|s| Place::sub(nav::simple_sub(s))).unwrap_or_else(|| nav::simple_place(p.cat)),
             None => Place::sub(Sub::WindowsExplorer),
         };
-        cx.set_global(Ui { at, query_now: String::new(), result_for: None, open: HashSet::new(), opened_by_switch: HashSet::new(), search: None, shortcut_box: None, shortcut_filter: ShortcutFilter::default(), hg_focus: Vec::new(), pane_w: 0.0, searched: None, link: None, focus_search: false, filter: None, filter_page: None, nav_hosted: false, counts_key: None, search_counts: None });
+        cx.set_global(Ui { at, query_now: String::new(), result_for: None, open: HashSet::new(), opened_by_switch: HashSet::new(), search: None, shortcut_box: None, shortcut_filter: ShortcutFilter::default(), hg_focus: Vec::new(), pane_w: 0.0, searched: None, link: None, focus_search: false, filter: None, filter_page: None, nav_hosted: false, tabs_focus: None, counts_key: None, search_counts: None });
     }
     cx.global_mut::<Ui>()
 }
 
-/// How wide the settings of the page shown are (the pane without the list of pages), logical px; 0 before the first paint. The store
-/// page chooses how many cards go in a row by it.
+/// How wide the settings of the page shown are (the pane without the list of pages in Explorer look), logical px;
+/// 0 before the first paint. The store page chooses how many cards go in a row by it.
 pub(crate) fn content_width(cx: &mut App) -> f32 {
-    let w = ui(cx).pane_w;
-    if w <= 0.0 { 0.0 } else { w - if nav_is_strip(w) { NAV_STRIP_W } else { NAV_W } - 44.0 }
+    let u = ui(cx);
+    let w = u.pane_w;
+    if w <= 0.0 {
+        0.0
+    } else if u.nav_hosted {
+        (w - 40.0).max(0.0)
+    } else {
+        w - if nav_is_strip(w) { NAV_STRIP_W } else { NAV_W } - 44.0
+    }
 }
 
 /// A setting found while every page is built for the search: its texts and where it is.
@@ -2369,6 +2371,175 @@ thread_local! {
     static RENDER_SCALE: std::cell::Cell<f32> = const { std::cell::Cell::new(1.0) };
 }
 
+const SETTINGS_TAB_H: f32 = 28.;
+const SETTINGS_TAB_TRACK_H: f32 = 32.;
+const SETTINGS_TAB_TRACK_PAD: f32 = 2.;
+const SETTINGS_TAB_GAP: f32 = 2.;
+const SETTINGS_TAB_PAD_X: f32 = 14.;
+const SETTINGS_TAB_ICON: f32 = 16.;
+const SETTINGS_TAB_ICON_GAP: f32 = 6.;
+const SETTINGS_TAB_RING_PAD: f32 = 6.;
+
+#[derive(Clone, Debug, PartialEq)]
+struct SettingsTabsLayout {
+    show_icons: bool,
+    scrolls: bool,
+    widths: Vec<f32>,
+    track_w: f32,
+}
+
+/// Decides whether the centred Settings segmented control keeps its icons and whether it needs sideways scroll.
+/// Never wraps or overlaps; segment widths come from semibold measurements so switching pages never shifts the control.
+fn settings_tabs_layout(text_widths: &[f32], avail_w: f32) -> SettingsTabsLayout {
+    let track_w_of = |ws: &[f32]| -> f32 {
+        ws.iter().sum::<f32>() + SETTINGS_TAB_GAP * ws.len().saturating_sub(1) as f32 + 2. * SETTINGS_TAB_TRACK_PAD
+    };
+    let with_icons: Vec<f32> = text_widths
+        .iter()
+        .map(|tw| tw.ceil() + 2. * SETTINGS_TAB_PAD_X + SETTINGS_TAB_ICON + SETTINGS_TAB_ICON_GAP)
+        .collect();
+    let with_icons_w = track_w_of(&with_icons);
+    if avail_w <= 0.0 || with_icons_w <= avail_w {
+        return SettingsTabsLayout { show_icons: true, scrolls: false, widths: with_icons, track_w: with_icons_w };
+    }
+    let no_icons: Vec<f32> = text_widths.iter().map(|tw| tw.ceil() + 2. * SETTINGS_TAB_PAD_X).collect();
+    let no_icons_w = track_w_of(&no_icons);
+    SettingsTabsLayout {
+        show_icons: false,
+        scrolls: no_icons_w > avail_w,
+        widths: no_icons,
+        track_w: no_icons_w,
+    }
+}
+
+fn settings_tab_step(current: usize, count: usize, key: &str, rtl: bool) -> Option<usize> {
+    let last = count.checked_sub(1)?;
+    let cur = current.min(last);
+    let prev = || if cur == 0 { last } else { cur - 1 };
+    let next = || if cur == last { 0 } else { cur + 1 };
+    Some(match key {
+        "left" => if rtl { next() } else { prev() },
+        "right" => if rtl { prev() } else { next() },
+        "home" => 0,
+        "end" => last,
+        _ => return None,
+    })
+}
+
+fn render_page_tabs(p: &Palette, at: Place, pane_w: f32, focus: &FocusHandle, window: &mut Window) -> AnyElement {
+    let cats: Vec<_> = nav::CATS.iter().copied().filter(|c| !nav::subs(c.0).is_empty()).collect();
+    let labels: Vec<&'static str> = cats.iter().map(|(_, _, l)| crate::i18n::t(l)).collect();
+    let mut measure_style = window.text_style();
+    measure_style.font_weight = FontWeight::SEMIBOLD;
+    let text_px = px(12.5);
+    let text_widths: Vec<f32> = labels
+        .iter()
+        .map(|l| f32::from(window.text_system().layout_line(*l, text_px, &[measure_style.to_run(l.len())], None).width))
+        .collect();
+    let avail_w = if pane_w > 0.0 { (pane_w - 40. - SETTINGS_TAB_RING_PAD).max(0.) } else { 0. };
+    let layout = settings_tabs_layout(&text_widths, avail_w);
+    let seg_bg = p.finder_segment();
+    let hover_text = p.text;
+    let seg_shadow = light_segment_shadow(p);
+    let scale = window.scale_factor();
+    let focused = focus.is_focused(window);
+    let cur_ix = cats.iter().position(|(c, _, _)| *c == at.cat && at.sub != Some(Sub::ContextMenu));
+    let cat_ids: Vec<Cat> = cats.iter().map(|(c, _, _)| *c).collect();
+
+    let mut track = h_flex()
+        .id("settings-tabs")
+        .role(Role::TabList)
+        .aria_label(t!("Ayarlar"))
+        .track_focus(focus)
+        .tab_stop(true)
+        .flex_shrink_0()
+        .h(px(SETTINGS_TAB_TRACK_H))
+        .p(px(SETTINGS_TAB_TRACK_PAD))
+        .gap(px(SETTINGS_TAB_GAP))
+        .rounded(px(8.))
+        .bg(p.finder_track())
+        .when(focused, |d| {
+            d.shadow(vec![BoxShadow {
+                color: p.accent,
+                offset: point(px(0.), px(0.)),
+                blur_radius: px(0.),
+                spread_radius: px(2.),
+                inset: false,
+            }])
+        })
+        .on_key_down(move |ev: &KeyDownEvent, window, cx| {
+            let m = &ev.keystroke.modifiers;
+            if m.control || m.alt || m.platform {
+                return;
+            }
+            let start = cur_ix.unwrap_or(0);
+            if let Some(next_ix) = settings_tab_step(start, cat_ids.len(), ev.keystroke.key.as_str(), window.is_layout_rtl()) {
+                open_place(Place::cat(cat_ids[next_ix]), cx);
+                cx.stop_propagation();
+                window.refresh();
+            }
+        });
+
+    for (i, ((cat, _icon, _), label)) in cats.into_iter().zip(labels).enumerate() {
+        let selected = cur_ix == Some(i);
+        let seg_w = layout.widths[i];
+        let img = layout.show_icons.then(|| cat_icon_image(cat, SETTINGS_TAB_ICON, scale)).flatten();
+        track = track.child(
+            h_flex()
+                .id(("settings-tab", i))
+                .role(Role::Tab)
+                .aria_label(label)
+                .aria_selected(selected)
+                .w(px(seg_w))
+                .h(px(SETTINGS_TAB_H))
+                .flex_shrink_0()
+                .items_center()
+                .justify_center()
+                .gap(px(SETTINGS_TAB_ICON_GAP))
+                .rounded(px(6.))
+                .text_size(text_px)
+                .whitespace_nowrap()
+                .cursor_pointer()
+                .when(selected, |d| {
+                    d.bg(seg_bg)
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(p.text)
+                        .when_some(seg_shadow.clone(), |d, sh| d.shadow(sh))
+                })
+                .when(!selected, |d| {
+                    d.font_weight(FontWeight::MEDIUM)
+                        .text_color(p.text_secondary)
+                        .hover(move |s| s.text_color(hover_text))
+                })
+                .children(img.map(|image| gpui::img(image).size(px(SETTINGS_TAB_ICON)).flex_shrink_0()))
+                .child(div().whitespace_nowrap().child(label))
+                .on_click(move |_, window, cx| {
+                    open_place(Place::cat(cat), cx);
+                    window.refresh();
+                }),
+        );
+    }
+
+    // Center while it fits; align to the leading edge when scrolling sideways so the first tab is never clipped.
+    div()
+        .id("settings-tabs-scroll")
+        .w_full()
+        .flex_shrink_0()
+        .overflow_x_scroll()
+        .px(px(20.))
+        .pt(px(5.))
+        .pb(px(9.))
+        .child(
+            h_flex()
+                .py(px(3.))
+                .px(px(3.))
+                .when(!layout.scrolls, |d| d.w_full().min_w_0().justify_center())
+                .when(layout.scrolls, |d| d.justify_start())
+                .child(track),
+        )
+        .into_any_element()
+}
+
 /// `lens_owner`: this page owns the window's settings lens (see `FolderView::lens_owner`); only then is the selected entry glass.
 pub fn render(p: &Palette, window: &mut Window, cx: &mut App, lens_owner: bool, scroll: &ScrollHandle) -> AnyElement {
     use rf_ui::input::InputState;
@@ -2391,7 +2562,21 @@ pub fn render(p: &Palette, window: &mut Window, cx: &mut App, lens_owner: bool, 
         ui(cx).focus_search = false;
     }
     let s = cx.global::<Settings>().clone();
-    let hosted = ui(cx).nav_hosted;
+    let (hosted, pane_w) = {
+        let u = ui(cx);
+        (u.nav_hosted, u.pane_w)
+    };
+    let tabs_bar = hosted.then(|| {
+        let focus = match ui(cx).tabs_focus.clone() {
+            Some(f) => f,
+            None => {
+                let f = cx.focus_handle();
+                ui(cx).tabs_focus = Some(f.clone());
+                f
+            }
+        };
+        render_page_tabs(p, at, pane_w, &focus, window)
+    });
     let nav = (!hosted).then(|| render_sidebar(p, window, cx, lens_owner));
     let sub = at.sub.unwrap_or(Sub::WindowsExplorer);
     let title = if sub == Sub::ContextMenu {
@@ -2403,34 +2588,35 @@ pub fn render(p: &Palette, window: &mut Window, cx: &mut App, lens_owner: bool, 
     h_flex()
         .size_full()
         .relative()
-        .when(!hosted, |d| {
-            d.child(
-                canvas(
-                    move |bounds, _, cx| {
-                        let w = f32::from(bounds.size.width);
-                        let u = ui(cx);
-                        if (u.pane_w - w).abs() > 0.5 {
-                            let was = nav_is_strip(u.pane_w);
-                            u.pane_w = w;
-                            if nav_is_strip(w) != was {
-                                cx.defer(|cx| cx.refresh_windows());
-                            }
+        .child(
+            canvas(
+                move |bounds, _, cx| {
+                    let w = f32::from(bounds.size.width);
+                    let u = ui(cx);
+                    if (u.pane_w - w).abs() > 0.5 {
+                        let first = u.pane_w <= 0.0;
+                        let was = nav_is_strip(u.pane_w);
+                        let hosted_now = u.nav_hosted;
+                        u.pane_w = w;
+                        if (hosted_now && first) || (!hosted_now && nav_is_strip(w) != was) {
+                            cx.defer(|cx| cx.refresh_windows());
                         }
-                    },
-                    |_, _, _, _| {},
-                )
-                .absolute()
-                .top_0()
-                .left_0()
-                .size_full(),
+                    }
+                },
+                |_, _, _, _| {},
             )
-        })
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full(),
+        )
         .children(nav)
         .child(
             v_flex()
                 .flex_1()
                 .min_w_0()
                 .h_full()
+                .children(tabs_bar)
                 .when(!hosted, |d| {
                     d.child(
                         h_flex()
@@ -11108,6 +11294,39 @@ mod hyperglass_tests {
         }
         assert_eq!(super::search_box_places(true, Some(Sub::Overview)), (false, true), "the strip has no room: the Overview draws it");
         assert_eq!(super::search_box_places(true, Some(Sub::DockGeneral)), (false, false));
+    }
+
+    #[test]
+    fn settings_tabs_drop_icons_before_scrolling_and_step_with_arrows() {
+        let text_ws = [50.0, 72.0, 32.0, 60.0, 38.0];
+        // Plenty of room: icons stay visible, no sideways scroll.
+        let wide = super::settings_tabs_layout(&text_ws, 900.0);
+        assert!(wide.show_icons);
+        assert!(!wide.scrolls);
+        assert_eq!(wide.widths[0], 50.0 + 28.0 + 16.0 + 6.0);
+        // Medium room: drops icons before scrolling.
+        let no_icon_w = text_ws.iter().map(|w| w + 28.0).sum::<f32>() + 4.0 * 2.0 + 4.0;
+        let mid = super::settings_tabs_layout(&text_ws, no_icon_w + 10.0);
+        assert!(!mid.show_icons);
+        assert!(!mid.scrolls);
+        assert_eq!(mid.widths[0], 50.0 + 28.0);
+        // Very narrow: icons dropped and strip scrolls sideways instead of wrapping.
+        let narrow = super::settings_tabs_layout(&text_ws, 200.0);
+        assert!(!narrow.show_icons);
+        assert!(narrow.scrolls);
+        // Unmeasured first frame keeps icons without flashing.
+        assert!(super::settings_tabs_layout(&text_ws, 0.0).show_icons);
+
+        // Arrow navigation wraps and reverses in RTL.
+        assert_eq!(super::settings_tab_step(0, 5, "left", false), Some(4));
+        assert_eq!(super::settings_tab_step(4, 5, "right", false), Some(0));
+        assert_eq!(super::settings_tab_step(1, 5, "right", false), Some(2));
+        assert_eq!(super::settings_tab_step(0, 5, "left", true), Some(1));
+        assert_eq!(super::settings_tab_step(0, 5, "right", true), Some(4));
+        assert_eq!(super::settings_tab_step(2, 5, "home", false), Some(0));
+        assert_eq!(super::settings_tab_step(2, 5, "end", false), Some(4));
+        assert_eq!(super::settings_tab_step(2, 5, "enter", false), None);
+        assert_eq!(super::settings_tab_step(0, 0, "left", false), None);
     }
 
     #[test]
