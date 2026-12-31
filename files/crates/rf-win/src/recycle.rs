@@ -377,21 +377,10 @@ const BIN_DELETE_QUIET_FLAGS: u32 = FOF_NOCONFIRMATION.0 | FOF_NOERRORUI.0 | FOF
 /// so Windows can present its administrator / UAC elevation prompt.
 const BIN_DELETE_ELEVATE_FLAGS: u32 = FOF_NOCONFIRMATION.0 | FOFX_SHOWELEVATIONPROMPT.0;
 
-/// Deletes exactly the items whose keys are given, for good, notifying the shell icon afterwards.
-pub fn delete_by_keys(keys: &[String]) -> anyhow::Result<()> {
-    delete_by_keys_with_notify(keys, crate::fastrecycle::notify_bin)
-}
-
-/// Same as [`delete_by_keys`] without notifying the shell icon (used by the fast engine's fallback
-/// so the outermost call notifies exactly once).
-fn delete_by_keys_no_notify(keys: &[String]) -> anyhow::Result<()> {
-    delete_by_keys_with_notify(keys, || {})
-}
-
 /// Deletes exactly the items whose keys are given, for good: the shell's file engine deletes the bin's own items (built from the
 /// bin's ID list and theirs), so the item's `$R` data and `$I` record go together, and its scope is only the items found by key.
 /// No keys, or none found: an error, nothing is deleted.
-fn delete_by_keys_with_notify(keys: &[String], notify: impl FnOnce()) -> anyhow::Result<()> {
+pub fn delete_by_keys(keys: &[String]) -> anyhow::Result<()> {
     anyhow::ensure!(!keys.is_empty(), "no items to delete");
     refuse_without_shell(crate::engine_guard::Op::DeleteFromBin)?;
     let folder = bin_folder()?;
@@ -423,7 +412,7 @@ fn delete_by_keys_with_notify(keys: &[String], notify: impl FnOnce()) -> anyhow:
             let items = unsafe { SHCreateShellItemArray(Some(root.0), None, Some(&children))? };
             crate::fileops::delete_array_pass(&items, flags).map(Some)
         },
-        notify,
+        crate::fastrecycle::notify_bin,
     )
 }
 
@@ -556,11 +545,13 @@ pub fn empty_verified(confirm: bool) -> rf_core::recycle_bin::EmptyReport {
             }
         };
     }
+    let sid = crate::dock::startuser::current_sid();
     let outcome = delete_fast_in_roots(
         &items,
         &roots,
+        sid.as_deref(),
         default_shell_fallback,
-        crate::fastrecycle::notify_bin,
+        std::sync::Arc::new(crate::fastrecycle::notify_bin),
     );
     let mut report = empty_report_of(&outcome);
     if !complete {
@@ -571,7 +562,7 @@ pub fn empty_verified(confirm: bool) -> rf_core::recycle_bin::EmptyReport {
 }
 
 /// Empties only the confirmed `items` (taken when the user confirmed), using our parallel direct
-/// engine and per-item [`delete_by_keys`] fallback for whatever remains.
+/// engine and checked per-item shell fallback for whatever remains.
 pub fn empty_bin_for_items(items: &[RecycleItem]) -> FastDeleteOutcome {
     delete_fast(items)
 }
@@ -604,25 +595,232 @@ fn all_left_outcome(items: &[RecycleItem], error: String) -> FastDeleteOutcome {
     }
 }
 
-fn default_shell_fallback(remaining: &[String]) -> anyhow::Result<()> {
+const FALLBACK_NOT_STARTED: u8 = 0;
+const FALLBACK_STARTED: u8 = 1;
+const FALLBACK_GIVEN_UP: u8 = 2;
+
+/// Coordinates a queued shell fallback job with its caller's timeout so a job that has not
+/// started yet does nothing after timeout, and a late-finishing job still notifies once.
+struct FallbackGate {
+    state: std::sync::atomic::AtomicU8,
+    caller_gave_up: std::sync::atomic::AtomicBool,
+}
+
+impl FallbackGate {
+    fn new() -> Self {
+        Self {
+            state: std::sync::atomic::AtomicU8::new(FALLBACK_NOT_STARTED),
+            caller_gave_up: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+
+    fn claim_start(&self) -> bool {
+        use std::sync::atomic::Ordering;
+        self.state.compare_exchange(FALLBACK_NOT_STARTED, FALLBACK_STARTED, Ordering::AcqRel, Ordering::Acquire).is_ok()
+    }
+
+    fn give_up(&self) -> bool {
+        use std::sync::atomic::Ordering;
+        self.caller_gave_up.store(true, Ordering::Release);
+        matches!(
+            self.state.compare_exchange(FALLBACK_NOT_STARTED, FALLBACK_GIVEN_UP, Ordering::AcqRel, Ordering::Acquire),
+            Err(FALLBACK_STARTED)
+        )
+    }
+
+    fn caller_timed_out(&self) -> bool {
+        self.caller_gave_up.load(std::sync::atomic::Ordering::Acquire)
+    }
+}
+
+fn notify_once(notified: &std::sync::atomic::AtomicBool, notify: &(dyn Fn() + Send + Sync)) {
+    if !notified.swap(true, std::sync::atomic::Ordering::AcqRel) {
+        notify();
+    }
+}
+
+#[derive(Debug, Default)]
+struct CheckedFallbackResult {
+    mismatched_keys: Vec<String>,
+    unreachable_keys: Vec<String>,
+    error: Option<String>,
+    ran_any_pass: bool,
+    timed_out: bool,
+    skipped_given_up: bool,
+}
+
+fn filter_matching_for_pass(items: &[RecycleItem]) -> (Vec<RecycleItem>, Vec<String>, Vec<String>) {
+    let mut matched = Vec::new();
+    let mut mismatched = Vec::new();
+    let mut unreachable = Vec::new();
+    for it in items {
+        let path = Path::new(&it.parsing_path);
+        let (Some(parent), Some(name)) = (path.parent(), path.file_name().and_then(|n| n.to_str())) else {
+            mismatched.push(rf_core::recycle_bin::key_of(&it.parsing_path));
+            continue;
+        };
+        let Some(rest) = strip_bin_prefix(name, "$R") else {
+            mismatched.push(rf_core::recycle_bin::key_of(&it.parsing_path));
+            continue;
+        };
+        let i_path = parent.join(format!("$I{rest}"));
+        match verify_record_matches(it, &i_path) {
+            Ok(()) => matched.push(it.clone()),
+            Err(false) => mismatched.push(rf_core::recycle_bin::key_of(&it.parsing_path)),
+            Err(true) => unreachable.push(rf_core::recycle_bin::key_of(&it.parsing_path)),
+        }
+    }
+    (matched, mismatched, unreachable)
+}
+
+/// Checks `$I` records immediately before the quiet pass and again before the elevation retry pass.
+/// If `gate` shows the caller already gave up before starting, does nothing at all.
+fn run_checked_fallback_passes(
+    items: &[RecycleItem],
+    gate: &FallbackGate,
+    mut verify: impl FnMut(&[RecycleItem]) -> (Vec<RecycleItem>, Vec<String>, Vec<String>),
+    mut run_pass: impl FnMut(&[String], u32) -> anyhow::Result<Option<crate::fileops::DeleteArrayPass>>,
+) -> CheckedFallbackResult {
+    if !gate.claim_start() {
+        return CheckedFallbackResult { skipped_given_up: true, ..Default::default() };
+    }
+    let mut mismatched_keys = Vec::new();
+    let mut unreachable_keys = Vec::new();
+
+    let (matched1, mis1, unreach1) = verify(items);
+    mismatched_keys.extend(mis1);
+    unreachable_keys.extend(unreach1);
+    if matched1.is_empty() {
+        let error = (!mismatched_keys.is_empty()).then(record_mismatch_error);
+        return CheckedFallbackResult { mismatched_keys, unreachable_keys, error, ..Default::default() };
+    }
+    let paths1: Vec<String> = matched1.iter().map(|i| i.parsing_path.clone()).collect();
+    let first = match run_pass(&paths1, BIN_DELETE_QUIET_FLAGS) {
+        Ok(Some(pass)) => pass,
+        Ok(None) => {
+            let error = (!mismatched_keys.is_empty()).then(record_mismatch_error);
+            return CheckedFallbackResult { mismatched_keys, unreachable_keys, error, ran_any_pass: true, ..Default::default() };
+        }
+        Err(e) => {
+            return CheckedFallbackResult { mismatched_keys, unreachable_keys, error: Some(format!("{e:#}")), ran_any_pass: true, ..Default::default() };
+        }
+    };
+
+    let needs_elevation = first.failures.iter().any(|&hr| crate::fileops::needs_rights(hr));
+    if !needs_elevation {
+        let error = first
+            .perform_err
+            .map(|e| e.to_string())
+            .or_else(|| first.aborted.then(|| "the deletion was cancelled".to_string()))
+            .or_else(|| (!mismatched_keys.is_empty()).then(record_mismatch_error));
+        return CheckedFallbackResult { mismatched_keys, unreachable_keys, error, ran_any_pass: true, ..Default::default() };
+    }
+
+    let (matched2, mis2, unreach2) = verify(&matched1);
+    mismatched_keys.extend(mis2);
+    unreachable_keys.extend(unreach2);
+    if matched2.is_empty() {
+        let error = (!mismatched_keys.is_empty()).then(record_mismatch_error);
+        return CheckedFallbackResult { mismatched_keys, unreachable_keys, error, ran_any_pass: true, ..Default::default() };
+    }
+    let paths2: Vec<String> = matched2.iter().map(|i| i.parsing_path.clone()).collect();
+    let error = match run_pass(&paths2, BIN_DELETE_ELEVATE_FLAGS) {
+        Ok(Some(second)) => second
+            .perform_err
+            .map(|e| e.to_string())
+            .or_else(|| second.aborted.then(|| "the deletion was cancelled".to_string()))
+            .or_else(|| (!mismatched_keys.is_empty()).then(record_mismatch_error)),
+        Ok(None) => (!mismatched_keys.is_empty()).then(record_mismatch_error),
+        Err(e) => Some(format!("{e:#}")),
+    };
+    CheckedFallbackResult { mismatched_keys, unreachable_keys, error, ran_any_pass: true, ..Default::default() }
+}
+
+fn finish_late_fallback_notify(
+    items: &[RecycleItem],
+    res: &CheckedFallbackResult,
+    gate: &FallbackGate,
+    notified: &std::sync::atomic::AtomicBool,
+    notify: &(dyn Fn() + Send + Sync),
+) {
+    if !gate.caller_timed_out() || !res.ran_any_pass || res.skipped_given_up {
+        return;
+    }
+    let skip: HashSet<String> = res
+        .mismatched_keys
+        .iter()
+        .chain(res.unreachable_keys.iter())
+        .cloned()
+        .collect();
+    let any_deleted = items.iter().any(|it| {
+        let k = rf_core::recycle_bin::key_of(&it.parsing_path);
+        !skip.contains(&k) && probe_item_state(Path::new(&it.parsing_path)) == ItemState::Deleted
+    });
+    if any_deleted {
+        notify_once(notified, notify);
+    }
+}
+
+fn default_shell_fallback(
+    remaining: &[RecycleItem],
+    notified: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    notify: std::sync::Arc<dyn Fn() + Send + Sync>,
+) -> CheckedFallbackResult {
     // Only the fallback needs the shell; with no shell window the direct engine already ran.
     if !crate::engine_guard::shell_present() {
-        return Err(crate::engine_guard::NoShellEngine { op: crate::engine_guard::Op::DeleteFromBin }.into());
+        return CheckedFallbackResult {
+            error: Some(format!("{}", crate::engine_guard::NoShellEngine { op: crate::engine_guard::Op::DeleteFromBin })),
+            ..Default::default()
+        };
     }
-    let paths = remaining.to_vec();
-    crate::sta::call(SHELL_LIMIT, move || delete_by_keys_no_notify(&paths))
-        .unwrap_or_else(|| Err(anyhow::Error::new(rf_core::recycle_bin::TimedOut)))
+    let gate = std::sync::Arc::new(FallbackGate::new());
+    let gate_bg = std::sync::Arc::clone(&gate);
+    let items_bg = remaining.to_vec();
+    let res = crate::sta::call(SHELL_LIMIT, move || {
+        let res = run_checked_fallback_passes(&items_bg, &gate_bg, filter_matching_for_pass, |paths, flags| {
+            let folder = bin_folder()?;
+            let found = find_by_keys(&folder, paths)?;
+            if found.is_empty() {
+                return Ok(None);
+            }
+            anyhow::ensure!(found.len() <= paths.len(), "more items matched than were asked for");
+            let root = Pidl(unsafe { SHGetKnownFolderIDList(&FOLDERID_RecycleBinFolder, KF_FLAG_DEFAULT.0 as u32, None)? });
+            let children: Vec<*const ITEMIDLIST> = found.iter().map(|p| p.0 as *const _).collect();
+            let arr = unsafe { SHCreateShellItemArray(Some(root.0), None, Some(&children))? };
+            crate::fileops::delete_array_pass(&arr, flags).map(Some)
+        });
+        finish_late_fallback_notify(&items_bg, &res, &gate_bg, &notified, &*notify);
+        res
+    });
+    match res {
+        Some(res) => res,
+        None => {
+            gate.give_up();
+            CheckedFallbackResult {
+                timed_out: true,
+                error: Some(format!("{}", rf_core::recycle_bin::TimedOut)),
+                ..Default::default()
+            }
+        }
+    }
 }
 
 /// Deletes confirmed `items` directly from this user's Recycle Bin folders in parallel
 /// (verifying each `$I` record before removing `$R` and removing its `$I` right after),
-/// falling back to [`delete_by_keys_no_notify`] only for remaining items and notifying once.
+/// falling back to the checked shell passes only for remaining items and notifying once.
 pub fn delete_fast(items: &[RecycleItem]) -> FastDeleteOutcome {
+    let sid = crate::dock::startuser::current_sid();
     let (roots, _complete) = match user_dirs_classified() {
         Ok(v) => v,
         Err(e) => return all_left_outcome(items, format!("{e:#}")),
     };
-    delete_fast_in_roots(items, &roots, default_shell_fallback, crate::fastrecycle::notify_bin)
+    delete_fast_in_roots(
+        items,
+        &roots,
+        sid.as_deref(),
+        default_shell_fallback,
+        std::sync::Arc::new(crate::fastrecycle::notify_bin),
+    )
 }
 
 /// Single case-insensitive predicate for `$R`/`$I` bin entry names.
@@ -793,13 +991,44 @@ struct PreparedItem {
     i_path: PathBuf,
 }
 
+/// True when `raw` is structurally a valid Recycle Bin entry path for `user_sid`
+/// (`X:\$Recycle.Bin\<SID>\$R...` or FAT/exFAT `X:\$Recycle.Bin\$R...`). Used when a drive
+/// disappears between confirmation and root discovery so it reports `unknown`, not `refused`.
+fn is_valid_user_bin_path(raw: &str, user_sid: &str) -> bool {
+    if raw.is_empty() || raw.contains(['/', '\0']) || raw.ends_with('\\') {
+        return false;
+    }
+    let bytes = raw.as_bytes();
+    if bytes.len() < 3 || !bytes[0].is_ascii_alphabetic() || bytes[1] != b':' || bytes[2] != b'\\' {
+        return false;
+    }
+    let parts: Vec<&str> = raw.split('\\').skip(1).collect();
+    if parts.iter().any(|seg| seg.is_empty() || *seg == "." || *seg == "..") {
+        return false;
+    }
+    match parts.as_slice() {
+        [top, sid, name] => {
+            top.eq_ignore_ascii_case("$Recycle.Bin")
+                && sid.eq_ignore_ascii_case(user_sid)
+                && is_bin_data_name(name)
+        }
+        [top, name] => top.eq_ignore_ascii_case("$Recycle.Bin") && is_bin_data_name(name),
+        _ => false,
+    }
+}
+
 fn delete_fast_in_roots(
     items: &[RecycleItem],
     roots: &[BinRoot],
-    shell_fallback: impl FnOnce(&[String]) -> anyhow::Result<()>,
-    notify: impl FnOnce(),
+    user_sid: Option<&str>,
+    shell_fallback: impl FnOnce(
+        &[RecycleItem],
+        std::sync::Arc<std::sync::atomic::AtomicBool>,
+        std::sync::Arc<dyn Fn() + Send + Sync>,
+    ) -> CheckedFallbackResult,
+    notify: std::sync::Arc<dyn Fn() + Send + Sync>,
 ) -> FastDeleteOutcome {
-    use rf_core::recycle_bin::{DeleteReport, TimedOut, key_of};
+    use rf_core::recycle_bin::{DeleteReport, key_of};
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
@@ -808,6 +1037,7 @@ fn delete_fast_in_roots(
     let mut direct_items: Vec<PreparedItem> = Vec::new();
     let mut root_refused_items: Vec<PreparedItem> = Vec::new();
     let mut refused_keys: Vec<String> = Vec::new();
+    let mut unknown_keys: Vec<String> = Vec::new();
 
     for it in items {
         let key = key_of(&it.parsing_path);
@@ -815,7 +1045,11 @@ fn delete_fast_in_roots(
             continue;
         }
         let Some((r_path, i_path)) = validate_bin_item(&it.parsing_path, &root_paths) else {
-            refused_keys.push(key);
+            if user_sid.is_some_and(|sid| is_valid_user_bin_path(&it.parsing_path, sid)) {
+                unknown_keys.push(key);
+            } else {
+                refused_keys.push(key);
+            }
             continue;
         };
         let direct_allowed = r_path
@@ -830,7 +1064,7 @@ fn delete_fast_in_roots(
         }
     }
 
-    let requested = direct_items.len() + root_refused_items.len() + refused_keys.len();
+    let requested = direct_items.len() + root_refused_items.len() + refused_keys.len() + unknown_keys.len();
     if requested == 0 {
         return FastDeleteOutcome::default();
     }
@@ -838,9 +1072,11 @@ fn delete_fast_in_roots(
     let mut error: Option<String> = None;
     let mut deleted = 0usize;
     let mut left_keys: Vec<String> = refused_keys;
-    let mut unknown_keys: Vec<String> = Vec::new();
     if !left_keys.is_empty() {
         error = Some(refused_error());
+    }
+    if !unknown_keys.is_empty() {
+        error.get_or_insert_with(|| crate::tr::tr("Geri Dönüşüm Kutusu'na ulaşılamıyor").to_string());
     }
 
     // Group direct-allowed items by parent drive so SSDs run wide and spinning disks stay at 2 threads.
@@ -926,25 +1162,31 @@ fn delete_fast_in_roots(
         }
     }
 
+    let notified = Arc::new(AtomicBool::new(false));
     if !fallback_items.is_empty() {
-        let paths: Vec<String> = fallback_items.iter().map(|p| p.item.parsing_path.clone()).collect();
-        let mut timed_out = false;
-        if let Err(e) = shell_fallback(&paths) {
-            if e.downcast_ref::<TimedOut>().is_some() {
-                timed_out = true;
-            }
-            error.get_or_insert_with(|| format!("{e:#}"));
+        let fb_items: Vec<RecycleItem> = fallback_items.iter().map(|p| p.item.clone()).collect();
+        let fb_res = shell_fallback(&fb_items, Arc::clone(&notified), Arc::clone(&notify));
+        if let Some(e) = fb_res.error {
+            error.get_or_insert(e);
         }
-        if timed_out {
+        if fb_res.timed_out {
             for prep in fallback_items {
                 unknown_keys.push(prep.key);
             }
         } else {
+            let mismatched_set: HashSet<String> = fb_res.mismatched_keys.into_iter().collect();
+            let unreachable_set: HashSet<String> = fb_res.unreachable_keys.into_iter().collect();
             for prep in fallback_items {
-                match probe_item_state(&prep.r_path) {
-                    ItemState::Deleted => deleted += 1,
-                    ItemState::Left => left_keys.push(prep.key),
-                    ItemState::Unknown => unknown_keys.push(prep.key),
+                if mismatched_set.contains(&prep.key) {
+                    left_keys.push(prep.key);
+                } else if unreachable_set.contains(&prep.key) {
+                    unknown_keys.push(prep.key);
+                } else {
+                    match probe_item_state(&prep.r_path) {
+                        ItemState::Deleted => deleted += 1,
+                        ItemState::Left => left_keys.push(prep.key),
+                        ItemState::Unknown => unknown_keys.push(prep.key),
+                    }
                 }
             }
         }
@@ -957,7 +1199,7 @@ fn delete_fast_in_roots(
 
     // Notify the shell exactly once per operation whenever anything was removed, whichever path removed it.
     if deleted > 0 {
-        notify();
+        notify_once(&notified, &*notify);
     }
 
     FastDeleteOutcome {
@@ -1056,7 +1298,7 @@ fn user_dirs_classified() -> anyhow::Result<(Vec<BinRoot>, bool)> {
         .iter()
         .map(|&l| {
             let fs = crate::drives::label_and_fs_of(Path::new(&format!("{l}:\\"))).map(|(_, fs)| fs).unwrap_or_default();
-            let is_fat = fs.to_ascii_uppercase().contains("FAT");
+            let is_fat = is_fat_fs(&fs);
             let dir = bin_dir_for(l, &sid, &fs);
             // FAT/exFAT bins are shared across all users; direct deletion is only allowed inside
             // a safe per-user SID folder verified by fastrecycle's shared check.
@@ -1082,11 +1324,15 @@ fn user_dirs() -> anyhow::Result<(Vec<PathBuf>, bool)> {
     Ok((roots.into_iter().map(|r| r.dir).collect(), complete))
 }
 
+fn is_fat_fs(file_system: &str) -> bool {
+    matches!(file_system.to_ascii_uppercase().as_str(), "FAT" | "FAT12" | "FAT16" | "FAT32" | "EXFAT")
+}
+
 /// The folder of a drive's Recycle Bin that holds this user's `$I`/`$R` files: `X:\$Recycle.Bin\<SID>` on NTFS and ReFS, the bin's own
 /// root on FAT, FAT32 and exFAT, which have no per-user folders (issue 4722).
 fn bin_dir_for(letter: char, sid: &str, file_system: &str) -> PathBuf {
     let root = PathBuf::from(format!("{letter}:\\$Recycle.Bin"));
-    if file_system.to_ascii_uppercase().contains("FAT") { root } else { root.join(sid) }
+    if is_fat_fs(file_system) { root } else { root.join(sid) }
 }
 
 fn directory_attribute(attributes: u32) -> bool {
@@ -1371,6 +1617,16 @@ mod tests {
         assert_eq!(validate_bin_item(r"C:\$Recycle.Bin\S-1-5-21-1001\$RABC123.txt", &[]), None);
     }
 
+    fn noop_notify() -> std::sync::Arc<dyn Fn() + Send + Sync> {
+        std::sync::Arc::new(|| {})
+    }
+
+    fn counting_notify() -> (std::sync::Arc<std::sync::atomic::AtomicUsize>, std::sync::Arc<dyn Fn() + Send + Sync>) {
+        let count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let c = std::sync::Arc::clone(&count);
+        (count, std::sync::Arc::new(move || { c.fetch_add(1, std::sync::atomic::Ordering::Relaxed); }))
+    }
+
     #[test]
     fn fast_delete_removes_requested_files_folders_readonly_and_junction_link_only() {
         let root = std::env::temp_dir().join(format!("rf-binfast-{}", std::process::id()));
@@ -1414,12 +1670,10 @@ mod tests {
             is_dir: true,
         };
 
-        // Unrequested neighbour and standalone $I (may be a recycle in progress) must stay untouched.
         let f_keep = write_test_item(&bin, "KEEP01.txt", b"stay", r"C:\keep.txt", ft);
         let orphan_i = bin.join("$IORPH01.txt");
         std::fs::write(&orphan_i, crate::fastrecycle::info_bytes(1, ft, r"C:\orphan.txt")).unwrap();
 
-        // Outside item (refused) must never be touched or sent to shell.
         let outside = keep.join("$ROUTSD.txt");
         std::fs::write(&outside, b"outside").unwrap();
         let f_outside = RecycleItem {
@@ -1432,18 +1686,19 @@ mod tests {
         };
 
         let mut shell_called = false;
-        let mut notified = 0usize;
+        let (notified, notify) = counting_notify();
         let out = delete_fast_in_roots(
             &[f_plain, f_ro, f_dir, f_junc, f_outside.clone()],
             &[safe_root(bin.clone())],
-            |_| {
+            Some("S-1-5-21-1001"),
+            |_, _, _| {
                 shell_called = true;
-                Ok(())
+                CheckedFallbackResult::default()
             },
-            || notified += 1,
+            notify,
         );
         assert!(!shell_called);
-        assert_eq!(notified, 1);
+        assert_eq!(notified.load(std::sync::atomic::Ordering::Relaxed), 1);
         assert_eq!(out.report.requested, 5);
         assert_eq!(out.report.deleted, 4);
         assert_eq!(out.report.left, 1);
@@ -1489,51 +1744,234 @@ mod tests {
         assert!(!direct_allowed, "junction SID folder must be refused by fastrecycle::safe_bin_dir");
 
         let mut fallback_seen = Vec::new();
-        let mut notified = 0usize;
+        let (notified, notify) = counting_notify();
         let out = delete_fast_in_roots(
             std::slice::from_ref(&item_via_link),
             &[BinRoot { dir: link_bin.clone(), direct_allowed }],
-            |rem| {
-                fallback_seen = rem.to_vec();
-                Err(anyhow::anyhow!("shell refused"))
+            Some(&sid),
+            |rem, _, _| {
+                let gate = FallbackGate::new();
+                run_checked_fallback_passes(rem, &gate, filter_matching_for_pass, |paths, _| {
+                    fallback_seen = paths.to_vec();
+                    Err(anyhow::anyhow!("shell refused"))
+                })
             },
-            || notified += 1,
+            notify,
         );
         assert_eq!(fallback_seen, vec![item_via_link.parsing_path.clone()]);
         assert!(target.join("$RITEM01.txt").exists() && target.join("$IITEM01.txt").exists());
         assert_eq!(out.report.deleted, 0);
         assert_eq!(out.report.left, 1);
-        assert_eq!(notified, 0, "nothing removed so shell icon must not be notified");
+        assert_eq!(notified.load(std::sync::atomic::Ordering::Relaxed), 0);
         let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
-    fn fat_root_never_uses_direct_engine_and_goes_to_shell() {
+    fn fat_root_never_uses_direct_engine_and_rejects_replaced_record_before_shell_pass() {
         let root = std::env::temp_dir().join(format!("rf-binfat-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let fat_bin = root.join("$Recycle.Bin");
         std::fs::create_dir_all(&fat_bin).unwrap();
         let ft = 133_000_000_000_000_000u64;
-        let item = write_test_item(&fat_bin, "FAT001.txt", b"fat", r"F:\fat.txt", ft);
+        let ok_item = write_test_item(&fat_bin, "FAT001.txt", b"fat", r"F:\fat.txt", ft);
+        let mut replaced_item = write_test_item(&fat_bin, "FAT002.txt", b"new", r"F:\new.txt", ft + 50_000);
+        replaced_item.name = "old.txt".into();
+        replaced_item.deleted_ms = rf_core::format::filetime_to_unix_ms(ft);
 
-        let mut fallback_seen = Vec::new();
+        let mut pass_paths = Vec::new();
         let out = delete_fast_in_roots(
-            std::slice::from_ref(&item),
+            &[ok_item.clone(), replaced_item.clone()],
             &[BinRoot { dir: fat_bin.clone(), direct_allowed: false }],
-            |rem| {
-                fallback_seen = rem.to_vec();
-                // Simulate shell removing it.
-                let p = Path::new(&rem[0]);
-                std::fs::remove_file(p).unwrap();
-                Ok(())
+            Some("S-1-5-21-1001"),
+            |rem, _, _| {
+                let gate = FallbackGate::new();
+                run_checked_fallback_passes(rem, &gate, filter_matching_for_pass, |paths, _| {
+                    pass_paths = paths.to_vec();
+                    for p in paths {
+                        std::fs::remove_file(p).unwrap();
+                    }
+                    Ok(Some(crate::fileops::DeleteArrayPass { aborted: false, failures: Vec::new(), perform_err: None }))
+                })
             },
-            || {},
+            noop_notify(),
         );
-        assert_eq!(fallback_seen, vec![item.parsing_path]);
-        assert_eq!(out.report.deleted, 1);
-        assert_eq!(out.report.left, 0);
-        assert!(out.report.all_done());
+        assert_eq!(pass_paths, vec![ok_item.parsing_path], "only matching FAT item may reach shell pass");
+        assert!(Path::new(&replaced_item.parsing_path).exists() && fat_bin.join("$IFAT002.txt").exists());
+        assert_eq!((out.report.requested, out.report.deleted, out.report.left), (2, 1, 1));
+        assert_eq!(out.failed_keys, vec![rf_core::recycle_bin::key_of(&replaced_item.parsing_path)]);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn checked_fallback_rechecks_record_before_quiet_and_elevation_passes() {
+        let root = std::env::temp_dir().join(format!("rf-bincheckpass-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let bin = root.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let ft = 133_000_000_000_000_000u64;
+
+        let a = write_test_item(&bin, "AAA001.txt", b"a", r"C:\a.txt", ft);
+        let b = write_test_item(&bin, "BBB001.txt", b"b", r"C:\b.txt", ft);
+        // Replace b's record BEFORE the quiet pass.
+        std::fs::write(bin.join("$IBBB001.txt"), crate::fastrecycle::info_bytes(1, ft + 999_000, r"C:\other.txt")).unwrap();
+
+        let gate = FallbackGate::new();
+        let mut seen_passes = Vec::new();
+        let bin_for_pass = bin.clone();
+        let res = run_checked_fallback_passes(
+            &[a.clone(), b.clone()],
+            &gate,
+            filter_matching_for_pass,
+            |paths, flags| {
+                seen_passes.push((flags, paths.to_vec()));
+                if seen_passes.len() == 1 {
+                    // Replace a's record BETWEEN the quiet pass and the elevation retry pass!
+                    std::fs::write(bin_for_pass.join("$IAAA001.txt"), crate::fastrecycle::info_bytes(1, ft + 777_000, r"C:\swapped.txt")).unwrap();
+                    Ok(Some(crate::fileops::DeleteArrayPass {
+                        aborted: true,
+                        failures: vec![windows::Win32::UI::Shell::COPYENGINE_E_REQUIRES_ELEVATION],
+                        perform_err: None,
+                    }))
+                } else {
+                    panic!("elevation pass must not run when all records changed");
+                }
+            },
+        );
+        assert_eq!(seen_passes.len(), 1, "only quiet pass ran with item a");
+        assert_eq!(seen_passes[0].0, BIN_DELETE_QUIET_FLAGS);
+        assert_eq!(seen_passes[0].1, vec![a.parsing_path.clone()]);
+        assert_eq!(res.mismatched_keys.len(), 2);
+        assert!(res.mismatched_keys.contains(&rf_core::recycle_bin::key_of(&b.parsing_path)));
+        assert!(res.mismatched_keys.contains(&rf_core::recycle_bin::key_of(&a.parsing_path)));
+        assert!(res.error.is_some());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn fallback_job_starting_after_caller_gave_up_does_nothing() {
+        let gate = FallbackGate::new();
+        let started_after = gate.give_up();
+        assert!(!started_after, "give_up before start claims the gate");
+        let mut verified = false;
+        let mut ran = false;
+        let dummy = RecycleItem {
+            name: "x.txt".into(),
+            original_location: r"C:\".into(),
+            deleted_ms: 0,
+            size: 1,
+            parsing_path: r"C:\$Recycle.Bin\S-1-5-21-1001\$R1.txt".into(),
+            is_dir: false,
+        };
+        let res = run_checked_fallback_passes(
+            &[dummy],
+            &gate,
+            |_| {
+                verified = true;
+                (Vec::new(), Vec::new(), Vec::new())
+            },
+            |_, _| {
+                ran = true;
+                Ok(None)
+            },
+        );
+        assert!(res.skipped_given_up);
+        assert!(!verified && !ran, "job after timeout must do nothing at all");
+    }
+
+    #[test]
+    fn fallback_job_finishing_after_timeout_notifies_once() {
+        let root = std::env::temp_dir().join(format!("rf-binlate-notify-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let bin = root.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let ft = 133_000_000_000_000_000u64;
+        let item = write_test_item(&bin, "LATE01.txt", b"ok", r"C:\late.txt", ft);
+
+        let gate = FallbackGate::new();
+        let notified = std::sync::atomic::AtomicBool::new(false);
+        let (count, notify) = counting_notify();
+
+        let res = run_checked_fallback_passes(
+            std::slice::from_ref(&item),
+            &gate,
+            filter_matching_for_pass,
+            |paths, _| {
+                // Caller times out while the job is already running!
+                assert!(gate.give_up(), "job already claimed start");
+                std::fs::remove_file(&paths[0]).unwrap();
+                Ok(Some(crate::fileops::DeleteArrayPass { aborted: false, failures: Vec::new(), perform_err: None }))
+            },
+        );
+        finish_late_fallback_notify(std::slice::from_ref(&item), &res, &gate, &notified, &*notify);
+        assert_eq!(count.load(std::sync::atomic::Ordering::Relaxed), 1, "late success notifies once");
+        // Calling a second time must not double-notify.
+        finish_late_fallback_notify(std::slice::from_ref(&item), &res, &gate, &notified, &*notify);
+        assert_eq!(count.load(std::sync::atomic::Ordering::Relaxed), 1);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn missing_drive_root_reports_unknown_while_malformed_path_is_refused() {
+        let sid = "S-1-5-21-1001";
+        let unplugged = RecycleItem {
+            name: "usb.txt".into(),
+            original_location: r"Z:\".into(),
+            deleted_ms: 0,
+            size: 1,
+            parsing_path: format!(r"Z:\$Recycle.Bin\{sid}\$RUSB01.txt"),
+            is_dir: false,
+        };
+        let unplugged_fat = RecycleItem {
+            name: "fat.txt".into(),
+            original_location: r"Y:\".into(),
+            deleted_ms: 0,
+            size: 1,
+            parsing_path: r"Y:\$Recycle.Bin\$RFAT01.txt".into(),
+            is_dir: false,
+        };
+        let malformed = RecycleItem {
+            name: "bad.txt".into(),
+            original_location: r"C:\".into(),
+            deleted_ms: 0,
+            size: 1,
+            parsing_path: r"C:\Windows\System32\$RBAD01.txt".into(),
+            is_dir: false,
+        };
+        let other_sid = RecycleItem {
+            name: "other.txt".into(),
+            original_location: r"C:\".into(),
+            deleted_ms: 0,
+            size: 1,
+            parsing_path: r"C:\$Recycle.Bin\S-1-5-21-9999\$ROTH01.txt".into(),
+            is_dir: false,
+        };
+
+        let out = delete_fast_in_roots(
+            &[unplugged.clone(), unplugged_fat.clone(), malformed.clone(), other_sid.clone()],
+            &[],
+            Some(sid),
+            |_, _, _| panic!("must not call fallback for missing or refused roots"),
+            noop_notify(),
+        );
+        assert!(out.report.unknown, "unplugged valid bin path must mark outcome unknown");
+        assert_eq!(out.report.requested, 4);
+        assert_eq!(out.report.deleted, 0);
+        assert_eq!(out.report.left, 2, "only malformed and other-SID paths are refused/left");
+        assert_eq!(out.failed_keys.len(), 4);
+        assert!(out.failed_keys.contains(&rf_core::recycle_bin::key_of(&unplugged.parsing_path)));
+        assert!(out.failed_keys.contains(&rf_core::recycle_bin::key_of(&unplugged_fat.parsing_path)));
+        assert!(out.failed_keys.contains(&rf_core::recycle_bin::key_of(&malformed.parsing_path)));
+        assert!(out.failed_keys.contains(&rf_core::recycle_bin::key_of(&other_sid.parsing_path)));
+    }
+
+    #[test]
+    fn is_fat_fs_matches_only_known_fat_filesystems() {
+        for fat in ["FAT", "fat", "FAT12", "FAT16", "FAT32", "exFAT", "EXFAT"] {
+            assert!(is_fat_fs(fat), "expected FAT: {fat}");
+        }
+        for other in ["NTFS", "ReFS", "FATALFS", "MYFAT", ""] {
+            assert!(!is_fat_fs(other), "must not match FAT: {other}");
+        }
     }
 
     #[test]
@@ -1544,12 +1982,10 @@ mod tests {
         std::fs::create_dir_all(&bin).unwrap();
 
         let ft = 133_000_000_000_000_000u64;
-        // Replaced item: $I now points to a newer deletion time & different name.
         let mut stale = write_test_item(&bin, "REPL01.txt", b"new!", r"C:\replaced.txt", ft + 10_000_000);
         stale.name = "original.txt".into();
         stale.deleted_ms = rf_core::format::filetime_to_unix_ms(ft);
 
-        // Missing record: $R exists, $I was removed.
         let missing_r = bin.join("$RMISS01.txt");
         std::fs::write(&missing_r, b"keep").unwrap();
         let missing = RecycleItem {
@@ -1562,18 +1998,19 @@ mod tests {
         };
 
         let mut shell_called = false;
-        let mut notified = 0usize;
+        let (notified, notify) = counting_notify();
         let out = delete_fast_in_roots(
             &[stale.clone(), missing.clone()],
             &[safe_root(bin.clone())],
-            |_| {
+            Some("S-1-5-21-1001"),
+            |_, _, _| {
                 shell_called = true;
-                Ok(())
+                CheckedFallbackResult::default()
             },
-            || notified += 1,
+            notify,
         );
-        assert!(!shell_called, "mismatched/missing records must never go to shell fallback");
-        assert_eq!(notified, 0);
+        assert!(!shell_called);
+        assert_eq!(notified.load(std::sync::atomic::Ordering::Relaxed), 0);
         assert_eq!(out.report.requested, 2);
         assert_eq!(out.report.deleted, 0);
         assert_eq!(out.report.left, 2);
@@ -1592,11 +2029,9 @@ mod tests {
         let ft = 133_000_000_000_000_000u64;
         let item = write_test_item_prefix(&bin, "$r", "$i", "LOW001.txt", b"low!", r"C:\low.txt", ft);
 
-        // keys_of_dirs must include lowercase `$r`.
         let keys = keys_of_dirs(std::slice::from_ref(&bin)).unwrap();
         assert_eq!(keys, vec![rf_core::recycle_bin::key_of(&item.parsing_path)]);
 
-        // visit_records must see lowercase `$i`/`$r`.
         let mut listed = Vec::new();
         let listing = visit_records(std::slice::from_ref(&bin), &|| false, |it| {
             listed.push(it);
@@ -1605,24 +2040,24 @@ mod tests {
         assert_eq!(listing.errors, 0);
         assert_eq!(listed.len(), 1);
 
-        // Locked lowercase `$r` must still be reported as left, never miscounted as deleted.
         use std::os::windows::fs::OpenOptionsExt;
         let _guard = std::fs::OpenOptions::new().read(true).share_mode(0).open(&item.parsing_path).unwrap();
         let out = delete_fast_in_roots(
             std::slice::from_ref(&item),
             &[safe_root(bin.clone())],
-            |_| Err(anyhow::anyhow!("locked")),
-            || {},
+            Some("S-1-5-21-1001"),
+            |_, _, _| CheckedFallbackResult { error: Some("locked".into()), ..Default::default() },
+            noop_notify(),
         );
         assert_eq!((out.report.requested, out.report.deleted, out.report.left), (1, 0, 1));
         drop(_guard);
 
-        // Once unlocked, direct delete removes both `$r` and `$i`.
         let out = delete_fast_in_roots(
             std::slice::from_ref(&item),
             &[safe_root(bin.clone())],
-            |_| panic!("unexpected fallback"),
-            || {},
+            Some("S-1-5-21-1001"),
+            |_, _, _| panic!("unexpected fallback"),
+            noop_notify(),
         );
         assert!(out.report.all_done());
         assert!(!bin.join("$rLOW001.txt").exists() && !bin.join("$iLOW001.txt").exists());
@@ -1641,21 +2076,22 @@ mod tests {
             parsing_path: missing_bin.join("$RGONE01.txt").to_string_lossy().into_owned(),
             is_dir: false,
         };
-        let mut notified = 0usize;
+        let (notified, notify) = counting_notify();
         let out = delete_fast_in_roots(
             std::slice::from_ref(&item),
             &[safe_root(missing_bin)],
-            |_| panic!("unreachable root must not call fallback"),
-            || notified += 1,
+            Some("S-1-5-21-1001"),
+            |_, _, _| panic!("unreachable root must not call fallback"),
+            notify,
         );
         assert!(out.report.unknown && !out.report.all_done());
         assert_eq!(out.report.deleted, 0);
         assert_eq!(out.failed_keys.len(), 1);
-        assert_eq!(notified, 0);
+        assert_eq!(notified.load(std::sync::atomic::Ordering::Relaxed), 0);
     }
 
     #[test]
-    fn fast_delete_keeps_info_record_for_locked_file_and_notifies_once_across_paths() {
+    fn normal_direct_and_fallback_success_each_notify_once() {
         let root = std::env::temp_dir().join(format!("rf-binlock-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let bin = root.join("bin");
@@ -1667,39 +2103,39 @@ mod tests {
         use std::os::windows::fs::OpenOptionsExt;
         let _guard = std::fs::OpenOptions::new().read(true).share_mode(0).open(&lock_item.parsing_path).unwrap();
 
-        // Mixed direct success + fallback failure => notify exactly once.
         let mut fallback_items = Vec::new();
-        let mut notified = 0usize;
+        let (notified, notify) = counting_notify();
         let out = delete_fast_in_roots(
             &[ok_item.clone(), lock_item.clone()],
             &[safe_root(bin.clone())],
-            |rem| {
-                fallback_items = rem.to_vec();
-                Err(anyhow::anyhow!("in use"))
+            Some("S-1-5-21-1001"),
+            |rem, _, _| {
+                fallback_items = rem.iter().map(|i| i.parsing_path.clone()).collect();
+                CheckedFallbackResult { error: Some("in use".into()), ..Default::default() }
             },
-            || notified += 1,
+            notify,
         );
         assert_eq!(fallback_items, vec![lock_item.parsing_path.clone()]);
         assert!(!Path::new(&ok_item.parsing_path).exists() && !bin.join("$IOK0001.txt").exists());
         assert!(Path::new(&lock_item.parsing_path).exists() && bin.join("$ILOCK01.txt").exists());
         assert_eq!((out.report.requested, out.report.deleted, out.report.left, out.report.collateral), (2, 1, 1, 0));
         assert_eq!(out.report.error.as_deref(), Some("in use"));
-        assert_eq!(notified, 1);
+        assert_eq!(notified.load(std::sync::atomic::Ordering::Relaxed), 1);
         drop(_guard);
 
-        // Fallback-only success => notify exactly once.
-        let mut notified_fb = 0usize;
+        let (notified_fb, notify_fb) = counting_notify();
         let out_fb = delete_fast_in_roots(
             std::slice::from_ref(&lock_item),
             &[BinRoot { dir: bin.clone(), direct_allowed: false }],
-            |rem| {
-                std::fs::remove_file(&rem[0]).unwrap();
-                Ok(())
+            Some("S-1-5-21-1001"),
+            |rem, _, _| {
+                std::fs::remove_file(&rem[0].parsing_path).unwrap();
+                CheckedFallbackResult { ran_any_pass: true, ..Default::default() }
             },
-            || notified_fb += 1,
+            notify_fb,
         );
         assert!(out_fb.report.all_done());
-        assert_eq!(notified_fb, 1);
+        assert_eq!(notified_fb.load(std::sync::atomic::Ordering::Relaxed), 1);
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -1716,8 +2152,13 @@ mod tests {
         let out = delete_fast_in_roots(
             std::slice::from_ref(&item),
             &[safe_root(bin.clone())],
-            |_| Err(anyhow::Error::new(rf_core::recycle_bin::TimedOut)),
-            || {},
+            Some("S-1-5-21-1001"),
+            |_, _, _| CheckedFallbackResult {
+                timed_out: true,
+                error: Some(format!("{}", rf_core::recycle_bin::TimedOut)),
+                ..Default::default()
+            },
+            noop_notify(),
         );
         assert!(out.report.unknown && !out.report.all_done());
         assert_eq!((out.report.requested, out.report.deleted, out.report.left), (1, 0, 0));
@@ -1727,7 +2168,7 @@ mod tests {
     }
 
     #[test]
-    fn empty_verified_snapshot_preserves_desktop_ini_other_sid_orphans_and_late_items() {
+    fn visit_records_snapshot_and_delete_preserve_desktop_ini_other_sid_orphans_and_late_items() {
         let root = std::env::temp_dir().join(format!("rf-binempty-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let my_bin = root.join("S-1-5-21-1001");
@@ -1744,7 +2185,6 @@ mod tests {
         let other_r = other_bin.join("$ROTHER1.txt");
         std::fs::write(&other_r, b"other").unwrap();
 
-        // Snapshot valid items via `visit_records` (same as `empty_verified(false)`).
         let mut snap = Vec::new();
         visit_records(std::slice::from_ref(&my_bin), &|| false, |it| {
             snap.push(it);
@@ -1752,14 +2192,14 @@ mod tests {
         });
         assert_eq!(snap.len(), 1);
 
-        // Item recycled AFTER snapshot must survive!
         let late = write_test_item(&my_bin, "LATE01.txt", b"late", r"C:\late.txt", ft);
 
         let out = delete_fast_in_roots(
             &snap,
             &[safe_root(my_bin.clone())],
-            |_| panic!("unexpected fallback"),
-            || {},
+            Some("S-1-5-21-1001"),
+            |_, _, _| panic!("unexpected fallback"),
+            noop_notify(),
         );
         assert!(out.report.all_done());
         assert_eq!(out.report.deleted, 1);
@@ -1772,7 +2212,7 @@ mod tests {
     }
 
     #[test]
-    fn empty_verified_keeps_shell_fallback_contract_without_shell() {
+    fn direct_delete_succeeds_without_shell_window() {
         let root = std::env::temp_dir().join(format!("rf-binnoshell-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let bin = root.join("bin");
@@ -1780,7 +2220,7 @@ mod tests {
         let ft = 133_000_000_000_000_000u64;
         let item = write_test_item(&bin, "NS0001.txt", b"ok", r"C:\ns.txt", ft);
         let out = crate::engine_guard::with_no_shell(|| {
-            delete_fast_in_roots(std::slice::from_ref(&item), &[safe_root(bin.clone())], default_shell_fallback, || {})
+            delete_fast_in_roots(std::slice::from_ref(&item), &[safe_root(bin.clone())], Some("S-1-5-21-1001"), default_shell_fallback, noop_notify())
         });
         assert!(out.report.all_done());
         assert!(!Path::new(&item.parsing_path).exists() && !bin.join("$INS0001.txt").exists());
@@ -1838,8 +2278,9 @@ mod tests {
         let out = delete_fast_in_roots(
             &par_items,
             &[safe_root(par_bin.clone())],
-            |_| panic!("unexpected fallback"),
-            || {},
+            Some("S-1-5-21-1001"),
+            |_, _, _| panic!("unexpected fallback"),
+            noop_notify(),
         );
         let par_ms = t1.elapsed();
         eprintln!(
