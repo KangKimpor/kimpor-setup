@@ -185,7 +185,7 @@ host them (Explorer look, split pane, narrow or compact window), `render` draws 
 ## Version
 
 Kimpor's Files showed 1.3.4, the version of the project it was forked from. Files and Dock now share this
-repository's own version. The last release is v0.1.0, so this is 0.2.0.
+repository's own version. It was first 0.2.0; this redesign of the list, tabs, Gallery and bin is 0.3.0.
 
 ## Must keep working
 

@@ -1,6 +1,6 @@
 [package]
 name = "kimpors-dock"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 description = "A Liquid Glass dock, menu bar and Control Center for Windows 11"
 publish = false
