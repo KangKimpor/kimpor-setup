@@ -1505,6 +1505,8 @@ pub struct Settings {
     pub finder_layout_migrated: bool,
     /// The default view was moved once to Details for existing installs.
     pub details_default_migrated: bool,
+    /// Alternating row stripes were turned off once for existing installs.
+    pub flat_rows_migrated: bool,
     /// The one-time turn of "run in the background" to on for a file from before 1.2.0 (`migrate`) has been looked at.
     pub background_offered: bool,
     /// The one-time turn of `dock_minimize_flight` to on for an install from before it was the default (`migrate`) has been looked at.
@@ -2897,6 +2899,7 @@ impl Default for Settings {
             adaptive_offered: false,
             finder_layout_migrated: false,
             details_default_migrated: false,
+            flat_rows_migrated: false,
             background_offered: false,
             flight_offered: false,
             background_notice_due: false,
@@ -2969,7 +2972,7 @@ impl Default for Settings {
             picker_search_everywhere: false,
             command_bar_height: 0,
             compact_items: false,
-            alternating_rows: true,
+            alternating_rows: false,
             size_column_unit: SizeUnit::Auto,
             selection_accent: 0,
             scroll_past_end: false,
@@ -3875,6 +3878,11 @@ impl Settings {
             self.default_view = DefaultView::Details;
             self.details_default_migrated = true;
         }
+        // Rows are flat by default now; older installs are moved once and a later choice stays.
+        if !self.flat_rows_migrated {
+            self.alternating_rows = false;
+            self.flat_rows_migrated = true;
+        }
         // Running in the background became a new install's default in 1.2.0, but a file from before keeps the `false` the old default
         // wrote into it, so nearly nobody who updated got the fast start, and the speed tests people shared showed the slow one. The file
         // cannot tell "never touched" from "turned off"; what can: before 1.2.0 the switch was off unless someone turned it on, so a
@@ -4090,6 +4098,34 @@ fn finder_defaults_are_applied_once() {
     assert_eq!(photos.default_view, DefaultView::Photos);
     let unknown = Settings::parse_migrated("finder_layout_migrated = true\nadaptive_offered = true\ndetails_default_migrated = true\ndefault_view = \"unknown_future_view\"\n").unwrap();
     assert_eq!(unknown.default_view, DefaultView::Details);
+}
+
+#[cfg(test)]
+#[test]
+fn flat_rows_default_is_applied_once() {
+    let fresh = Settings::default();
+    assert!(!fresh.alternating_rows);
+    assert!(!fresh.flat_rows_migrated);
+
+    let old_file = "alternating_rows = true\n";
+    let old = Settings::parse_lenient(old_file).unwrap();
+    let migrated = Settings::parse_migrated(old_file).unwrap();
+    assert!(migrated.flat_rows_migrated);
+    assert!(!migrated.alternating_rows);
+
+    let file = toml::from_str(old_file).unwrap();
+    let crate::merge::Plan::Write(saved) = crate::merge::plan(
+        &toml::Table::try_from(&old).unwrap(),
+        &toml::Table::try_from(&migrated).unwrap(),
+        crate::merge::FileState::Table(file),
+    ) else { panic!("the migration must be saved") };
+    let again = Settings::parse_migrated(&saved.to_string()).unwrap();
+    assert!(again.flat_rows_migrated);
+    assert!(!again.alternating_rows);
+
+    let opted_back_in = Settings::parse_migrated("flat_rows_migrated = true\nalternating_rows = true\n").unwrap();
+    assert!(opted_back_in.flat_rows_migrated);
+    assert!(opted_back_in.alternating_rows);
 }
 
 /// When 1.2.0, the first release that runs in the background by default, came out (Unix ms).

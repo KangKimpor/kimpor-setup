@@ -8106,7 +8106,7 @@ impl FolderView {
         let p = *p;
         let finder = self.finder_mode(cx);
         if finder {
-            // Spacing spec: title 18 high, 8 gap, 1 hairline, 10 below = 37 px (exact slice height of 148 / 4).
+            // Spacing spec: title 18 high, 8 gap, 10 below (no hairline in the flat Finder look).
             return div()
                 .w_full()
                 .h(height)
@@ -8121,8 +8121,6 @@ impl FolderView {
                         .pb(px(8.))
                         .gap(px(6.))
                         .items_center()
-                        .border_b_1()
-                        .border_color(p.divider)
                         .cursor_pointer()
                         .hover(|s| s.text_color(p.text))
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -8133,7 +8131,7 @@ impl FolderView {
                                 .h(px(18.))
                                 .flex()
                                 .items_center()
-                                .text_size(px(13.5))
+                                .text_size(px(12.5))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(p.text_secondary)
                                 .child(crate::i18n::td(label)),
@@ -11852,6 +11850,8 @@ impl FolderView {
         // left column width"). The Name column has one too (`NAME_COL`).
         // (inside the column, with the line at its edge: the part of a handle that reached into the next column lay under that
         // column's header, which takes the press)
+        let finder = self.finder_mode(cx);
+        let divider = p.divider;
         let handle = |ix: usize, cx: &mut Context<Self>| {
             crate::rtl::at_trailing_edge(div().id(("col-resize", ix)), gpui::layout_rtl())
                 .when(cut == Some(ix), |d| d.invisible())
@@ -11862,7 +11862,13 @@ impl FolderView {
                 .flex()
                 .justify_end()
                 .cursor_col_resize()
-                .child(div().w(px(1.)).h_full().bg(p.divider))
+                .child(
+                    div()
+                        .w(px(1.))
+                        .h_full()
+                        .when(!finder, |d| d.bg(divider))
+                        .when(finder, |d| d.group_hover("col-hdr", move |s| s.bg(divider))),
+                )
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
@@ -11938,8 +11944,8 @@ impl FolderView {
             };
             d
         };
-        let finder = self.finder_mode(cx);
         h_flex()
+            .group("col-hdr")
             .h(if finder { rf_ui::tokens::finder::FILE_ROW } else { px(if cx.global::<crate::settings::Settings>().windows_file_explorer_theme { 32. } else { 30. }) })
             .pl(px(if finder { 20. + 10. } else { 10. }))
             .pr(px(if finder { 20. + 10. } else { 10. } + self.gutter()))
@@ -12372,19 +12378,18 @@ impl FolderView {
                                     .w_full()
                                     .h(row_h)
                                     .px_2()
+                                    .pb(px(3.))
                                     .gap(px(6.))
-                                    .items_center()
-                                    .text_size(px(13.5))
+                                    .items_end()
+                                    .text_size(px(12.5))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(p.text_secondary)
-                                    .border_b_1()
-                                    .border_color(p.divider)
                                     .cursor_pointer()
                                     .hover(|s| s.text_color(p.text))
                                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                                     .on_click(cx.listener(move |this, _, _, cx| this.select_group(&key, cx)))
-                                    .child(self.group_arrow(&label, cx))
-                                    .child(crate::i18n::td(&label))
+                                    .child(div().h(px(16.)).flex().items_center().child(self.group_arrow(&label, cx)))
+                                    .child(div().h(px(16.)).flex().items_center().child(crate::i18n::td(&label)))
                                     .into_any_element(),
                             );
                         } else {
@@ -12611,7 +12616,6 @@ impl FolderView {
                     let plain = div()
                         .min_w_0()
                         .flex_shrink(1.)
-                        .when(finder, |d| d.font_weight(FontWeight::MEDIUM))
                         .overflow_hidden()
                         .whitespace_nowrap()
                         .text_ellipsis()
@@ -15930,7 +15934,7 @@ fn static_column(
                             // heavier)
                             .map(|d| if crate::settings::explorer_metrics() { d.text_size(px(12.)) } else { d.text_sm() })
                             .when(on, |d| d.bg(if finder { pal.finder_picked() } else { hover }))
-                            .when(on && !crate::settings::explorer_metrics(), |d| d.font_weight(FontWeight::MEDIUM))
+                            .when(on && !finder && !crate::settings::explorer_metrics(), |d| d.font_weight(FontWeight::MEDIUM))
                             .when(!on && alternating && i % 2 == 1, |d| d.bg(if finder { pal.finder_stripe() } else { pal.stripe() }))
                             .when(!on, |d| d.hover(|s| s.bg(if finder { pal.finder_hover() } else { hover })).text_color(if finder { pal.text } else { pal.text_secondary }))
                             .child(row_icons.render(&images, Some(&dir), e, None, cx))
