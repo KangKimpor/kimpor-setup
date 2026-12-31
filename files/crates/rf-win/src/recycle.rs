@@ -490,19 +490,498 @@ pub fn empty(confirm: bool) -> anyhow::Result<()> {
 }
 
 /// Empties the bin on all drives and verifies the remaining item count before and after (issue 5160).
+/// When `confirm == false` the user already confirmed, so this runs our parallel direct engine on a
+/// snapshot of this user's bin folders and falls back per item with [`delete_by_keys`] for whatever
+/// remains (never calling `SHEmptyRecycleBinW`, so items recycled after the snapshot stay untouched).
 pub fn empty_verified(confirm: bool) -> rf_core::recycle_bin::EmptyReport {
-    struct SystemEmpty {
-        confirm: bool,
-    }
-    impl rf_core::recycle_bin::EmptyBackend for SystemEmpty {
-        fn count(&self) -> anyhow::Result<u64> {
-            info().map(|(n, _)| n)
+    if confirm {
+        struct SystemEmpty;
+        impl rf_core::recycle_bin::EmptyBackend for SystemEmpty {
+            fn count(&self) -> anyhow::Result<u64> {
+                info().map(|(n, _)| n)
+            }
+            fn empty(&self) -> anyhow::Result<()> {
+                empty(true)
+            }
         }
-        fn empty(&self) -> anyhow::Result<()> {
-            empty(self.confirm)
+        return rf_core::recycle_bin::empty_through(&SystemEmpty);
+    }
+    let (dirs, complete) = match user_dirs() {
+        Ok(v) => v,
+        Err(e) => {
+            return rf_core::recycle_bin::EmptyReport {
+                unknown: true,
+                error: Some(format!("{e:#}")),
+                ..Default::default()
+            };
+        }
+    };
+    let (outcome, _orphans_failed) = empty_fast_in_roots(
+        &dirs,
+        None,
+        default_shell_fallback,
+        crate::fastrecycle::notify_bin,
+    );
+    let mut report = empty_report_of(&outcome);
+    if !complete {
+        report.unknown = true;
+        report.error.get_or_insert_with(|| "incomplete recycle bin listing".to_string());
+    }
+    report
+}
+
+/// Empties only the snapshotted `keys` (taken when the user confirmed) plus any orphan `$I*` records,
+/// using our parallel direct engine and per-item [`delete_by_keys`] fallback for whatever remains.
+pub fn empty_bin_for_keys(keys: &[String]) -> FastDeleteOutcome {
+    let (dirs, _complete) = match user_dirs() {
+        Ok(v) => v,
+        Err(e) => return unknown_outcome(keys, format!("{e:#}")),
+    };
+    let (outcome, _orphans_failed) = empty_fast_in_roots(
+        &dirs,
+        Some(keys),
+        default_shell_fallback,
+        crate::fastrecycle::notify_bin,
+    );
+    outcome
+}
+
+/// Result of a direct Recycle Bin permanent delete (with shell fallback for remaining items).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FastDeleteOutcome {
+    pub report: rf_core::recycle_bin::DeleteReport,
+    /// Lower-cased parsing paths (`rf_core::recycle_bin::key_of`) of requested items that remain or were refused.
+    pub failed_keys: Vec<String>,
+}
+
+fn empty_report_of(outcome: &FastDeleteOutcome) -> rf_core::recycle_bin::EmptyReport {
+    rf_core::recycle_bin::EmptyReport {
+        before: outcome.report.requested as u64,
+        deleted: outcome.report.deleted as u64,
+        left: outcome.report.left as u64,
+        error: outcome.report.error.clone(),
+        unknown: outcome.report.unknown,
+    }
+}
+
+fn unknown_outcome(keys: &[String], error: String) -> FastDeleteOutcome {
+    let mut asked: Vec<String> = keys.iter().map(|k| rf_core::recycle_bin::key_of(k)).collect();
+    asked.sort();
+    asked.dedup();
+    FastDeleteOutcome {
+        report: rf_core::recycle_bin::DeleteReport {
+            requested: asked.len(),
+            deleted: 0,
+            left: 0,
+            collateral: 0,
+            error: Some(error),
+            unknown: true,
+        },
+        failed_keys: asked,
+    }
+}
+
+fn default_shell_fallback(remaining: &[String]) -> anyhow::Result<()> {
+    // Only the fallback needs the shell; with no shell window the direct engine already ran.
+    if !crate::engine_guard::shell_present() {
+        return Err(crate::engine_guard::NoShellEngine { op: crate::engine_guard::Op::DeleteFromBin }.into());
+    }
+    let paths = remaining.to_vec();
+    crate::sta::call(SHELL_LIMIT, move || delete_by_keys(&paths))
+        .unwrap_or_else(|| Err(anyhow::Error::new(rf_core::recycle_bin::TimedOut)))
+}
+
+/// Deletes `keys` directly from this user's Recycle Bin folders in parallel (`$R` first, then `$I`),
+/// falling back to [`delete_by_keys`] only for items that could not be removed directly.
+pub fn delete_fast(keys: &[String]) -> FastDeleteOutcome {
+    let (dirs, _complete) = match user_dirs() {
+        Ok(v) => v,
+        Err(e) => return unknown_outcome(keys, format!("{e:#}")),
+    };
+    delete_fast_in_roots(keys, &dirs, default_shell_fallback, crate::fastrecycle::notify_bin)
+}
+
+/// True when `name` is a valid bin data entry name (`$R` + at least one more char, case-insensitive,
+/// with no separators, colons, or NUL bytes).
+fn is_bin_data_name(name: &str) -> bool {
+    has_bin_prefix(name, "$R")
+}
+
+/// True when `name` is a valid bin metadata entry name (`$I` + at least one more char, case-insensitive,
+/// with no separators, colons, or NUL bytes).
+fn is_bin_info_name(name: &str) -> bool {
+    has_bin_prefix(name, "$I")
+}
+
+fn has_bin_prefix(name: &str, prefix: &str) -> bool {
+    if name.len() <= 2 || name.contains(['\\', '/', ':', '\0']) {
+        return false;
+    }
+    name.get(..2).is_some_and(|p| p.eq_ignore_ascii_case(prefix))
+}
+
+fn trim_root_slash(s: &str) -> &str {
+    if s.len() > 3 { s.trim_end_matches('\\') } else { s }
+}
+
+/// Pure scope check for direct Recycle Bin deletion: `raw` must be a direct child of one of
+/// `bin_roots`, with a `$R...` name (case-insensitive, longer than `$R`), no `..`/`.` segments,
+/// no trailing separators, no relative parts, no forward/double slashes, and no alternate data streams.
+/// Returns `(data_path, matching_info_path)` when accepted.
+fn validate_bin_item(raw: &str, bin_roots: &[PathBuf]) -> Option<(PathBuf, PathBuf)> {
+    if raw.is_empty() || bin_roots.is_empty() {
+        return None;
+    }
+    if raw.contains(['/', '\0']) || raw.ends_with('\\') {
+        return None;
+    }
+    let bytes = raw.as_bytes();
+    if bytes.len() < 3 || !bytes[0].is_ascii_alphabetic() || bytes[1] != b':' || bytes[2] != b'\\' {
+        return None;
+    }
+    if raw.split('\\').skip(1).any(|seg| seg.is_empty() || seg == "." || seg == "..") {
+        return None;
+    }
+    let (parent, name) = raw.rsplit_once('\\')?;
+    if !is_bin_data_name(name) {
+        return None;
+    }
+    let parent_key = rf_core::recycle_bin::key_of(parent);
+    let in_root = bin_roots.iter().any(|root| {
+        let root_str = root.to_string_lossy();
+        rf_core::recycle_bin::key_of(trim_root_slash(&root_str)) == parent_key
+    });
+    if !in_root {
+        return None;
+    }
+    let rest = &name[2..];
+    Some((PathBuf::from(raw), PathBuf::from(parent).join(format!("$I{rest}"))))
+}
+
+fn group_by_parent(paths: &[PathBuf]) -> Vec<Vec<PathBuf>> {
+    let mut order: Vec<PathBuf> = Vec::new();
+    let mut groups: HashMap<PathBuf, Vec<PathBuf>> = HashMap::new();
+    for p in paths {
+        let parent = p.parent().map(Path::to_owned).unwrap_or_default();
+        groups.entry(parent.clone()).or_insert_with(|| {
+            order.push(parent);
+            Vec::new()
+        }).push(p.clone());
+    }
+    order.into_iter().filter_map(|k| groups.remove(&k)).collect()
+}
+
+fn remove_files_parallel(paths: &[PathBuf]) -> usize {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    if paths.is_empty() {
+        return 0;
+    }
+    let failed = AtomicUsize::new(0);
+    for group in group_by_parent(paths) {
+        let next = AtomicUsize::new(0);
+        let threads = crate::fastdelete::threads_for(&group).clamp(1, group.len().max(1));
+        std::thread::scope(|s| {
+            for _ in 0..threads {
+                s.spawn(|| {
+                    while let Some(f) = group.get(next.fetch_add(1, Ordering::Relaxed)) {
+                        if let Err(e) = crate::fastdelete::remove_file(f) {
+                            log::info!("recycle fastdelete: {} ({e})", f.display());
+                            failed.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                });
+            }
+        });
+    }
+    failed.load(Ordering::Relaxed)
+}
+
+fn refused_error() -> String {
+    crate::tr::tr("Geçersiz Geri Dönüşüm Kutusu öğesi reddedildi").to_string()
+}
+
+fn delete_fast_in_roots(
+    keys: &[String],
+    bin_roots: &[PathBuf],
+    shell_fallback: impl FnOnce(&[String]) -> anyhow::Result<()>,
+    notify: impl FnOnce(),
+) -> FastDeleteOutcome {
+    use rf_core::recycle_bin::{DeleteReport, TimedOut, key_of};
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
+
+    let mut seen = HashSet::new();
+    let mut valid: Vec<(String, PathBuf, PathBuf)> = Vec::new();
+    let mut refused: Vec<String> = Vec::new();
+    for raw in keys {
+        let key = key_of(raw);
+        if raw.is_empty() || !seen.insert(key.clone()) {
+            continue;
+        }
+        match validate_bin_item(raw, bin_roots) {
+            Some((r_path, i_path)) => valid.push((key, r_path, i_path)),
+            None => refused.push(key),
         }
     }
-    rf_core::recycle_bin::empty_through(&SystemEmpty { confirm })
+    if valid.is_empty() && refused.is_empty() {
+        return FastDeleteOutcome::default();
+    }
+
+    let dirs: Vec<PathBuf> = {
+        let mut set: HashSet<PathBuf> = HashSet::new();
+        for (_, r_path, _) in &valid {
+            if let Some(parent) = r_path.parent() {
+                set.insert(parent.to_owned());
+            }
+        }
+        set.into_iter().collect()
+    };
+
+    let before: HashSet<String> = if dirs.is_empty() {
+        HashSet::new()
+    } else {
+        match keys_of_dirs(&dirs) {
+            Ok(v) => v.into_iter().collect(),
+            Err(e) => {
+                let mut failed_keys: Vec<String> = valid.into_iter().map(|(k, _, _)| k).collect();
+                failed_keys.extend(refused);
+                let count = failed_keys.len();
+                return FastDeleteOutcome {
+                    report: DeleteReport {
+                        requested: count,
+                        deleted: 0,
+                        left: count,
+                        collateral: 0,
+                        error: Some(format!("{e:#}")),
+                        unknown: false,
+                    },
+                    failed_keys,
+                };
+            }
+        }
+    };
+
+    let active: Vec<(String, PathBuf, PathBuf)> = valid.into_iter().filter(|(k, _, _)| before.contains(k)).collect();
+    let requested = active.len() + refused.len();
+    if active.is_empty() {
+        if refused.is_empty() {
+            return FastDeleteOutcome::default();
+        }
+        let left = refused.len();
+        return FastDeleteOutcome {
+            report: DeleteReport {
+                requested,
+                deleted: 0,
+                left,
+                collateral: 0,
+                error: Some(refused_error()),
+                unknown: false,
+            },
+            failed_keys: refused,
+        };
+    }
+
+    // Phase 1: remove `$R` data first in parallel without following links or junctions.
+    let r_paths: Vec<PathBuf> = active.iter().map(|(_, r, _)| r.clone()).collect();
+    let tracker = Arc::new(crate::fileops::Tracker::new(Box::new(|_, _, _| {}), Arc::new(AtomicBool::new(false))));
+    for group in group_by_parent(&r_paths) {
+        let threads = crate::fastdelete::threads_for(&group);
+        if let Err(e) = crate::fastdelete::delete_without_shell(&group, Arc::clone(&tracker), threads) {
+            log::warn!("recycle fastdelete: {e:#}");
+        }
+    }
+
+    // Phase 2: remove `$I` record only for `$R` items confirmed gone (NotFound), so failed items stay listed with their name.
+    let mut infos_to_remove: Vec<PathBuf> = Vec::new();
+    let mut remaining_for_shell: Vec<String> = Vec::new();
+    let mut direct_deleted = 0usize;
+    for (_, r_path, i_path) in &active {
+        match std::fs::symlink_metadata(r_path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                infos_to_remove.push(i_path.clone());
+                direct_deleted += 1;
+            }
+            _ => {
+                remaining_for_shell.push(r_path.to_string_lossy().into_owned());
+            }
+        }
+    }
+    let _ = remove_files_parallel(&infos_to_remove);
+
+    // Phase 3: hand only the remaining items to the existing shell path (which handles quiet pass + elevation retry).
+    let mut error: Option<String> = None;
+    let mut timed_out = false;
+    let mut shell_notified = false;
+    if !remaining_for_shell.is_empty() {
+        match shell_fallback(&remaining_for_shell) {
+            Ok(()) => shell_notified = true,
+            Err(e) => {
+                if e.downcast_ref::<TimedOut>().is_some() {
+                    timed_out = true;
+                } else if e.downcast_ref::<crate::engine_guard::NoShellEngine>().is_none() {
+                    // `delete_by_keys` notifies even on abort/error once it runs.
+                    shell_notified = true;
+                }
+                error = Some(format!("{e:#}"));
+            }
+        }
+    }
+    if direct_deleted > 0 && !shell_notified && !timed_out {
+        notify();
+    }
+    if !refused.is_empty() && error.is_none() {
+        error = Some(refused_error());
+    }
+
+    if timed_out {
+        let mut failed_keys: Vec<String> = active.into_iter().map(|(k, _, _)| k).collect();
+        failed_keys.extend(refused);
+        return FastDeleteOutcome {
+            report: DeleteReport {
+                requested,
+                deleted: 0,
+                left: 0,
+                collateral: 0,
+                error,
+                unknown: true,
+            },
+            failed_keys,
+        };
+    }
+
+    match keys_of_dirs(&dirs) {
+        Ok(after_vec) => {
+            let after: HashSet<String> = after_vec.into_iter().collect();
+            let active_set: HashSet<&str> = active.iter().map(|(k, _, _)| k.as_str()).collect();
+            let mut failed_keys: Vec<String> = active.iter().filter(|(k, _, _)| after.contains(k)).map(|(k, _, _)| k.clone()).collect();
+            failed_keys.extend(refused);
+            let left = failed_keys.len();
+            let deleted = requested - left;
+            let collateral = before.iter().filter(|k| !active_set.contains(k.as_str()) && !after.contains(*k)).count();
+            FastDeleteOutcome {
+                report: DeleteReport { requested, deleted, left, collateral, error, unknown: false },
+                failed_keys,
+            }
+        }
+        Err(e) => {
+            let mut failed_keys: Vec<String> = active.into_iter().map(|(k, _, _)| k).collect();
+            failed_keys.extend(refused);
+            FastDeleteOutcome {
+                report: DeleteReport {
+                    requested,
+                    deleted: 0,
+                    left: 0,
+                    collateral: 0,
+                    error: error.or_else(|| Some(format!("{e:#}"))),
+                    unknown: true,
+                },
+                failed_keys,
+            }
+        }
+    }
+}
+
+/// Snapshots valid `$R*` data entries and orphan `$I*` records (those with no matching `$R*` at snapshot time)
+/// in `dirs`. Ignores `desktop.ini`, SID folders, `$R`/`$I` alone, and everything else.
+fn snapshot_bin_dirs(dirs: &[PathBuf]) -> (Vec<String>, Vec<PathBuf>, Option<String>) {
+    let mut r_paths = Vec::new();
+    let mut orphan_infos = Vec::new();
+    let mut read_err: Option<String> = None;
+    for dir in dirs {
+        let entries = match std::fs::read_dir(dir) {
+            Ok(e) => e,
+            Err(e) => {
+                read_err.get_or_insert_with(|| format!("{e}"));
+                continue;
+            }
+        };
+        let mut r_suffixes: HashSet<String> = HashSet::new();
+        let mut i_entries: Vec<(String, PathBuf)> = Vec::new();
+        for entry in entries {
+            let entry = match entry {
+                Ok(e) => e,
+                Err(e) => {
+                    read_err.get_or_insert_with(|| format!("{e}"));
+                    continue;
+                }
+            };
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if is_bin_data_name(&name) {
+                r_suffixes.insert(rf_core::recycle_bin::key_of(&name[2..]));
+                r_paths.push(entry.path().to_string_lossy().into_owned());
+            } else if is_bin_info_name(&name) {
+                i_entries.push((rf_core::recycle_bin::key_of(&name[2..]), entry.path()));
+            }
+        }
+        for (suffix, path) in i_entries {
+            if !r_suffixes.contains(&suffix) {
+                orphan_infos.push(path);
+            }
+        }
+    }
+    (r_paths, orphan_infos, read_err)
+}
+
+/// Removes orphan `$I*` records from `bin_roots` only if their matching `$R*` is still absent (`NotFound`).
+/// Re-checking right before deletion avoids racing with a brand-new recycle (which writes `$I` before renaming `$R`).
+fn remove_orphan_infos(orphan_infos: &[PathBuf], bin_roots: &[PathBuf]) -> usize {
+    let mut safe_to_remove = Vec::new();
+    for info_path in orphan_infos {
+        let Some(parent) = info_path.parent() else { continue };
+        let Some(name) = info_path.file_name().and_then(|n| n.to_str()) else { continue };
+        if !is_bin_info_name(name) {
+            continue;
+        }
+        let parent_key = rf_core::recycle_bin::key_of(&parent.to_string_lossy());
+        let in_root = bin_roots.iter().any(|root| {
+            let root_str = root.to_string_lossy();
+            rf_core::recycle_bin::key_of(trim_root_slash(&root_str)) == parent_key
+        });
+        if !in_root {
+            continue;
+        }
+        let matching_r = parent.join(format!("$R{}", &name[2..]));
+        if matches!(std::fs::symlink_metadata(&matching_r), Err(e) if e.kind() == std::io::ErrorKind::NotFound) {
+            safe_to_remove.push(info_path.clone());
+        }
+    }
+    let failed = remove_files_parallel(&safe_to_remove);
+    safe_to_remove.len().saturating_sub(failed)
+}
+
+fn empty_fast_in_roots(
+    bin_roots: &[PathBuf],
+    confirmed_keys: Option<&[String]>,
+    shell_fallback: impl FnOnce(&[String]) -> anyhow::Result<()>,
+    notify: impl FnOnce(),
+) -> (FastDeleteOutcome, usize) {
+    let (snap_r, orphan_infos, read_err) = snapshot_bin_dirs(bin_roots);
+    let r_paths: &[String] = match confirmed_keys {
+        Some(keys) => keys,
+        None => &snap_r,
+    };
+    let mut notify = Some(notify);
+    let mut outcome = delete_fast_in_roots(
+        r_paths,
+        bin_roots,
+        shell_fallback,
+        || {
+            if let Some(n) = notify.take() {
+                n();
+            }
+        },
+    );
+    let orphans_removed = remove_orphan_infos(&orphan_infos, bin_roots);
+    if orphans_removed > 0 && !outcome.report.unknown
+        && let Some(n) = notify.take()
+    {
+        n();
+    }
+    if let Some(err) = read_err {
+        outcome.report.unknown = true;
+        outcome.report.error.get_or_insert(err);
+    }
+    (outcome, orphans_removed)
 }
 
 /// `(item_count, total_bytes)` across all drives.
@@ -803,6 +1282,386 @@ fn keys_of_dirs(dirs: &[PathBuf]) -> anyhow::Result<Vec<String>> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn scope_check_accepts_direct_bin_children_and_refuses_everything_else() {
+        let ntfs = PathBuf::from(r"C:\$Recycle.Bin\S-1-5-21-1001");
+        let fat = PathBuf::from(r"F:\$Recycle.Bin");
+        let roots = vec![ntfs.clone(), fat.clone()];
+
+        // Accepted: NTFS direct child, no-ext folder, FAT direct child, mixed case, minimum name, Unicode suffix.
+        assert_eq!(
+            validate_bin_item(r"C:\$Recycle.Bin\S-1-5-21-1001\$RABC123.txt", &roots),
+            Some((ntfs.join("$RABC123.txt"), ntfs.join("$IABC123.txt")))
+        );
+        assert_eq!(
+            validate_bin_item(r"C:\$Recycle.Bin\S-1-5-21-1001\$RABCDEF", &roots),
+            Some((ntfs.join("$RABCDEF"), ntfs.join("$IABCDEF")))
+        );
+        assert_eq!(
+            validate_bin_item(r"F:\$Recycle.Bin\$R123456.bin", &roots),
+            Some((fat.join("$R123456.bin"), fat.join("$I123456.bin")))
+        );
+        assert_eq!(
+            validate_bin_item(r"c:\$recycle.bin\s-1-5-21-1001\$rAbC.TXT", &roots),
+            Some((PathBuf::from(r"c:\$recycle.bin\s-1-5-21-1001\$rAbC.TXT"), PathBuf::from(r"c:\$recycle.bin\s-1-5-21-1001\$IAbC.TXT")))
+        );
+        assert_eq!(
+            validate_bin_item(r"C:\$Recycle.Bin\S-1-5-21-1001\$Ra", &roots),
+            Some((ntfs.join("$Ra"), ntfs.join("$Ia")))
+        );
+        assert_eq!(
+            validate_bin_item(r"C:\$Recycle.Bin\S-1-5-21-1001\$Rğüşöç.İ", &roots),
+            Some((ntfs.join("$Rğüşöç.İ"), ntfs.join("$Iğüşöç.İ")))
+        );
+        // Trailing slash on the configured root itself still matches.
+        assert!(validate_bin_item(r"C:\$Recycle.Bin\S-1-5-21-1001\$R1.txt", &[PathBuf::from(r"C:\$Recycle.Bin\S-1-5-21-1001\")]).is_some());
+
+        // Refused cases.
+        let refused = [
+            "",
+            r"C:\$Recycle.Bin\S-1-5-21-1001\$R",
+            r"C:\$Recycle.Bin\S-1-5-21-1001\$r",
+            r"C:\$Recycle.Bin\S-1-5-21-1001\$IABC123.txt",
+            r"C:\$Recycle.Bin\S-1-5-21-1001\desktop.ini",
+            r"C:\$Recycle.Bin\S-1-5-21-1001\normal.txt",
+            r"C:\$Recycle.Bin\S-1-5-21-9999\$RABC123.txt", // another SID
+            r"C:\$Recycle.Bin",                              // bin root itself
+            r"C:\$Recycle.Bin\S-1-5-21-1001",                // user bin dir itself
+            r"C:\$Recycle.Bin\$RABC123.txt",                 // direct child of NTFS $Recycle.Bin (not SID dir)
+            r"F:\$Recycle.Bin\S-1-5-21-1001\$RABC123.txt",   // SID child when root is FAT $Recycle.Bin
+            r"C:\$Recycle.Bin\S-1-5-21-1001\sub\$RABC123.txt",
+            r"C:\$Recycle.Bin\S-1-5-21-1001\$RABC123\child.txt",
+            r"C:\$Recycle.Bin\S-1-5-21-1001\..\S-1-5-21-1001\$RABC123.txt",
+            r"C:\$Recycle.Bin\S-1-5-21-1001\.\$RABC123.txt",
+            r"C:\$Recycle.Bin\S-1-5-21-1001\$RABC123.txt\",
+            r"C:\$Recycle.Bin\S-1-5-21-1001\$RABC123.txt/",
+            r"C:/$Recycle.Bin/S-1-5-21-1001/$RABC123.txt",
+            r"C:\$Recycle.Bin\S-1-5-21-1001\\$RABC123.txt",
+            r"$RABC123.txt",
+            r".\$RABC123.txt",
+            r"..\$RABC123.txt",
+            r"C:$RABC123.txt",
+            r"C:\$Recycle.Bin\S-1-5-21-1001\$RABC123.txt:stream",
+            r"C:\$Recycle.Bin\S-1-5-21-1001\$RABC123.txt::$DATA",
+            r"C:\Windows\System32\$RABC123.txt",
+            r"\\server\share\$RABC123.txt",
+            r"\\?\C:\$Recycle.Bin\S-1-5-21-1001\$RABC123.txt",
+            "C:\\$Recycle.Bin\\S-1-5-21-1001\\$RABC\0.txt",
+        ];
+        for bad in refused {
+            assert_eq!(validate_bin_item(bad, &roots), None, "must refuse: {bad:?}");
+        }
+        assert_eq!(validate_bin_item(r"C:\$Recycle.Bin\S-1-5-21-1001\$RABC123.txt", &[]), None);
+    }
+
+    #[test]
+    fn fast_delete_removes_requested_files_folders_readonly_and_junction_link_only() {
+        let root = std::env::temp_dir().join(format!("rf-binfast-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let bin = root.join("bin");
+        let keep = root.join("keep");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::create_dir_all(&keep).unwrap();
+        std::fs::write(keep.join("precious.txt"), b"must survive").unwrap();
+
+        let write_pair = |rest: &str, data: &[u8]| {
+            std::fs::write(bin.join(format!("$R{rest}")), data).unwrap();
+            std::fs::write(bin.join(format!("$I{rest}")), crate::fastrecycle::info_bytes(data.len() as u64, 1, r"C:\x")).unwrap();
+            bin.join(format!("$R{rest}")).to_string_lossy().into_owned()
+        };
+
+        // Regular file, read-only file, nested folder, junction item.
+        let f_plain = write_pair("PLAIN1.txt", b"hello");
+        let f_ro = write_pair("READON.txt", b"ro");
+        let mut perm = std::fs::metadata(&f_ro).unwrap().permissions();
+        perm.set_readonly(true);
+        std::fs::set_permissions(&f_ro, perm).unwrap();
+
+        let dir_item = bin.join("$RFOLDER");
+        std::fs::create_dir_all(dir_item.join("a/b")).unwrap();
+        std::fs::write(dir_item.join("a/b/inner.txt"), b"nested").unwrap();
+        std::fs::write(bin.join("$IFOLDER"), crate::fastrecycle::info_bytes(6, 1, r"C:\dir")).unwrap();
+        let f_dir = dir_item.to_string_lossy().into_owned();
+
+        let j_item = bin.join("$RJUNCT");
+        let st = std::process::Command::new("cmd").args(["/c", "mklink", "/J"]).arg(&j_item).arg(&keep).output().unwrap();
+        assert!(st.status.success(), "{}", String::from_utf8_lossy(&st.stderr));
+        std::fs::write(bin.join("$IJUNCT"), crate::fastrecycle::info_bytes(0, 1, r"C:\j")).unwrap();
+        let f_junc = j_item.to_string_lossy().into_owned();
+
+        // Neighbour item NOT requested must stay completely untouched.
+        let f_keep = write_pair("KEEP01.txt", b"stay");
+
+        // Outside item (refused) must never be touched.
+        let outside = keep.join("$ROUTSD.txt");
+        std::fs::write(&outside, b"outside").unwrap();
+        let f_outside = outside.to_string_lossy().into_owned();
+
+        let mut shell_called = false;
+        let mut notified = 0usize;
+        let out = delete_fast_in_roots(
+            &[f_plain.clone(), f_ro.clone(), f_dir.clone(), f_junc.clone(), f_outside.clone()],
+            std::slice::from_ref(&bin),
+            |_| {
+                shell_called = true;
+                Ok(())
+            },
+            || notified += 1,
+        );
+        assert!(!shell_called, "nothing valid failed so shell fallback must not run");
+        assert_eq!(notified, 1, "shell bin icon notified once");
+        assert_eq!(out.report.requested, 5);
+        assert_eq!(out.report.deleted, 4);
+        assert_eq!(out.report.left, 1);
+        assert_eq!(out.report.collateral, 0);
+        assert!(out.report.error.is_some());
+        assert_eq!(out.failed_keys, vec![rf_core::recycle_bin::key_of(&f_outside)]);
+
+        for gone in ["$RPLAIN1.txt", "$IPLAIN1.txt", "$RREADON.txt", "$IREADON.txt", "$RFOLDER", "$IFOLDER", "$RJUNCT", "$IJUNCT"] {
+            assert!(!bin.join(gone).exists(), "{gone} must be removed");
+        }
+        assert!(Path::new(&f_keep).exists() && bin.join("$IKEEP01.txt").exists(), "neighbour must stay");
+        assert_eq!(std::fs::read(keep.join("precious.txt")).unwrap(), b"must survive", "junction target must survive");
+        assert!(outside.exists(), "outside item refused and untouched");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn fast_delete_keeps_info_record_for_locked_file_and_falls_back_only_for_it() {
+        let root = std::env::temp_dir().join(format!("rf-binlock-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let bin = root.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+
+        let ok_r = bin.join("$ROK0001.txt");
+        let ok_i = bin.join("$IOK0001.txt");
+        std::fs::write(&ok_r, b"ok").unwrap();
+        std::fs::write(&ok_i, crate::fastrecycle::info_bytes(2, 1, r"C:\ok.txt")).unwrap();
+
+        let lock_r = bin.join("$RLOCK01.txt");
+        let lock_i = bin.join("$ILOCK01.txt");
+        std::fs::write(&lock_r, b"locked").unwrap();
+        std::fs::write(&lock_i, crate::fastrecycle::info_bytes(6, 1, r"C:\locked.txt")).unwrap();
+        // `share_mode(0)` omits FILE_SHARE_DELETE (unlike `File::open` in Rust std), blocking deletion.
+        use std::os::windows::fs::OpenOptionsExt;
+        let _guard = std::fs::OpenOptions::new().read(true).share_mode(0).open(&lock_r).unwrap();
+
+        let mut fallback_items = Vec::new();
+        let out = delete_fast_in_roots(
+            &[ok_r.to_string_lossy().into_owned(), lock_r.to_string_lossy().into_owned()],
+            std::slice::from_ref(&bin),
+            |rem| {
+                fallback_items = rem.to_vec();
+                Err(anyhow::anyhow!("in use"))
+            },
+            || {},
+        );
+        assert_eq!(fallback_items, vec![lock_r.to_string_lossy().into_owned()], "only the stuck item goes to shell");
+        assert!(!ok_r.exists() && !ok_i.exists(), "unlocked item and its $I go");
+        assert!(lock_r.exists() && lock_i.exists(), "locked item and its $I must both stay");
+        assert_eq!(out.report.requested, 2);
+        assert_eq!(out.report.deleted, 1);
+        assert_eq!(out.report.left, 1);
+        assert_eq!(out.report.collateral, 0);
+        assert_eq!(out.report.error.as_deref(), Some("in use"));
+        assert_eq!(out.failed_keys, vec![rf_core::recycle_bin::key_of(&lock_r.to_string_lossy())]);
+        drop(_guard);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn fast_empty_handles_orphans_preserves_desktop_ini_other_sid_and_late_items() {
+        let root = std::env::temp_dir().join(format!("rf-binempty-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let my_bin = root.join("S-1-5-21-1001");
+        let other_bin = root.join("S-1-5-21-9999");
+        std::fs::create_dir_all(&my_bin).unwrap();
+        std::fs::create_dir_all(&other_bin).unwrap();
+
+        // Item present at confirmation.
+        let r1 = my_bin.join("$RONE001.txt");
+        let i1 = my_bin.join("$IONE001.txt");
+        std::fs::write(&r1, b"1").unwrap();
+        std::fs::write(&i1, crate::fastrecycle::info_bytes(1, 1, r"C:\one.txt")).unwrap();
+        // Orphan record (no matching $R).
+        let orphan_i = my_bin.join("$IORPHAN.txt");
+        std::fs::write(&orphan_i, crate::fastrecycle::info_bytes(1, 1, r"C:\orphan.txt")).unwrap();
+        // desktop.ini and another user's SID folder must never be touched.
+        let desktop_ini = my_bin.join("desktop.ini");
+        std::fs::write(&desktop_ini, b"[.ShellClassInfo]").unwrap();
+        let other_r = other_bin.join("$ROTHER1.txt");
+        std::fs::write(&other_r, b"other").unwrap();
+        // Item recycled AFTER confirmation snapshot: must survive!
+        let late_r = my_bin.join("$RLATE01.txt");
+        let late_i = my_bin.join("$ILATE01.txt");
+        std::fs::write(&late_r, b"late").unwrap();
+        std::fs::write(&late_i, crate::fastrecycle::info_bytes(4, 1, r"C:\late.txt")).unwrap();
+
+        let confirmed = vec![r1.to_string_lossy().into_owned()];
+        let mut notified = 0usize;
+        let (out, orphans_removed) = empty_fast_in_roots(
+            std::slice::from_ref(&my_bin),
+            Some(&confirmed),
+            |_| panic!("must not call shell when everything succeeded"),
+            || notified += 1,
+        );
+        assert_eq!(out.report.requested, 1);
+        assert_eq!(out.report.deleted, 1);
+        assert_eq!(out.report.left, 0);
+        assert_eq!(out.report.collateral, 0);
+        assert!(out.report.all_done());
+        assert_eq!(orphans_removed, 1);
+        assert_eq!(notified, 1);
+        assert!(!r1.exists() && !i1.exists(), "confirmed item gone");
+        assert!(!orphan_i.exists(), "orphan record cleaned");
+        assert!(desktop_ini.exists(), "desktop.ini survives");
+        assert!(other_r.exists(), "other user SID untouched");
+        assert!(late_r.exists() && late_i.exists(), "item added after confirmation survives");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn fast_delete_benchmark_2000_files_and_nested_folder() {
+        let root = std::env::temp_dir().join(format!("rf-binbench-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let seq_bin = root.join("seq");
+        let par_bin = root.join("par");
+        let populate = |dir: &Path| -> Vec<String> {
+            std::fs::create_dir_all(dir).unwrap();
+            let mut keys = Vec::with_capacity(2001);
+            for n in 0..2000usize {
+                let r = dir.join(format!("$R{n:06}.txt"));
+                let i = dir.join(format!("$I{n:06}.txt"));
+                std::fs::write(&r, b"x").unwrap();
+                std::fs::write(&i, b"meta").unwrap();
+                keys.push(r.to_string_lossy().into_owned());
+            }
+            let nested = dir.join("$RNESTED");
+            std::fs::create_dir_all(nested.join("a/b/c")).unwrap();
+            for n in 0..100usize {
+                std::fs::write(nested.join(format!("a/b/c/f{n}.txt")), b"y").unwrap();
+            }
+            std::fs::write(dir.join("$INESTED"), b"meta").unwrap();
+            keys.push(nested.to_string_lossy().into_owned());
+            keys
+        };
+
+        // Baseline: single-threaded sequential remove ($R then $I).
+        let seq_keys = populate(&seq_bin);
+        let t0 = std::time::Instant::now();
+        for k in &seq_keys {
+            let p = Path::new(k);
+            if p.is_dir() {
+                std::fs::remove_dir_all(p).unwrap();
+            } else {
+                std::fs::remove_file(p).unwrap();
+            }
+            let name = p.file_name().unwrap().to_string_lossy();
+            std::fs::remove_file(p.with_file_name(format!("$I{}", &name[2..]))).unwrap();
+        }
+        let seq_ms = t0.elapsed();
+
+        // Parallel fast engine (our new path).
+        let par_keys = populate(&par_bin);
+        let t1 = std::time::Instant::now();
+        let out = delete_fast_in_roots(
+            &par_keys,
+            std::slice::from_ref(&par_bin),
+            |_| panic!("unexpected fallback"),
+            || {},
+        );
+        let par_ms = t1.elapsed();
+        eprintln!(
+            "bin delete bench (2000 files + 100-file nested folder, $R+$I pairs): seq={seq_ms:?}, parallel={par_ms:?} (deleted={})",
+            out.report.deleted
+        );
+        assert!(out.report.all_done());
+        assert_eq!(out.report.deleted, 2001);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn scope_check_handles_info_orphan_cleanup_only_when_data_missing() {
+        let root = std::env::temp_dir().join(format!("rf-binorphan-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let bin = root.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let paired_i = bin.join("$IPAIR01.txt");
+        let paired_r = bin.join("$RPAIR01.txt");
+        std::fs::write(&paired_i, b"info").unwrap();
+        std::fs::write(&paired_r, b"data").unwrap();
+        let orphan_i = bin.join("$IORPH01.txt");
+        std::fs::write(&orphan_i, b"info").unwrap();
+        let removed = remove_orphan_infos(&[paired_i.clone(), orphan_i.clone()], std::slice::from_ref(&bin));
+        assert_eq!(removed, 1);
+        assert!(paired_i.exists() && paired_r.exists(), "paired record must survive");
+        assert!(!orphan_i.exists(), "orphan record removed");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn empty_fast_removes_everything_in_snapshot_and_leaves_desktop_ini() {
+        let root = std::env::temp_dir().join(format!("rf-binempty-all-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let bin = root.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::write(bin.join("$RA1.txt"), b"a").unwrap();
+        std::fs::write(bin.join("$IA1.txt"), b"ia").unwrap();
+        std::fs::write(bin.join("$IORPH.txt"), b"io").unwrap();
+        std::fs::write(bin.join("desktop.ini"), b"keep").unwrap();
+        let (out, orphans) = empty_fast_in_roots(std::slice::from_ref(&bin), None, |_| Ok(()), || {});
+        assert!(out.report.all_done());
+        assert_eq!(out.report.deleted, 1);
+        assert_eq!(orphans, 1);
+        assert!(!bin.join("$RA1.txt").exists() && !bin.join("$IA1.txt").exists() && !bin.join("$IORPH.txt").exists());
+        assert!(bin.join("desktop.ini").exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn empty_verified_keeps_shell_fallback_contract_without_shell() {
+        let root = std::env::temp_dir().join(format!("rf-binnoshell-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let bin = root.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let r = bin.join("$RNS001.txt");
+        let i = bin.join("$INS001.txt");
+        std::fs::write(&r, b"ok").unwrap();
+        std::fs::write(&i, b"info").unwrap();
+        // With no shell window, the direct engine still deletes everything cleanly.
+        let out = crate::engine_guard::with_no_shell(|| {
+            delete_fast_in_roots(&[r.to_string_lossy().into_owned()], std::slice::from_ref(&bin), default_shell_fallback, || {})
+        });
+        assert!(out.report.all_done());
+        assert!(!r.exists() && !i.exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn fast_delete_handles_timeout_from_shell_fallback_as_unknown() {
+        let root = std::env::temp_dir().join(format!("rf-bintimeout-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let bin = root.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let r = bin.join("$RTO001.txt");
+        let i = bin.join("$ITO001.txt");
+        std::fs::write(&r, b"locked").unwrap();
+        std::fs::write(&i, b"info").unwrap();
+        use std::os::windows::fs::OpenOptionsExt;
+        let _guard = std::fs::OpenOptions::new().read(true).share_mode(0).open(&r).unwrap();
+        let out = delete_fast_in_roots(
+            &[r.to_string_lossy().into_owned()],
+            std::slice::from_ref(&bin),
+            |_| Err(anyhow::Error::new(rf_core::recycle_bin::TimedOut)),
+            || {},
+        );
+        assert!(out.report.unknown && !out.report.all_done());
+        assert_eq!((out.report.requested, out.report.deleted, out.report.left), (1, 0, 0));
+        assert_eq!(out.failed_keys, vec![rf_core::recycle_bin::key_of(&r.to_string_lossy())]);
+        drop(_guard);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     /// Issue 4722: on FAT and exFAT the bin's files stand in the bin's root, on NTFS in the user's own folder.
     #[test]
     fn a_fat_volume_keeps_its_bin_files_in_the_bin_root() {
