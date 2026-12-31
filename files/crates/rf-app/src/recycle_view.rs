@@ -134,6 +134,10 @@ pub struct RecycleView {
     load_gen: u64,
     /// Rejects obsolete search results, including those waiting for the previous sort to finish.
     arrange_gen: Arc<AtomicU64>,
+    /// Set when the bin folder watcher notices a change while a command is busy, so it runs afterwards.
+    pending_reload: bool,
+    /// True while a background reload keeps existing rows visible until the new snapshot is ready.
+    quiet_load: bool,
     /// The view takes the keyboard once, so Delete and Shift+Delete reach it (and not the folder list behind it).
     focus: FocusHandle,
     took_focus: bool,
@@ -155,7 +159,7 @@ pub struct RecycleView {
 /// `col` (`desc` = the other way round; names break ties).
 fn arrange(items: &Rows, query: &str, col: Col, desc: bool) -> Vec<usize> {
     let q = rf_core::entry::fold_case(query.trim());
-    let mut v: Vec<usize> = (0..items.len()).filter(|&i| matches(&items[i], &q)).collect();
+    let mut v: Vec<usize> = (0..items.slot_count()).filter(|&i| !items.is_hidden(i) && matches(&items[i], &q)).collect();
     v.sort_by(|&a, &b| {
         let (x, y) = (&items[a], &items[b]);
         let o = match col {
@@ -225,6 +229,9 @@ struct Rows {
     batches: Vec<Arc<[RecycleItem]>>,
     len: usize,
     total: u64,
+    /// Slots removed immediately when a delete starts (kept out of counts, totals, sorting and rendering
+    /// without copying immutable batches). Cleared only on reload or if a failed item comes back.
+    hidden: Arc<HashSet<usize>>,
 }
 
 impl Rows {
@@ -242,12 +249,144 @@ impl Rows {
         shown.extend((from..self.len).filter(|&i| matches(&self[i], &q)));
     }
 
-    fn len(&self) -> usize { self.len }
-    fn is_empty(&self) -> bool { self.len == 0 }
+    fn slot_count(&self) -> usize { self.len }
+    fn len(&self) -> usize { self.len.saturating_sub(self.hidden.len()) }
+    fn is_empty(&self) -> bool { self.len() == 0 }
+    fn is_hidden(&self, i: usize) -> bool { !self.hidden.is_empty() && self.hidden.contains(&i) }
+
+    fn hide(&mut self, indices: &[usize]) {
+        if indices.is_empty() {
+            return;
+        }
+        let hidden = Arc::make_mut(&mut self.hidden);
+        for &i in indices {
+            if i < self.len && hidden.insert(i) {
+                let size = self.batches[i / BATCH][i % BATCH].size;
+                self.total = self.total.saturating_sub(size);
+            }
+        }
+    }
+
+    fn unhide(&mut self, indices: &[usize]) {
+        if indices.is_empty() || self.hidden.is_empty() {
+            return;
+        }
+        let hidden = Arc::make_mut(&mut self.hidden);
+        for &i in indices {
+            if hidden.remove(&i) {
+                let size = self.batches[i / BATCH][i % BATCH].size;
+                self.total = self.total.saturating_add(size);
+            }
+        }
+    }
+
+    fn all_keys(&self) -> Vec<String> {
+        let mut keys = Vec::with_capacity(self.len());
+        for i in 0..self.len {
+            if !self.is_hidden(i) {
+                keys.push(self[i].parsing_path.clone());
+            }
+        }
+        keys
+    }
 
     fn get(&self, i: usize) -> Option<&RecycleItem> {
         self.batches.get(i / BATCH)?.get(i % BATCH)
     }
+}
+
+/// Removes `targets` from the visible list state immediately (items, order, groups, counts and totals),
+/// moving the selection to the next remaining row as Explorer does. Scroll is untouched.
+fn remove_from_view(
+    items: &mut Rows,
+    order: &mut Vec<usize>,
+    groups: &mut Groups,
+    selected: &mut HashSet<usize>,
+    anchor: &mut Option<usize>,
+    cursor: &mut Option<usize>,
+    targets: &[usize],
+) {
+    if targets.is_empty() {
+        return;
+    }
+    let removed: HashSet<usize> = targets.iter().copied().collect();
+    let first_pos = order.iter().position(|r| removed.contains(r)).unwrap_or(0);
+    items.hide(targets);
+    if groups.on() {
+        let mut rebuilt = Vec::new();
+        let mut n = 0;
+        while let Some((label, _, _)) = groups.heading(n) {
+            let kept: Vec<usize> = groups.items(n).iter().copied().filter(|r| !removed.contains(r)).collect();
+            if !kept.is_empty() {
+                rebuilt.push((label.to_string(), kept));
+            }
+            n += 1;
+        }
+        groups.set(rebuilt);
+        *order = groups.shown();
+    } else {
+        order.retain(|r| !removed.contains(r));
+    }
+    selected.clear();
+    if order.is_empty() {
+        *anchor = None;
+        *cursor = None;
+    } else {
+        let next = order[first_pos.min(order.len() - 1)];
+        selected.insert(next);
+        *anchor = Some(next);
+        *cursor = Some(next);
+    }
+}
+
+/// Brings back only the items that could not be deleted (or all of them when the outcome is unknown).
+fn restore_failed_rows(
+    items: &mut Rows,
+    order: &mut Vec<usize>,
+    selected: &mut HashSet<usize>,
+    removed: &[(usize, String)],
+    failed_keys: &HashSet<String>,
+    restore_all: bool,
+) -> Vec<usize> {
+    let restored: Vec<usize> = removed
+        .iter()
+        .filter(|(_, key)| restore_all || failed_keys.contains(key))
+        .map(|(idx, _)| *idx)
+        .collect();
+    if restored.is_empty() {
+        return restored;
+    }
+    items.unhide(&restored);
+    let present: HashSet<usize> = order.iter().copied().collect();
+    for &idx in &restored {
+        if !present.contains(&idx) {
+            order.push(idx);
+        }
+    }
+    *selected = restored.iter().copied().collect();
+    restored
+}
+
+/// Builds a compact [`Rows`] holding only the items from `saved` that failed to empty (or all when unknown).
+fn rows_of_failed(saved: &Rows, failed_keys: &HashSet<String>, restore_all: bool) -> Rows {
+    let mut out = Rows::default();
+    let mut chunk = Vec::new();
+    for i in 0..saved.slot_count() {
+        if saved.is_hidden(i) {
+            continue;
+        }
+        let it = &saved[i];
+        if restore_all || failed_keys.contains(&rf_core::recycle_bin::key_of(&it.parsing_path)) {
+            chunk.push(it.clone());
+            if chunk.len() >= BATCH {
+                out.push(std::mem::take(&mut chunk));
+            }
+        }
+    }
+    if !chunk.is_empty() {
+        out.push(chunk);
+    }
+    out
 }
 
 impl std::ops::Index<usize> for Rows {
@@ -303,6 +442,8 @@ impl RecycleView {
             cancel: None,
             load_gen: 0,
             arrange_gen: Arc::new(AtomicU64::new(0)),
+            pending_reload: false,
+            quiet_load: false,
             focus: cx.focus_handle(),
             took_focus: false,
             status: None,
@@ -343,8 +484,14 @@ impl RecycleView {
                 return;
             }
             while pokes.next().await.is_some() {
-                // (a command of this page reads the bin again itself when it is done)
-                if this.update(cx, |v, cx| if !v.activity.busy { v.reload(cx) }).is_err() {
+                // Remember notices arriving while busy so external changes show up right after the command finishes.
+                if this.update(cx, |v, cx| {
+                    if v.activity.busy {
+                        v.pending_reload = true;
+                    } else {
+                        v.reload_quiet(cx);
+                    }
+                }).is_err() {
                     return;
                 }
             }
@@ -365,6 +512,8 @@ impl RecycleView {
         // (an ordering still on its way is for rows that are gone now)
         self.arrange_gen.fetch_add(1, Ordering::Relaxed);
         self.activity.begin_load();
+        self.pending_reload = false;
+        self.quiet_load = false;
         self.incomplete = false;
         self.items = Rows::default();
         self.order.clear();
@@ -418,6 +567,97 @@ impl RecycleView {
             });
         }));
         cx.notify();
+    }
+
+    /// Re-reads the bin in the background while keeping the current rows, selection and scroll on screen
+    /// until the new snapshot is sorted and ready, avoiding a reload flash.
+    pub fn reload_quiet(&mut self, cx: &mut Context<Self>) {
+        if let Some(old) = self.cancel.take() {
+            old.store(true, Ordering::Relaxed);
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.cancel = Some(Arc::clone(&cancel));
+        self.load_gen += 1;
+        let reading = self.load_gen;
+        self.pending_reload = false;
+        self.quiet_load = true;
+        self.activity.loading = true;
+        let (query, sort, group) = (self.query(cx), self.sort, self.group);
+        let bg_query = query.clone();
+        let work = cx.background_spawn(async move {
+            let mut staging = Rows::default();
+            let result = rf_win::recycle::load_records(BATCH, &|| cancel.load(Ordering::Relaxed), &mut |batch| {
+                staging.push(batch);
+            });
+            let (order, groups) = if result.is_ok() && !cancel.load(Ordering::Relaxed) {
+                let order = arrange(&staging, &bg_query, sort.0, sort.1);
+                let groups = arrange_groups(&staging, &order, group);
+                (order, groups)
+            } else {
+                (Vec::new(), Vec::new())
+            };
+            (result, staging, order, groups)
+        });
+        self._task = Some(cx.spawn(async move |this, cx| {
+            let (result, staging, order, groups) = work.await;
+            let _ = this.update(cx, |v, cx| {
+                if v.load_gen != reading {
+                    return;
+                }
+                v.activity.loading = false;
+                v.quiet_load = false;
+                if v.activity.busy {
+                    v.pending_reload = true;
+                    return;
+                }
+                let complete = match result {
+                    Ok(report) => {
+                        if report.skipped + report.errors > 0 {
+                            log::warn!("recycle bin: {} invalid pairs, {} read errors", report.skipped, report.errors);
+                        }
+                        report.errors == 0
+                    }
+                    Err(e) => {
+                        log::warn!("recycle bin: {e:#}");
+                        v.incomplete = true;
+                        cx.notify();
+                        return;
+                    }
+                };
+                let old_sel_keys: HashSet<String> = v
+                    .selected
+                    .iter()
+                    .filter_map(|&i| v.items.get(i))
+                    .map(|it| rf_core::recycle_bin::key_of(&it.parsing_path))
+                    .collect();
+                v.items = staging;
+                v.incomplete = !complete;
+                if complete || !v.items.is_empty() {
+                    crate::workspace::set_recycle_full(!v.items.is_empty(), cx);
+                }
+                if v.query(cx) == query && v.sort == sort && v.group == group {
+                    v.arrange_gen.fetch_add(1, Ordering::Relaxed);
+                    v.activity.arranging = false;
+                    v.order = order;
+                    if !groups.is_empty() {
+                        v.groups.set(groups);
+                        v.show_groups();
+                    } else {
+                        v.groups.set(Vec::new());
+                    }
+                    let shown: HashSet<usize> = v.order.iter().copied().collect();
+                    v.selected = shown
+                        .into_iter()
+                        .filter(|&i| old_sel_keys.contains(&rf_core::recycle_bin::key_of(&v.items[i].parsing_path)))
+                        .collect();
+                    v.reset_gesture();
+                } else {
+                    v.selected.clear();
+                    v.rearrange(false, cx);
+                }
+                cx.notify();
+            });
+        }));
     }
 
     fn reset_gesture(&mut self) {
@@ -850,23 +1090,57 @@ impl RecycleView {
                 if v.activity.blocked() {
                     return;
                 }
-                v.status = None;
+                // Snapshot by Arc clones only so clearing the view stays instant even on huge bins.
+                let saved_items = v.items.clone();
+                v.arrange_gen.fetch_add(1, Ordering::Relaxed);
+                v.activity.arranging = false;
+                v.items = Rows::default();
+                v.order.clear();
+                v.groups.set(Vec::new());
+                v.selected.clear();
+                v.reset_gesture();
+                v.status = Some((format!("{}…", t!("Siliniyor")), false));
                 v.activity.busy = true;
-                // (asked already: no Windows dialog, no progress window; verify counts before/after off the UI thread, issue 5160)
+                v.pending_reload = false;
                 let work = cx.background_spawn(async move {
                     rf_win::shell::ensure_com();
-                    rf_win::recycle::empty_verified(false)
+                    let keys = saved_items.all_keys();
+                    let outcome = rf_win::recycle::empty_bin_for_keys(&keys);
+                    (saved_items, outcome)
                 });
                 let me = cx.entity().downgrade();
                 cx.spawn(async move |_, cx| {
-                    let report = work.await;
-                    if !report.all_done() {
-                        log::warn!("recycle empty: before {}, deleted {}, left {}, unknown {}, error {:?}", report.before, report.deleted, report.left, report.unknown, report.error);
+                    let (saved_items, outcome) = work.await;
+                    let empty_report = rf_core::recycle_bin::EmptyReport {
+                        before: outcome.report.requested as u64,
+                        deleted: outcome.report.deleted as u64,
+                        left: outcome.report.left as u64,
+                        error: outcome.report.error.clone(),
+                        unknown: outcome.report.unknown,
+                    };
+                    if !empty_report.all_done() {
+                        log::warn!("recycle empty: before {}, deleted {}, left {}, unknown {}, error {:?}", empty_report.before, empty_report.deleted, empty_report.left, empty_report.unknown, empty_report.error);
                     }
                     let _ = me.update(cx, |v, cx| {
                         v.activity.busy = false;
-                        v.status = recycle_text::empty_status(&report);
-                        v.reload(cx);
+                        v.status = recycle_text::empty_status(&empty_report);
+                        let need_restore = outcome.report.unknown || !outcome.failed_keys.is_empty();
+                        if need_restore {
+                            let failed_set: HashSet<String> = outcome.failed_keys.iter().cloned().collect();
+                            let restored = rows_of_failed(&saved_items, &failed_set, outcome.report.unknown);
+                            v.order = (0..restored.slot_count()).collect();
+                            v.selected = v.order.iter().copied().collect();
+                            v.items = restored;
+                        }
+                        if !outcome.report.unknown {
+                            crate::workspace::set_recycle_full(!v.items.is_empty(), cx);
+                        }
+                        if std::mem::take(&mut v.pending_reload) || outcome.report.unknown || outcome.report.collateral > 0 {
+                            v.reload_quiet(cx);
+                        } else if need_restore {
+                            v.rearrange(false, cx);
+                        }
+                        cx.notify();
                     });
                 })
                 .detach();
@@ -897,7 +1171,7 @@ impl RecycleView {
         }
         let facts = rf_core::recycle_bin::delete_facts(rows.iter().map(|&i| (self.items[i].is_dir, self.items[i].size)));
         let name = (rows.len() == 1).then(|| self.items[rows[0]].name.clone());
-        let keys: Vec<String> = rows.iter().map(|&i| self.items[i].parsing_path.clone()).collect();
+        let pairs: Vec<(usize, String)> = rows.iter().map(|&i| (i, self.items[i].parsing_path.clone())).collect();
         let reading = self.load_gen;
         let query = self.query(cx);
         let me = cx.entity().downgrade();
@@ -913,7 +1187,7 @@ impl RecycleView {
                         if v.activity.busy || v.load_gen != reading || v.query(cx) != query {
                             return Err(t!("Liste değişti. Öğeleri yeniden seçin.").to_string());
                         }
-                        v.delete_now(keys.clone(), cx);
+                        v.delete_now(pairs.clone(), cx);
                         Ok(())
                     }).unwrap_or(Ok(()))
                 }),
@@ -924,21 +1198,61 @@ impl RecycleView {
         );
     }
 
-    /// The deletion itself, off the UI thread; the list is read again and the status line says what happened (counted from the
-    /// bin's listing before and after, not from the shell's answer alone).
-    fn delete_now(&mut self, keys: Vec<String>, cx: &mut Context<Self>) {
+    /// Removes the confirmed rows immediately, then deletes them off the UI thread with the fast
+    /// direct engine (falling back to the shell only for what remains). Only failed items come back.
+    fn delete_now(&mut self, pairs: Vec<(usize, String)>, cx: &mut Context<Self>) {
+        let valid_pairs: Vec<(usize, String)> = pairs
+            .into_iter()
+            .filter(|(i, path)| self.items.get(*i).is_some_and(|it| !self.items.is_hidden(*i) && it.parsing_path == *path))
+            .collect();
+        let targets: Vec<usize> = valid_pairs.iter().map(|(i, _)| *i).collect();
+        let keys: Vec<String> = valid_pairs.iter().map(|(_, path)| path.clone()).collect();
+        let removed_entries: Vec<(usize, String)> = valid_pairs
+            .into_iter()
+            .map(|(i, path)| (i, rf_core::recycle_bin::key_of(&path)))
+            .collect();
+
+        // Invalidate any in-flight sort that saw these rows before they were hidden.
+        self.arrange_gen.fetch_add(1, Ordering::Relaxed);
+        self.activity.arranging = false;
+        remove_from_view(&mut self.items, &mut self.order, &mut self.groups, &mut self.selected, &mut self.anchor, &mut self.cursor, &targets);
+        self.sweep = None;
+        self.drag_from = None;
+        self.band = None;
         self.activity.busy = true;
-        self.status = None;
-        let work = cx.background_spawn(async move { rf_core::recycle_bin::delete_through(&rf_win::recycle::ShellBin::new(&keys), &keys) });
+        self.pending_reload = false;
+        self.status = Some((format!("{}…", t!("Siliniyor")), false));
+        let work = cx.background_spawn(async move {
+            rf_win::shell::ensure_com();
+            rf_win::recycle::delete_fast(&keys)
+        });
         cx.spawn(async move |this, cx| {
-            let report = work.await;
+            let outcome = work.await;
+            let report = &outcome.report;
             if report.error.is_some() || report.collateral > 0 {
                 log::warn!("recycle delete: requested {}, deleted {}, left {}, collateral {}, error {:?}", report.requested, report.deleted, report.left, report.collateral, report.error);
             }
             let _ = this.update(cx, |v, cx| {
                 v.activity.busy = false;
-                v.status = Some(recycle_text::delete_status(&report));
-                v.reload(cx);
+                let failed_set: HashSet<String> = outcome.failed_keys.iter().cloned().collect();
+                let restored = restore_failed_rows(
+                    &mut v.items,
+                    &mut v.order,
+                    &mut v.selected,
+                    &removed_entries,
+                    &failed_set,
+                    outcome.report.unknown,
+                );
+                v.status = Some(recycle_text::delete_status(&outcome.report));
+                if !outcome.report.unknown {
+                    crate::workspace::set_recycle_full(!v.items.is_empty(), cx);
+                }
+                if std::mem::take(&mut v.pending_reload) || outcome.report.unknown || outcome.report.collateral > 0 {
+                    v.reload_quiet(cx);
+                } else if !restored.is_empty() {
+                    v.rearrange(false, cx);
+                }
+                cx.notify();
             });
         })
         .detach();
@@ -1372,7 +1686,7 @@ impl Render for RecycleView {
                 button("rb-settings", L::Settings, t!("Ayarlar"), true, &p).on_click(cx.listener(|this, _, window, cx| this.open_settings(window, cx))),
             ));
 
-        let body: AnyElement = if (self.activity.loading && self.items.is_empty()) || (self.activity.arranging && matching == 0) {
+        let body: AnyElement = if (self.activity.loading && self.items.is_empty() && !self.quiet_load) || (self.activity.arranging && matching == 0) {
             div().p_6().text_sm().text_color(p.text_secondary).child(t!("Yükleniyor…")).into_any_element()
         } else if self.items.is_empty() && self.incomplete {
             div().p_6().text_sm().text_color(p.text_secondary).child(t!("Geri Dönüşüm Kutusu'nun tamamı okunamadı")).into_any_element()
@@ -1685,6 +1999,121 @@ mod tests {
 
     fn item(name: &str, from: &str, deleted_ms: i64, size: u64) -> RecycleItem {
         RecycleItem { name: name.into(), original_location: from.into(), deleted_ms, size, parsing_path: String::new(), is_dir: false }
+    }
+
+    #[test]
+    fn removing_rows_updates_order_groups_totals_and_moves_selection_like_explorer() {
+        use super::{Groups, Rows, remove_from_view};
+        use std::collections::HashSet;
+
+        let make = |name: &str, path: &str, size: u64| {
+            let mut it = item(name, r"C:\", 100, size);
+            it.parsing_path = path.into();
+            it
+        };
+
+        // Plain list: middle, contiguous block, last row, all rows.
+        let mut items = Rows::default();
+        items.push(vec![
+            make("a.txt", r"C:\bin\$Ra", 10),
+            make("b.txt", r"C:\bin\$Rb", 20),
+            make("c.txt", r"C:\bin\$Rc", 30),
+            make("d.txt", r"C:\bin\$Rd", 40),
+        ]);
+        let mut order = vec![0, 1, 2, 3];
+        let mut groups = Groups::default();
+        let mut selected: HashSet<usize> = [1].into_iter().collect();
+        let (mut anchor, mut cursor) = (Some(1), Some(1));
+
+        // Remove middle (b -> index 1): c (index 2) moves into its place and is selected.
+        remove_from_view(&mut items, &mut order, &mut groups, &mut selected, &mut anchor, &mut cursor, &[1]);
+        assert_eq!(order, vec![0, 2, 3]);
+        assert_eq!(items.len(), 3);
+        assert_eq!(items.total, 80);
+        assert_eq!(selected, HashSet::from([2]));
+        assert_eq!((anchor, cursor), (Some(2), Some(2)));
+
+        // Remove last (d -> index 3): c (index 2) becomes the new last and is selected.
+        remove_from_view(&mut items, &mut order, &mut groups, &mut selected, &mut anchor, &mut cursor, &[3]);
+        assert_eq!(order, vec![0, 2]);
+        assert_eq!(items.len(), 2);
+        assert_eq!(items.total, 40);
+        assert_eq!(selected, HashSet::from([2]));
+
+        // Remove remaining all: selection clears.
+        remove_from_view(&mut items, &mut order, &mut groups, &mut selected, &mut anchor, &mut cursor, &[0, 2]);
+        assert!(order.is_empty() && items.is_empty() && items.total == 0);
+        assert!(selected.is_empty() && anchor.is_none() && cursor.is_none());
+
+        // Grouped list: emptied group disappears, folded group stays folded and intact.
+        let mut g_items = Rows::default();
+        g_items.push(vec![
+            make("a.txt", r"C:\bin\$Ra", 5),
+            make("b.pdf", r"C:\bin\$Rb", 15),
+            make("c.pdf", r"C:\bin\$Rc", 25),
+        ]);
+        let mut groups = Groups::default();
+        groups.set(vec![("TXT".into(), vec![0]), ("PDF".into(), vec![1, 2])]);
+        groups.fold(1, true);
+        let mut g_order = groups.shown();
+        let mut g_sel = HashSet::from([0]);
+        let (mut g_anc, mut g_cur) = (Some(0), Some(0));
+        remove_from_view(&mut g_items, &mut g_order, &mut groups, &mut g_sel, &mut g_anc, &mut g_cur, &[0]);
+        assert_eq!(groups.heading(0), Some(("PDF", 2, true)), "empty TXT group removed, PDF stays folded");
+        assert!(g_order.is_empty(), "folded PDF stays hidden");
+        assert_eq!(g_items.len(), 2);
+        assert_eq!(g_items.total, 40);
+        assert!(g_sel.is_empty());
+    }
+
+    #[test]
+    fn restoring_failed_rows_brings_back_only_what_failed_and_arrange_skips_hidden() {
+        use super::{Col, Groups, Rows, arrange, remove_from_view, restore_failed_rows, rows_of_failed};
+        use std::collections::HashSet;
+
+        let make = |name: &str, path: &str, size: u64| {
+            let mut it = item(name, r"C:\", 100, size);
+            it.parsing_path = path.into();
+            it
+        };
+        let mut items = Rows::default();
+        items.push(vec![
+            make("ok.txt", r"C:\bin\$Rok", 10),
+            make("stuck.txt", r"C:\bin\$Rstuck", 20),
+            make("keep.txt", r"C:\bin\$Rkeep", 30),
+        ]);
+        let mut order = vec![0, 1, 2];
+        let mut groups = Groups::default();
+        let mut selected = HashSet::from([0, 1]);
+        let (mut anchor, mut cursor) = (Some(0), Some(1));
+        remove_from_view(&mut items, &mut order, &mut groups, &mut selected, &mut anchor, &mut cursor, &[0, 1]);
+        assert_eq!(order, vec![2]);
+        assert_eq!(items.total, 30);
+        // Sorting while deleting must never resurrect hidden items.
+        assert_eq!(arrange(&items, "", Col::Name, false), vec![2]);
+
+        let removed = vec![
+            (0, rf_core::recycle_bin::key_of(r"C:\bin\$Rok")),
+            (1, rf_core::recycle_bin::key_of(r"C:\bin\$Rstuck")),
+        ];
+        let failed = HashSet::from([rf_core::recycle_bin::key_of(r"C:\bin\$Rstuck")]);
+        let restored = restore_failed_rows(&mut items, &mut order, &mut selected, &removed, &failed, false);
+        assert_eq!(restored, vec![1]);
+        assert_eq!(items.len(), 2);
+        assert_eq!(items.total, 50);
+        assert_eq!(selected, HashSet::from([1]));
+        assert_eq!(arrange(&items, "", Col::Name, false), vec![2, 1]);
+
+        // Empty recovery builds compact Rows containing only failed items.
+        let mut saved = Rows::default();
+        saved.push(vec![
+            make("ok.txt", r"C:\bin\$Rok", 10),
+            make("stuck.txt", r"C:\bin\$Rstuck", 20),
+        ]);
+        let recovered = rows_of_failed(&saved, &failed, false);
+        assert_eq!(recovered.len(), 1);
+        assert_eq!(recovered.total, 20);
+        assert_eq!(recovered[0].name, "stuck.txt");
     }
 
     #[test]
