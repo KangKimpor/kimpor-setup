@@ -42,7 +42,7 @@ The user found the blue tinted chips with a blue outline cheap and asked to foll
 | Settings group `finder_group` | #29292B | #F5F5F7 |
 | Hover on content `finder_hover` | #2B2B2D | #F1F1F3 |
 | Behind a selected icon `finder_picked` | #3F3F43 | #DCDCE0 |
-| Every other list row `finder_stripe` | #242426 | #F6F6F8 |
+| Every other list row `finder_stripe`, only with `alternating_rows` on (off by default) | #242426 | #F6F6F8 |
 | Selected sidebar row `finder_pill` | white 13 % | black 9 % |
 | Selection with focus `finder_selection` | #0A6CF0, white text | the same |
 | Item counts | #7F9DFF | #3458C8 |
@@ -56,8 +56,8 @@ Steps of 4 px (2 inside a control). What belongs on a line is on it to the pixel
 
 - **Left and right edge of the content: 20.** The back capsule, section titles and hairlines, list rows, the search bar, settings groups and the
   path all start there, and end 20 before the right edge.
-- **Toolbar**: 48 high, every control 32 high and centred on one line. 8 between controls, 20 at the left and right edges.
-  The tab row above it is 44 high and holds the caption buttons (46 wide and as high as the tab row) and the sidebar's toggle.
+- **Toolbar**: 42 high, every control 32 high and centred on one line. 8 between controls, 20 at the left and right edges.
+  The tab row above it is 40 high and holds the caption buttons (46 wide and as high as the tab row) and the sidebar's toggle.
 - **Sidebar**: 220 wide, rows inset 10, their content inset another 10: icons and headings all start at 20, text at 46 (20 px icons: 48). 16 above a
   heading, 6 under it, no gap between rows. Icon, text and count are centred on the row's middle.
 - **Icon view**: columns of 120, spread so that the first starts at 20 and the last ends 20 before the edge, 12 between rows. In a tile, all centred on
@@ -76,7 +76,7 @@ Steps of 4 px (2 inside a control). What belongs on a line is on it to the pixel
    *Tags* when there are any. Headings 11.5 px, regular weight, tertiary. Rows 30 high, medium weight, 18 px two-tone icons in the
    text colour (`glass-assets/sidebar`), never coloured. The selected row is a grey fill without an outline. No pin glyphs, dividers or
    accent bar. The folder tree is off by default. Settings is the last row.
-2. **One toolbar** under the tab row, 48 high: back and forward in one capsule with a hairline between, the breadcrumb address
+2. **One toolbar** under the tab row, 42 high: back and forward in one capsule with a hairline between, the breadcrumb address
    track (32 high, `finder_track`, radius 8) filling the room to the view buttons, then on the right a capsule with the views (icons,
    list, columns, gallery), a round "more" button with everything else the command bar had (new, cut, copy, paste, rename, delete,
    share, tags, sort, group, filter, preview, terminal…), and a round search button that opens into a field. In the breadcrumb: PC icon ›
@@ -85,9 +85,9 @@ Steps of 4 px (2 inside a control). What belongs on a line is on it to the pixel
    without a path show icon + name; a hosted Settings page keeps its plain 16 px semibold title. Clicking the empty part of the track,
    Ctrl+L or Alt+D turns it into the text field with the full path selected; Esc or leaving brings the breadcrumb back. When narrow,
    the views move into "more". With vertical tabs (no top tab row), the toolbar holds the Windows caption buttons instead.
-3. **Tab row on top**, always shown (also with one tab) when tabs are horizontal: the window's title bar, 44 high, starting at the
-   content's left edge while the sidebar stays full height. Tabs sit left aligned, equal width up to 240 px, shrinking then scrolling
-   when many, with a round 28 px "+" button directly after the last tab, empty space that drags the window (double-click maximises),
+3. **Tab row on top**, always shown (also with one tab) when tabs are horizontal: the window's title bar, 40 high, starting at the
+   content's left edge while the sidebar stays full height. Tabs sit left aligned, each as wide as its name needs (96 to 220 px, measured
+   semibold so that becoming active moves nothing), shrinking then scrolling when many, with a round 28 px "+" button directly after the last tab, empty space that drags the window (double-click maximises),
    and the Windows caption buttons at the top right. Each tab has a small two-tone folder/home icon at the left, name left aligned,
    and a close button at the right (visible on the active and hovered tab). The selected tab has solid `finder_segment` fill and
    semibold text; inactive tabs are plain with `finder_hover` on hover and a hairline between adjacent plain ones. Pinned tabs keep
@@ -101,11 +101,13 @@ Steps of 4 px (2 inside a control). What belongs on a line is on it to the pixel
    removable places. Hover is `finder_hover` behind the icon; a hovered folder opens (`folder-open.svg`), its paper sliding up in about
    160 ms, at once with animations off. **Selection as in Finder**: `finder_picked` behind the icon only, and the name in a small
    rounded label of the full accent with white text; both grey when the window has no focus. **Downloads is grouped by date** (Today, Yesterday, Previous 7 Days, Previous 30 Days, then months) in the active global view, other
-   folders are not, unless the user groups them. A section title is 13.5 px semibold, secondary, with a hairline under it, no box.
-6. **List view** as in Finder: headers 11 px, rows 28, every other row `finder_stripe`, the selected row the full accent with white
+   folders are not, unless the user groups them. A section title is 12.5 px semibold, secondary, with no hairline and no box.
+6. **List view** is flat: headers 11 px, rows 28, names in regular weight, no stripes and no rules between rows or groups, the selected row the full accent with white
    text (grey without focus), radius 6, hover barely lighter. Size shows "--" for a folder instead of "Calculate size" (still in the context menu). No outer card: content meets the window's edges.
    **Folder icons** are yellow `assets/finder/folder.svg` (`folder-open.svg` on hover/drag-over) for plain folders in every view. Folders with their own icon keep it.
 7. The **preview pane** is off by default.
+   **Gallery** is a grid of equal cells by month: the whole picture, never cropped and never larger than its own pixels, on a quiet 4:3
+   tile, its name and date under it. (The Photos view of an ordinary folder keeps its justified rows.)
 8. **Existing installs** get the new look once, through markers in `Settings::migrate`: Explorer look off, tree
    off, preview off, Acrylic (`finder_layout_migrated`), and Details as the default view (`details_default_migrated`). A later choice by the user stays.
 
@@ -118,12 +120,12 @@ Steps of 4 px (2 inside a control). What belongs on a line is on it to the pixel
 
 ## B. Settings
 
-1. A Settings tab replaces the file sidebar: only one sidebar is on the screen. It has **five pages** and no search field:
-   **General, Appearance, Files, Shortcuts, About**. Rows are 28 high with 20 px full-colour icons (`rf-app/assets/settings`:
-   solid white glyph on a gradient tile; General uses `system.svg`). The selected row is a grey fill without an outline.
+1. Settings opens in the main area and the file sidebar stays as it is. Its **five pages**, no search field, are one segmented
+   control that stays at the top of the main area: **General, Appearance, Files, Shortcuts, About**, with 16 px full-colour icons (`rf-app/assets/settings`:
+   solid white glyph on a gradient tile; General uses `system.svg`). The chosen page is a solid raised segment; changing the page changes only what is under it.
    No Overview, no "Most asked", no "Features", no "Recently changed", no filter control, no sub-pages, no chevrons to other
    pages, and no "N settings changed" links. Settings opens on General.
-2. The page is one centred column, at most 720 wide, with back/forward and the page's name in the toolbar.
+2. The page is one centred column, at most 720 wide, with back/forward and "Settings" in the toolbar.
 3. Rows stand together in **one rounded group per section**: 44 high at least, a hairline between them starting at
    the text, title left, control right, at most one optional short grey 11 px line under the title. No icon per row, no box per row.
    Section titles are 13 px semibold above the group.
@@ -142,6 +144,12 @@ Steps of 4 px (2 inside a control). What belongs on a line is on it to the pixel
    Export settings…, Import settings…, and Reset all settings…. Every other setting keeps its field, default, loading/saving and
    behaviour in `rf-settings` with no row here. Old addresses, links and notices resolve to the closest of the five pages;
    context-menu hidden commands remain reachable from the context menu itself when any command is hidden.
+
+## C. Recycle Bin
+
+Deleting for good and emptying take the rows away as soon as they are confirmed; the work goes on behind, and only what could not be
+deleted comes back, with the reason. Our own engine removes the item's data, then its record, only inside this user's own bin
+folders; what it cannot remove goes to the shell (which may ask for administrator rights).
 
 ## Open and Save windows
 
