@@ -63,7 +63,7 @@ fn start() -> Result<()> {
     Ok(())
 }
 
-fn stop() -> Result<()> {
+pub(crate) fn stop() -> Result<()> {
     let Some(window) = dock_window() else { return Ok(()) };
     unsafe { PostMessageW(Some(window), WM_CLOSE, WPARAM(0), LPARAM(0)) }.context("ask the Dock to quit")?;
     let deadline = Instant::now() + WAIT_LIMIT;

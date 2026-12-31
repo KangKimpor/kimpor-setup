@@ -53,6 +53,7 @@ pub fn applies_update_at_start(first_arg: Option<&str>, packaged: bool, pending:
 
 /// First thing in `main`: Velopack's install / update / uninstall hooks run here and exit.
 pub fn startup() {
+    crate::self_update::at_start();
     if std::env::var_os("RUSTYFILES_CONFIG_DIR").is_some() {
         return;
     }
@@ -278,7 +279,7 @@ pub fn state() -> State {
     STATE.lock().unwrap().clone().unwrap_or(State::Idle)
 }
 
-fn set(s: State) {
+pub(crate) fn set(s: State) {
     if matches!(s, State::Ready(_)) && !matches!(state(), State::Ready(_)) {
         *READY_SINCE.lock().unwrap() = Some(std::time::Instant::now());
     }
@@ -555,6 +556,9 @@ fn check_with(download: bool, quiet: bool) {
         }
         return;
     }
+    if crate::self_update::usable() {
+        return crate::self_update::check(download, quiet);
+    }
     let Some(um) = manager() else {
         set(State::NotInstalled);
         return;
@@ -636,6 +640,9 @@ pub fn download_available() {
     if std::env::var_os("RUSTYFILES_FAKE_UPDATE").is_some() {
         return fake_download();
     }
+    if crate::self_update::usable() {
+        return crate::self_update::download_available();
+    }
     let kept = AVAILABLE.lock().unwrap_or_else(|p| p.into_inner()).take();
     match (kept, manager()) {
         (Some(info), Some(um)) => fetch(&um, info),
@@ -691,16 +698,24 @@ pub fn spawn_checks(cx: &mut gpui::App, changed: impl Fn(&mut gpui::App) + 'stat
         log::info!("store edition: package {}", rf_win::package::full_name().unwrap_or_default());
         set(State::Store);
     }
-    if std::env::var_os("RUSTYFILES_CONFIG_DIR").is_some() && !fake {
+    // the one-file program (`self_update`); not an Open/Save window or another side process, which comes and goes
+    let own = !fake && crate::self_update::usable();
+    if own {
+        if crate::background::side_process() || crate::background::one_shot() {
+            return;
+        }
+        crate::self_update::started();
+    }
+    if std::env::var_os("RUSTYFILES_CONFIG_DIR").is_some() && !fake && !own {
         return;
     }
     // Standalone / Kimpor's Files bundled builds are not installed via Velopack: keep update checks quietly disabled.
-    if !fake && !rf_win::package::is_packaged() && manager().is_none() {
+    if !fake && !own && !rf_win::package::is_packaged() && manager().is_none() {
         set(State::NotInstalled);
         return;
     }
     cx.spawn(async move |cx| {
-        let mut wait = Duration::from_secs(if fake { 2 } else { 30 });
+        let mut wait = Duration::from_secs(if fake { 2 } else if own { crate::self_update::first_look() } else { 30 });
         loop {
             cx.background_executor().timer(wait).await;
             // a file manager stays open for days: a long gap meant releases waited a day to arrive
@@ -756,6 +771,15 @@ pub fn restart_to_update() {
     // (inside a package the new version would land in the package's private folder: see `applies_update_at_start`)
     if let Some(package) = rf_win::package::full_name() {
         log::warn!("update: not applied, this process runs inside the package {package}");
+        return;
+    }
+    if crate::self_update::usable() {
+        rf_win::single_instance::send_to(&crate::look::ipc::app_name(), &crate::look::ipc::Msg::Quit.encode());
+        let dock = crate::settings::Settings::load_readonly().is_some_and(|s| s.kimpor_dock_enabled);
+        if let Err(e) = crate::self_update::restart(dock) {
+            log::warn!("update: not applied: {e}");
+            set(State::Failed(e));
+        }
         return;
     }
     let Some(um) = manager() else { return };

@@ -89,6 +89,11 @@ the wider Windows search. Files uses a Finder-style sidebar and tabs, with the s
 Its settings live in `%LOCALAPPDATA%\KimporsDock\Files`. It closes with the last window once
 file operations finish. Background mode and automatic DirectLook startup are off by default.
 
+Files updates itself: it looks for a new version every two hours, downloads it in the background and installs it the next time
+Files starts, or at once with **Restart and update**. If a new version does not start, the old one is put back. Turn it off or
+look by hand in **Settings → About**. Versions come from the public
+[kimpors-files-downloads](https://github.com/KangKimpor/kimpors-files-downloads) repository, which has the program and no code.
+
 The [MIT license](files/LICENSE) and [third-party notices](files/THIRD-PARTY-NOTICES.md) are available
 in **Settings → About**.
 
@@ -101,6 +106,10 @@ Run `./build-bundle.ps1` from PowerShell to produce `dist\kimporfiles.exe` with 
 dialog helper built in. Each successful build clears the other entries in `dist`. Use `-Fast` for the
 Files development profile. The Dock executable and optional Open/Save helper are also copied to
 `target\bundle` for `set-default-files.ps1`. Pass `-NoDialogs` to skip building and embedding the helper.
+
+To publish a version, raise it in `Cargo.toml` and `files/Cargo.toml`, commit, build, and run
+`./publish-release.ps1 -Notes notes.md` (`-DryRun` only checks). Every copy of Files finds it from there.
+
 For the Dock alone, run
 
 ```

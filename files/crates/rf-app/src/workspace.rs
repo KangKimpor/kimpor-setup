@@ -59,6 +59,12 @@ mod drive_picker;
 mod bookmarks_bar;
 mod finder_toolbar;
 
+/// The thin edge of what follows the pointer in a drag: neutral in the Finder look, which has no accent outlines, the accent in the
+/// Explorer look.
+fn drag_ghost_edge(p: &Palette, cx: &App) -> Hsla {
+    if cx.global::<crate::settings::Settings>().windows_file_explorer_theme { p.accent } else { p.finder_edge() }
+}
+
 /// Payload while a pinned sidebar entry is dragged (reordering).
 #[derive(Clone)]
 struct PinDrag {
@@ -69,7 +75,7 @@ struct PinDrag {
 }
 
 impl Render for PinDrag {
-    fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = Palette::for_window(window);
         div()
             .px_3()
@@ -77,7 +83,7 @@ impl Render for PinDrag {
             .rounded(theme::RADIUS)
             .bg(p.card_bg)
             .border_1()
-            .border_color(p.accent)
+            .border_color(drag_ghost_edge(&p, cx))
             .text_sm()
             .text_color(p.text)
             .shadow_md()
@@ -102,9 +108,9 @@ struct RecyclePinDrag {
 }
 
 impl Render for RecyclePinDrag {
-    fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = Palette::for_window(window);
-        div().px_3().py_1p5().rounded(theme::RADIUS).bg(p.card_bg).border_1().border_color(p.accent)
+        div().px_3().py_1p5().rounded(theme::RADIUS).bg(p.card_bg).border_1().border_color(drag_ghost_edge(&p, cx))
             .text_sm().text_color(p.text).shadow_md().child(t!("Geri Dönüşüm Kutusu"))
     }
 }
@@ -143,8 +149,12 @@ struct TabDragPopupView {
 impl Render for TabDragPopupView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = Palette::for_window(window);
+        let finder = !cx.global::<crate::settings::Settings>().windows_file_explorer_theme;
         let centered = cx.global::<crate::settings::Settings>().tab_title_centered;
-        let leading: AnyElement = if self.windows_home {
+        let leading: AnyElement = if finder {
+            // (the icon of the tab in the strip, so the tab looks the same when it is lifted)
+            places::finder_sidebar_icon(self.icon, p.text, icon::SM)
+        } else if self.windows_home {
             crate::icons::windows_home_icon(icon::SM)
         } else {
             Icon::new(self.icon).size(icon::SM).text_color(p.accent).into_any_element()
@@ -156,11 +166,12 @@ impl Render for TabDragPopupView {
             .items_center()
             .when(self.pinned, |d| d.px(px(0.)).justify_center())
             .when(centered, |d| d.justify_center())
-            .rounded(theme::RADIUS)
-            .bg(p.tab_active)
+            .rounded(if finder { px(8.) } else { theme::RADIUS })
+            .bg(if finder { p.finder_segment() } else { p.tab_active })
             .border_1()
-            .border_color(p.accent)
+            .border_color(drag_ghost_edge(&p, cx))
             .text_sm()
+            .when(finder, |d| d.font_weight(FontWeight::SEMIBOLD))
             .text_color(p.text)
             .child(leading)
             .when(!self.pinned, |d| {

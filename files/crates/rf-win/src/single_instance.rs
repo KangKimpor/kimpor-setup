@@ -340,6 +340,21 @@ pub fn acquire(message: &str) -> Role {
     acquire_app(&instance_name(), message)
 }
 
+/// Whether an instance of `app` runs, without a word to it. (One this process may not look at counts too: it is there.)
+pub fn is_running(app: &str) -> bool {
+    let w = wide(&names_for(app).0);
+    // SAFETY: the name ends with a NUL; the handle is closed here.
+    unsafe {
+        match OpenMutexW(SYNCHRONIZATION_SYNCHRONIZE, false, PCWSTR(w.as_ptr())) {
+            Ok(h) => {
+                let _ = CloseHandle(h);
+                true
+            }
+            Err(e) => e.code() == windows::Win32::Foundation::ERROR_ACCESS_DENIED.to_hresult(),
+        }
+    }
+}
+
 /// "kimpors-files", or "kimpors-files-NAME" with `RUSTYFILES_INSTANCE=NAME`: a separate
 /// instance group that never forwards to, or receives from, an upstream rustyfiles installation.
 pub fn instance_name() -> String {

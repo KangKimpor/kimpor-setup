@@ -3740,7 +3740,8 @@ pub fn update_toast(p: &Palette, picker: bool, dismissed: Option<&str>) -> Optio
     let ver = v.clone();
     // an important fix (see `installer::IMPORTANT_MARK`): said so, in the danger colour, with a warning sign
     let important = crate::installer::is_important(&v);
-    let (edge, sign) = if important { (p.danger, L::TriangleAlert) } else { (p.accent, L::RefreshCw) };
+    let (edge, sign) = if important { (p.danger, L::TriangleAlert) } else { (p.finder_edge(), L::RefreshCw) };
+    let sign_color = if important { p.danger } else { p.accent };
     let (title, line) = if important {
         (t!("Önemli güncelleme: rustyfiles {v}").replace("{v}", &v), t!("Önemli düzeltmeler içeriyor. Şimdi yeniden başlatın.").to_string())
     } else {
@@ -3771,7 +3772,7 @@ pub fn update_toast(p: &Palette, picker: bool, dismissed: Option<&str>) -> Optio
                     // the pointer on the card is not on the row under it: no hover, no hover details from the list behind (user, 2026-12-04)
                     .occlude()
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .child(Icon::new(sign).size(icon::MD).text_color(edge))
+                    .child(Icon::new(sign).size(icon::MD).text_color(sign_color))
                     .child(
                         v_flex()
                             .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child(title))

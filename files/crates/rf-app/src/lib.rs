@@ -118,6 +118,8 @@ pub mod video_thumb;
 mod video_thumb_helper;
 #[cfg(windows)]
 mod installer;
+#[cfg(windows)]
+mod self_update;
 mod open_rules_page;
 mod ops;
 mod multi_rename;

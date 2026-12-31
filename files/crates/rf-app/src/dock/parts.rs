@@ -293,7 +293,7 @@ mod tests {
         // part of this story)
         let mut changed: Vec<&str> = mine
             .iter()
-            .filter(|(k, v)| baseline.get(k.as_str()) != Some(*v) && !["adaptive_offered", "background_offered", "details_default_migrated", "finder_layout_migrated", "flat_rows_migrated", "flight_offered", "seasonal_reset_done"].contains(&k.as_str()))
+            .filter(|(k, v)| baseline.get(k.as_str()) != Some(*v) && !["adaptive_offered", "auto_update_offered", "background_offered", "details_default_migrated", "finder_layout_migrated", "flat_rows_migrated", "flight_offered", "seasonal_reset_done"].contains(&k.as_str()))
             .map(|(k, _)| k.as_str())
             .collect();
         changed.sort_unstable();

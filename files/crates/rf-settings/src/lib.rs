@@ -1507,6 +1507,8 @@ pub struct Settings {
     pub details_default_migrated: bool,
     /// Alternating row stripes were turned off once for existing installs.
     pub flat_rows_migrated: bool,
+    /// Automatic updates were turned on once for installs from before Files could update itself.
+    pub auto_update_offered: bool,
     /// The one-time turn of "run in the background" to on for a file from before 1.2.0 (`migrate`) has been looked at.
     pub background_offered: bool,
     /// The one-time turn of `dock_minimize_flight` to on for an install from before it was the default (`migrate`) has been looked at.
@@ -2872,7 +2874,7 @@ impl Default for Settings {
             show_perf_info: false,
             notify_long_ops: true,
             sound_long_ops: false,
-            auto_update: false,
+            auto_update: true,
             beta_updates: UpdateChannel::Stable,
             dismissed_update: None,
             show_whats_new: false,
@@ -2900,6 +2902,7 @@ impl Default for Settings {
             finder_layout_migrated: false,
             details_default_migrated: false,
             flat_rows_migrated: false,
+            auto_update_offered: false,
             background_offered: false,
             flight_offered: false,
             background_notice_due: false,
@@ -3885,6 +3888,11 @@ impl Settings {
             }
             self.flat_rows_migrated = true;
         }
+        // Up to 0.3.0 this copy could not update itself and the switch was nowhere to be seen: the `false` in an older file is no choice.
+        if !self.auto_update_offered {
+            self.auto_update = true;
+            self.auto_update_offered = true;
+        }
         // Running in the background became a new install's default in 1.2.0, but a file from before keeps the `false` the old default
         // wrote into it, so nearly nobody who updated got the fast start, and the speed tests people shared showed the slow one. The file
         // cannot tell "never touched" from "turned off"; what can: before 1.2.0 the switch was off unless someone turned it on, so a
@@ -4068,6 +4076,14 @@ impl Settings {
         // next one carries the same changes again)
         crate::merge::save_tracked(&BASELINE, &p, mine, || toml::Table::try_from(Settings::default()).unwrap_or_default());
     }
+}
+
+#[cfg(test)]
+#[test]
+fn automatic_updates_are_turned_on_once_and_a_later_off_stays() {
+    assert!(Settings::default().auto_update);
+    assert!(Settings::parse_migrated("auto_update = false\n").unwrap().auto_update);
+    assert!(!Settings::parse_migrated("auto_update = false\nauto_update_offered = true\n").unwrap().auto_update);
 }
 
 #[cfg(test)]

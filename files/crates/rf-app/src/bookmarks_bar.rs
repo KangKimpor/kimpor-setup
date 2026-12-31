@@ -46,7 +46,7 @@ pub(super) struct BookmarkDrag {
 }
 
 impl Render for BookmarkDrag {
-    fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = Palette::for_window(window);
         let icon: AnyElement = match (&self.picture, self.folder, &self.target) {
             (Some(picture), _, _) => img(picture.clone()).size(px(16.)).flex_shrink_0().into_any_element(),
@@ -62,7 +62,7 @@ impl Render for BookmarkDrag {
             .rounded(theme::RADIUS_SM)
             .bg(p.card_bg)
             .border_1()
-            .border_color(p.accent)
+            .border_color(super::drag_ghost_edge(&p, cx))
             .shadow_md()
             .text_size(self.m.text)
             .text_color(p.text)

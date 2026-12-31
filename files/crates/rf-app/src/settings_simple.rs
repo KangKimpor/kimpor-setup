@@ -4,7 +4,7 @@
 //! `settings_cards` so nothing writes a setting in a second way. Every other setting keeps
 //! its stored value, default and behaviour in `rf-settings` without a UI row here.
 
-use gpui::{AnyElement, App, ClipboardItem, InteractiveElement as _, IntoElement as _, ParentElement, StatefulInteractiveElement as _, Styled, div, px};
+use gpui::{AnyElement, App, InteractiveElement as _, IntoElement as _, ParentElement, StatefulInteractiveElement as _, Styled, div, px};
 use rf_ui::tokens::icon;
 use rf_ui::{Icon, IconName as L, h_flex, v_flex};
 
@@ -12,7 +12,7 @@ use crate::i18n::{Lang, tx};
 use crate::settings::{self, AnimPref, ClickPref, DeletePref, Settings, StartupPref};
 use crate::settings_nav::Sub;
 use crate::settings_view::{
-    PickTarget, REPO_URL, SETTINGS_ROW_RADIUS, about_build_date, about_hero, about_info_row, about_licenses_row, accent_card, button, card, confirm_reset_all, danger_button, dropdown, hidden_commands_card, launch_window_control, link_row, open_url, pick_into, section, shell, shortcut_card, sub, sw, switch,
+    REPO_URL, SETTINGS_ROW_RADIUS, about_build_date, about_hero, about_info_row, about_licenses_row, accent_card, button, card, dropdown, hidden_commands_card, launch_window_control, link_row, open_url, section, shell, shortcut_card, sub, sw, switch, update_card,
 };
 use crate::t;
 use crate::theme::Palette;
@@ -378,28 +378,22 @@ fn about(p: &Palette, cx: &mut App) -> Vec<AnyElement> {
     let ver = crate::installer::version();
     let commit = env!("RUSTYFILES_COMMIT");
     let date = about_build_date(env!("RUSTYFILES_BUILT"));
-    let copy_text = if date.is_empty() {
-        format!("Kimpor's Files {ver} ({commit})")
-    } else {
-        format!("Kimpor's Files {ver} ({commit}, {date})")
-    };
     let hover_bg = p.finder_control();
+    let auto_update = cx.global::<Settings>().auto_update;
     vec![
         about_hero(p, &ver),
         about_info_row(p, t!("Sürüm"), ver),
         about_info_row(p, t!("Yapı"), commit.to_string()),
         about_info_row(p, t!("Tarih"), date),
-        shell(p)
-            .child(
-                h_flex()
-                    .min_h(px(44.))
-                    .px(px(16.))
-                    .py(px(10.))
-                    .items_center()
-                    .justify_end()
-                    .child(button("copy-ver", p, t!("Kopyala"), move |_, cx| cx.write_to_clipboard(ClipboardItem::new_string(copy_text.clone())))),
-            )
-            .into_any_element(),
+        div().h(px(0.)).into_any_element(),
+        update_card(p),
+        card(
+            p,
+            L::Download,
+            tx("Otomatik güncelle", "Update automatically"),
+            Some(tx("Yeni sürümler arka planda indirilir ve sonraki açılışta kurulur.", "New versions download in the background and install the next time Files starts.")),
+            sw("auto-upd", p, auto_update, |s, v| s.auto_update = v),
+        ),
         div().h(px(0.)).into_any_element(),
         link_row(p, "about-open-settings", L::FolderOpen, t!("Kayıt ve ayar klasörünü aç"), None, |_, cx| {
             if let Some(d) = settings::app_dir() {
@@ -425,34 +419,6 @@ fn about(p: &Palette, cx: &mut App) -> Vec<AnyElement> {
             )
             .into_any_element(),
         about_licenses_row(p, cx),
-        div().h(px(0.)).into_any_element(),
-        card(
-            p,
-            L::Upload,
-            tx("Ayarları dışa aktar", "Export settings"),
-            None,
-            button("export", p, tx("Dışa aktar…", "Export…"), |window, cx| {
-                pick_into(window, cx, t!("Ayarları dışa aktar"), PickTarget::Export)
-            }),
-        ),
-        card(
-            p,
-            L::Download,
-            tx("Ayarları içe aktar", "Import settings"),
-            None,
-            button("import", p, tx("İçe aktar…", "Import…"), |window, cx| {
-                pick_into(window, cx, t!("Ayarları içe aktar"), PickTarget::Import)
-            }),
-        ),
-        card(
-            p,
-            L::RotateCcw,
-            tx("Tüm ayarları sıfırla", "Reset all settings"),
-            None,
-            danger_button("reset-all", p, tx("Sıfırla…", "Reset…"), |window, cx| {
-                confirm_reset_all(window, cx)
-            }),
-        ),
     ]
 }
 

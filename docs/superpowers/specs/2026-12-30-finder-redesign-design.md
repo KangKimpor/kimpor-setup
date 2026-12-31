@@ -139,9 +139,9 @@ Steps of 4 px (2 inside a control). What belongs on a line is on it to the pixel
 7. **Files**: Show hidden items, Show file name extensions, Open items with a single click, Ask before deleting, Folder tree in
    the sidebar, and Preview pane. **Shortcuts**: the keyboard shortcut list/editor with its filter box (Ctrl+F focuses it on
    Shortcuts and is a no-op on the other four pages).
-8. **About**: app icon 96 px centred, name 24 px semibold, "Version 0.2.0" under it; a group with Version, Build, Date and Copy;
-   a group with Logs and Settings Folder, GitHub, and License and Third-Party Notices; and one small group at the end with
-   Export settings…, Import settings…, and Reset all settings…. Every other setting keeps its field, default, loading/saving and
+8. **About**: app icon 96 px centred, name 24 px semibold, "Version 0.2.0" under it; a group with Version, Build and Date;
+   a group with Logs and Settings Folder, GitHub, and License and Third-Party Notices. No Copy button and no export, import or
+   reset rows (removed on the user's word). Every other setting keeps its field, default, loading/saving and
    behaviour in `rf-settings` with no row here. Old addresses, links and notices resolve to the closest of the five pages;
    context-menu hidden commands remain reachable from the context menu itself when any command is hidden.
 
