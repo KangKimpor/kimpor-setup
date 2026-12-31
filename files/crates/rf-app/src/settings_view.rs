@@ -130,6 +130,8 @@ struct Ui {
     nav_hosted: bool,
     /// Focus handle for the Finder-look Settings page tab strip so Tab reaches it and Left/Right switch pages.
     tabs_focus: Option<FocusHandle>,
+    /// `pane_w` of each window: two windows can show Settings at different widths.
+    pane_ws: HashMap<gpui::WindowId, f32>,
     /// Cached per-category search hit counts matching `counts_key`, so `render_sidebar` and `render` share them.
     counts_key: Option<(String, Option<crate::settings_changed::Filter>, Option<Sub>, Lang)>,
     search_counts: Option<HashMap<nav::Cat, usize>>,
@@ -239,6 +241,17 @@ pub(crate) fn set_nav_hosted(hosted: bool, cx: &mut App) {
     if ui(cx).nav_hosted != hosted {
         ui(cx).nav_hosted = hosted;
     }
+}
+
+/// Whether the search button has something to search on the page shown (see [`focus_search`]).
+pub(crate) fn has_search(cx: &mut App) -> bool {
+    ui(cx).at.sub == Some(Sub::Shortcuts)
+}
+
+/// The row of page tabs of the Finder look, for the window's round of Tab.
+pub(crate) fn page_tabs_focus(cx: &mut App) -> Option<FocusHandle> {
+    let u = ui(cx);
+    u.tabs_focus.clone().filter(|_| u.nav_hosted)
 }
 
 pub(crate) fn focus_search(cx: &mut App) {
@@ -418,7 +431,7 @@ fn ui(cx: &mut App) -> &mut Ui {
             Some(p) => p.sub.map(|s| Place::sub(nav::simple_sub(s))).unwrap_or_else(|| nav::simple_place(p.cat)),
             None => Place::sub(Sub::WindowsExplorer),
         };
-        cx.set_global(Ui { at, query_now: String::new(), result_for: None, open: HashSet::new(), opened_by_switch: HashSet::new(), search: None, shortcut_box: None, shortcut_filter: ShortcutFilter::default(), hg_focus: Vec::new(), pane_w: 0.0, searched: None, link: None, focus_search: false, filter: None, filter_page: None, nav_hosted: false, tabs_focus: None, counts_key: None, search_counts: None });
+        cx.set_global(Ui { at, query_now: String::new(), result_for: None, open: HashSet::new(), opened_by_switch: HashSet::new(), search: None, shortcut_box: None, shortcut_filter: ShortcutFilter::default(), hg_focus: Vec::new(), pane_w: 0.0, searched: None, link: None, focus_search: false, filter: None, filter_page: None, nav_hosted: false, tabs_focus: None, pane_ws: HashMap::new(), counts_key: None, search_counts: None });
     }
     cx.global_mut::<Ui>()
 }
@@ -2458,7 +2471,8 @@ fn render_page_tabs(p: &Palette, at: Place, pane_w: f32, focus: &FocusHandle, wi
         .gap(px(SETTINGS_TAB_GAP))
         .rounded(px(8.))
         .bg(p.finder_track())
-        .when(focused, |d| {
+        // (a click takes the focus too, but only the keyboard needs to see where it is)
+        .when(focused && window.last_input_was_keyboard(), |d| {
             d.shadow(vec![BoxShadow {
                 color: p.accent,
                 offset: point(px(0.), px(0.)),
@@ -2562,8 +2576,10 @@ pub fn render(p: &Palette, window: &mut Window, cx: &mut App, lens_owner: bool, 
         ui(cx).focus_search = false;
     }
     let s = cx.global::<Settings>().clone();
+    let window_id = window.window_handle().window_id();
     let (hosted, pane_w) = {
         let u = ui(cx);
+        u.pane_w = u.pane_ws.get(&window_id).copied().unwrap_or(0.0);
         (u.nav_hosted, u.pane_w)
     };
     let tabs_bar = hosted.then(|| {
@@ -2594,11 +2610,12 @@ pub fn render(p: &Palette, window: &mut Window, cx: &mut App, lens_owner: bool, 
                     let w = f32::from(bounds.size.width);
                     let u = ui(cx);
                     if (u.pane_w - w).abs() > 0.5 {
-                        let first = u.pane_w <= 0.0;
+                        // (the tabs were laid out for the width before: they are drawn once more for this one)
                         let was = nav_is_strip(u.pane_w);
                         let hosted_now = u.nav_hosted;
                         u.pane_w = w;
-                        if (hosted_now && first) || (!hosted_now && nav_is_strip(w) != was) {
+                        u.pane_ws.insert(window_id, w);
+                        if hosted_now || nav_is_strip(w) != was {
                             cx.defer(|cx| cx.refresh_windows());
                         }
                     }

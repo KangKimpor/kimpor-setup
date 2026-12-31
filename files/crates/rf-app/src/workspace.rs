@@ -3981,14 +3981,22 @@ impl Workspace {
                         window.focus(&f, cx);
                         self.tree_keyboard_entered(cx);
                     }
-                    _ => {
-                        self.focus_active(window, cx);
-                        self.active_tab().clone().update(cx, |v, cx| v.keyboard_entered(cx));
-                    }
+                    _ => self.keyboard_to_pane(window, cx),
                 }
                 cx.notify();
             }
         }
+    }
+
+    /// Tab came to the pane in front: its list, or on Settings, which has no list, the row of page tabs.
+    fn keyboard_to_pane(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let on_settings = matches!(self.active_tab().read(cx).location(), Location::Settings);
+        if let Some(tabs) = on_settings.then(|| crate::settings_view::page_tabs_focus(cx)).flatten() {
+            window.focus(&tabs, cx);
+            return;
+        }
+        self.focus_active(window, cx);
+        self.active_tab().clone().update(cx, |v, cx| v.keyboard_entered(cx));
     }
 
     pub(crate) fn focus_active(&self, window: &mut Window, cx: &mut Context<Self>) {
@@ -4039,8 +4047,7 @@ impl Workspace {
             }
             to => {
                 self.set_active_pane(to == Ring::Right, window, cx);
-                self.focus_active(window, cx);
-                self.active_tab().clone().update(cx, |v, cx| v.keyboard_entered(cx));
+                self.keyboard_to_pane(window, cx);
             }
         }
         cx.notify();

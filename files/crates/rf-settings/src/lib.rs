@@ -3878,9 +3878,11 @@ impl Settings {
             self.default_view = DefaultView::Details;
             self.details_default_migrated = true;
         }
-        // Rows are flat by default now; older installs are moved once and a later choice stays.
+        // Rows are flat by default now; older installs are moved once and a later choice stays. The Explorer look keeps what it had.
         if !self.flat_rows_migrated {
-            self.alternating_rows = false;
+            if !self.windows_file_explorer_theme {
+                self.alternating_rows = false;
+            }
             self.flat_rows_migrated = true;
         }
         // Running in the background became a new install's default in 1.2.0, but a file from before keeps the `false` the old default
@@ -4126,6 +4128,9 @@ fn flat_rows_default_is_applied_once() {
     let opted_back_in = Settings::parse_migrated("flat_rows_migrated = true\nalternating_rows = true\n").unwrap();
     assert!(opted_back_in.flat_rows_migrated);
     assert!(opted_back_in.alternating_rows);
+
+    let explorer = Settings::parse_migrated("finder_layout_migrated = true\nwindows_file_explorer_theme = true\nalternating_rows = true\n").unwrap();
+    assert!(explorer.windows_file_explorer_theme && explorer.alternating_rows, "the Explorer look keeps its stripes");
 }
 
 /// When 1.2.0, the first release that runs in the background by default, came out (Unix ms).

@@ -74,6 +74,7 @@ impl Workspace {
         };
         let inner_w = available_width - caption_w;
         let on_settings = matches!(location, Location::Settings);
+        let settings_search = on_settings && crate::settings_view::has_search(cx);
         let search_field = self.search_mode && !on_settings;
         let address_field = self.editing_address && !search_field;
         let views_min_w = if show_new_folder_btn {
@@ -161,7 +162,7 @@ impl Workspace {
                     this.finder_more(point(ev.position().x, top - px(2.)), show_views, window, cx);
                 })))
             .children(search.map(|search| div().id("finder-search-edit").w(px((inner_w * 0.35).clamp(110., 280.))).min_w_0().occlude().child(search)))
-            .when(!search_field, |d| d.child(round_button("finder-search", L::Search, t!("Ara  (Ctrl+F)"), p)
+            .when(!search_field && (!on_settings || settings_search), |d| d.child(round_button("finder-search", L::Search, t!("Ara  (Ctrl+F)"), p)
                 .on_click(cx.listener(|this, _, window, cx| this.enter_search(window, cx)))))
             .when(ops_visible && !is_picker, |d| d.child(div().id("finder-operations").occlude().child(crate::status_center::render_button(&self.ops, p, cx))));
         if has_title_bar {

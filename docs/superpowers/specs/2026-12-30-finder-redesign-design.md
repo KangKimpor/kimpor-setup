@@ -82,7 +82,7 @@ Steps of 4 px (2 inside a control). What belongs on a line is on it to the pixel
    share, tags, sort, group, filter, preview, terminal…), and a round search button that opens into a field. In the breadcrumb: PC icon ›
    This PC › drive › folder › folder ›, every name clickable to go there and every chevron clickable to list subfolders; hovering a
    name lights it together with its chevron. Middle parents collapse to "…" when narrow so the current folder stays visible. Places
-   without a path show icon + name; a hosted Settings page keeps its plain 16 px semibold title. Clicking the empty part of the track,
+   without a path, Settings included, show icon + name. Clicking the empty part of the track,
    Ctrl+L or Alt+D turns it into the text field with the full path selected; Esc or leaving brings the breadcrumb back. When narrow,
    the views move into "more". With vertical tabs (no top tab row), the toolbar holds the Windows caption buttons instead.
 3. **Tab row on top**, always shown (also with one tab) when tabs are horizontal: the window's title bar, 40 high, starting at the
@@ -178,8 +178,8 @@ full-height sidebar, colours, radii, fonts, yellow folders and Details list when
 
 ## Seam between A and B
 
-The window (`workspace.rs`) draws the settings list in its sidebar slot and the page's name in its toolbar;
-`settings_view.rs` provides them: `set_nav_hosted`, `toolbar_title`, `render_sidebar`. Where the window does not
+The window (`workspace.rs`) keeps its own sidebar on Settings and tells `settings_view.rs` so with `set_nav_hosted`; the page
+then draws its categories as tabs along its top (`render_page_tabs`) in place of its own list. Where the window does not
 host them (Explorer look, split pane, narrow or compact window), `render` draws the whole page as before.
 
 ## Version

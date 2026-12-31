@@ -158,7 +158,9 @@ pub(super) fn gallery_fit_size(nat_w: f32, nat_h: f32, box_w: f32, box_h: f32, s
     let s = scale.max(0.5);
     let (nat_lw, nat_lh) = (nw / s, nh / s);
     let fit = (box_w.max(1.) / nat_lw).min(box_h.max(1.) / nat_lh).min(1.0);
-    ((nat_lw * fit).round().max(1.), (nat_lh * fit).round().max(1.))
+    // (down to whole pixels of the screen: rounding up would enlarge a picture shown at its own size)
+    let px = |v: f32| ((v * s + 0.01).floor().max(1.)) / s;
+    (px(nat_lw * fit), px(nat_lh * fit))
 }
 
 fn finish_layout(lines: Vec<Line>, total: usize, order: Vec<usize>, count: usize) -> Layout {
@@ -544,10 +546,11 @@ mod tests {
         assert_eq!(gallery_fit_size(250., 40., 300., 225., 1.0), (250., 40.));
         // Same screenshot in a 220x165 cell at 1x shrinks to fit width keeping aspect.
         assert_eq!(gallery_fit_size(250., 40., 220., 165., 1.0), (220., 35.));
-        // Same screenshot at 1.5x stays 1:1 physical (167x27 logical ~= 250x40 physical).
-        assert_eq!(gallery_fit_size(250., 40., 300., 225., 1.5), (167., 27.));
+        // At 1.5x it is exactly its own 250x40 pixels of the screen, not one more.
+        let (w, h) = gallery_fit_size(250., 40., 300., 225., 1.5);
+        assert!((w * 1.5 - 250.).abs() < 0.01 && (h * 1.5 - 40.).abs() < 0.01, "{w} x {h}");
         // Large photo shrinks to fit height without cropping.
-        assert_eq!(gallery_fit_size(400., 800., 220., 165., 1.0), (83., 165.));
+        assert_eq!(gallery_fit_size(400., 800., 220., 165., 1.0), (82., 165.));
         // Tiny icon stays tiny at 1x.
         assert_eq!(gallery_fit_size(32., 32., 200., 150., 1.0), (32., 32.));
     }

@@ -8463,12 +8463,15 @@ impl FolderView {
         };
         // the pixels the picture's box has on this screen: a picture that comes bigger is made to fit them (issue 253)
         let box_px = (f32::from(visual_px) * scale).ceil() as u32;
+        let gallery = self.is_gallery_grid();
         let thumb = if finder_folder_visual.is_some() {
             None
         } else {
             parent.as_deref().and_then(|d| {
                 self.images.update(cx, |c, cx| {
-                    if thumbs_on {
+                    if thumbs_on && gallery {
+                        c.thumbnail_own_size(d, e, thumb_px, box_px, cx)
+                    } else if thumbs_on {
                         c.thumbnail_fit(d, e, thumb_px, box_px, cx)
                     } else {
                         // (the tile's own size: the 32 px list icon stretched over a tile was blurred, issue 253)
