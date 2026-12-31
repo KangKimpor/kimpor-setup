@@ -195,6 +195,12 @@ fn owned_by_user_or_system(owner: Option<&str>, user: &str) -> bool {
     matches!(owner, Some(o) if o.eq_ignore_ascii_case(user) || o == "S-1-5-18" || o == "S-1-5-32-544")
 }
 
+/// Whether `bin` (a user's SID folder) and its parent `$Recycle.Bin` (`top`) are plain folders
+/// (not reparse points) owned by `user`, the system, or Administrators.
+pub(crate) fn safe_bin_dir(top: &Path, bin: &Path, user: &str) -> bool {
+    !is_reparse(top) && !is_reparse(bin) && owned_by_user_or_system(crate::security::owner_sid(bin).as_deref(), user)
+}
+
 /// Sends what it can of `paths` to the Recycle Bin by renaming (see the module notes) and returns the rest, for the shell's engine.
 /// Each item done is added to `tracker.results` as (original, its `$R` path), as the engine does. Nothing at all is done (all of
 /// `paths` come back) when the drive or the bin is not one this way is sure for.
@@ -214,7 +220,7 @@ pub fn recycle(paths: &[PathBuf], tracker: &Arc<Tracker>) -> Vec<PathBuf> {
     // (or the system). A private security report: another local user who made or replaced that folder first
     // would have had the recycled items renamed into a folder they control. Otherwise everything goes the shell's way.
     let top = PathBuf::from(format!(r"{root}$Recycle.Bin"));
-    if is_reparse(&top) || is_reparse(&bin) || !owned_by_user_or_system(crate::security::owner_sid(&bin).as_deref(), &sid) {
+    if !safe_bin_dir(&top, &bin, &sid) {
         log::warn!("recycle: the Recycle Bin folder of {root} is not the one Windows makes; the shell's engine recycles");
         return all();
     }

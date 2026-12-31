@@ -45,7 +45,7 @@ pub(crate) fn remove_file(p: &Path) -> std::io::Result<()> {
 }
 
 /// A folder entry: links / junctions to folders are removed with `remove_dir` (the link only).
-fn remove_link_or_dir(p: &Path) -> std::io::Result<()> {
+pub(crate) fn remove_link_or_dir(p: &Path) -> std::io::Result<()> {
     std::fs::remove_dir(p).or_else(|e| {
         // a read-only folder can't be removed either
         let mut perm = std::fs::symlink_metadata(p)?.permissions();

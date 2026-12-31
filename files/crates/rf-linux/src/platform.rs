@@ -4784,6 +4784,43 @@ pub mod recycle {
         delete_by_keys_in(trash().as_ref(), keys)
     }
 
+    /// Deletes confirmed trash items through the checked backend and reports exact remaining keys.
+    pub fn delete_fast(items: &[RecycleItem]) -> rf_core::recycle_bin::FastDeleteOutcome {
+        let keys: Vec<String> = items.iter().map(|i| i.parsing_path.clone()).collect();
+        let backend = ShellBin;
+        let report = rf_core::recycle_bin::delete_through(&backend, &keys);
+        let failed_keys = if report.left == 0 && !report.unknown {
+            Vec::new()
+        } else if report.unknown {
+            let mut all = keys;
+            all.sort();
+            all.dedup();
+            all
+        } else {
+            match list_keys_only() {
+                Ok(after) => {
+                    let after_set: std::collections::HashSet<String> = after.into_iter().collect();
+                    let mut asked = keys;
+                    asked.sort();
+                    asked.dedup();
+                    asked.into_iter().filter(|k| after_set.contains(k)).collect()
+                }
+                Err(_) => {
+                    let mut all = keys;
+                    all.sort();
+                    all.dedup();
+                    all
+                }
+            }
+        };
+        rf_core::recycle_bin::FastDeleteOutcome { report, failed_keys }
+    }
+
+    /// Empties confirmed trash items through [`delete_fast`].
+    pub fn empty_bin_for_items(items: &[RecycleItem]) -> rf_core::recycle_bin::FastDeleteOutcome {
+        delete_fast(items)
+    }
+
     fn empty_in(trash: Option<&Trash>) -> anyhow::Result<()> {
         match trash {
             Some(t) => {
