@@ -273,6 +273,15 @@ impl DeleteReport {
     }
 }
 
+/// Result of a Recycle Bin permanent delete across platforms (parallel direct engine on Windows,
+/// checked backend delete on Linux).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FastDeleteOutcome {
+    pub report: DeleteReport,
+    /// Keys (`key_of` on Windows, exact parsing path on Linux) of requested items that remain or were refused.
+    pub failed_keys: Vec<String>,
+}
+
 /// The error a [`BinBackend`] gives when the shell did not answer within its time limit. The job it was given may still run later.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TimedOut;

@@ -4784,6 +4784,91 @@ pub mod recycle {
         delete_by_keys_in(trash().as_ref(), keys)
     }
 
+    /// Deletes confirmed trash items through the checked backend after verifying each item's
+    /// current trash record (original location, name, deletion time, size) still matches.
+    pub fn delete_fast(items: &[RecycleItem]) -> rf_core::recycle_bin::FastDeleteOutcome {
+        if items.is_empty() {
+            return rf_core::recycle_bin::FastDeleteOutcome::default();
+        }
+        let mut seen = std::collections::HashSet::new();
+        let mut deduped = Vec::with_capacity(items.len());
+        for it in items {
+            if !it.parsing_path.is_empty() && seen.insert(it.parsing_path.clone()) {
+                deduped.push(it.clone());
+            }
+        }
+        if deduped.is_empty() {
+            return rf_core::recycle_bin::FastDeleteOutcome::default();
+        }
+        let current = match trash() {
+            Some(t) => match t.list() {
+                Ok(list) => list,
+                Err(e) => {
+                    let keys: Vec<String> = deduped.into_iter().map(|i| i.parsing_path).collect();
+                    let count = keys.len();
+                    return rf_core::recycle_bin::FastDeleteOutcome {
+                        report: rf_core::recycle_bin::DeleteReport {
+                            requested: count,
+                            deleted: 0,
+                            left: count,
+                            collateral: 0,
+                            error: Some(format!("{e:#}")),
+                            unknown: false,
+                        },
+                        failed_keys: keys,
+                    };
+                }
+            },
+            None => Vec::new(),
+        };
+        let by_key: std::collections::HashMap<String, &TrashItem> =
+            current.iter().map(|t| (parsing_key(&t.trashed_path), t)).collect();
+        let mut matched_keys = Vec::new();
+        let mut mismatched_keys = Vec::new();
+        for it in &deduped {
+            let matches = by_key.get(&it.parsing_path).is_some_and(|t| {
+                let name = t.original_path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| t.name.clone());
+                name == it.name && t.original_location() == it.original_location && t.deleted_ms == it.deleted_ms && t.size == it.size
+            });
+            if matches {
+                matched_keys.push(it.parsing_path.clone());
+            } else {
+                mismatched_keys.push(it.parsing_path.clone());
+            }
+        }
+        let backend = ShellBin;
+        let mut report = if matched_keys.is_empty() {
+            rf_core::recycle_bin::DeleteReport::default()
+        } else {
+            rf_core::recycle_bin::delete_through(&backend, &matched_keys)
+        };
+        let mut failed_keys = if report.unknown {
+            matched_keys.clone()
+        } else if report.left == 0 {
+            Vec::new()
+        } else {
+            match list_keys_only() {
+                Ok(after) => {
+                    let after_set: std::collections::HashSet<String> = after.into_iter().collect();
+                    matched_keys.into_iter().filter(|k| after_set.contains(k)).collect()
+                }
+                Err(_) => matched_keys,
+            }
+        };
+        report.requested = report.requested.saturating_add(mismatched_keys.len());
+        report.left = report.left.saturating_add(mismatched_keys.len());
+        if !mismatched_keys.is_empty() {
+            report.error.get_or_insert_with(|| "trash item changed before deletion".to_string());
+            failed_keys.extend(mismatched_keys);
+        }
+        rf_core::recycle_bin::FastDeleteOutcome { report, failed_keys }
+    }
+
+    /// Empties confirmed trash items through [`delete_fast`].
+    pub fn empty_bin_for_items(items: &[RecycleItem]) -> rf_core::recycle_bin::FastDeleteOutcome {
+        delete_fast(items)
+    }
+
     fn empty_in(trash: Option<&Trash>) -> anyhow::Result<()> {
         match trash {
             Some(t) => {

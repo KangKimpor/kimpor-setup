@@ -498,6 +498,7 @@ pub const EN: &[(&str, &str)] = &[
     ("git çalıştırılamadı", "couldn't run git"),
     ("Öğeler Geri Dönüşüm Kutusu'nda bulunamadı", "Items were not found in the Recycle Bin"),
     ("Geçersiz Geri Dönüşüm Kutusu öğesi reddedildi", "Invalid Recycle Bin item refused"),
+    ("Geri Dönüşüm Kutusu'na ulaşılamıyor", "Recycle Bin could not be reached"),
     ("Raf", "Shelf"),
     ("Öğeleri sağ tık → \"Rafa ekle\" (Ctrl+Shift+S) ile buraya toplayın, sonra hepsini istediğiniz klasöre kopyalayın veya taşıyın.", "Collect items here with right-click → \"Add to shelf\" (Ctrl+Shift+S), then copy or move them all into any folder."),
     ("Buraya kopyala", "Copy here"),
