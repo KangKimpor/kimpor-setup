@@ -28,7 +28,7 @@ fn dir_attr(m: &std::fs::Metadata) -> bool {
 }
 
 /// Removes a file, clearing the read-only attribute if that is what stops it.
-fn remove_file(p: &Path) -> std::io::Result<()> {
+pub(crate) fn remove_file(p: &Path) -> std::io::Result<()> {
     match std::fs::remove_file(p) {
         Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
             let mut perm = std::fs::symlink_metadata(p)?.permissions();
