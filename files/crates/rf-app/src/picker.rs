@@ -2052,7 +2052,7 @@ pub(crate) fn finder_footer(
         .child(uia_place(s, rf_win::picker_uia::PickerPart::Name))
         .children(suggestions(s, p, true));
     let cancel_bg = p.finder_control();
-    let cancel_hover = p.finder_control_strong();
+    let (cancel_hover, cancel_pressed) = (p.finder_control_strong(), p.finder_control_pressed());
     let accept_btn = {
         let at = s.ok_at.clone();
         div()
@@ -2104,7 +2104,7 @@ pub(crate) fn finder_footer(
         .text_color(p.text)
         .cursor_pointer()
         .hover(move |d| d.bg(cancel_hover))
-        .active(move |d| d.bg(cancel_hover))
+        .active(move |d| d.bg(cancel_pressed))
         .child(uia_place(s, rf_win::picker_uia::PickerPart::Cancel))
         .child(cancel_label)
         .on_click(cx.listener(|ws, _, window, _| cancel(ws, window)));

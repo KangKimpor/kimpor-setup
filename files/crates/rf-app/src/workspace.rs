@@ -446,14 +446,14 @@ fn tab_snap_slot_from_widths(
 /// is `VTAB_ROW_H` high anyway: the rows are counted down from under the column's header and its "+" row, with the line that
 /// stands between the pinned tabs and the others (`render_vertical_tabs`). `scroll_y` is the list's scroll offset (zero or less).
 fn vtab_snap_slot(rel_y_logical: f32, header_h: f32, tab_count: usize, current_ix: Option<usize>, pinned_count: usize, scroll_y: f32) -> usize {
-    const GAP: f32 = 4.0;
+    const GAP: f32 = VTAB_GAP;
     if tab_count == 0 {
         return pinned_count;
     }
     // the header, then the "+" row and its bottom margin, then the list
     let list_top = header_h + VTAB_ROW_H + GAP + scroll_y;
     // the line is 1 px with a 4 px margin above and below it, and takes one more gap in the list
-    let line = if pinned_count > 0 && pinned_count < tab_count { 1.0 + 4.0 + 4.0 + GAP } else { 0.0 };
+    let line = vtab_pinned_line(pinned_count, tab_count, tab_count);
     let middle = |i: usize| list_top + i as f32 * (VTAB_ROW_H + GAP) + if i >= pinned_count { line } else { 0.0 } + VTAB_ROW_H * 0.5;
     if let Some(cur) = current_ix {
         let cur = cur.min(tab_count - 1);
@@ -466,6 +466,16 @@ fn vtab_snap_slot(rel_y_logical: f32, header_h: f32, tab_count: usize, current_i
         return cur;
     }
     (pinned_count..tab_count).find(|&i| rel_y_logical < middle(i)).unwrap_or(tab_count)
+}
+
+/// The room the line under the pinned tabs of the column takes above tab `ix`.
+fn vtab_pinned_line(pinned: usize, tabs: usize, ix: usize) -> f32 {
+    if pinned > 0 && pinned < tabs && ix >= pinned { 1.0 + 4.0 + 4.0 + VTAB_GAP } else { 0.0 }
+}
+
+/// A tab drawn away from its place to make room for a dragged one; the dragged one itself waits faint in the room.
+fn moved_aside<E: Styled + rf_ui::FluentBuilder>(tab: E, x: f32, y: f32, dragged: bool) -> E {
+    tab.when(x != 0. || y != 0., |t| t.relative().left(px(x)).top(px(y))).when(dragged, |t| t.opacity(TAB_DRAGGED_OPACITY))
 }
 
 fn reorder_snapped_tab(snap: &mut SnappedTab, cursor: (i32, i32), cx: &mut App) {
@@ -999,6 +1009,10 @@ struct CompactRestore {
     topmost: bool,
 }
 
+/// Between two tabs of the column at the left.
+const VTAB_GAP: f32 = 4.;
+/// The dragged tab in the room made for it: the pill under the pointer shows it in full.
+const TAB_DRAGGED_OPACITY: f32 = 0.35;
 /// Compact overlay size and minimum (logical px).
 const COMPACT_W: f32 = 420.;
 const COMPACT_H: f32 = 560.;
@@ -1312,6 +1326,10 @@ pub struct Workspace {
     /// True while a tab dragged from another RustyFiles window is hovering over this window's body.
     ext_tab_drag_over: bool,
     tab_strip_w: f32,
+    /// One of this window's tabs dragged along its own row: its index and where it would land (see `tab_slide`).
+    tab_slide: Option<(usize, usize)>,
+    /// How far each tab stands from its own place while it makes room for a dragged one, by its view.
+    tab_glides: std::collections::HashMap<gpui::EntityId, crate::liquid::Glide>,
     /// Tab being opened with an animation: (its view, a serial so each opening animates anew).
     tab_anim: Option<(Entity<FolderView>, u64)>,
     tab_anim_serial: u64,
@@ -3485,6 +3503,8 @@ impl Workspace {
             tab_bar_side_w: 0.,
             ext_tab_drag_over: false,
             tab_strip_w: 0.,
+            tab_slide: None,
+            tab_glides: Default::default(),
             tab_anim: None,
             tab_anim_serial: 0,
             asked_new_tab: false,
@@ -4866,6 +4886,78 @@ impl Workspace {
         self.tab_scrolled_to = None;
         let ix = self.tabs.iter().position(|t| t.left == keep_left).unwrap_or(0);
         self.activate(ix, window, cx);
+    }
+
+    /// A tab of this window is dragged and the pointer is at `at` (window coordinates): the tabs make room where it would land, or go
+    /// back to their places when the pointer has left `row`, the part of the window that takes the drop.
+    fn tab_dragged_to(&mut self, from: usize, at: Point<Pixels>, row: Bounds<Pixels>, window: &Window, cx: &mut Context<Self>) {
+        let pinned = self.tabs.iter().take_while(|t| t.pinned).count();
+        let scroll = self.tab_scroll.offset();
+        let slot = match self.tab_slide {
+            Some((f, slot)) if f == from => slot,
+            _ => from,
+        };
+        let (x, y) = (f32::from(at.x), f32::from(at.y));
+        // (from the leading edge: a right-to-left window is mirrored)
+        let x = if gpui::layout_rtl() { f32::from(window.viewport_size().width) - x } else { x };
+        let to = if !row.contains(&at) {
+            None
+        } else if self.tabs_vertical {
+            // (the column's rows are all of one height; the line under the pinned ones is on neither side of a move)
+            let header = f32::from(theme::titlebar_h());
+            let top = header + VTAB_ROW_H + VTAB_GAP + f32::from(scroll.y) + vtab_pinned_line(pinned, self.tabs.len(), from);
+            Some(crate::tab_slide::target_slot(y, top, &vec![VTAB_ROW_H; self.tabs.len()], VTAB_GAP, from, slot, pinned))
+        } else {
+            // (past the row's visible end it goes last, whatever is scrolled out of sight there)
+            let x = if x >= self.tab_strip_end_x { f32::INFINITY } else { x };
+            Some(crate::tab_slide::target_slot(x, self.tab_strip_start_x + f32::from(scroll.x), &self.tab_widths, self.tab_strip_gap, from, slot, pinned))
+        };
+        let slide = to.filter(|to| from.max(*to) < self.tabs.len()).map(|to| (from, to));
+        if slide != self.tab_slide {
+            self.tab_slide = slide;
+            cx.notify();
+        }
+    }
+
+    /// How far each tab is drawn from its own place now, and which one is being dragged. Asks for the next frame while one still moves.
+    fn tab_offsets(&mut self, sizes: &[f32], gap: f32, window: &Window, cx: &App) -> (Vec<f32>, Option<usize>) {
+        // (Escape, a release elsewhere: the drag is over without a word to this window)
+        if !cx.has_active_drag() || self.tab_slide.is_some_and(|(from, slot)| from.max(slot) >= self.tabs.len()) {
+            self.tab_slide = None;
+        }
+        if self.tab_slide.is_none() && self.tab_glides.is_empty() {
+            return (vec![0.; self.tabs.len()], None);
+        }
+        let aims = self.tab_slide.map_or_else(|| vec![0.; sizes.len()], |(from, slot)| crate::tab_slide::offsets(sizes, gap, from, slot));
+        let (now, animate) = (std::time::Instant::now(), crate::settings::animations());
+        let mut moving = false;
+        let out = self
+            .tabs
+            .iter()
+            .zip(aims)
+            .map(|(t, aim)| {
+                let glide = self.tab_glides.entry(t.left.entity_id()).or_insert_with(|| crate::liquid::Glide::at(0.));
+                let at = glide.aim(aim, now, animate);
+                moving |= glide.running(now, animate);
+                at
+            })
+            .collect();
+        if moving {
+            window.request_animation_frame();
+        } else if self.tab_slide.is_none() {
+            self.tab_glides.clear();
+        }
+        (out, self.tab_slide.map(|(from, _)| from))
+    }
+
+    /// A dragged tab was let go of in this window's row of tabs, over `over`: it goes where the tabs have made room for it. They are
+    /// drawn there already, so nothing moves.
+    fn drop_tab(&mut self, from: usize, over: usize, window: &mut Window, cx: &mut Context<Self>) {
+        hide_tab_drag_popup(cx);
+        let to = self.tab_slide.take().filter(|(f, _)| *f == from).map_or(over, |(_, slot)| slot);
+        self.tab_glides.clear();
+        self.move_tab(from, to, window, cx);
+        cx.notify();
     }
 
     fn move_tab(&mut self, from: usize, to: usize, window: &mut Window, cx: &mut Context<Self>) {
@@ -6631,10 +6723,13 @@ impl Workspace {
             .child(plus)
             // Keep bare drag space after "+" so the window stays movable and double-click maximises.
             .child(div().flex_1().min_w(px(drag_w)).h_full())
+            .on_drag_move::<TabDrag>(cx.listener(|this, ev: &DragMoveEvent<TabDrag>, window, cx| {
+                let from = ev.drag(cx).ix;
+                this.tab_dragged_to(from, ev.event.position, ev.bounds, window, cx);
+            }))
             .on_drop(cx.listener(|this, drag: &TabDrag, window, cx| {
-                hide_tab_drag_popup(cx);
                 let last = this.tabs.len().saturating_sub(1);
-                this.move_tab(drag.ix, last, window, cx);
+                this.drop_tab(drag.ix, last, window, cx);
             }));
         if is_picker {
             Some(p.finder_dialog_title_bar(finder::TAB_BAR, px(FINDER_TAB_CAPTION_BTN_W), body).into_any_element())
@@ -6786,6 +6881,9 @@ impl Workspace {
         };
         let mut finder_unpinned_ix = 0usize;
         let mut rendered_tab_widths = Vec::with_capacity(self.tabs.len());
+        // (the widths of the last frame are this one's: no tab opens or closes while one is dragged)
+        let last_widths = std::mem::take(&mut self.tab_widths);
+        let (slides, dragged) = self.tab_offsets(&last_widths, control_margin, window, cx);
         let inactive_tab_style = cx.global::<crate::settings::Settings>().inactive_tab_style;
         let tab_count = self.tabs.len();
         for (i, tab) in self.tabs.iter().enumerate() {
@@ -6917,13 +7015,11 @@ impl Workspace {
                 pinned,
                 pill: size(px(tab_w), px(tab_h)),
             };
-            let accent = p.accent;
             let drop_bg = p.selection;
             // Over glass the selected tab is a lens the engine draws behind the scene (the tab's rectangle made taller downwards by its
             // corner, cut flat by the strip) instead of the Fluent fill. A stable key per tab, so another selection slides the lens.
             let tab_lens = (active && self.tab_lens && !finder_tabs && !tab_claimed).then(|| crate::glass::key_of(&tab.left.entity_id().as_u64()));
             tab_claimed |= tab_lens.is_some();
-            let lens_tab = tab_lens.is_some();
             let anim = self.tab_anim.as_ref().filter(|(v, _)| *v == tab.left).map(|(_, s)| *s);
             let el = h_flex()
                     .id(("tab", i))
@@ -7119,6 +7215,7 @@ impl Workspace {
                             .when(!finder_tabs && !roomy && !active, |d| d.invisible())
                             .group_hover("tab", |s| s.visible())
                             .hover(|s| s.bg(if finder_tabs { p.finder_control_strong() } else { p.pressed }))
+                            .when(finder_tabs, |d| d.active(|s| s.bg(p.finder_control_pressed())))
                             .child(Icon::new(L::X).size(icon::XS))
                             // the press stays with the x: the tab's own press would bring the tab forward first, so closing a tab in the
                             // back showed it for a moment (#145)
@@ -7151,18 +7248,14 @@ impl Workspace {
                         this.drag_over_tab(i, over, window, cx);
                     }))
                     .on_drag(drag, start_tab_drag)
-                    // The drop marker of a tab that carries the glass lens must not change its box: the lens is measured from the box, and a
-                    // 2 px left border made the pill jump and narrow while a dragged tab hovered the selected one. It gets a tint instead.
-                    .drag_over::<TabDrag>(move |s, _, _, _| if lens_tab { s.bg(accent.opacity(0.22)) } else { s.border_l_2().border_color(accent) })
-                    .on_drop(cx.listener(move |this, d: &TabDrag, window, cx| {
-                        hide_tab_drag_popup(cx);
-                        this.move_tab(d.ix, i, window, cx)
-                    }))
+                    // (no drop marker: the tabs make room where the dragged one would land, see `tab_offsets`)
+                    .on_drop(cx.listener(move |this, d: &TabDrag, window, cx| this.drop_tab(d.ix, i, window, cx)))
                     .when_some(tab_dir, |d, dir| {
                         d.drag_over::<ExternalPaths>(move |s, _, _, _| s.bg(drop_bg))
                             .on_drag_move::<ExternalPaths>(crate::folder_view::drop_effect_over(dir.clone()))
                             .on_drop(move |paths: &ExternalPaths, _, cx| drop_files(paths, dir.clone(), cx))
                     });
+            let el = moved_aside(el, slides.get(i).copied().unwrap_or(0.), 0., dragged == Some(i));
             let item: AnyElement = match anim {
                 // grows from a compact width to its full size, contents fading in
                 Some(serial) => el
@@ -7254,7 +7347,7 @@ impl Workspace {
                 .bg(p.finder_control())
                 .cursor_pointer()
                 .occlude()
-                .active(|s| s.bg(p.finder_control_strong())))
+                .active(|s| s.bg(p.finder_control_pressed())))
             .flex()
             .items_center()
             .justify_center()
@@ -7415,10 +7508,13 @@ impl Workspace {
                     // nothing). A tab under the pointer takes the drop first; this is no window-moving hitbox (no occlude). Not with
                     // the tabs in a column: those are not on this bar.
                     .when(!vertical_tabs, |d| {
-                        d.on_drop(cx.listener(|this, d: &TabDrag, window, cx| {
-                            hide_tab_drag_popup(cx);
+                        d.on_drag_move::<TabDrag>(cx.listener(|this, ev: &DragMoveEvent<TabDrag>, window, cx| {
+                            let from = ev.drag(cx).ix;
+                            this.tab_dragged_to(from, ev.event.position, ev.bounds, window, cx);
+                        }))
+                        .on_drop(cx.listener(|this, d: &TabDrag, window, cx| {
                             let last = this.tabs.len().saturating_sub(1);
-                            this.move_tab(d.ix, last, window, cx)
+                            this.drop_tab(d.ix, last, window, cx)
                         }))
                     }),
         )
@@ -7461,11 +7557,13 @@ impl Workspace {
             .gap_1()
             .overflow_y_scroll()
             .track_scroll(&self.tab_scroll);
+        let (slides, dragged) = self.tab_offsets(&vec![VTAB_ROW_H; self.tabs.len()], VTAB_GAP, window, cx);
         for i in 0..self.tabs.len() {
             if i == pinned_n && pinned_n > 0 && pinned_n < self.tabs.len() {
                 list = list.child(div().flex_shrink_0().h(px(1.)).mx_1().my_1().bg(p.divider));
             }
-            list = list.child(self.vertical_tab(i, width - 8., collapsed, hints.get(i).cloned().flatten(), popups_open, p, window, cx));
+            let tab = self.vertical_tab(i, width - 8., collapsed, hints.get(i).cloned().flatten(), popups_open, p, window, cx);
+            list = list.child(moved_aside(tab, 0., slides.get(i).copied().unwrap_or(0.), dragged == Some(i)));
         }
         let icon_button = |id: &'static str, icon: L, label: &'static str| {
             div()
@@ -7480,6 +7578,7 @@ impl Workspace {
                 .rounded(theme::RADIUS_SM)
                 .text_color(p.text_secondary)
                 .hover(|s| s.bg(p.hover))
+                .active(|s| s.bg(p.pressed))
                 .when(!popups_open, |d| d.tooltip(move |_, cx| rf_ui::tooltip::label(label, cx)))
                 .child(Icon::new(icon).size(icon::SM))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -7519,6 +7618,7 @@ impl Workspace {
             .rounded(theme::RADIUS_SM)
             .text_color(p.text_secondary)
             .hover(|s| s.bg(p.hover))
+            .active(|s| s.bg(p.pressed))
             .when(!popups_open, |d| {
                 d.tooltip(|_, cx| rf_ui::tooltip::label(t!("Yeni sekme  (Ctrl+T) · sağ tık: tüm sekmeler"), cx))
             })
@@ -7536,6 +7636,12 @@ impl Workspace {
             );
         v_flex()
             .id("vtab-rail")
+            .on_drag_move::<TabDrag>(cx.listener(|this, ev: &DragMoveEvent<TabDrag>, window, cx| {
+                let from = ev.drag(cx).ix;
+                this.tab_dragged_to(from, ev.event.position, ev.bounds, window, cx);
+            }))
+            // (between two tabs, or on the gap they have made)
+            .on_drop(cx.listener(|this, d: &TabDrag, window, cx| this.drop_tab(d.ix, d.ix, window, cx)))
             .role(Role::TabList)
             .aria_label(t!("Sekmeler"))
             .flex_shrink_0()
@@ -7558,8 +7664,8 @@ impl Workspace {
     /// One row of the vertical strip: the tab the strip at the top draws (its name, path, hint, buttons, menus and drops), laid
     /// out in the column's width; collapsed, only its icon stands (its name is still in the tooltip).
     #[allow(clippy::too_many_arguments)]
-    fn vertical_tab(&mut self, i: usize, width: f32, collapsed: bool, hint: Option<String>, popups_open: bool, p: &Palette, window: &Window, cx: &mut Context<Self>) -> AnyElement {
-        let Some(tab) = self.tabs.get(i).cloned() else { return div().into_any_element() };
+    fn vertical_tab(&mut self, i: usize, width: f32, collapsed: bool, hint: Option<String>, popups_open: bool, p: &Palette, window: &Window, cx: &mut Context<Self>) -> Stateful<Div> {
+        let Some(tab) = self.tabs.get(i).cloned() else { return div().id(("vtab", i)) };
         let (title, icon, location) = {
             let view = tab.view().read(cx);
             (view.title(cx), view.tab_icon(), view.location().clone())
@@ -7614,7 +7720,7 @@ impl Workspace {
             pinned: collapsed,
             pill: size(px(width), px(VTAB_ROW_H)),
         };
-        let accent = p.accent;
+        let windows_theme = cx.global::<crate::settings::Settings>().windows_file_explorer_theme;
         let drop_bg = p.selection;
         h_flex()
             .id(("vtab", i))
@@ -7782,18 +7888,13 @@ impl Workspace {
                 show_tab_drag_popup(d.clone(), cursor_offset, owner_hwnd, owner_handle, display_id, dark, cx);
                 cx.new(|_| d.clone())
             })
-            // a tab dragged onto another takes its place; in a column the line goes above the tab
-            .drag_over::<TabDrag>(move |s, _, _, _| s.border_t_2().border_color(accent))
-            .on_drop(cx.listener(move |this, d: &TabDrag, window, cx| {
-                hide_tab_drag_popup(cx);
-                this.move_tab(d.ix, i, window, cx)
-            }))
+            // a tab dragged onto another takes its place: the tabs have made room there (`tab_offsets`)
+            .on_drop(cx.listener(move |this, d: &TabDrag, window, cx| this.drop_tab(d.ix, i, window, cx)))
             .when_some(tab_dir, |d, dir| {
                 d.drag_over::<ExternalPaths>(move |s, _, _, _| s.bg(drop_bg))
                     .on_drag_move::<ExternalPaths>(crate::folder_view::drop_effect_over(dir.clone()))
                     .on_drop(move |paths: &ExternalPaths, _, cx| drop_files(paths, dir.clone(), cx))
             })
-            .into_any_element()
     }
 
     /// Live drag of the tabs column's edge (issue 1790); the width is kept in settings, written once the drag settles.
@@ -9876,6 +9977,7 @@ impl Workspace {
         let seg_radius = px(if finder_bar { 5. } else { f32::from(theme::RADIUS_SM) });
         let pair_hover = if finder_bar { if p.dark { p.finder_control() } else { p.finder_segment() } } else { p.hover };
         let part_hover = if finder_bar { p.finder_control_strong() } else { p.hover };
+        let part_pressed = if finder_bar { p.finder_control_pressed() } else { p.pressed };
         let crumb_font = if finder_bar { px(13.) } else { px(f32::from(window.rem_size()) * 0.875) };
         let real_names = cx.global::<crate::settings::Settings>().address_real_names;
         let this_pc_opens_home = cx.global::<crate::settings::Settings>().this_pc_opens_home;
@@ -10016,7 +10118,7 @@ impl Workspace {
                 .justify_center()
                 .when(finder_bar, |d| d.w(px(18.)).flex_shrink_0().rounded(seg_radius).cursor_pointer())
                 .when(!finder_bar, |d| d.px_0p5().rounded(theme::RADIUS_SM))
-                .hover(move |s| s.bg(if in_pair { part_hover } else { p.hover }).text_color(p.text))
+                .hover(move |s| s.bg(if in_pair { part_hover } else { p.hover }).text_color(p.text)).active(move |s| s.bg(part_pressed))
                 .child(Icon::new(L::ChevronRight).size(icon::XS).text_color(p.text_tertiary))
                 .on_hover({
                     let dir = dir.clone();
@@ -10058,7 +10160,7 @@ impl Workspace {
                             .aria_label(crate::i18n::td(&loc.title()).to_string())
                             .h(seg_h).w(px(26.)).flex().items_center().justify_center().flex_shrink_0()
                             .rounded(seg_radius).cursor_pointer()
-                            .hover(move |s| s.bg(part_hover).text_color(p.text))
+                            .hover(move |s| s.bg(part_hover).text_color(p.text)).active(move |s| s.bg(part_pressed))
                             .child(icon_el)
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 cx.stop_propagation();
@@ -10077,7 +10179,7 @@ impl Workspace {
                         .aria_label(this_pc_label.clone())
                         .h(seg_h).w(px(26.)).flex().items_center().justify_center().flex_shrink_0()
                         .rounded(seg_radius).cursor_pointer()
-                        .hover(move |s| s.bg(part_hover).text_color(p.text))
+                        .hover(move |s| s.bg(part_hover).text_color(p.text)).active(move |s| s.bg(part_pressed))
                         .child(Icon::new(L::Monitor).size(icon::SM).text_color(p.text_secondary))
                         .on_click(cx.listener(move |this, _, window, cx| {
                             cx.stop_propagation();
@@ -10133,7 +10235,7 @@ impl Workspace {
                 .rounded(seg_radius)
                 .cursor_pointer()
                 .text_color(p.text_secondary)
-                .hover(move |s| s.bg(part_hover).text_color(p.text))
+                .hover(move |s| s.bg(part_hover).text_color(p.text)).active(move |s| s.bg(part_pressed))
                 .child("…")
                 .on_click(cx.listener(move |this, _, window, cx| {
                     cx.stop_propagation();
@@ -10211,7 +10313,7 @@ impl Workspace {
                     .when(finder_bar && last, |d| d.min_w_0().truncate().text_color(p.text).font_weight(FontWeight::MEDIUM))
                     .when(!finder_bar && last, |d| d.font_weight(if windows_theme { FontWeight::MEDIUM } else { FontWeight::SEMIBOLD }))
                     .when(!last, |d| d.text_color(p.text_secondary))
-                    .hover(move |s| s.bg(part_hover).text_color(p.text))
+                    .hover(move |s| s.bg(part_hover).text_color(p.text)).active(move |s| s.bg(part_pressed))
                     // (the name itself must be able to shrink: as a bare text child it kept its full width and was cut without "…")
                     .child(div().when(finder_bar && last, |d| d.min_w_0().truncate()).child(crate::rtl::display_text(&label)))
                     .when_some(target_dir.clone(), |d, dir| {

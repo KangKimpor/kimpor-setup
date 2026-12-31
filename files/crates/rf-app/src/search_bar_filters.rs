@@ -228,7 +228,7 @@ fn finder_menu_button(id: &'static str, name: &'static str, value: Option<&'stat
     let set = value.is_some();
     let label = finder_filter_label(name, value);
     let hover_bg = if set { p.finder_control_strong() } else { p.finder_hover() };
-    let press_bg = p.finder_control_strong();
+    let press_bg = if set { p.finder_control_pressed() } else { p.finder_control_strong() };
     let text = p.text;
     h_flex()
         .id(id)

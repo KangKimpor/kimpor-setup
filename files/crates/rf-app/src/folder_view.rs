@@ -572,6 +572,11 @@ const FINDER_NAME_LABEL_RADIUS: Pixels = px(5.);
 /// Duration of the Finder folder hover-open paper slide animation.
 const FOLDER_OPEN_ANIM: Duration = Duration::from_millis(160);
 
+/// An item drawn on its way to its place (see `list_motion`).
+fn posed<E: Styled>(item: E, pose: crate::list_motion::Pose) -> E {
+    item.relative().left(px(pose.dx)).top(px(pose.dy)).opacity(pose.opacity)
+}
+
 /// Pure animation curve helper: returns `(progress_0_to_1, still_running)`.
 fn folder_anim_step(from: f32, to: f32, elapsed: Duration, animations_on: bool) -> (f32, bool) {
     if !animations_on || (from - to).abs() < 0.001 {
@@ -2690,6 +2695,8 @@ pub struct FolderView {
     drag_hover_dir: Option<PathBuf>,
     /// Active hover/drag folder-open animations: `path -> (from, to, start)`.
     folder_open_anims: HashMap<PathBuf, (f32, f32, Instant)>,
+    /// The items on their way to new places after the open folder changed on the disk (see `list_motion`).
+    motion: crate::list_motion::ListMotion,
 }
 
 /// Cached selection aggregate `(count, total_size, has_dir)` keyed by `(selection_gen, entries_gen)`.
@@ -3174,6 +3181,7 @@ impl FolderView {
             hovered_tile_vi: None,
             drag_hover_dir: None,
             folder_open_anims: HashMap::new(),
+            motion: Default::default(),
             col_filters_at: None,
             search_chips: None,
             layout_before_auto: None,
@@ -3642,6 +3650,7 @@ impl FolderView {
         let compare_marks = self.compare_marks(cx);
         // (what a screen reader says after a name is made only while one is connected: it is a clock read and four strings a row)
         let a11y = window.is_a11y_active();
+        let motion = self.motion_now(window);
         let mut out = Vec::with_capacity(range.len());
         for vi in range {
             let Some(&ei) = self.visible.get(vi) else { break };
@@ -3718,6 +3727,7 @@ impl FolderView {
                     })
                     .text_size(list_text)
                     .relative()
+                    .when_some(motion.and_then(|now| self.motion.pose(&e.name, now)), posed)
                     .when(hand_cursor(cx.global::<crate::settings::Settings>().single_click, is_dir), |d| d.cursor_pointer())
                     .when(finder && selected, |d| d.bg(sel_bg))
                     .when(!finder && selected, |d| d.bg(theme::selected_item(&p, cx)).child(theme::selection_pill(&p)))
@@ -4413,6 +4423,7 @@ impl FolderView {
         self.hovered_tile_vi = None;
         self.drag_hover_dir = None;
         self.folder_open_anims.clear();
+        self.motion.clear();
         self.git = None;
         self.git_commits = None;
         self.refresh_git(cx);
@@ -5834,6 +5845,61 @@ impl FolderView {
         self.swap_in(fresh, None, sorted, Some((&remap, kept)), cx);
     }
 
+    /// The items near the screen and where the list puts them, for the motion of a change (see `list_motion`). Only those near the screen:
+    /// a file added to a 100,000-file folder must not cost a look at every name. `None` where changes play no motion: animations off, a
+    /// list not laid out yet, and the layouts whose lines are not one row of items each (Photos, grouped tiles, the List by columns).
+    fn seats(&self, cx: &App) -> Option<Vec<crate::list_motion::Seat>> {
+        /// Lines above and below the shown ones: an item that comes from further away fades in instead.
+        const AROUND: usize = 200;
+        if !crate::settings::animations() {
+            return None;
+        }
+        let finder = self.finder_mode(cx);
+        let finder_row = f32::from(rf_ui::tokens::finder::FILE_ROW);
+        let (cols, col_w, line_h) = match self.view_mode {
+            ViewMode::Details => (1, 0., if finder { finder_row } else { f32::from(self.row_h()) }),
+            ViewMode::Columns => (1, 0., if finder { finder_row } else { COL_ROW_H }),
+            ViewMode::Grid if self.photos() || self.grid_grouped() || self.column_list(cx) => return None,
+            ViewMode::Grid => (self.grid_cols.max(1), f32::from(self.grid_cell_w(cx) + self.grid_gap_x(finder)), f32::from(self.grid_row_h_mode(finder))),
+        };
+        let (top, height) = {
+            let list = self.scroll.0.borrow();
+            (-f32::from(list.base_handle.offset().y), f32::from(list.base_handle.bounds().size.height))
+        };
+        if height <= 1. || line_h <= 0. {
+            return None;
+        }
+        let first = ((top / line_h).max(0.) as usize).saturating_sub(AROUND);
+        let last = first + (height / line_h) as usize + 2 * AROUND;
+        let grouped = self.view_mode == ViewMode::Details && self.grouped();
+        let seat = |vi: usize, col: usize, line: usize| {
+            let e = self.entries.get(*self.visible.get(vi)? as usize)?;
+            Some((e.name.clone(), col as f32 * col_w, line as f32 * line_h))
+        };
+        Some(
+            (first..last)
+                .flat_map(|line| (0..cols).map(move |col| (line, col)))
+                .filter_map(|(line, col)| match grouped {
+                    true => match self.rows.get(line)? {
+                        Row::Item(vi) => seat(*vi, 0, line),
+                        Row::Header(..) => None,
+                    },
+                    false => seat(line * cols + col, col, line),
+                })
+                .collect(),
+        )
+    }
+
+    /// Whether items are on their way to new places in this frame, and the time it is drawn at. Asks for the next frame while they are.
+    fn motion_now(&mut self, window: &Window) -> Option<Instant> {
+        let now = Instant::now();
+        let moving = self.motion.running(now);
+        if moving {
+            window.request_animation_frame();
+        }
+        moving.then_some(now)
+    }
+
     /// Puts a new listing of the same folder in place, keeping the selection, the cursor and a
     /// rename by name. `sorted`: the new entries' sort order when already known.
     ///
@@ -5841,6 +5907,7 @@ impl FolderView {
     /// ones are old ones, the rest being new or changed.
     fn swap_in(&mut self, new_entries: Vec<Entry>, view: Option<View>, sorted: Option<Vec<u32>>, patched: Option<(&[u32], usize)>, cx: &mut Context<Self>) {
         let (was_selected, applying) = (self.selected.len(), Instant::now());
+        let (old_seats, old_count) = (self.seats(cx), self.visible.len());
         let old_selected: Vec<u32> = if patched.is_some() { self.selected.iter().copied().collect() } else { Vec::new() };
         let selected_names: HashSet<Arc<str>> =
             self.selected.iter().map(|&i| self.entries[i as usize].name.clone()).collect();
@@ -5915,6 +5982,15 @@ impl FolderView {
             }
         }
         self.rebind_multi_after_swap();
+        match old_seats.zip(self.seats(cx)) {
+            Some((old, new)) => {
+                // (a rename changes no count; a file that came pushes another one out of the looked-at part of a long list)
+                let renamed = (old_count == self.visible.len()).then(|| crate::list_motion::renamed(&old, &new)).flatten();
+                let reach = f32::from(self.scroll.0.borrow().base_handle.bounds().size.height);
+                self.motion.change(&old, &new, renamed, reach, Instant::now());
+            }
+            None => self.motion.clear(),
+        }
         self.apply_reselect(cx);
         // a sort or grouping by a property column is made again for the new entries
         self.props_entries_changed(cx);
@@ -8323,6 +8399,7 @@ impl FolderView {
         let mut g = GridCellCtx { hover_select, p, tile_w, row_h, thumb_px, style, visual_px, ext, renamed, hover: p.hover, compare_marks, heat_now: cx.global::<crate::settings::Settings>().heatmap.then(now_ms), a11y: window.is_a11y_active(), finder, active_focus, scale };
         // the row of tiles (by its first tile) that the lines above have drawn already
         let mut drawn = None;
+        let motion = self.motion_now(window).filter(|_| units.is_none());
         for row in range {
             // (start, how many, the slice of the row) in the grouped Grid; a whole row of `cols` otherwise
             let (start, len, part) = match units.as_ref().map(|u| u.0.get(row).cloned()) {
@@ -8367,7 +8444,9 @@ impl FolderView {
                 });
             for c in 0..len {
                 let Some(cell) = self.grid_cell(start + c, part, &g, window, cx) else { break };
-                r = r.child(cell);
+                let name = self.visible.get(start + c).map(|&ei| &self.entries[ei as usize].name);
+                let pose = motion.zip(name).and_then(|(now, name)| self.motion.pose(name, now));
+                r = r.child(cell.when_some(pose, posed));
             }
             match part {
                 None => out.push(r.into_any_element()),
@@ -12545,6 +12624,7 @@ impl FolderView {
         // the marks of a compared split tab (Shift+F2)
         let compare_marks = self.compare_marks(cx);
         let mut shown: Option<(usize, usize)> = None;
+        let motion = self.motion_now(window);
         let mut out = Vec::with_capacity(range.len());
         for r in range {
             let vi = if grouped {
@@ -12855,6 +12935,7 @@ impl FolderView {
                 .items_center()
                 .text_size(list_text)
                 .relative()
+                .when_some(motion.and_then(|now| self.motion.pose(&e.name, now)), posed)
                 .when(!names_only && hand, |d| d.cursor_pointer())
                 .when(finder && selected, |d| d.bg(sel_bg))
                 .when(!finder && selected, |d| d.bg(theme::selected_item(&p, cx)).child(theme::selection_pill_joined(&p, sel_above, sel_below)))

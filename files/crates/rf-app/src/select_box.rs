@@ -150,14 +150,15 @@ fn field(id: impl Into<SharedString>, p: &Palette, label: impl Into<SharedString
         )
     } else {
         let fill_bg = p.finder_control_strong();
-        let press_bg = if p.dark { p.finder_segment() } else { p.finder_picked() };
+        let hover_bg = if p.dark { p.finder_segment() } else { p.finder_picked() };
+        let press_bg = p.finder_control_pressed();
         let d = base
             .pl(px(11.))
             .pr(px(8.))
             .rounded(px(7.))
             .bg(fill_bg)
             .text_color(p.text)
-            .hover(move |s| s.bg(press_bg))
+            .hover(move |s| s.bg(hover_bg))
             .active(move |s| s.bg(press_bg));
         (d, L::ChevronsUpDown)
     };

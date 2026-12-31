@@ -69,6 +69,8 @@ mod command_palette;
 mod conflict_dialog;
 mod ctx_menu;
 mod nav_anim;
+mod list_motion;
+mod tab_slide;
 mod disk_dupes;
 mod disk_usage;
 #[cfg(windows)]

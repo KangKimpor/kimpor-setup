@@ -19,18 +19,18 @@ fn capsule(p: &Palette) -> Stateful<Div> {
 }
 
 fn button(id: impl Into<ElementId>, glyph: L, name: &'static str, enabled: bool, p: &Palette) -> Stateful<Div> {
-    let strong = p.finder_control_strong();
+    let (strong, pressed) = (p.finder_control_strong(), p.finder_control_pressed());
     div().id(id).role(Role::Button).aria_label(name).aria_disabled(!enabled)
         .flex().items_center().justify_center().flex_shrink_0()
         .h(px(28.)).w(px(32.)).rounded_full()
         .text_color(if enabled { p.text_secondary } else { p.text_tertiary })
-        .when(enabled, |d| d.cursor_pointer().hover(move |style| style.bg(strong).text_color(p.text)).active(move |style| style.bg(strong)))
+        .when(enabled, |d| d.cursor_pointer().hover(move |style| style.bg(strong).text_color(p.text)).active(move |style| style.bg(pressed).text_color(p.text)))
         .tooltip(move |_, cx| rf_ui::tooltip::label(name, cx))
         .child(Icon::new(glyph).size(icon::SM))
 }
 
 fn round_button(id: impl Into<ElementId>, glyph: L, name: &'static str, p: &Palette) -> Stateful<Div> {
-    let strong = p.finder_control_strong();
+    let (strong, pressed) = (p.finder_control_strong(), p.finder_control_pressed());
     div().id(id).role(Role::Button).aria_label(name)
         .flex().items_center().justify_center().flex_shrink_0()
         .size(px(32.)).rounded_full()
@@ -38,7 +38,7 @@ fn round_button(id: impl Into<ElementId>, glyph: L, name: &'static str, p: &Pale
         .text_color(p.text_secondary)
         .cursor_pointer()
         .hover(move |style| style.bg(strong).text_color(p.text))
-        .active(move |style| style.bg(strong))
+        .active(move |style| style.bg(pressed))
         .tooltip(move |_, cx| rf_ui::tooltip::label(name, cx))
         .occlude()
         .child(Icon::new(glyph).size(icon::SM))

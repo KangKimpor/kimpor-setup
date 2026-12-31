@@ -414,8 +414,11 @@ impl Palette {
     /// A control at rest: a toolbar capsule, a search field, a push or pop-up button. Solid, without an outline.
     pub fn finder_control(&self) -> Hsla { hex(if self.dark { 0x38383B } else { 0xEEEEF0 }) }
 
-    /// The same control pressed or, on a settings group, at rest.
+    /// The same control under the pointer or, on a settings group, at rest.
     pub fn finder_control_strong(&self) -> Hsla { hex(if self.dark { 0x4A4A4E } else { 0xE0E0E3 }) }
+
+    /// A control held down: a step past its fill under the pointer, so that a press is seen the moment it is made.
+    pub fn finder_control_pressed(&self) -> Hsla { hex(if self.dark { 0x6E6E73 } else { 0xCFCFD3 }) }
 
     /// What the segments of a segmented control or the tabs lie in.
     pub fn finder_track(&self) -> Hsla { hex(if self.dark { 0x2F2F32 } else { 0xE6E6E9 }) }
@@ -977,6 +980,16 @@ mod tests {
             assert!(hover.border_color.is_none());
             let focused = p.dialog_primary_hover(StyleRefinement::default().border_color(p.text));
             assert_eq!(focused.border_color, Some(p.text));
+        }
+    }
+
+    #[test]
+    fn a_held_finder_control_is_told_from_one_under_the_pointer() {
+        for p in [Palette::light(), Palette::dark()] {
+            for under_the_pointer in [p.finder_control_strong(), if p.dark { p.finder_segment() } else { p.finder_picked() }] {
+                let step = p.finder_control_pressed().l - under_the_pointer.l;
+                assert!(if p.dark { step >= 0.04 } else { step <= -0.04 }, "dark {}: {step}", p.dark);
+            }
         }
     }
 
