@@ -308,6 +308,8 @@ impl FolderView {
         let vis = self.props_visible(cx);
         let drawn = self.drawn_widths(cx).props;
         let accent = p.accent;
+        let divider = p.divider;
+        let finder = self.finder_mode(cx);
         let mut out = Vec::with_capacity(vis.len());
         for (n, (ix, col)) in vis.into_iter().enumerate() {
             let name: Arc<str> = Arc::from(col.name.as_str());
@@ -347,7 +349,13 @@ impl FolderView {
                             .flex()
                             .justify_end()
                             .cursor_col_resize()
-                            .child(div().w(px(1.)).h_full().bg(p.divider))
+                            .child(
+                                div()
+                                    .w(px(1.))
+                                    .h_full()
+                                    .when(!finder, |d| d.bg(divider))
+                                    .when(finder, |d| d.group_hover("col-hdr", move |s| s.bg(divider))),
+                            )
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
