@@ -716,7 +716,10 @@ fn run_checked_fallback_passes(
         return CheckedFallbackResult { mismatched_keys, unreachable_keys, error, ran_any_pass: true, ..Default::default() };
     }
 
-    let (matched2, mis2, unreach2) = verify(&matched1);
+    // What the quiet pass deleted has lost its record too: checked again it would read as changed, and an item that is gone would
+    // be reported as left. Only what is still there is checked and tried again.
+    let remaining: Vec<RecycleItem> = matched1.into_iter().filter(|i| probe_item_state(Path::new(&i.parsing_path)) != ItemState::Deleted).collect();
+    let (matched2, mis2, unreach2) = verify(&remaining);
     mismatched_keys.extend(mis2);
     unreachable_keys.extend(unreach2);
     if matched2.is_empty() {
@@ -1844,6 +1847,48 @@ mod tests {
         assert!(res.mismatched_keys.contains(&rf_core::recycle_bin::key_of(&b.parsing_path)));
         assert!(res.mismatched_keys.contains(&rf_core::recycle_bin::key_of(&a.parsing_path)));
         assert!(res.error.is_some());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn an_item_the_quiet_pass_deleted_is_not_reported_when_another_needs_elevation() {
+        let root = std::env::temp_dir().join(format!("rf-binmixedpass-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let bin = root.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let ft = 133_000_000_000_000_000u64;
+        let a = write_test_item(&bin, "AAA001.txt", b"a", r"C:\a.txt", ft);
+        let b = write_test_item(&bin, "BBB001.txt", b"b", r"C:\b.txt", ft);
+        let remove = |n: &str| {
+            std::fs::remove_file(bin.join(format!("$R{n}"))).unwrap();
+            std::fs::remove_file(bin.join(format!("$I{n}"))).unwrap();
+        };
+
+        let mut passes = Vec::new();
+        // (a FAT root: the direct engine stays away, so both items take the shell's passes)
+        let out = delete_fast_in_roots(
+            &[a.clone(), b.clone()],
+            &[BinRoot { dir: bin.clone(), direct_allowed: false }],
+            Some("S-1-5-21-1001"),
+            |rem, _, _| {
+                run_checked_fallback_passes(rem, &FallbackGate::new(), filter_matching_for_pass, |paths, flags| {
+                    passes.push((flags, paths.to_vec()));
+                    let first = passes.len() == 1;
+                    remove(if first { "AAA001.txt" } else { "BBB001.txt" });
+                    Ok(Some(crate::fileops::DeleteArrayPass {
+                        aborted: first,
+                        failures: if first { vec![windows::Win32::UI::Shell::COPYENGINE_E_REQUIRES_ELEVATION] } else { Vec::new() },
+                        perform_err: None,
+                    }))
+                })
+            },
+            noop_notify(),
+        );
+        assert_eq!(passes.len(), 2);
+        assert_eq!(passes[1], (BIN_DELETE_ELEVATE_FLAGS, vec![b.parsing_path.clone()]), "only the item still there is tried again");
+        assert!(out.report.all_done(), "{:?}", out.report);
+        assert_eq!(out.report.deleted, 2);
+        assert!(out.failed_keys.is_empty());
         let _ = std::fs::remove_dir_all(&root);
     }
 

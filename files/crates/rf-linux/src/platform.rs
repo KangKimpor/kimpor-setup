@@ -4784,84 +4784,56 @@ pub mod recycle {
         delete_by_keys_in(trash().as_ref(), keys)
     }
 
-    /// Deletes confirmed trash items through the checked backend after verifying each item's
-    /// current trash record (original location, name, deletion time, size) still matches.
+    /// Deletes the confirmed items for good. The trash entries that are deleted are the very ones compared with the confirmation
+    /// (name, original place, deletion time, size): looked up again by key, an item trashed meanwhile under a freed name would go.
     pub fn delete_fast(items: &[RecycleItem]) -> rf_core::recycle_bin::FastDeleteOutcome {
-        if items.is_empty() {
-            return rf_core::recycle_bin::FastDeleteOutcome::default();
-        }
+        delete_fast_in(trash().as_ref(), items)
+    }
+
+    fn delete_fast_in(trash: Option<&Trash>, items: &[RecycleItem]) -> rf_core::recycle_bin::FastDeleteOutcome {
+        let mut out = rf_core::recycle_bin::FastDeleteOutcome::default();
         let mut seen = std::collections::HashSet::new();
-        let mut deduped = Vec::with_capacity(items.len());
-        for it in items {
-            if !it.parsing_path.is_empty() && seen.insert(it.parsing_path.clone()) {
-                deduped.push(it.clone());
-            }
+        let asked: Vec<&RecycleItem> = items.iter().filter(|i| !i.parsing_path.is_empty() && seen.insert(i.parsing_path.as_str())).collect();
+        out.report.requested = asked.len();
+        if asked.is_empty() {
+            return out;
         }
-        if deduped.is_empty() {
-            return rf_core::recycle_bin::FastDeleteOutcome::default();
-        }
-        let current = match trash() {
-            Some(t) => match t.list() {
-                Ok(list) => list,
-                Err(e) => {
-                    let keys: Vec<String> = deduped.into_iter().map(|i| i.parsing_path).collect();
-                    let count = keys.len();
-                    return rf_core::recycle_bin::FastDeleteOutcome {
-                        report: rf_core::recycle_bin::DeleteReport {
-                            requested: count,
-                            deleted: 0,
-                            left: count,
-                            collateral: 0,
-                            error: Some(format!("{e:#}")),
-                            unknown: false,
-                        },
-                        failed_keys: keys,
-                    };
-                }
-            },
-            None => Vec::new(),
+        let listed = match trash {
+            Some(t) => t.list().map(|l| (t, l)).map_err(|e| e.to_string()),
+            None => Err("no trash folder".to_string()),
         };
-        let by_key: std::collections::HashMap<String, &TrashItem> =
-            current.iter().map(|t| (parsing_key(&t.trashed_path), t)).collect();
-        let mut matched_keys = Vec::new();
-        let mut mismatched_keys = Vec::new();
-        for it in &deduped {
-            let matches = by_key.get(&it.parsing_path).is_some_and(|t| {
-                let name = t.original_path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| t.name.clone());
-                name == it.name && t.original_location() == it.original_location && t.deleted_ms == it.deleted_ms && t.size == it.size
+        let (trash, listed) = match listed {
+            Ok(v) => v,
+            Err(e) => {
+                out.report.left = asked.len();
+                out.report.error = Some(e);
+                out.failed_keys = asked.iter().map(|i| i.parsing_path.clone()).collect();
+                return out;
+            }
+        };
+        let current: std::collections::HashMap<String, TrashItem> = listed.into_iter().map(|t| (parsing_key(&t.trashed_path), t)).collect();
+        for it in asked {
+            let same = current.get(&it.parsing_path).filter(|t| {
+                let now = item_of((*t).clone());
+                now.name == it.name && now.original_location == it.original_location && now.deleted_ms == it.deleted_ms && now.size == it.size
             });
-            if matches {
-                matched_keys.push(it.parsing_path.clone());
-            } else {
-                mismatched_keys.push(it.parsing_path.clone());
-            }
-        }
-        let backend = ShellBin;
-        let mut report = if matched_keys.is_empty() {
-            rf_core::recycle_bin::DeleteReport::default()
-        } else {
-            rf_core::recycle_bin::delete_through(&backend, &matched_keys)
-        };
-        let mut failed_keys = if report.unknown {
-            matched_keys.clone()
-        } else if report.left == 0 {
-            Vec::new()
-        } else {
-            match list_keys_only() {
-                Ok(after) => {
-                    let after_set: std::collections::HashSet<String> = after.into_iter().collect();
-                    matched_keys.into_iter().filter(|k| after_set.contains(k)).collect()
+            let error = match same {
+                None => "trash item changed before deletion".to_string(),
+                Some(entry) => {
+                    let done = trash.delete(std::slice::from_ref(entry));
+                    // (what counts is whether the item itself is gone, not only what the call said)
+                    if std::fs::symlink_metadata(&entry.trashed_path).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) {
+                        out.report.deleted += 1;
+                        continue;
+                    }
+                    done.err().map(|e| e.to_string()).unwrap_or_else(|| "the item is still in the trash".to_string())
                 }
-                Err(_) => matched_keys,
-            }
-        };
-        report.requested = report.requested.saturating_add(mismatched_keys.len());
-        report.left = report.left.saturating_add(mismatched_keys.len());
-        if !mismatched_keys.is_empty() {
-            report.error.get_or_insert_with(|| "trash item changed before deletion".to_string());
-            failed_keys.extend(mismatched_keys);
+            };
+            out.report.left += 1;
+            out.report.error.get_or_insert(error);
+            out.failed_keys.push(it.parsing_path.clone());
         }
-        rf_core::recycle_bin::FastDeleteOutcome { report, failed_keys }
+        out
     }
 
     /// Empties confirmed trash items through [`delete_fast`].
@@ -4976,6 +4948,30 @@ pub mod recycle {
             let _ = std::fs::remove_dir_all(&d);
             std::fs::create_dir_all(&d).unwrap();
             d
+        }
+
+        /// The confirmed item was put back and another one trashed under the same name before the delete: that one stays.
+        #[test]
+        fn a_confirmed_delete_leaves_an_item_that_took_the_name_since() {
+            let d = scratch("bin-replaced");
+            let trash = Trash::new(d.join("Trash"));
+            let (a, b) = (d.join("a.txt"), d.join("b.txt"));
+            std::fs::write(&a, b"aaa").unwrap();
+            std::fs::write(&b, b"bb").unwrap();
+            let ad = trash.trash(std::slice::from_ref(&a)).pop().unwrap().1.unwrap();
+            let bd = trash.trash(std::slice::from_ref(&b)).pop().unwrap().1.unwrap();
+            let confirmed = list_in(Some(&trash)).unwrap();
+
+            restore_in(Some(&trash), &confirmed.iter().filter(|i| i.parsing_path == ad.to_string_lossy()).cloned().collect::<Vec<_>>()).unwrap();
+            std::fs::write(&a, b"something else").unwrap();
+            assert_eq!(trash.trash(std::slice::from_ref(&a)).pop().unwrap().1.unwrap(), ad, "the same name in the trash");
+
+            let out = delete_fast_in(Some(&trash), &confirmed);
+            assert!(ad.exists(), "the item that took the name is not deleted");
+            assert!(!bd.exists());
+            assert_eq!((out.report.requested, out.report.deleted, out.report.left), (2, 1, 1));
+            assert_eq!(out.failed_keys, vec![ad.to_string_lossy().into_owned()]);
+            std::fs::remove_dir_all(&d).ok();
         }
 
         /// Issue 3183: the bin's page listed nothing and its delete did nothing on Linux, although
