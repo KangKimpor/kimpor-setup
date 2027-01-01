@@ -4,6 +4,12 @@
 fn main() {
     #[cfg(windows)]
     version_resource("rustyfiles Open and Save dialogs", "rustyfiles_dialog.dll");
+    println!("cargo:rerun-if-changed=build.rs");
+    // (a debug build has no stamp, or every commit in any worktree would build it and rf-app again)
+    if std::env::var("OPT_LEVEL").as_deref() == Ok("0") {
+        println!("cargo:rustc-env=RUSTYFILES_COMMIT=dev");
+        return;
+    }
     let git = |args: &[&str]| {
         std::process::Command::new("git")
             .arg("--no-optional-locks")
