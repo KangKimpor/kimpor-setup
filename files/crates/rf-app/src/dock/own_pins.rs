@@ -241,12 +241,13 @@ pub fn pin_middle_paths(paths: Vec<PathBuf>, cx: &mut App) {
                         let (link, shown) = (path.clone(), name.clone());
                         rf_win::sta::call(std::time::Duration::from_secs(15), move || rf_win::dock::pins::pinned_from_shortcut(&link, &shown))
                             .flatten()
+                            .map(|p| ownpins::OwnPin::from_pinned(&p))
                             .or_else(|| desktop_path_pin(&path, is_dir, name).ok().flatten())
                     } else {
                         desktop_path_pin(&path, is_dir, name).ok().flatten()
                     };
                     if let Some(pin) = pin {
-                        match apply_with(|f| f.pin(pin)) {
+                        match apply_with(|f| f.pin_custom(pin)) {
                             Ok(Changed::Written) => last = Ok(Changed::Written),
                             Ok(Changed::Same) => {}
                             Err(e) => {

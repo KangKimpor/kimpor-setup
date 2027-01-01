@@ -1729,6 +1729,11 @@ impl MiddleIsland {
         let show_flashing = skin::show_flashing();
         let active_border_top = skin::plate_border_top(dark).hsla();
 
+        let now = self.now_ms();
+        // M13: prune completed feedback entries just like the regular path so the map never grows.
+        if !self.feedback.is_empty() {
+            self.feedback.prune(now);
+        }
         let icon_indices: Vec<usize> = self
             .items
             .iter()
@@ -1773,7 +1778,7 @@ impl MiddleIsland {
         self.last_glass = [0.0, 0.0, vw, vh];
         self.last_edge = vh;
         // H2: publish real minimize target rects for apps in the Windows 11 bar as well.
-        self.tell_min_targets(vw, &super::thin::Squeeze::default(), false, cx);
+        self.tell_min_targets(vw, &rf_win::dock::thin::Squeeze::at(1.0), false, cx);
 
         let cell_top = (vh - skin::CELL_SIZE) / 2.0 + 1.0 / scale.max(1.0);
         let plate_inset = (skin::CELL_SIZE - skin::PLATE_SIZE) / 2.0;
@@ -2043,6 +2048,13 @@ impl MiddleIsland {
                     .on_mouse_down(MouseButton::Right, cx.listener(|me, _, _, cx| me.right_down(cx)))
                     .on_mouse_up(MouseButton::Right, cx.listener(|me, ev: &MouseUpEvent, _, cx| me.row_right_click(ev.position, ev.modifiers.shift, cx)))
                     .on_mouse_down(MouseButton::Left, cx.listener(|me, ev: &MouseDownEvent, _, cx| me.pressed_at(ev.position, ev.click_count, cx)))
+                    .on_mouse_up(MouseButton::Left, cx.listener(|me, ev: &MouseUpEvent, _, cx| me.released_at(ev.position, cx)))
+                    .on_mouse_up_out(MouseButton::Left, cx.listener(|me, ev: &MouseUpEvent, _, cx| me.released_at(ev.position, cx)))
+                    .on_hover(cx.listener(|me, hovered: &bool, _, cx| {
+                        if !*hovered {
+                            me.pointer_left(cx);
+                        }
+                    }))
                     .children(cells),
             )
             .into_any_element()

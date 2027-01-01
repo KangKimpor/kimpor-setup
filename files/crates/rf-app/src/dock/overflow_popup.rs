@@ -9,6 +9,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui::*;
+use rf_ui::FluentBuilder as _;
 use rf_win::dock::DockApp;
 use rf_win::dock::layout::Rect;
 use rf_win::dock::panel::{self as geo, CloseCause};

@@ -461,7 +461,7 @@ impl LeftIsland {
         self.weather = None;
         self.report_width(cx);
         cx.notify();
-        if city.is_empty() && !location {
+        if city.is_empty() && !location || super::skin::win11() {
             return;
         }
         let generation = self.weather_gen;

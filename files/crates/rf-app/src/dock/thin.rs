@@ -231,7 +231,7 @@ pub fn band_is_thin(cx: &App) -> bool {
 pub fn band_is_thin_on(_mon: MonId, cx: &App) -> bool {
     match cx.try_global::<ThinHost>() {
         Some(h) => h.enabled,
-        None => cx.try_global::<Settings>().is_some_and(|s| s.dock_thin_when_maximized),
+        None => cx.try_global::<Settings>().is_some_and(|s| super::skin::effective_settings(s).dock_thin_when_maximized),
     }
 }
 
@@ -373,8 +373,9 @@ pub fn docks_changed(cx: &mut App) {
 /// The settings were read: follow the thin-dock and maximised-backdrop switches.
 pub fn on_settings(cx: &mut App) {
     // (an empty desktop makes the dock thin only where the thin dock itself is on: issue 3834)
-    let thin_when_idle = cx.try_global::<Settings>().is_some_and(|s| s.dock_thin_when_maximized && s.dock_thin_when_idle);
-    let (want_thin, keep_thin_on_hover, want_backdrop, one_bar) = cx.try_global::<Settings>().map_or((false, false, false, false), |s| {
+    let eff = cx.try_global::<Settings>().map(super::skin::effective_settings);
+    let thin_when_idle = eff.as_ref().is_some_and(|s| s.dock_thin_when_maximized && s.dock_thin_when_idle);
+    let (want_thin, keep_thin_on_hover, want_backdrop, one_bar) = eff.as_ref().map_or((false, false, false, false), |s| {
         // (task buttons live in the thin bar: the bar is thin with them whatever the thin-dock switch says)
         // ("Orta ada yan adalar kadar alçak": the thin dock with a window always on the band, as in the one bar, and no growing under
         // the pointer)

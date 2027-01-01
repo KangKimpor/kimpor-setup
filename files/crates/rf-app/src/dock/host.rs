@@ -1559,7 +1559,7 @@ fn tone_watch_action(adaptive_on: bool, running: bool) -> ToneWatchAct {
 /// When toggled off, cancels the timer and polls once immediately so islands ease back to the system tone
 /// while preserving any active `backdrop_dark` lock.
 fn sync_tone_watch(cx: &mut App) {
-    let adaptive_on = cx.try_global::<Settings>().is_some_and(|s| s.dock_adaptive_tone);
+    let adaptive_on = cx.try_global::<Settings>().is_some_and(|s| super::skin::effective_settings(s).dock_adaptive_tone);
     let Some(host) = cx.try_global::<Host>() else { return };
     match tone_watch_action(adaptive_on, host.tone_watch.is_some()) {
         ToneWatchAct::Keep => {}
@@ -2903,7 +2903,7 @@ fn apply_reloaded(fresh: Option<Settings>, stamp: Option<SystemTime>, cx: &mut A
     // the bell's badge follows its setting
     super::notif_state::sync(cx);
     // (read by every island's next look at its backdrop)
-    super::backdrop::set_adaptive(cx.global::<Settings>().dock_adaptive_tone);
+    super::backdrop::set_adaptive(super::skin::effective_settings(cx.global::<Settings>()).dock_adaptive_tone);
     sync_tone_watch(cx);
     // the published calendar's events follow its address (fetched again only when it changed)
     super::cal_feed::sync(&cx.global::<Settings>().dock_calendar_url);
@@ -3267,7 +3267,7 @@ pub fn run(messages: Option<UnboundedReceiver<String>>, cx: &mut App) {
     super::task_feed::set_all_desktops(prefs.all_desktops);
     super::look::set_opacity(prefs.opacity);
     rf_win::glass::set_tint_opacity_override(prefs.opacity.map(|v| f32::from(v) / 100.0));
-    super::backdrop::set_adaptive(cx.global::<Settings>().dock_adaptive_tone);
+    super::backdrop::set_adaptive(super::skin::effective_settings(cx.global::<Settings>()).dock_adaptive_tone);
     // the published calendar's events (`cal_feed.rs`): the cached copy at once, the network in the background
     super::cal_feed::sync(&cx.global::<Settings>().dock_calendar_url);
     // (before the islands are made: their widths depend on it)
@@ -3716,7 +3716,7 @@ fn on_look_changed(to_win11: bool, cx: &mut App) {
                         let unit = geo.map_or(1.0, |g| if p.kind == Kind::Middle { g.unit } else { g.side_unit });
                         let parts = geo.filter(|_| !plan.clear_regions).map(|g| {
                             let pl = g.placement(p.kind);
-                            let drop = if p.kind == Kind::Middle { 0.0 } else { d.side_drop };
+                            let drop = if p.kind == Kind::Middle { 0 } else { d.side_drop };
                             side_parts(&pl, unit, drop, h.prefs.position)
                         });
                         (p.hwnd, p.glass.clone(), unit, parts)
@@ -3727,7 +3727,7 @@ fn on_look_changed(to_win11: bool, cx: &mut App) {
         .unwrap_or_default();
     if plan.stop_island_glass {
         for (hwnd, glass, _, _) in &jobs {
-            glass.borrow_mut().stop();
+            glass.borrow_mut().release();
             let _ = island::make_popup(*hwnd);
         }
     }
@@ -3744,6 +3744,13 @@ fn on_look_changed(to_win11: bool, cx: &mut App) {
         ensure_win11_os_watcher(cx);
     }
     if plan.sync_docks_and_layout {
+        sync_tone_watch(cx);
+        super::bin_feed::on_settings(cx);
+        super::thin::on_settings(cx);
+        if let Some(left) = cx.try_global::<Host>().and_then(|h| h.home().left.clone()) {
+            let (city, loc) = cx.try_global::<Host>().map_or((String::new(), false), |h| (h.prefs.city.clone(), h.prefs.location));
+            left.update(cx, |v, cx| v.set_weather_source(&city, loc, cx));
+        }
         sync_docks(cx);
         request_layout(cx);
         apply_reserve(cx);

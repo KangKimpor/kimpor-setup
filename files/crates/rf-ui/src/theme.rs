@@ -37,7 +37,7 @@ impl Theme {
     /// The edge of the field that has the keyboard. Never the accent: no blue outlines anywhere in this program.
     /// Neutral focus/selection outline: white on dark surfaces or black on light surfaces at 50 % (never from text or accent).
     pub fn ring(&self) -> Hsla {
-        if self.bg.l < 0.5 { gpui::hsla(0.0, 0.0, 1.0, 0.5) } else { gpui::hsla(0.0, 0.0, 0.0, 0.5) }
+        if self.dark { gpui::hsla(0.0, 0.0, 1.0, 0.5) } else { gpui::hsla(0.0, 0.0, 0.0, 0.5) }
     }
 
     /// Text selection must remain visible even on a light address bar (issue 726).
