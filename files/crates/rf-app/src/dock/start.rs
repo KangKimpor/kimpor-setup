@@ -1921,7 +1921,7 @@ impl Render for StartView {
         let win11 = super::skin::win11();
         let dark = pal.mix < 0.5;
         let fill = if win11 {
-            super::skin::flyout_fill(dark, super::skin::transparency_enabled()).hsla()
+            super::skin::panel_fill_win11(dark, plain).hsla()
         } else {
             fill
         };

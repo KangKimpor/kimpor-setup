@@ -751,7 +751,7 @@ impl Render for PreviewView {
         let dark = pal.mix < 0.5;
         let win11 = super::skin::win11();
         let fill = if win11 {
-            super::skin::flyout_fill(dark, super::skin::transparency_enabled()).hsla()
+            super::skin::panel_fill_win11(dark, self.popup.as_ref().is_none_or(|g| g.fallback())).hsla()
         } else {
             glass_watch::dock_panel_fill(dark, self.popup.as_ref().is_none_or(|g| g.fallback()))
         };

@@ -47,7 +47,11 @@ cbuffer CB : register(b0)
     float4 uClip;    // optional window-local clip rect [x0, y0, x1, y1] device px; x < 0 means unclipped
     float4 uEffect;  // x: overall opacity multiplier in 0..1 (default 1.0)  y: acrylic frosted-blur intensity in 0..1 (default 0.0)
                      // z: blur-bar underlay blend in 0..1 (default 0.0)  w: blur-bar underlay tone (1.0 = dark, 0.0 = light)
-    float4 uEar;     // notch ears, CSS px, shape-centred: x = ear size (0 = none), y = y of the visible top edge the ears hang from
+    float4 uEar;         // notch ears, CSS px, shape-centred: x = ear size (0 = none), y = y of the visible top edge the ears hang from
+    float4 uWinAcrTint;  // rgb: Windows 11 Acrylic tint (sRGB 0..1), w: tint_opacity
+    float4 uWinAcrPar;   // x: luminosity_opacity, y: blur_sigma_dip, z: grain half-range, w: enabled (0/1)
+    float4 uWinAcrTop;   // rgb: 1 px top hairline colour, w: top hairline alpha
+    float4 uGauss;       // x: step dx (1/qw or 0), y: step dy (0 or 1/qh), z: sigma_q, w: radius
 };
 
 static const float IOR = 1.5;                                  // refraction index, constant in all three modes
@@ -624,4 +628,163 @@ float4 PSGlass(float4 pos : SV_Position) : SV_Target
     }
     if (uExt.x > 0.5 && (any(isnan(o)) || any(isinf(o)))) return float4(1, 0, 1, 1);
     return o;
+}
+
+// ---------------------------------------------------------------------------------------------------------------------------------
+// WINDOWS 11 ACRYLIC MODE (opt-in via GlassEffects::win_acrylic; leaves VSMain/PSCrop/PSDown/PSGlass untouched bit-for-bit).
+// Measured recipe (NATIVE.md, build 26300, 2027-01-01):
+//   1. Box-average crop of STRICTLY the surface's own rectangle into quarter-resolution, edge pixels clamped outwards.
+//   2. True separable Gaussian blur (sigma = 30 dip) in two passes (H then V), clamped to the surface.
+//   3. W3C/PDF Luminosity then Colour blend in sRGB-encoded values with lum(c) = 0.3 r + 0.59 g + 0.11 b.
+//   4. Static monochrome grain (+/- 1 of 255) and optional 1 physical px top hairline.
+// No bending, no zoom, no rim, no outside bleed, no mip-grid blocks.
+// ---------------------------------------------------------------------------------------------------------------------------------
+
+float WaLum(float3 c)
+{
+    return 0.3 * c.r + 0.59 * c.g + 0.11 * c.b;
+}
+
+float3 WaClip(float3 c)
+{
+    float l = WaLum(c);
+    float n = min(c.r, min(c.g, c.b));
+    float m = max(c.r, max(c.g, c.b));
+    if (n < 0.0)
+        c = l + (c - l) * l / max(l - n, 1e-6);
+    if (m > 1.0)
+        c = l + (c - l) * (1.0 - l) / max(m - l, 1e-6);
+    return c;
+}
+
+float3 WaSetLum(float3 c, float l)
+{
+    return WaClip(c + (l - WaLum(c)));
+}
+
+float2 WaRotateUv(float2 uv)
+{
+    if (uPass.x > 2.5)
+        return float2(1.0 - uv.y, uv.x);
+    if (uPass.x > 1.5)
+        return float2(1.0 - uv.x, 1.0 - uv.y);
+    if (uPass.x > 0.5)
+        return float2(uv.y, 1.0 - uv.x);
+    return uv;
+}
+
+// Crop strictly the surface rectangle [uReg.xy, uReg.xy + uPass.zw] into quarter-res (uWin.zw) via 4x4 box average.
+// Every sample is clamped to the surface rectangle so nothing outside it (e.g. a window above the taskbar) ever bleeds in.
+float4 PSCropClamped(float4 pos : SV_Position) : SV_Target
+{
+    float2 qSize = max(uWin.zw, float2(1.0, 1.0));
+    float2 surfSize = max(uPass.zw, float2(1.0, 1.0));
+    float2 lo = uReg.xy + 0.5;
+    float2 hi = uReg.xy + surfSize - 0.5;
+    float2 cell = surfSize / qSize;
+    float2 base = uReg.xy + floor(pos.xy) * cell;
+    float3 sum = float3(0.0, 0.0, 0.0);
+    [unroll] for (int oy = 0; oy < 4; oy++)
+    {
+        [unroll] for (int ox = 0; ox < 4; ox++)
+        {
+            float2 pt = clamp(base + (float2(ox, oy) + 0.5) * (cell * 0.25), lo, hi);
+            float2 uv = WaRotateUv(pt / max(uReg.zw, float2(1.0, 1.0)));
+            float3 s = tA.SampleLevel(sLin, uv, 0).rgb;
+            if (uOpt.z > 0.5)
+            {
+                float3 l = saturate(s / max(uOpt.w, 0.01));
+                float3 loS = l * 12.92;
+                float3 hiS = 1.055 * pow(l, 1.0 / 2.4) - 0.055;
+                s = lerp(hiS, loS, step(l, 0.0031308));
+            }
+            sum += s;
+        }
+    }
+    return float4(sum / 16.0, 1.0);
+}
+
+// Separable 1D Gaussian blur pass on the quarter-res surface texture (edge pixels clamped by sLin).
+float4 PSGauss(float4 pos : SV_Position) : SV_Target
+{
+    float2 uv = pos.xy / max(uWin.zw, float2(1.0, 1.0));
+    float2 stepUv = uGauss.xy;
+    float sigma = max(uGauss.z, 0.001);
+    int rad = (int)clamp(uGauss.w, 0.0, 64.0);
+    if (rad <= 0)
+        return float4(tA.SampleLevel(sLin, uv, 0).rgb, 1.0);
+    float invTwoSig2 = 0.5 / (sigma * sigma);
+    float3 acc = tA.SampleLevel(sLin, uv, 0).rgb;
+    float wSum = 1.0;
+    [loop] for (int i = 1; i <= rad; i++)
+    {
+        float fi = (float)i;
+        float w = exp(-(fi * fi) * invTwoSig2);
+        float2 off = stepUv * fi;
+        acc += (tA.SampleLevel(sLin, uv + off, 0).rgb + tA.SampleLevel(sLin, uv - off, 0).rgb) * w;
+        wSum += 2.0 * w;
+    }
+    return float4(acc / wSum, 1.0);
+}
+
+// Final Windows 11 Acrylic composite pass (zero bend, zero zoom, zero rim, exact sRGB luminosity + colour blend).
+float4 PSWinAcrylic(float4 pos : SV_Position) : SV_Target
+{
+    const float s = uShape.w;
+    float2 glassSize = max(uShape.xy * 2.0 * s, float2(1.0, 1.0));
+    float2 glassCenter = uWin.xy * 0.5 + uSub.xy;
+    float2 glassOrigin = glassCenter - glassSize * 0.5;
+    float2 localPx = pos.xy - glassOrigin;
+    float2 pCss = (pos.xy - glassCenter) / s;
+    float rCss = min(uShape.z, min(uShape.xy.x, uShape.xy.y));
+
+    float shapeCov = 1.0;
+    if (uOpt.x <= 0.5 && rCss > 0.01)
+    {
+        float2 nE;
+        float DE = -ShapeDist(pCss, uShape.xy, rCss, nE);
+        shapeCov = saturate(DE * s + 0.5);
+    }
+    float clipCov = 1.0;
+    if (uClip.x >= 0.0)
+    {
+        if (uClip.z <= uClip.x || uClip.w <= uClip.y)
+            clipCov = 0.0;
+        else
+        {
+            float2 cMin = pos.xy - uClip.xy;
+            float2 cMax = uClip.zw - pos.xy;
+            clipCov = saturate(min(min(cMin.x, cMax.x), min(cMin.y, cMax.y)) + 0.5);
+        }
+    }
+    float cov = shapeCov * clipCov;
+    if (cov <= 0.0)
+        return float4(0.0, 0.0, 0.0, 0.0);
+
+    float2 qSize = max(uWin.zw, float2(1.0, 1.0));
+    float2 halfTex = 0.5 / qSize;
+    float2 uv = clamp(localPx / glassSize, halfTex, 1.0 - halfTex);
+    float3 b = tA.SampleLevel(sLin, uv, 0).rgb;
+
+    float3 T = uWinAcrTint.rgb;
+    float to = saturate(uWinAcrTint.w);
+    float lo = saturate(uWinAcrPar.x);
+    float3 a = b * (1.0 - lo) + WaSetLum(b, WaLum(T)) * lo;
+    float3 col = saturate(a * (1.0 - to) + WaSetLum(T, WaLum(a)) * to);
+
+    // Static monochrome micro-grain (~+/-1 of 255 for grain = 1/255)
+    float grainAmp = uWinAcrPar.z;
+    if (grainAmp > 0.0)
+    {
+        float g = frac(52.9829189 * frac(dot(floor(pos.xy), float2(0.06711056, 0.00583715))));
+        col = saturate(col + (g - 0.5) * (2.0 * grainAmp));
+    }
+
+    // Optional 1 physical px top hairline (taskbar: white 15% dark, black 8% light; panels: 0)
+    if (uWinAcrTop.w > 0.0 && localPx.y < 1.0)
+        col = lerp(col, uWinAcrTop.rgb, saturate(uWinAcrTop.w));
+
+    float op = saturate(uEffect.x);
+    float alpha = cov * op;
+    return float4(col * alpha, alpha);
 }

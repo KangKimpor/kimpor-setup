@@ -1280,9 +1280,25 @@ pub(super) fn backdrop_inputs(cx: &App) -> Option<Vec<super::band_backdrop::MonI
     let host = cx.try_global::<Host>()?;
     if super::skin::win11() {
         let dark = cx.try_global::<Env>().is_none_or(|e| e.dark);
-        let style = rf_win::dock::band_backdrop::Style::Solid;
-        let fill_rgb = super::skin::bar_fill_rgb(dark, super::skin::accent_on_taskbar(), rf_win::accent::color());
-        let solid_theme = Some((fill_rgb, super::skin::bar_top_line_rgb(dark)));
+        let transparent = super::skin::transparency_enabled() && crate::settings::glass_available();
+        let accent_opt = super::skin::accent_on_taskbar().then(rf_win::accent::color);
+        let (style, use_glass, win_acrylic) = if transparent {
+            (
+                rf_win::dock::band_backdrop::Style::Blur,
+                true,
+                Some(rf_win::glass::WinAcrylic::taskbar(dark, accent_opt)),
+            )
+        } else {
+            (rf_win::dock::band_backdrop::Style::Solid, false, None)
+        };
+        let solid_rgb = if let Some(accent) = accent_opt {
+            super::skin::bar_fill_rgb(dark, true, accent)
+        } else if dark {
+            rf_win::glass::WinAcrylic::SOLID_TASKBAR_DARK
+        } else {
+            rf_win::glass::WinAcrylic::SOLID_TASKBAR_LIGHT
+        };
+        let solid_theme = Some((solid_rgb, super::skin::bar_top_line_rgb(dark)));
         let mons = host
             .docks
             .iter()
@@ -1305,7 +1321,7 @@ pub(super) fn backdrop_inputs(cx: &App) -> Option<Vec<super::band_backdrop::MonI
                     read_pending: false,
                     style,
                     dark,
-                    use_glass: false,
+                    use_glass,
                     edge: DockEdge::Bottom,
                     band,
                     left_glass: Some(band),
@@ -1318,6 +1334,7 @@ pub(super) fn backdrop_inputs(cx: &App) -> Option<Vec<super::band_backdrop::MonI
                     solid_theme,
                     behind_hwnd,
                     middle_hwnd,
+                    win_acrylic,
                 })
             })
             .collect();
@@ -1410,6 +1427,7 @@ pub(super) fn backdrop_inputs(cx: &App) -> Option<Vec<super::band_backdrop::MonI
                 solid_theme,
                 behind_hwnd,
                 middle_hwnd,
+                win_acrylic: None,
             })
         })
         .collect();

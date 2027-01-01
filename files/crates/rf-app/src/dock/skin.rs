@@ -207,12 +207,12 @@ pub const PRESS_MS: u32 = 80;
 
 // ---------------------------------------------------------------- colours
 
-pub const BAR_DARK_RGB: u32 = 0x241F24;
-pub const BAR_LIGHT_RGB: u32 = 0xF3F3F3;
+pub const BAR_DARK_RGB: u32 = rf_win::glass::WinAcrylic::SOLID_TASKBAR_DARK;
+pub const BAR_LIGHT_RGB: u32 = rf_win::glass::WinAcrylic::SOLID_TASKBAR_LIGHT;
 pub const BAR_ACRYLIC_ALPHA: f32 = 0.85;
 
-pub const FLYOUT_DARK_RGB: u32 = 0x2C2C2C;
-pub const FLYOUT_LIGHT_RGB: u32 = 0xF9F9F9;
+pub const FLYOUT_DARK_RGB: u32 = rf_win::glass::WinAcrylic::SOLID_PANEL_DARK;
+pub const FLYOUT_LIGHT_RGB: u32 = rf_win::glass::WinAcrylic::SOLID_PANEL_LIGHT;
 pub const FLYOUT_ACRYLIC_ALPHA: f32 = 0.92;
 
 /// Windows 11 Start button cyan-to-blue gradient (sampled from build 26300: top-left 116,240,255 -> bottom-right 16,161,255).
@@ -311,6 +311,16 @@ pub fn running_indicator_color(dark: bool, active: bool, accent: u32) -> Tint {
         Tint::new(0x9C9B9A, 1.0)
     } else {
         Tint::new(0x747474, 1.0)
+    }
+}
+
+/// Flyout surface fill: transparent when Windows 11 Acrylic GPU glass is active, solid panel colour otherwise.
+pub fn panel_fill_win11(dark: bool, glass_fallback: bool) -> Tint {
+    if transparency_enabled() && !glass_fallback {
+        Tint::new(0x000000, 0.0)
+    } else {
+        let rgb = if dark { FLYOUT_DARK_RGB } else { FLYOUT_LIGHT_RGB };
+        Tint::new(rgb, 1.0)
     }
 }
 
@@ -568,14 +578,14 @@ mod tests {
 
     #[test]
     fn bar_material_switches_to_solid_when_transparency_is_off() {
-        assert_eq!(bar_fill(true, true), Tint::new(0x241F24, 0.85));
-        assert_eq!(bar_fill(false, true), Tint::new(0xF3F3F3, 0.85));
-        assert_eq!(bar_fill(true, false), Tint::new(0x241F24, 1.0));
-        assert_eq!(bar_fill(false, false), Tint::new(0xF3F3F3, 1.0));
+        assert_eq!(bar_fill(true, true), Tint::new(0x1C1C1C, 0.85));
+        assert_eq!(bar_fill(false, true), Tint::new(0xEEEEEE, 0.85));
+        assert_eq!(bar_fill(true, false), Tint::new(0x1C1C1C, 1.0));
+        assert_eq!(bar_fill(false, false), Tint::new(0xEEEEEE, 1.0));
         assert_eq!(bar_top_line(true), Tint::new(0xFFFFFF, 0.15));
         assert_eq!(bar_top_line(false), Tint::new(0x000000, 0.08));
-        assert_eq!(bar_top_line_rgb(true), 0x454145);
-        assert_eq!(bar_top_line_rgb(false), 0xE0E0E0);
+        assert_eq!(bar_top_line_rgb(true), 0x3E3E3E);
+        assert_eq!(bar_top_line_rgb(false), 0xDBDBDB);
     }
 
     #[test]

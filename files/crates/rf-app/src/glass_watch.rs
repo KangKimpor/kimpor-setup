@@ -200,6 +200,12 @@ impl PopupGlass {
     }
 
     fn flat_or(hwnd: isize, glassy: impl FnOnce() -> PopupGlass) -> PopupGlass {
+        if crate::dock::skin::win11() {
+            if !crate::dock::skin::transparency_enabled() {
+                return Self::without_glass(hwnd);
+            }
+            return glassy();
+        }
         if crate::dock::look::plain() || crate::dock::look::popup_no_glass() {
             return Self::without_glass(hwnd);
         }
@@ -242,6 +248,15 @@ impl PopupGlass {
             None => rf_win::glass::attach(hwnd, dark),
         };
         if attached {
+            if crate::dock::skin::win11() {
+                rf_win::glass::set_effects(
+                    hwnd,
+                    rf_win::glass::GlassEffects {
+                        win_acrylic: Some(rf_win::glass::WinAcrylic::panel(dark)),
+                        ..Default::default()
+                    },
+                );
+            }
             g.phase = PopupPhase::Starting;
         } else {
             let why = match rf_win::glass::state(hwnd) {

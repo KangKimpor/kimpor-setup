@@ -63,6 +63,7 @@ pub(super) struct MonInput {
     pub solid_theme: Option<(u32, u32)>,
     pub behind_hwnd: isize,
     pub middle_hwnd: isize,
+    pub win_acrylic: Option<rf_win::glass::WinAcrylic>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -504,7 +505,7 @@ pub(super) fn refresh(cx: &mut App) {
             if super::skin::win11() {
                 let win_rect = inp.band;
                 let shape = [0.0, 0.0, win_rect.width().max(0) as f32, win_rect.height().max(0) as f32];
-                let rim_edges = if inp.use_glass { [0.0, 1.0, 0.0, 0.0] } else { [0.0; 4] };
+                let rim_edges = if inp.use_glass && inp.win_acrylic.is_none() { [0.0, 1.0, 0.0, 0.0] } else { [0.0; 4] };
                 specs.push(Spec {
                     mon: m.mon.0,
                     rect: win_rect,
@@ -518,6 +519,7 @@ pub(super) fn refresh(cx: &mut App) {
                     alpha: 1.0,
                     solid_theme: inp.solid_theme,
                     behind_hwnd: inp.behind_hwnd,
+                    win_acrylic: inp.win_acrylic,
                 });
                 effects.push((m.mon, GlassEffects::default(), GlassEffects::default(), GlassEffects::default(), [None; 3]));
                 handovers.push((m.mon, false, false, false));
@@ -575,6 +577,7 @@ pub(super) fn refresh(cx: &mut App) {
                         alpha: 1.0,
                         solid_theme: inp.solid_theme,
                         behind_hwnd: inp.behind_hwnd,
+                        win_acrylic: None,
                     });
                 }
                 Style::Blur => {
@@ -618,6 +621,7 @@ pub(super) fn refresh(cx: &mut App) {
                         alpha,
                         solid_theme: inp.solid_theme,
                         behind_hwnd: inp.behind_hwnd,
+                        win_acrylic: None,
                     });
                 }
                 Style::Solid => {
@@ -640,6 +644,7 @@ pub(super) fn refresh(cx: &mut App) {
                         alpha,
                         solid_theme: inp.solid_theme,
                         behind_hwnd: inp.behind_hwnd,
+                        win_acrylic: None,
                     });
                 }
             }
@@ -860,6 +865,7 @@ mod tests {
             solid_theme: None,
             behind_hwnd: 100,
             middle_hwnd: 200,
+            win_acrylic: None,
         }
     }
 

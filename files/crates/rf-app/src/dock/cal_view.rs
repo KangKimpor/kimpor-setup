@@ -636,7 +636,8 @@ impl Render for CalView {
         let grown = super::grow_host::view_frame(super::panel::CALENDAR, cx);
         let win11 = super::skin::win11();
         let fill = if win11 {
-            super::skin::flyout_fill(look.dark, super::skin::transparency_enabled()).hsla()
+            let fb = grown.map_or_else(|| self.popup.as_ref().is_none_or(|g| g.fallback()), |g| g.plain);
+            super::skin::panel_fill_win11(look.dark, fb).hsla()
         } else {
             glass_watch::dock_panel_fill(look.dark, grown.map_or_else(|| self.popup.as_ref().is_none_or(|g| g.fallback()), |g| g.plain))
         };

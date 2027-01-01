@@ -2528,7 +2528,8 @@ impl Render for CcView {
         let panel_width = grown.map_or(f32::from(window.viewport_size().width), |frame| frame.area[2]).max(0.0);
         let win11 = super::skin::win11();
         let fill = if win11 {
-            super::skin::flyout_fill(dark, super::skin::transparency_enabled()).hsla()
+            let fb = grown.map_or_else(|| self.popup.as_ref().is_none_or(|g| g.fallback()), |g| g.plain);
+            super::skin::panel_fill_win11(dark, fb).hsla()
         } else {
             glass_watch::dock_panel_fill(dark, grown.map_or_else(|| self.popup.as_ref().is_none_or(|g| g.fallback()), |g| g.plain))
         };

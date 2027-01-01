@@ -727,7 +727,8 @@ impl StartView {
             }
             Win11AllView::List => {
                 let mut list = v_flex().w_full().pl(px(48.)).pr(px(48.)).gap(px(2.));
-                for (r, row) in self.rows.iter().cloned().enumerate() {
+                let rows: Vec<Row> = self.rows.iter().cloned().collect();
+                for (r, row) in rows.into_iter().enumerate() {
                     match row {
                         Row::Header(h) => {
                             list = list.child(div().h(px(30.)).px(px(10.)).flex().items_center().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(secondary).child(h));

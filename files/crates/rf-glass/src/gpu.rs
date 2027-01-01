@@ -240,6 +240,14 @@ pub(super) struct Cb {
     pub effect: [f32; 4],
     /// Notch ears in CSS px, shape-centred: x = ear size, y = y of the visible top edge the ears hang from.
     pub ear: [f32; 4],
+    /// Windows 11 Acrylic mode: tint rgb, tint_opacity.
+    pub win_acr_tint: [f32; 4],
+    /// Windows 11 Acrylic mode: luminosity_opacity, blur_sigma_dip, grain, enabled.
+    pub win_acr_par: [f32; 4],
+    /// Windows 11 Acrylic mode: top hairline rgb, alpha.
+    pub win_acr_top: [f32; 4],
+    /// Separable Gaussian blur pass: dx, dy, sigma_q, radius.
+    pub gauss: [f32; 4],
 }
 
 /// One lens as the shader draws it. Device px relative to the glass.
@@ -452,6 +460,9 @@ pub(super) struct Renderer {
     ps_crop: ID3D11PixelShader,
     ps_down: ID3D11PixelShader,
     ps_glass: ID3D11PixelShader,
+    ps_crop_clamped: ID3D11PixelShader,
+    ps_gauss: ID3D11PixelShader,
+    ps_win_acrylic: ID3D11PixelShader,
     cb: ID3D11Buffer,
     smp: ID3D11SamplerState,
     smp_ani: ID3D11SamplerState,
@@ -467,6 +478,9 @@ pub(super) mod embedded {
     pub const PS_DOWN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/ps_down.dxbc"));
     pub const PS_GLASS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/ps_glass.dxbc"));
     pub const PS_GLASS_STRICT: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/ps_glass_strict.dxbc"));
+    pub const PS_CROP_CLAMPED: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/ps_crop_clamped.dxbc"));
+    pub const PS_GAUSS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/ps_gauss.dxbc"));
+    pub const PS_WIN_ACRYLIC: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/ps_win_acrylic.dxbc"));
 }
 
 /// Where a shader's bytecode comes from.
@@ -523,6 +537,9 @@ impl Renderer {
         let ps_down = mkps(embedded::PS_DOWN, "PSDown", 0)?;
         let ps_glass =
             if strict { mkps(embedded::PS_GLASS_STRICT, "PSGlass", D3DCOMPILE_IEEE_STRICTNESS)? } else { mkps(embedded::PS_GLASS, "PSGlass", 0)? };
+        let ps_crop_clamped = mkps(embedded::PS_CROP_CLAMPED, "PSCropClamped", 0)?;
+        let ps_gauss = mkps(embedded::PS_GAUSS, "PSGauss", 0)?;
+        let ps_win_acrylic = mkps(embedded::PS_WIN_ACRYLIC, "PSWinAcrylic", 0)?;
         let (mut cbuf, mut smp, mut smp_ani) = (None, None, None);
         g.dev
             .CreateBuffer(
@@ -565,7 +582,7 @@ impl Renderer {
             )
             .map_err(|e| format!("CreateRasterizerState: {e}"))?;
         match (cbuf, smp, smp_ani, scissor) {
-            (Some(cb), Some(smp), Some(smp_ani), Some(scissor)) => Ok(Renderer { g, vs, ps_crop, ps_down, ps_glass, cb, smp, smp_ani, scissor }),
+            (Some(cb), Some(smp), Some(smp_ani), Some(scissor)) => Ok(Renderer { g, vs, ps_crop, ps_down, ps_glass, ps_crop_clamped, ps_gauss, ps_win_acrylic, cb, smp, smp_ani, scissor }),
             _ => Err("D3D11 returned no object".into()),
         }
     }
@@ -881,11 +898,20 @@ impl Prepared {
         }
     }
 
-    /// Puts per-edge rim intensity, clip rect, opacity, acrylic, and blur-bar underlay controls into the constant buffer of the glass pass.
+    /// Puts per-edge rim intensity, clip rect, opacity, acrylic, blur-bar underlay, and Windows 11 Acrylic controls into the constant buffer.
     pub(super) fn set_effects(&mut self, effects: super::GlassEffects, _scale: f32) {
         self.cb.rim_edge = effects.rim_edges;
         self.cb.clip = effects.clip_rect.unwrap_or([-1.0; 4]);
         self.cb.effect = [effects.opacity, effects.acrylic, effects.blur_under, effects.blur_under_dark];
+        if let Some(wa) = effects.win_acrylic {
+            self.cb.win_acr_tint = [wa.tint[0], wa.tint[1], wa.tint[2], wa.tint_opacity];
+            self.cb.win_acr_par = [wa.luminosity_opacity, wa.blur_sigma_dip, wa.grain, 1.0];
+            self.cb.win_acr_top = wa.top_line;
+        } else {
+            self.cb.win_acr_tint = [0.0; 4];
+            self.cb.win_acr_par = [0.0; 4];
+            self.cb.win_acr_top = [0.0; 4];
+        }
     }
 }
 
@@ -948,6 +974,169 @@ pub(super) unsafe fn prep_with(r: &Renderer, region: &Region, src: &Source, extr
 pub(super) unsafe fn glass_pass(r: &Renderer, region: &Region, p: &Prepared, geo: &Geometry, rtv: &ID3D11RenderTargetView) {
     r.pass(&r.ps_glass, rtv, geo.w, geo.h, &region.full_srv, &p.cb);
     r.unbind();
+}
+
+/// Quarter-resolution ping-pong textures for the Windows 11 Acrylic separable Gaussian blur.
+/// Allocated lazily ONLY for windows that opt into `GlassEffects::win_acrylic`.
+pub(super) struct WinAcrylicSurf {
+    pub qw: u32,
+    pub qh: u32,
+    tex_a: ID3D11Texture2D,
+    rtv_a: ID3D11RenderTargetView,
+    srv_a: ID3D11ShaderResourceView,
+    rtv_b: ID3D11RenderTargetView,
+    srv_b: ID3D11ShaderResourceView,
+    staging: ID3D11Texture2D,
+}
+
+impl WinAcrylicSurf {
+    pub(super) unsafe fn new(g: &Gpu, glass_w: u32, glass_h: u32) -> R<Self> {
+        let qw = glass_w.div_ceil(4).max(1);
+        let qh = glass_h.div_ceil(4).max(1);
+        let fmt = DXGI_FORMAT_R10G10B10A2_UNORM;
+        let bind = (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32;
+        let tex_a = tex2d(g, qw, qh, 1, fmt, bind)?;
+        let rtv_a = rtv_mip(g, &tex_a, fmt, 0)?;
+        let srv_a = srv_mip(g, &tex_a, fmt, 0, 1)?;
+        let tex_b = tex2d(g, qw, qh, 1, fmt, bind)?;
+        let rtv_b = rtv_mip(g, &tex_b, fmt, 0)?;
+        let srv_b = srv_mip(g, &tex_b, fmt, 0, 1)?;
+        let mut d = D3D11_TEXTURE2D_DESC::default();
+        tex_b.GetDesc(&mut d);
+        d.Usage = D3D11_USAGE_STAGING;
+        d.BindFlags = 0;
+        d.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
+        d.MiscFlags = 0;
+        let mut st = None;
+        g.dev.CreateTexture2D(&d, None, Some(&mut st))?;
+        let staging = st.ok_or_else(fail)?;
+        Ok(Self { qw, qh, tex_a, rtv_a, srv_a, rtv_b, srv_b, staging })
+    }
+
+    pub(super) fn fits(&self, glass_w: u32, glass_h: u32) -> bool {
+        self.qw == glass_w.div_ceil(4).max(1) && self.qh == glass_h.div_ceil(4).max(1)
+    }
+
+    /// Fingerprint + mean brightness of the blurred quarter-res backdrop (loop guard skips redraws when unchanged).
+    pub(super) unsafe fn read_back(&self, g: &Gpu) -> R<Readback> {
+        g.ctx.CopyResource(&self.staging, &self.tex_a);
+        let mut m = D3D11_MAPPED_SUBRESOURCE::default();
+        g.ctx.Map(&self.staging, 0, D3D11_MAP_READ, 0, Some(&mut m))?;
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        let pitch = m.RowPitch as usize;
+        // Sample every 2nd pixel across at most 32 rows for negligible CPU cost while catching any desktop change.
+        let step_y = (self.qh / 16).max(1);
+        let step_x = (self.qw / 64).max(1);
+        let mut luma_sum = 0.0f64;
+        let mut luma_n = 0u64;
+        let mut y = 0u32;
+        while y < self.qh {
+            let row = std::slice::from_raw_parts((m.pData as *const u8).add(y as usize * pitch), self.qw as usize * 4);
+            let mut x = 0u32;
+            while x < self.qw {
+                let off = x as usize * 4;
+                let word = u32::from_le_bytes([row[off], row[off + 1], row[off + 2], row[off + 3]]);
+                h = (h ^ word as u64).wrapping_mul(0x0100_0000_01b3);
+                // R10G10B10A2_UNORM unpack
+                let r = (word & 0x3FF) as f64 / 1023.0;
+                let g_ = ((word >> 10) & 0x3FF) as f64 / 1023.0;
+                let b = ((word >> 20) & 0x3FF) as f64 / 1023.0;
+                luma_sum += 0.3 * r + 0.59 * g_ + 0.11 * b;
+                luma_n += 1;
+                x += step_x;
+            }
+            y += step_y;
+        }
+        g.ctx.Unmap(&self.staging, 0);
+        Ok(Readback { hash: h, luma: (luma_n > 0).then(|| (luma_sum / luma_n as f64) as f32) })
+    }
+}
+
+/// Runs the 3 Windows 11 Acrylic prep passes:
+/// 1. `PSCropClamped` (strict surface rect -> quarter-res 4×4 box average, clamped outwards).
+/// 2. `PSGauss` horizontal.
+/// 3. `PSGauss` vertical.
+pub(super) unsafe fn prep_win_acrylic(
+    r: &Renderer,
+    surf: &WinAcrylicSurf,
+    src: &Source,
+    geo: &Geometry,
+    wa: super::WinAcrylic,
+    effects: super::GlassEffects,
+) -> Cb {
+    let [gx, gy, gw, gh] = geo.glass_rect();
+    let gw = gw.max(1.0);
+    let gh = gh.max(1.0);
+    let (sw, sh) = src.desktop_size();
+    let s = geo.scale.max(0.1);
+    let sigma_q = (wa.blur_sigma_dip * s) / 4.0;
+    let radius = (sigma_q * 3.0).ceil().clamp(0.0, 64.0);
+    let mut cb = Cb {
+        win: [geo.w as f32, geo.h as f32, surf.qw as f32, surf.qh as f32],
+        reg: [geo.origin.0 as f32 + gx, geo.origin.1 as f32 + gy, sw as f32, sh as f32],
+        shape: [(gw / (2.0 * s)).max(1e-3), (gh / (2.0 * s)).max(1e-3), geo.radius_px / s, s],
+        pass: [src.rotation.code(), 0.0, gw, gh],
+        sub: [geo.centre_shift()[0], geo.centre_shift()[1], 0.0, 0.0],
+        opt: [(!(geo.cut_corners || geo.shape.is_some())) as u8 as f32, 0.0, 0.0, 0.0],
+        clip: effects.clip_rect.unwrap_or([-1.0; 4]),
+        effect: [effects.opacity, 0.0, 0.0, 0.0],
+        win_acr_tint: [wa.tint[0], wa.tint[1], wa.tint[2], wa.tint_opacity],
+        win_acr_par: [wa.luminosity_opacity, wa.blur_sigma_dip, wa.grain, 1.0],
+        win_acr_top: wa.top_line,
+        gauss: [0.0, 0.0, sigma_q, radius],
+        ..Cb::default()
+    };
+    mark_source(&mut cb, src);
+    // Pass 1: strict clamped 4×4 box downsample into tex_a
+    r.pass(&r.ps_crop_clamped, &surf.rtv_a, surf.qw, surf.qh, &src.srv, &cb);
+    // Pass 2: horizontal Gaussian tex_a -> tex_b
+    cb.gauss = [1.0 / surf.qw as f32, 0.0, sigma_q, radius];
+    r.pass(&r.ps_gauss, &surf.rtv_b, surf.qw, surf.qh, &surf.srv_a, &cb);
+    // Pass 3: vertical Gaussian tex_b -> tex_a, which the last pass and `read_back` read
+    cb.gauss = [0.0, 1.0 / surf.qh as f32, sigma_q, radius];
+    r.pass(&r.ps_gauss, &surf.rtv_a, surf.qw, surf.qh, &surf.srv_b, &cb);
+    cb
+}
+
+/// Final composite pass for Windows 11 Acrylic mode.
+pub(super) unsafe fn win_acrylic_pass(r: &Renderer, surf: &WinAcrylicSurf, cb: &Cb, geo: &Geometry, rtv: &ID3D11RenderTargetView) {
+    r.pass(&r.ps_win_acrylic, rtv, geo.w, geo.h, &surf.srv_a, cb);
+    r.unbind();
+}
+
+/// Offscreen Windows 11 Acrylic render (used by unit tests comparing the shader to `win_acrylic::blend`).
+pub(super) fn render_win_acrylic(
+    src_bgra: &[u8],
+    src_w: u32,
+    src_h: u32,
+    rect: (i32, i32, u32, u32),
+    radius_px: f32,
+    scale: f32,
+    wa: super::WinAcrylic,
+    force_warp: bool,
+) -> Result<Vec<u8>, String> {
+    let (w, h) = (rect.2, rect.3);
+    if src_w == 0 || src_h == 0 || w == 0 || h == 0 || src_w > OFFSCREEN_MAX || src_h > OFFSCREEN_MAX || w > OFFSCREEN_MAX || h > OFFSCREEN_MAX {
+        return Err(format!("picture {src_w}x{src_h} or rectangle {w}x{h} is empty or too large"));
+    }
+    if src_bgra.len() as u64 != src_w as u64 * src_h as u64 * 4 {
+        return Err("source byte length mismatch".into());
+    }
+    unsafe {
+        let r = offscreen_renderer(force_warp)?;
+        let e = |what: &'static str| move |er: windows::core::Error| format!("{what}: {er}");
+        let src = Source::new(&r.g, src_w, src_h, Some(src_bgra)).map_err(e("source texture"))?;
+        let surf = WinAcrylicSurf::new(&r.g, w, h).map_err(e("win_acrylic surface"))?;
+        let geo = free_standing(rect, radius_px, scale);
+        let fx = super::GlassEffects { win_acrylic: Some(wa), ..Default::default() };
+        let cb = prep_win_acrylic(&r, &surf, &src, &geo, wa, fx);
+        let off = tex2d(&r.g, w, h, 1, DXGI_FORMAT_B8G8R8A8_UNORM, (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32)
+            .map_err(e("target texture"))?;
+        let rtv = rtv_mip(&r.g, &off, DXGI_FORMAT_B8G8R8A8_UNORM, 0).map_err(e("target view"))?;
+        r.g.ctx.ClearRenderTargetView(&rtv, &[0.0; 4]);
+        win_acrylic_pass(&r, &surf, &cb, &geo, &rtv);
+        readback(&r.g, &off, w, h, 4).map_err(e("read back"))
+    }
 }
 
 // ---------------------------------------------------------------------------------------------------------------------------------

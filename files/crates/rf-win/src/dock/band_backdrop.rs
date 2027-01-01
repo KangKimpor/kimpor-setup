@@ -97,6 +97,8 @@ pub struct Spec {
     pub solid_theme: Option<(u32, u32)>,
     /// Lowest Dock island HWND on this monitor, so the backdrop sits strictly behind all islands while remaining above maximised windows.
     pub behind_hwnd: isize,
+    /// Optional Windows 11 Acrylic mode (`None` for HyperGlass / macOS Dock looks).
+    pub win_acrylic: Option<crate::glass::WinAcrylic>,
 }
 
 /// Pure decision: whether the backdrop should be active on a monitor right now. Auto hide alone does not stop it. The bar stands
@@ -616,7 +618,8 @@ fn glass_effects_for(spec: Spec) -> GlassEffects {
         rim_edges: spec.rim_edges,
         clip_rect: None,
         opacity: spec.alpha,
-        acrylic: if spec.style == Style::Blur { 1.0 } else { 0.0 },
+        acrylic: if spec.win_acrylic.is_none() && spec.style == Style::Blur { 1.0 } else { 0.0 },
+        win_acrylic: spec.win_acrylic,
         ..GlassEffects::default()
     }
 }
@@ -703,7 +706,7 @@ fn update_existing(existing: Win, spec: Spec) {
                 || (existing.spec.radius_px - spec.radius_px).abs() > 0.05;
             let rim_changed = existing.spec.rim_edges.iter().zip(spec.rim_edges).any(|(a, b)| (a - b).abs() > 0.004);
             let alpha_changed = (existing.spec.alpha - spec.alpha).abs() > 0.004;
-            if rim_changed || alpha_changed || existing.spec.style != spec.style {
+            if rim_changed || alpha_changed || existing.spec.style != spec.style || existing.spec.win_acrylic != spec.win_acrylic {
                 crate::glass::set_effects(existing.hwnd, glass_effects_for(spec));
             }
             if opts_changed || rect_changed {
