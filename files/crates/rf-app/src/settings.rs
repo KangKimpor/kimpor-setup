@@ -277,9 +277,13 @@ pub(crate) fn refresh_interface_font(cx: &mut App) -> SharedString {
         crate::ui_font::prepare(&f, cx);
         f.into()
     } else if explorer_font {
-        // Windows 11 File Explorer's list, sidebar, command bar and status bar match classic Segoe UI
-        // metrics ("Downloads" 78, "New" 32, "7 items" 51, "1/1/2027 2:46 PM" 127 vs real 125).
-        "Segoe UI".into()
+        // DirectWrite pixel measurements in GPUI show Segoe UI Variable Small matches native Windows 11
+        // File Explorer much closer than classic Segoe UI (headers 40/41, 96/96, 32/32, 27/28; Documents 77/78).
+        #[cfg(windows)]
+        let face = if rf_win::osver::build() >= 22000 { "Segoe UI Variable Small" } else { "Segoe UI" };
+        #[cfg(not(windows))]
+        let face = "Segoe UI";
+        face.into()
     } else {
         rf_ui::theme::system_font(cx)
     };

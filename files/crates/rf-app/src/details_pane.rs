@@ -354,7 +354,7 @@ impl Render for DetailsPane {
                             .child(div().text_size(px(16.)).font_weight(FontWeight::SEMIBOLD).child(heading))
                             .child(if entry.is_dir() && item_count.is_some() {
                                 h_flex()
-                                    .py(px(16.)).px(px(14.))
+                                    .py(px(14.)).px(px(14.))
                                     .gap(px(12.))
                                     .items_center()
                                     .rounded(theme::explorer_radius())
@@ -379,8 +379,8 @@ impl Render for DetailsPane {
                                         div()
                                             .flex_1()
                                             .min_w_0()
-                                            .text_size(px(12.))
-                                            .line_height(px(18.))
+                                            .text_size(px(13.))
+                                            .line_height(px(19.))
                                             .text_color(p.text)
                                             .child(t!("Daha fazla bilgi almak ve bulut içeriğinizi paylaşmak için tek bir dosya seçin.")),
                                     )

@@ -7040,7 +7040,7 @@ impl Workspace {
                     // tab actions button on its left, issue 168: "the tabs should have some more space to the top, so the icons ... align")
                     .h(px(tab_h))
                     .w(px(tab_w))
-                    .when(windows_theme, |d| d.relative().pl(px(7.5)).pr(px(4. + end_room)).gap(px(12.5)).text_size(px(12.)).font_weight(FontWeight::SEMIBOLD))
+                    .when(windows_theme, |d| d.relative().pl(px(7.5)).pr(px(4. + end_room)).gap(px(15.)).text_size(px(12.)).font_weight(FontWeight::SEMIBOLD))
                     .when(!windows_theme, |d| d.pl_3().pr(px(4. + end_room)).text_sm())
                     .gap_2()
                     .items_center()
@@ -9528,7 +9528,7 @@ impl Workspace {
                 .id(id)
                 .role(Role::Button)
                 .aria_label(accessible_name(&crate::i18n::t_tip(tip)))
-                .when(windows_theme && word.is_none(), |d| d.h(px(43.)).w(px(40.)).mr(px(6.)).justify_center())
+                .when(windows_theme && word.is_none(), |d| d.h(px(43.)).w(px(42.)).mr(px(6.)).pt(px(2.5)).justify_center())
                 .when(!windows_theme || word.is_some(), |d| d.h(px(theme::command_button_px())))
                 .when(!windows_theme && word.is_none(), |d| d.w(command_width).justify_center())
                 .when(word.is_some(), |d| d.px_2().gap_1p5().text_sm())
@@ -10264,7 +10264,7 @@ impl Workspace {
             let win_sum = |cs: &[(String, Location)]| -> f32 {
                 cs.iter().enumerate().map(|(i, (l, _))| est_text(l, i + 1 == cs.len()) + 41.).sum()
             };
-            while crumbs.len() > 1 && win_sum(&crumbs) + 56. > budget {
+            while crumbs.len() > 1 && win_sum(&crumbs) + 120. > budget {
                 let (_, removed) = crumbs.remove(0);
                 hidden = Some(removed);
             }
@@ -11417,7 +11417,7 @@ impl Workspace {
             .track_scroll(&sidebar_scroll)
             // (the rail keeps no room for the scrollbar: on a strip 56 px wide those 20 px and the 8 on the right put the icons, the
             // drives' letters and the dividers off its middle, as in the Open / Save dialog, which starts on the rail)
-            .when(explorer_look && !rail, |d| d.pl(px(2.)).pr_2().py_2().scrollbar_width(px(bar_room)))
+            .when(explorer_look && !rail, |d| d.pl(px(2.)).pr_2().pt(px(6.)).pb_2().scrollbar_width(px(bar_room)))
             .when(explorer_look && rail, |d| d.px(px(2.)).py_2())
             .when(!explorer_look, |d| d.px(px(if finder { 10. } else { 8. })).when(finder, |d| d.py_0()).when(!finder, |d| d.py_1()))
             .on_drag_move::<ExternalPaths>(cx.listener(|this, ev: &DragMoveEvent<ExternalPaths>, _, cx| {
