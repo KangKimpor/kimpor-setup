@@ -649,7 +649,7 @@ mod tests {
         assert_eq!(START_LOGO_SIZE, 23.0);
         assert_eq!(running_indicator_size(false), (6.0, 3.0));
         assert_eq!(running_indicator_size(true), (16.0, 3.0));
-        assert_eq!(INDICATOR_BOTTOM, 4.2, "indicator top at y=40.8, bottom at y=43.8 (50..53 px at 125 %)");
+        assert_eq!(INDICATOR_TOP, 40.0, "the line stands 50 px down at 125 %");
         assert_eq!(INDICATOR_RADIUS, 1.5);
         assert_eq!(TRAY_CELL_W, 32.0);
         assert_eq!(CHEVRON_CELL_W, 32.0);

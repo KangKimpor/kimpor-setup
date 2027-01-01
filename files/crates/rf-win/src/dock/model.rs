@@ -846,11 +846,16 @@ mod tests {
 
     #[test]
     fn the_first_look_puts_what_was_started_first_first() {
-        let (mut a, mut b, mut c) = (notepad(), discord(), terminal());
-        (a.1[0].pid, b.1[0].pid, c.1[0].pid) = (1, 2, 3);
-        let mut groups = vec![a, b, c];
+        let app = |pid: u32, exe: &str| {
+            let mut g = group(vec![task(pid as isize, exe, None)]);
+            g.1[0].pid = pid;
+            g
+        };
+        let (silent, late, early) = (app(1, r"C:\n\notepad.exe"), app(2, r"C:\d\discord.exe"), app(3, r"C:\t\terminal.exe"));
+        let want = vec![early.0.clone(), late.0.clone(), silent.0.clone()];
+        let mut groups = vec![silent, late, early];
         by_time(&mut groups, |pid| [0, 0, 20, 10][pid as usize]);
-        assert_eq!(keys(&groups), keys(&[terminal(), discord(), notepad()]), "the one that says nothing is last");
+        assert_eq!(groups.into_iter().map(|g| g.0).collect::<Vec<_>>(), want, "the one that says nothing is last");
     }
 
     #[test]
