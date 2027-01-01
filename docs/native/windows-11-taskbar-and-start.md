@@ -1,0 +1,35 @@
+# The real thing: this PC's own Windows 11 taskbar (build 26300, dark, transparency on), measured 2027-01-01
+
+The user: "Make it match window 11 native stuff 1:1, currently its not." These numbers replace every other number in the design or a brief.
+Pictures (the taskbar at 125 %, 1920 x 60 px = 1536 x 48 dip): `native\native-bar.png`, enlarged four times: `native\native-mid-x4.png`, `native\native-right-x4.png`.
+All numbers below in dip (100 %), px = dip x 1.25 in the pictures.
+
+Bar: y = screen height - 48, full width, 48 high, no gap, no corner. Top line 1 px (physical) about white 15 % over the bar (69,66,69 over 36,31,35). Nothing else: no second line, no strip under it, no plates behind the groups.
+Middle group: one row of cells 44 wide, 48 high, NO gaps between them, centred on the SCREEN's middle (Start's left edge to the last app's right edge).
+  Order: Start, [Search], [Task View], pinned apps, other running apps.
+  Picture in a cell: 24 x 24, centred in both directions (y 12..36). Start's logo 23 x 23 in four light blue squares with a gradient. Task View: two overlapping squares, the front one white, the one behind grey (see the picture), not an outline icon.
+  Plate (hover, or the app in front): 40 x 40, 2 from the cell's sides, 4 from top and bottom, radius 4; fill about white 6 %, a 1 px edge a touch lighter.
+  Line under a running app: 6 x 3, fully round ends, grey (about 158,158,158), top at y = 40, bottom at 43. The app in front: 16 x 3, the accent's light shade (Windows' "accent light 2", here 96,205,255-like), same place.
+  Badge: red circle on the picture's top right corner, as in the picture.
+Right side, from the right edge: Show desktop strip 12 wide; clock cell 56 wide, its text right-aligned and ending 19 from the screen's edge, two lines of 12 dip Segoe UI Variable Text (time above, date below; line centres at y 15.5 and 31.5);
+  then ONE button (one plate for all three on hover) holding network, volume, battery: pictures 16 x 16, cells 24, 24, 28 wide with 4 between; the battery is filled green with a bolt while charging;
+  then language: cell 44 wide, text 12 dip "ENG", centred; then tray icons: cells 32 wide, pictures 16 x 16; then the chevron "Show hidden icons", cell 32 wide. No gaps between these cells.
+Exact left edges on this 1536 wide screen (125 %: 1920): Start 613.6, Task View 658.4, apps from 702.4 in steps of 44; chevron 1164, tray 1196, 1228, 1260, language 1324, network 1372, volume 1400, battery 1428, clock 1464, show desktop 1524.
+
+## It follows Windows' own taskbar settings
+The user's taskbar has no search box and has Task View. So our bar reads what Windows' Settings > Personalisation > Taskbar says and follows changes at once (RegNotifyChangeKeyValue or the settings-change message):
+HKCU\Software\Microsoft\Windows\CurrentVersion\Search `SearchboxTaskbarMode` (0 hidden, 1 icon only, 2 box, 3 icon and label), ...\Explorer\Advanced `ShowTaskViewButton`, `TaskbarAl` (0 left, 1 or missing centre),
+`ShowSecondsInSystemClock`, `TaskbarGlomLevel`, `TaskbarSd`, `TaskbarBadges`, `TaskbarFlashing`; the theme from `SystemUsesLightTheme` (not AppsUseLightTheme), `EnableTransparency`, `ColorPrevalence` (accent colour on the taskbar). Read only, never write them.
+
+## How "1:1" is checked (not by eye alone)
+Draw our bar with the same apps, in front of the same wallpaper, at 125 %, take exactly the bar's rectangle, and compare with `native-bar.png`:
+each cell's left edge, each picture's box, each plate and each line must be within 1 physical px; colours within 6 per channel. Put the table (ours / real / difference) and a picture with the two bars one above the other, four times enlarged, in your report.
+Start, Quick Settings, the clock panel: `native\native-start.txt`, `native-quick.txt`, `native-clock.txt` hold the real parts with their rectangles in physical px (they appear in that folder when the PC has been idle; if they are missing, go on with the bar first).
+
+## Start (native\native-start.txt, physical px at 125 %; here in dip). This is the NEW Start of this build: one page, no separate "All" page.
+Panel 641 wide, centred on the screen, its bottom 12 above the bar, height about 720 on this 960-high screen (it fills the screen's height less 12 + 12 + bar, up to its own maximum); radius 8, acrylic, 1 px edge.
+- Search field: 577 x 31, 32 from the panel's sides, fully round, picture 16 at 16 from its left, text "Search for apps, settings, and documents".
+- "Pinned" heading 14 dip semibold, 62 from the panel's left; button "Show all" at the right (96 x 33). Grid: 6 columns, cells 96 x 84, two rows, starting 31 from the left; icon 32, name 12 dip under it, one or two lines.
+- "Recommended" heading the same, "Show all" at the right; two columns of rows 268 x 56, 20 between the columns; icon 32, name 12 dip, second line in secondary text. (The user's own recent files: ours already has that list.)
+- "All" heading, at its right the view chooser (button 142 x 34: "View: Category", choices Category, Grid, List). Category view: cards 156 x 104, 22 between them, radius 8, each with two big icons 68 x 68 and a row of small ones, its category name under it. The whole page under the search field scrolls.
+- Footer: 537 x 40 at the bottom: the user's picture and name (145 wide) at the left, Power 40 x 40 at the right.
