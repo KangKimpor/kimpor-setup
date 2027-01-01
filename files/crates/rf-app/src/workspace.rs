@@ -9165,7 +9165,7 @@ impl Workspace {
                 let base = if finder_mode { p.finder_control() } else if explorer_look { theme::explorer_field_bg(p) } else { p.address_bar_fill() };
                 if !finder_mode && cx.global::<crate::settings::Settings>().accent_address_bar { theme::wash(base, p.accent, theme::accent_wash_amount(p)) } else { base }
             })
-            .when(!finder_mode, |d| d.border_1().border_color(if if explorer_search_box { self.editing_address } else { focused } { p.ring() } else if explorer_look { theme::explorer_field_border(p) } else { p.border }))
+            .when(!finder_mode && (!explorer_look || if explorer_search_box { self.editing_address } else { focused }), |d| d.border_1().border_color(if if explorer_search_box { self.editing_address } else { focused } { p.ring() } else { p.border }))
             .relative()
             // the New Year's frost (seasonal.rs)
             .when(crate::seasonal::on(cx), |d| d.child(crate::seasonal::frost(f32::from(theme::RADIUS), p.dark)))
@@ -9252,8 +9252,7 @@ impl Workspace {
                 .items_center()
                 .rounded(theme::explorer_radius())
                 .bg(theme::explorer_field_bg(p))
-                .border_1()
-                .border_color(if searching { p.ring() } else { theme::explorer_field_border(p) })
+                .when(searching, |d| d.border_1().border_color(p.ring()))
                 .relative()
                 .cursor_text()
                 .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
@@ -9290,7 +9289,7 @@ impl Workspace {
             .min_w_0()
             .h(px(theme::address_row_h(explorer_look)))
             .when(explorer_look, |d| d.bg(p.address_bg))
-            .px(px(chrome.pad_x_px))
+            .when(explorer_look, |d| d.pl(px(chrome.pad_x_px)).pr(px(11.))).when(!explorer_look, |d| d.px(px(chrome.pad_x_px)))
             .gap(px(chrome.gap_px))
             .items_center()
             .child(
@@ -12415,7 +12414,7 @@ impl Workspace {
             .h(if finder_footer { finder::FOOTER_ROW } else if explorer_status { theme::explorer_status_bar_h() } else { px(28.) })
             .when(explorer_status, |d| d.bg(p.bar_bg))
             .flex_shrink_0()
-            .when(explorer_status, |d| d.pl(px(12.)).pr(px(9.))).when(!explorer_status, |d| d.px(if finder_footer { px(20.) } else { px(12.) }))
+            .when(explorer_status, |d| d.pl(px(12.)).pr(px(4.))).when(!explorer_status, |d| d.px(if finder_footer { px(20.) } else { px(12.) }))
             .items_center()
             .justify_between()
             .when(!explorer_status, |d| d.border_t_1().border_color(if finder_footer { p.finder_edge() } else { p.divider }))

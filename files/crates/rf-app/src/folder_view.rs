@@ -12260,7 +12260,7 @@ impl FolderView {
             .child(
                 col("h-name", t!("Ad"), SortKey::Name, self.name_fixed(cx).map(px), false, cx)
                     .when(self.name_fixed(cx).is_none(), |d| d.min_w(px(180.)))
-                    .when(cx.global::<crate::settings::Settings>().windows_file_explorer_theme, |d| d.pl(px(23.)))
+                    .when(cx.global::<crate::settings::Settings>().windows_file_explorer_theme, |d| d.pl(px(21.)))
                     .when(finder, |d| d.pl(px(20. + 9.)))
                     .relative()
                     .when(filters, |d| d.child(self.column_filter_button(ColFilterKind::Name, p, cx)))
