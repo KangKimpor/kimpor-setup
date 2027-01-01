@@ -13155,6 +13155,7 @@ impl FolderView {
                     }));
                     cells.extend(show_date.then(|| (ColKey::Modified, {
                     div()
+                        .when(!finder && crate::settings::windows_file_explorer_theme(), |d| d.font_features(gpui::FontFeatures::new([(gpui::FontFeatureTag::expect_valid(*b"tnum"), 1)])))
                         .w(px(cw[0]))
                         .flex_shrink_0()
                         .px_2()
@@ -13168,6 +13169,7 @@ impl FolderView {
                     })));
                     cells.extend(show_created.then(|| (ColKey::Created, {
                     div()
+                        .when(!finder && crate::settings::windows_file_explorer_theme(), |d| d.font_features(gpui::FontFeatures::new([(gpui::FontFeatureTag::expect_valid(*b"tnum"), 1)])))
                         .w(px(cw[1]))
                         .flex_shrink_0()
                         .px_2()
@@ -13196,7 +13198,7 @@ impl FolderView {
                         .into_any_element(),
                     )));
                     if show_size {
-                    let cell = div().w(px(cw[3])).flex_shrink_0().px_2().flex().justify_end().whitespace_nowrap().overflow_hidden();
+                    let cell = div().when(!finder && crate::settings::windows_file_explorer_theme(), |d| d.font_features(gpui::FontFeatures::new([(gpui::FontFeatureTag::expect_valid(*b"tnum"), 1)]))).w(px(cw[3])).flex_shrink_0().px_2().flex().justify_end().whitespace_nowrap().overflow_hidden();
                     let explorer_empty = !finder && crate::settings::windows_file_explorer_theme();
                     let cell = match calc_link {
                         // Finder look: show "--" for unmeasured folders; "Calculate size" stays in the context menu.

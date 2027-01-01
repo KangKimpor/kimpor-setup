@@ -459,6 +459,7 @@ impl FolderView {
             })
         };
         div()
+            .when(crate::settings::windows_file_explorer_theme(), |d| d.font_features(gpui::FontFeatures::new([(gpui::FontFeatureTag::expect_valid(*b"tnum"), 1)])))
             .w(px(width))
             .flex_shrink_0()
             .px_2()
