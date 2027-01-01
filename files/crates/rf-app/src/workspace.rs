@@ -12013,8 +12013,10 @@ impl Workspace {
         // The tags are known at once, the pins and drives above them a moment later: drawn before those, the coloured tag rows stood
         // at the top of the sidebar for the first 90 ms of a cold start and then jumped down (seen frame by frame:
         // a red and blue flash when a folder is opened with the app closed). They wait for the places.
-        let tag_defs = if shown("tags") && places_loaded { cx.global::<crate::tags::Tags>().0.defs.clone() } else { Vec::new() };
-        if shown("tags") && places_loaded && (!finder || !tag_defs.is_empty()) {
+        // (File Explorer has no such list: in its look it is there once something carries a tag)
+        let tags_shown = shown("tags") && places_loaded && (!explorer_look || !cx.global::<crate::tags::Tags>().0.items.is_empty());
+        let tag_defs = if tags_shown { cx.global::<crate::tags::Tags>().0.defs.clone() } else { Vec::new() };
+        if tags_shown && (!finder || !tag_defs.is_empty()) {
             // (the heading stays without a single tag: its + is where the next one is made, issue 4932)
             let add = (!rail).then(|| {
                 div()
