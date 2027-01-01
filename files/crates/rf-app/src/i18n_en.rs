@@ -4372,6 +4372,10 @@ pub const EN: &[(&str, &str)] = &[
     ("Bu masaüstünde açık pencere yok", "No open windows on this desktop"),
     ("Yeni masaüstü", "New desktop"),
     ("Görev Görünümü", "Task View"),
+    ("Görev çubuğuna sabitle", "Pin to taskbar"),
+    ("Görev çubuğundan kaldır", "Unpin from taskbar"),
+    ("Odak", "Focus"),
+    ("Bildirimleri temizle", "Clear all"),
 ];
 
 

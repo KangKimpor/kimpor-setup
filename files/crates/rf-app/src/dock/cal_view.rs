@@ -135,7 +135,8 @@ fn dot(colour: Hsla) -> Div {
 /// additional clocks that is on (issue 767).
 pub fn height() -> f32 {
     if super::skin::win11() {
-        return 462.0 + 68.0 + 12.0;
+        // B-FIX E (native-clock.txt): Notifications card above (120 dip compact) + 12 dip gap + Calendar card (462 dip).
+        return 120.0 + super::skin::FLYOUT_GAP + 462.0;
     }
     let others = clock::other_clocks().len() as f32;
     let agenda = if super::cal_feed::has_feed() { AGENDA_H + GAP } else { 0.0 };
@@ -650,6 +651,181 @@ impl Render for CalView {
         };
         if !frame.done || grown.is_some_and(|g| g.moving) {
             window.request_animation_frame();
+        }
+        if win11 {
+            // B-FIX E (native-clock.txt): TWO separate floating cards 12 dip apart:
+            // Notifications card above (header, DND toggle, Clear all), Calendar card below (462 dip, date header + collapse,
+            // month nav, weekday row, 6 rows of days, Focus timer row — NO clock with seconds).
+            let count = super::notif_state::badge(cx);
+            let border = super::skin::flyout_border(look.dark).hsla();
+            let secondary = look.pal.text_secondary().hsla();
+            let card_bg_subtle = if look.dark { hsla(0.0, 0.0, 1.0, 0.06) } else { hsla(0.0, 0.0, 0.0, 0.04) };
+            let summary = match count {
+                Some(n) if n > 0 => format!("{} ({n})", t!("Bildirimler")),
+                _ => t!("Bildirim yok").to_string(),
+            };
+            let notif_card = v_flex()
+                .w_full()
+                .h(px(120.0))
+                .p(px(16.0))
+                .flex_shrink_0()
+                .bg(fill)
+                .rounded(px(super::skin::FLYOUT_RADIUS))
+                .border_1()
+                .border_color(border)
+                .justify_between()
+                .child(
+                    h_flex()
+                        .items_center()
+                        .justify_between()
+                        .child(div().text_size(px(14.0)).font_weight(FontWeight::SEMIBOLD).child(t!("Bildirimler")))
+                        .child(
+                            h_flex()
+                                .gap(px(6.0))
+                                .items_center()
+                                .child(
+                                    div()
+                                        .id("cal-dnd")
+                                        .size(px(28.0))
+                                        .rounded(px(4.0))
+                                        .bg(card_bg_subtle)
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .cursor_pointer()
+                                        .child(Icon::new(L::BellOff).size(px(13.0)).text_color(secondary))
+                                        .on_click(|_, _, cx| super::panel::toggle_notifications_on(super::host::MonId::HOME, cx)),
+                                )
+                                .child(
+                                    div()
+                                        .id("cal-clear-notifs")
+                                        .h(px(24.0))
+                                        .px(px(10.0))
+                                        .rounded(px(4.0))
+                                        .bg(card_bg_subtle)
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .cursor_pointer()
+                                        .text_xs()
+                                        .text_color(look.pal.text().hsla())
+                                        .hover(|s| s.bg(look.pal.hover_fill().hsla()))
+                                        .child(t!("Bildirimleri temizle"))
+                                        .on_click(|_, _, cx| super::panel::toggle_notifications_on(super::host::MonId::HOME, cx)),
+                                ),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_xs()
+                        .text_color(secondary)
+                        .child(summary),
+                );
+            let focus_row = h_flex()
+                .h(px(44.0))
+                .px(px(16.0))
+                .flex_shrink_0()
+                .border_t_1()
+                .border_color(border)
+                .items_center()
+                .justify_between()
+                .child(
+                    h_flex()
+                        .gap(px(8.0))
+                        .items_center()
+                        .child(div().size(px(24.0)).rounded(px(4.0)).bg(card_bg_subtle).flex().items_center().justify_center().text_xs().child("−"))
+                        .child(div().text_xs().text_color(look.pal.text().hsla()).child("30 mins"))
+                        .child(div().size(px(24.0)).rounded(px(4.0)).bg(card_bg_subtle).flex().items_center().justify_center().text_xs().child("+")),
+                )
+                .child(
+                    h_flex()
+                        .id("cal-focus-btn")
+                        .h(px(26.0))
+                        .px(px(12.0))
+                        .gap(px(5.0))
+                        .rounded(px(4.0))
+                        .bg(card_bg_subtle)
+                        .border_1()
+                        .border_color(border)
+                        .items_center()
+                        .cursor_pointer()
+                        .text_xs()
+                        .child(Icon::new(L::Play).size(px(10.0)).text_color(look.pal.text().hsla()))
+                        .child(t!("Odak"))
+                        .on_click(cx.listener(|this, _, _, cx| this.open_settings(cx))),
+                );
+            let cal_card = v_flex()
+                .w_full()
+                .h(px(462.0))
+                .flex_shrink_0()
+                .bg(fill)
+                .rounded(px(super::skin::FLYOUT_RADIUS))
+                .border_1()
+                .border_color(border)
+                .overflow_hidden()
+                .justify_between()
+                .child(
+                    v_flex()
+                        .p(px(16.0))
+                        .gap(px(GAP))
+                        .child(
+                            h_flex()
+                                .h(px(36.0))
+                                .flex_shrink_0()
+                                .items_center()
+                                .justify_between()
+                                .child(div().text_size(px(14.0)).font_weight(FontWeight::SEMIBOLD).child(labels.long_date().to_owned()))
+                                .child(
+                                    div()
+                                        .size(px(24.0))
+                                        .rounded(px(4.0))
+                                        .bg(card_bg_subtle)
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .child(Icon::new(L::ChevronDown).size(px(12.0)).text_color(secondary)),
+                                ),
+                        )
+                        .child(self.render_nav(&look, labels, cx))
+                        .child(self.render_grid(&look, labels, cx)),
+                )
+                .child(focus_row);
+            return v_flex()
+                .id("calendar-panel")
+                .relative()
+                .size_full()
+                .font_family(super::skin::FONT_FAMILY)
+                .gap(px(super::skin::FLYOUT_GAP))
+                .opacity(frame.opacity)
+                .mt(px(frame.drop_px))
+                .text_color(look.pal.text().hsla())
+                .text_size(px(TEXT))
+                .track_focus(&self.focus)
+                .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+                    let key = ev.keystroke.key.as_str();
+                    if key == "escape" {
+                        cx.stop_propagation();
+                        cx.defer(|cx| super::panel::close(CloseCause::Escape, cx));
+                    } else if key == "tab" {
+                        cx.stop_propagation();
+                        if ev.keystroke.modifiers.shift {
+                            window.focus_prev(cx);
+                        } else {
+                            window.focus_next(cx);
+                        }
+                    } else if let Some(k) = Key::from_name(key) {
+                        cx.stop_propagation();
+                        this.model.key(k);
+                        cx.notify();
+                    }
+                }))
+                .child(notif_card)
+                .child(cal_card)
+                .into_any_element();
         }
         let notif_header = win11.then(|| {
             let count = super::notif_state::badge(cx);

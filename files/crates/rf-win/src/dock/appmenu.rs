@@ -81,6 +81,30 @@ pub fn fixed_rows(can_start: bool, on_disk: bool, can_pin: bool, pinned: bool, w
     rows
 }
 
+/// Fixed rows for the Windows 11 taskbar right-click menu: only what Windows 11 shows, in its order:
+/// app name (opens a new window), Pin/Unpin taskbar, End task (only when Windows' `TaskbarEndTask` setting is on),
+/// Close window / Close all windows.
+pub fn fixed_rows_win11(can_start: bool, can_pin: bool, pinned: bool, windows: usize, end_task: bool) -> Vec<Fixed> {
+    let mut rows = Vec::new();
+    if can_start {
+        rows.push(Fixed::Open);
+    }
+    if pinned {
+        rows.push(Fixed::Unpin);
+    } else if can_pin {
+        rows.push(Fixed::Pin);
+    }
+    if windows > 0 && end_task {
+        rows.push(Fixed::EndTask);
+    }
+    match windows {
+        0 => {}
+        1 => rows.push(Fixed::CloseWindow),
+        n => rows.push(Fixed::CloseAll(n)),
+    }
+    rows
+}
+
 /// The fixed rows with Start's pin row put in, under the dock's own pin row (or under the first row when there is none). `start`:
 /// whether the app is pinned in rustyfiles' Start; `None` when it cannot be (Windows' own Start is in use, or the app is not in
 /// "All apps").
@@ -536,6 +560,22 @@ mod tests {
             ]
         );
         assert_eq!(m.height(), 2.0 * PAD + 5.0 * ROW_H + HEADER_H + 2.0 * SEPARATOR_H);
+    }
+
+    #[test]
+    fn win11_fixed_rows_follow_windows_order_and_end_task_flag() {
+        assert_eq!(
+            fixed_rows_win11(true, true, false, 1, false),
+            vec![Fixed::Open, Fixed::Pin, Fixed::CloseWindow]
+        );
+        assert_eq!(
+            fixed_rows_win11(true, true, true, 3, true),
+            vec![Fixed::Open, Fixed::Unpin, Fixed::EndTask, Fixed::CloseAll(3)]
+        );
+        assert_eq!(
+            fixed_rows_win11(false, false, false, 0, true),
+            Vec::<Fixed>::new()
+        );
     }
 
     #[test]

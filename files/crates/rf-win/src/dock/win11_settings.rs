@@ -41,6 +41,8 @@ pub struct Win11TaskbarSettings {
     pub transparency: bool,
     /// `Themes\Personalize` -> `ColorPrevalence` (1 accent colour on taskbar, else off).
     pub accent_on_taskbar: bool,
+    /// `Explorer\Advanced\TaskbarDeveloperSettings` -> `TaskbarEndTask` (1 shows "End task" in taskbar app menu).
+    pub end_task: bool,
 }
 
 impl Default for Win11TaskbarSettings {
@@ -57,6 +59,7 @@ impl Default for Win11TaskbarSettings {
             dark: false,
             transparency: true,
             accent_on_taskbar: false,
+            end_task: false,
         }
     }
 }
@@ -74,6 +77,7 @@ pub fn parse(
     system_light_theme: Option<u32>,
     enable_transparency: Option<u32>,
     color_prevalence: Option<u32>,
+    end_task: Option<u32>,
 ) -> Win11TaskbarSettings {
     Win11TaskbarSettings {
         search_mode: match search_mode {
@@ -92,6 +96,7 @@ pub fn parse(
         dark: crate::accent::dark_from_value(system_light_theme),
         transparency: crate::accent::transparency_from_value(enable_transparency),
         accent_on_taskbar: color_prevalence == Some(1),
+        end_task: end_task == Some(1),
     }
 }
 
@@ -102,6 +107,7 @@ fn read_u32(subkey: &str, name: &str) -> Option<u32> {
 const KEY_SEARCH: &str = r"Software\Microsoft\Windows\CurrentVersion\Search";
 const KEY_ADVANCED: &str = r"Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced";
 const KEY_PERSONALIZE: &str = r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize";
+const KEY_DEV_SETTINGS: &str = r"Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced\TaskbarDeveloperSettings";
 
 /// Reads all Windows 11 taskbar settings directly from HKCU (read-only).
 pub fn read_live() -> Win11TaskbarSettings {
@@ -117,6 +123,7 @@ pub fn read_live() -> Win11TaskbarSettings {
         read_u32(KEY_PERSONALIZE, "SystemUsesLightTheme"),
         read_u32(KEY_PERSONALIZE, "EnableTransparency"),
         read_u32(KEY_PERSONALIZE, "ColorPrevalence"),
+        read_u32(KEY_DEV_SETTINGS, "TaskbarEndTask"),
     )
 }
 
@@ -165,10 +172,11 @@ fn watch_loop(on_change: std::sync::Arc<impl Fn(Win11TaskbarSettings) + Send + S
         w!(r"Software\Microsoft\Windows\CurrentVersion\Search"),
         w!(r"Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced"),
         w!(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize"),
+        w!(r"Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced\TaskbarDeveloperSettings"),
     ];
-    let mut hkeys = [HKEY::default(); 3];
-    let mut events = Vec::with_capacity(3);
-    let mut pairs = Vec::with_capacity(3);
+    let mut hkeys = [HKEY::default(); 4];
+    let mut events = Vec::with_capacity(4);
+    let mut pairs = Vec::with_capacity(4);
 
     for (i, path) in keys.iter().enumerate() {
         let ok = unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, *path, Some(0), KEY_NOTIFY, &mut hkeys[i]) }.is_ok();
@@ -223,7 +231,7 @@ mod tests {
 
     #[test]
     fn parse_matches_windows_11_defaults_and_overrides() {
-        let def = parse(None, None, None, None, None, None, None, None, None, None, None);
+        let def = parse(None, None, None, None, None, None, None, None, None, None, None, None);
         assert_eq!(def.search_mode, SearchBoxMode::Box);
         assert!(def.show_task_view);
         assert!(def.align_center);
@@ -235,8 +243,9 @@ mod tests {
         assert!(!def.dark);
         assert!(def.transparency);
         assert!(!def.accent_on_taskbar);
+        assert!(!def.end_task);
 
-        let user_pc = parse(Some(0), Some(1), None, Some(0), None, None, Some(1), Some(1), Some(0), Some(1), Some(0));
+        let user_pc = parse(Some(0), Some(1), None, Some(0), None, None, Some(1), Some(1), Some(0), Some(1), Some(0), Some(0));
         assert_eq!(user_pc.search_mode, SearchBoxMode::Hidden);
         assert!(user_pc.show_task_view);
         assert!(user_pc.align_center);
@@ -247,8 +256,9 @@ mod tests {
         assert!(user_pc.dark);
         assert!(user_pc.transparency);
         assert!(!user_pc.accent_on_taskbar);
+        assert!(!user_pc.end_task);
 
-        let custom = parse(Some(1), Some(0), Some(0), Some(1), Some(2), Some(0), Some(0), Some(0), Some(1), Some(0), Some(1));
+        let custom = parse(Some(1), Some(0), Some(0), Some(1), Some(2), Some(0), Some(0), Some(0), Some(1), Some(0), Some(1), Some(1));
         assert_eq!(custom.search_mode, SearchBoxMode::IconOnly);
         assert!(!custom.show_task_view);
         assert!(!custom.align_center);
@@ -260,6 +270,7 @@ mod tests {
         assert!(!custom.dark);
         assert!(!custom.transparency);
         assert!(custom.accent_on_taskbar);
+        assert!(custom.end_task);
     }
 
     #[test]

@@ -1654,17 +1654,19 @@ impl CcView {
         let now = Instant::now();
         // more than one program plays: the first line says which this is, and a click on it turns to the next
         let several = media.sources > 1;
-        let source = div().id("cc-source").truncate().text_xs().text_color(secondary).child(cc_model::media_source_line(&app, media.source, media.sources)).when(several, |d| {
-            let (stop, ring, hover) = (self.stop("cc-source", 0, cx), look.pal.ring(), look.pal.text().hsla());
-            d.cursor_pointer()
-                .track_focus(&stop)
-                .rounded(px(4.))
-                .border_1()
-                .border_color(transparent_black())
-                .focus_visible(move |s| s.border_color(ring))
-                .hover(move |s| s.text_color(hover))
-                .tooltip(|_, cx| rf_ui::tooltip::label(t!("Sonraki kaynak"), cx))
-                .on_click(cx.listener(|this, _, _, _| this.next_source()))
+        let source = (!super::skin::win11() || !s.app.is_empty()).then(|| {
+            div().id("cc-source").truncate().text_xs().text_color(secondary).child(cc_model::media_source_line(&app, media.source, media.sources)).when(several, |d| {
+                let (stop, ring, hover) = (self.stop("cc-source", 0, cx), look.pal.ring(), look.pal.text().hsla());
+                d.cursor_pointer()
+                    .track_focus(&stop)
+                    .rounded(px(4.))
+                    .border_1()
+                    .border_color(transparent_black())
+                    .focus_visible(move |s| s.border_color(ring))
+                    .hover(move |s| s.text_color(hover))
+                    .tooltip(|_, cx| rf_ui::tooltip::label(t!("Sonraki kaynak"), cx))
+                    .on_click(cx.listener(|this, _, _, _| this.next_source()))
+            })
         });
         let time = media.timeline.map(|t| cc_model::media_time(&t, s.playing, now));
         let progress = media.timeline.map(|t| {
@@ -1711,8 +1713,9 @@ impl CcView {
                 .child(Icon::new(icon).size(icon::MD).text_color(c))
                 .when(on, |d| d.on_click(cx.listener(move |this, _, _, _| this.transport(t))))
         };
+        let card_base = if super::skin::win11() { div() } else { self.card(look) };
         Some(
-            self.card(look)
+            card_base
                 .relative()
                 .h(px(cc_model::MEDIA_H))
                 .flex()
@@ -1726,7 +1729,7 @@ impl CcView {
                         .flex_1()
                         .min_w_0()
                         .gap(px(1.))
-                        .child(source)
+                        .children(source)
                         .child(div().truncate().text_sm().font_weight(FontWeight::SEMIBOLD).child(title))
                         .child(
                             h_flex()
@@ -1911,6 +1914,24 @@ impl CcView {
         } else {
             mic.device.clone()
         };
+        if super::skin::win11() {
+            // B-FIX D: Windows 11 Quick Settings puts the volume slider directly on the panel (no card),
+            // speaker left, output chevron right.
+            let win11_row = h_flex()
+                .w_full()
+                .h(px(36.))
+                .px(px(4.))
+                .gap(px(cc_model::ROW_GAP))
+                .items_center()
+                .child(row.flex_1().min_w_0())
+                .children(has_mixer.then(|| {
+                    let stop = self.stop("cc-mixer", 0, cx);
+                    self.round_button("cc-mixer", L::AppWindow, cc_model::HEAD, self.is_open(Detail::Mixer), look, (Some(&stop), Some(t!("Uygulama sesleri"))))
+                        .on_click(cx.listener(|this, _, _, cx| this.toggle_detail(Detail::Mixer, cx)))
+                }))
+                .child(chevron);
+            return Some(win11_row.into_any_element());
+        }
         Some(
             self.card(look)
                 .flex_shrink_0()
@@ -2480,6 +2501,19 @@ impl CcView {
             }
             row = row.child(item);
         }
+        if super::skin::win11() {
+            // B-FIX D: brightness slider sits directly on the panel with no card wrapper.
+            return Some(
+                h_flex()
+                    .w_full()
+                    .h(px(36.))
+                    .px(px(4.))
+                    .gap(px(cc_model::ROW_GAP))
+                    .items_center()
+                    .child(row.flex_1().min_w_0())
+                    .into_any_element(),
+            );
+        }
         Some(self.card(look).flex_shrink_0().px(px(12.)).py(px(12.)).child(row).child(div().mt(px(4.)).h(px(16.)).pl(px(4.)).text_xs().text_color(secondary).child(t!("Parlaklık"))).into_any_element())
     }
 
@@ -2492,6 +2526,42 @@ impl CcView {
         words: Words,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        if super::skin::win11() {
+            // B-FIX D: darker bottom band with battery + percentage at left and settings gear at right (no small round buttons).
+            let dark = look.pal.mix < 0.5;
+            let band_bg = if dark { gpui::hsla(0.0, 0.0, 0.0, 0.22) } else { gpui::hsla(0.0, 0.0, 0.0, 0.05) };
+            let sep = super::skin::flyout_border(dark).hsla();
+            let focus = self.stop("cc-gear", 0, cx);
+            let bat_el = self.battery.filter(|b| b.present).map(|b| {
+                let pct = b.percent.map(|p| format!("{p}%")).unwrap_or_default();
+                h_flex()
+                    .gap(px(6.))
+                    .items_center()
+                    .text_xs()
+                    .text_color(look.pal.text().hsla())
+                    .child(Icon::new(cc_model::battery_icon(&b)).size(icon::SM).text_color(look.pal.text().hsla()))
+                    .child(pct)
+            });
+            return h_flex()
+                .h(px(48.))
+                .w(relative(1.0))
+                .mx(px(-cc_model::PAD))
+                .mb(px(-cc_model::PAD))
+                .px(px(16.))
+                .flex_shrink_0()
+                .items_center()
+                .justify_between()
+                .bg(band_bg)
+                .border_t_1()
+                .border_color(sep)
+                .rounded_b(px(super::skin::FLYOUT_RADIUS))
+                .child(div().children(bat_el))
+                .child(
+                    self.round_button("cc-gear", L::Settings, 32.0, false, look, (Some(&focus), Some(t!("Ayarlar"))))
+                        .on_click(cx.listener(|this, _, _, cx| this.open_settings("ms-settings:", cx))),
+                )
+                .into_any_element();
+        }
         let (state, quick) = (self.quick_state(), self.quick_now(cx));
         // (where rustyfiles is the shell there is no Explorer, and nothing that would answer Win+A)
         let windows = self.windows_shell && cx.try_global::<crate::settings::Settings>().is_some_and(|s| s.dock_cc_windows_button);
@@ -2596,6 +2666,74 @@ impl Render for CcView {
             window.request_animation_frame();
         }
 
+        if win11 {
+            // B-FIX D: separate Media card floats 12 dip ABOVE the Quick Settings panel (two distinct cards).
+            let media_card = self.render_media(&look, words, cx);
+            let mut qs_body = v_flex()
+                .w_full()
+                .p(px(cc_model::PAD))
+                .gap(px(cc_model::GAP))
+                .bg(fill)
+                .font_family(super::skin::FONT_FAMILY)
+                .rounded(px(super::skin::FLYOUT_RADIUS))
+                .border_1()
+                .border_color(super::skin::flyout_border(dark).hsla())
+                .overflow_hidden();
+            let layout = cc_model::layout(&self.shown_now(cx));
+            for s in layout.before {
+                if !matches!(s, Section::Media) {
+                    qs_body = qs_body.children(self.section(s, panel_width, &look, words, cx));
+                }
+            }
+            if let Some(area) = &layout.area {
+                qs_body = qs_body.child(self.render_area(area, now, panel_width, &look, words, cx));
+            }
+            for s in layout.after {
+                if !matches!(s, Section::Media) {
+                    qs_body = qs_body.children(self.section(s, panel_width, &look, words, cx));
+                }
+            }
+            let media_wrapped = media_card.map(|m| {
+                div()
+                    .w_full()
+                    .mb(px(super::skin::FLYOUT_GAP))
+                    .bg(fill)
+                    .font_family(super::skin::FONT_FAMILY)
+                    .rounded(px(super::skin::FLYOUT_RADIUS))
+                    .border_1()
+                    .border_color(super::skin::flyout_border(dark).hsla())
+                    .overflow_hidden()
+                    .child(m)
+            });
+            return v_flex()
+                .id("control-centre")
+                .relative()
+                .size_full()
+                .justify_end()
+                .text_color(look.pal.text().hsla())
+                .text_size(px(13.))
+                .opacity(frame.opacity)
+                .mt(px(frame.drop_px))
+                .track_focus(&self.focus)
+                .on_key_down(cx.listener(|_, ev: &KeyDownEvent, window, cx| match ev.keystroke.key.as_str() {
+                    "escape" => {
+                        cx.stop_propagation();
+                        cx.defer(|cx| super::panel::close(CloseCause::Escape, cx));
+                    }
+                    "tab" => {
+                        cx.stop_propagation();
+                        if ev.keystroke.modifiers.shift {
+                            window.focus_prev(cx);
+                        } else {
+                            window.focus_next(cx);
+                        }
+                    }
+                    _ => {}
+                }))
+                .children(media_wrapped)
+                .child(qs_body)
+                .into_any_element();
+        }
         let mut body = v_flex().size_full().p(px(cc_model::PAD)).gap(px(cc_model::GAP)).opacity(frame.opacity).mt(px(frame.drop_px));
         let layout = cc_model::layout(&self.shown_now(cx));
         // Grown panels anchor to the island below, so bottom-aligning `body` keeps the lower cards stationary without flipping alignment between closed and open details (issue 3295).

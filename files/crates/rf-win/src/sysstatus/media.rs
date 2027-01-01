@@ -236,6 +236,10 @@ pub fn app_name(aumid: &str) -> String {
     // a family name with no app id ("Name_hash"): drop the hash
     let tail = if s.contains('!') { tail } else { tail.split('_').next().unwrap_or(tail) };
     let name = tail.rsplit('.').find(|p| !p.is_empty()).unwrap_or(tail);
+    // A bare hex hash AUMID (such as Firefox's 16-digit install hash "308046B0AF4A39CB") is not a readable app name.
+    if name.len() >= 12 && name.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return String::new();
+    }
     let mut chars = name.chars();
     match chars.next() {
         Some(c) => c.to_uppercase().collect::<String>() + chars.as_str(),
@@ -659,6 +663,7 @@ mod tests {
         assert_eq!(app_name(""), "");
         // a family name with no app id: no hash
         assert_eq!(app_name("Microsoft.WindowsMediaPlayer_8wekyb3d8bbwe"), "WindowsMediaPlayer");
+        assert_eq!(app_name("308046B0AF4A39CB"), "", "raw hex AUMID hash is never shown as an app name");
     }
 
     #[test]
