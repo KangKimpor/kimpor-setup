@@ -781,6 +781,48 @@ fn a_host_that_would_not_end_keeps_its_windows_until_it_is_gone_and_explorer_sta
 }
 
 #[test]
+fn a_pending_restore_leaves_the_windows_alone_until_the_old_host_is_known_to_have_ended() {
+    let mut w = world();
+    w.store.file.set_pending_restore(true);
+    w.store.file.set_host_pid(Some(5555));
+    w.store.file.set_host_start(Some(7));
+    w.procs.waits.extend([ready(101), (1_000, Wait::Extra)]);
+    w.hotkey.pressed.push_back(true);
+    w.procs.explorer_up.extend([false, true]);
+    go(&mut w, false);
+    let calls = w.calls();
+    let first = |p: &str| calls.iter().position(|c| c.starts_with(p)).unwrap_or_else(|| panic!("{p} missing: {calls:?}"));
+    assert!(first("procs.confirm_host_ended") < first("hidden.queue"), "{calls:?}");
+}
+
+#[test]
+fn a_second_guard_leaves_the_running_host_and_its_windows_alone() {
+    let mut w = world();
+    w.store.file.set_host_pid(Some(5555));
+    w.store.file.set_host_start(Some(7));
+    w.session.guard_claimed = false;
+    let (report, _) = go(&mut w, false);
+    assert_eq!(report.outcome, Some(Outcome::AnotherGuard));
+    assert_eq!(count(&w, "hidden."), 0, "{:?}", w.calls());
+    assert_eq!(count(&w, "procs.confirm_host_ended"), 0, "{:?}", w.calls());
+}
+
+#[test]
+fn explorer_gets_its_second_try_before_anything_waits_for_windows() {
+    let mut w = world();
+    w.procs.waits.extend([ready(101), (1_000, Wait::Extra)]);
+    w.hotkey.pressed.push_back(true);
+    w.procs.explorer_up.extend([false, false, true]);
+    w.procs.explorer_start.extend([false, true]);
+    go(&mut w, false);
+    let calls = w.calls();
+    let starts: Vec<_> = calls.iter().enumerate().filter(|(_, c)| *c == "procs.start_explorer").map(|(i, _)| i).collect();
+    assert_eq!(starts.len(), 2, "{calls:?}");
+    assert!(!calls[starts[0]..starts[1]].iter().any(|c| c == "hidden.finish"), "{calls:?}");
+    assert!(calls[starts[1]..].iter().any(|c| c == "hidden.finish"), "{calls:?}");
+}
+
+#[test]
 fn the_start_up_list_is_handed_over_once_even_when_explorer_needs_two_starts() {
     let mut w = world();
     w.procs.waits.extend([ready(101), (1_000, Wait::Extra)]);

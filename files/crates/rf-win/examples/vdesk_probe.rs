@@ -235,9 +235,16 @@ fn main() {
         assert!(!has_mark(w_tray), "a window its program keeps hidden is not ours to mark");
         assert!(is_vis(w_refuse), "refusing owner must stay visible");
         assert!(is_vis(w_refuse_dlg), "dialog of refusing owner must be rolled back visible");
+        let t_back = Instant::now();
         core.switch_to(1);
+        println!("ordinary switch back: {} ms", t_back.elapsed().as_millis());
         assert!(wait_for(|| is_vis(w_norm) && is_vis(w_max) && is_vis(w_min) && is_vis(w_dlg), Duration::from_secs(2)), "back on desktop 1");
         assert!(!is_vis(w_tray), "a program closed to the tray stays there");
+        for _ in 0..4 {
+            let t = Instant::now();
+            let to = core.switch_dir(if core.model.current() == 1 { 1 } else { -1 }).expect("two desktops").to;
+            println!("ordinary switch to {to}: {} ms", t.elapsed().as_millis());
+        }
         core.switch_dir(1);
         drop(core);
 

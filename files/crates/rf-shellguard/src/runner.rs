@@ -67,7 +67,8 @@ struct Runner<'s, 'a> {
     cfg: &'s RunConfig,
     /// The state file was unreadable when the guard started, so a restore is assumed pending until one has run.
     start_corrupt: bool,
-    /// A host could not be confirmed dead. The windows it has hidden are its own business while this is true.
+    /// A host is not known to have ended: one from before this guard that nobody looked at yet, or one that would not go. The windows it
+    /// has hidden are its own business while this is true.
     host_still_alive: bool,
     /// Explorer's start was prepared (`Processes::hand_over_startup`): the guard may try that start twice.
     startup_handed_over: bool,
@@ -236,8 +237,10 @@ impl Runner<'_, '_> {
                         false
                     }
                 };
-                // Finish verifying the already-queued window shows after Explorer is launched.
-                self.finish_hidden_windows();
+                // The windows are already asked for; waiting for them comes after Explorer, and never before its second try.
+                if started {
+                    self.finish_hidden_windows();
+                }
                 started
             }
             Action::WaitExplorerUp { ms } => self.sys.procs.explorer_shell_up(*ms),
@@ -278,7 +281,7 @@ pub fn run_guard(sys: &mut Sys, cfg: &RunConfig, log: &mut dyn FnMut(&str)) -> R
         sys,
         cfg,
         start_corrupt: file.is_corrupt(),
-        host_still_alive: false,
+        host_still_alive: file.host_pid().is_some(),
         startup_handed_over: false,
         exit_code: 0,
         log,
@@ -298,7 +301,8 @@ pub fn run_guard(sys: &mut Sys, cfg: &RunConfig, log: &mut dyn FnMut(&str)) -> R
             }
             if state.is_done() {
                 // (a host that took longer to end than it was waited for: its windows are nobody's now)
-                if r.host_still_alive && r.sys.store.load().host_pid().is_some() && r.ensure_old_host_ended() {
+                // Only after a fall-back: every other end leaves what is running as it is (a second guard, above all).
+                if matches!(state.outcome(), Some(Outcome::FellBack(_))) && r.host_still_alive && r.sys.store.load().host_pid().is_some() && r.ensure_old_host_ended() {
                     r.queue_hidden_windows();
                 }
                 r.finish_hidden_windows();
