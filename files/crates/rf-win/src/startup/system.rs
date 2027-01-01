@@ -693,7 +693,7 @@ impl RunOnceStore for RegistryRunOnce {
             if opened != ERROR_SUCCESS {
                 return Err(format!("opening the RunOnce key failed ({})", opened.0));
             }
-            let mut ty = 0u32;
+            let mut ty = windows::Win32::System::Registry::REG_VALUE_TYPE::default();
             let mut size = 0u32;
             let rc = windows::Win32::System::Registry::RegQueryValueExW(h, PCWSTR(value.as_ptr()), None, Some(&mut ty), None, Some(&mut size));
             if rc != ERROR_SUCCESS || size == 0 || size > MAX_VALUE_BYTES {
@@ -713,7 +713,7 @@ impl RunOnceStore for RegistryRunOnce {
                 let _ = RegCloseKey(h);
                 return Ok(false);
             }
-            let current = match decode_value(ty, &buf[..size as usize]) {
+            let current = match decode_value(ty.0, &buf[..size as usize]) {
                 RegData::Sz(s) | RegData::ExpandSz(s) => s,
                 _ => {
                     let _ = RegCloseKey(h);
