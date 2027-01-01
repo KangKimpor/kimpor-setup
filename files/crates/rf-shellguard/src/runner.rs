@@ -11,9 +11,6 @@ pub struct RunConfig {
     pub launch: HostLaunch,
     /// `--panic` on the command line.
     pub panic: bool,
-    /// Where the host keeps the list of the windows its virtual desktops have hidden (`None`: there are no such windows to look for).
-    /// A host that is gone cannot show them again, so the guard does, before it starts another host and before it falls back to Explorer.
-    pub hidden_windows_in: Option<std::path::PathBuf>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -106,7 +103,7 @@ impl Runner<'_, '_> {
         });
     }
 
-    /// Rule 7: confirm any recorded previous host is dead before touching `vdesk.json`.
+    /// H1: confirm any recorded previous host is dead before starting another host.
     fn ensure_old_host_ended(&mut self) -> bool {
         let f = self.sys.store.load();
         let Some(pid) = f.host_pid() else {
@@ -122,31 +119,21 @@ impl Runner<'_, '_> {
             }
             crate::sys::HostEnd::StillAlive => {
                 self.host_still_alive = true;
-                (self.log)(&format!("vdesk: recorded host pid {pid} is still alive; leaving vdesk.json untouched"));
+                (self.log)(&format!("vdesk: recorded host pid {pid} may still be alive"));
                 false
             }
         }
     }
 
-    /// Shows the windows again that a dead host had hidden for its virtual desktops.
+    /// Shows every window carrying our mark. Safe even if called twice or concurrently.
     fn show_hidden_windows(&mut self) {
-        if !self.ensure_old_host_ended() {
-            return;
-        }
-        if let Some(dir) = &self.cfg.hidden_windows_in {
-            crate::vdesk_journal::recover(dir, self.log);
-        }
+        crate::vdesk_journal::recover(self.log);
     }
 
-    /// Rule 8: queues shows without waiting so `StartExplorer` is never delayed by hung windows.
+    /// Queues shows for every marked window without waiting so `StartExplorer` is never delayed.
     fn queue_hidden_windows(&mut self) {
-        if !self.ensure_old_host_ended() {
-            return;
-        }
-        if let Some(dir) = &self.cfg.hidden_windows_in {
-            let q = crate::vdesk_journal::queue_shows(dir, self.log);
-            self.queued_recovery = Some(q);
-        }
+        let q = crate::vdesk_journal::queue_shows(self.log);
+        self.queued_recovery = Some(q);
     }
 
     fn finish_hidden_windows(&mut self) {
@@ -162,6 +149,11 @@ impl Runner<'_, '_> {
         let ok = match action {
             Action::ClaimIdentity => self.sys.session.create_shell_ready_event().map_err(|e| (self.log)(&format!("ShellReadyEvent: {e}"))).is_ok(),
             Action::StartHost => {
+                // H1: never start a second host while the first may still live!
+                if !self.ensure_old_host_ended() {
+                    self.show_hidden_windows();
+                    return Some(Event::HostSpawnFailed);
+                }
                 self.show_hidden_windows();
                 return Some(match self.sys.procs.spawn_host(&self.cfg.launch) {
                     Ok(pid) => {
@@ -271,9 +263,9 @@ pub fn run_guard(sys: &mut Sys, cfg: &RunConfig, log: &mut dyn FnMut(&str)) -> R
         (log)(&format!("the escape chord could not be armed: {e}"));
     }
 
-    // --panic that found no guard to hand the job to: a host that outlived its guard is ended by the id the guard left.
+    // --panic that found no guard to hand the job to: a host that outlived its guard is ended by pid AND start time (H2).
     if cfg.panic && !facts.panic_delegated && let Some(pid) = file.host_pid() {
-        sys.procs.adopt_host(pid, &cfg.launch.exe);
+        sys.procs.adopt_host_with_start(pid, file.host_start(), &cfg.launch.exe);
     }
     let mut r = Runner {
         sys,

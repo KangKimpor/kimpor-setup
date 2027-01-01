@@ -148,6 +148,9 @@ impl Processes for ScriptProcs {
     fn adopt_host(&mut self, pid: u32, _image: &std::path::Path) {
         self.rec.borrow_mut().push(format!("procs.adopt_host {pid}"));
     }
+    fn adopt_host_with_start(&mut self, pid: u32, _start: Option<u64>, _image: &std::path::Path) {
+        self.rec.borrow_mut().push(format!("procs.adopt_host {pid}"));
+    }
     fn explorer_owns_shell_window(&mut self) -> bool {
         self.rec.borrow_mut().push("procs.explorer_owns_shell_window".into());
         self.explorer_is_shell

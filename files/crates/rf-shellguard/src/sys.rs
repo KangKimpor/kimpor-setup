@@ -81,14 +81,17 @@ pub trait Processes {
     fn host_hung(&mut self) -> bool;
     fn kill_host(&mut self);
     /// Confirms the recorded host process (matching `pid`, optional `start`, and `image`) is ended.
-    /// Leaves the journal untouched when this returns [`HostEnd::StillAlive`].
+    /// Unknown state (access denied, unreadable image or start time) returns [`HostEnd::StillAlive`].
     fn confirm_host_ended(&mut self, _pid: u32, _start: Option<u64>, _image: &Path) -> HostEnd {
         HostEnd::NotRunning
     }
     /// A host that this process did not start but the state file says is still running (`--panic` after its guard
-    /// died or hung): `kill_host` ends it, but only if the process with this id really runs `image`, because a
-    /// process id can be reused. Without a call to this, `kill_host` ends only a host this process started.
+    /// died or hung): `kill_host` ends it, but only if the process with this id really runs `image` (and matches
+    /// its recorded start time when known), because a process id can be reused.
     fn adopt_host(&mut self, pid: u32, image: &Path);
+    fn adopt_host_with_start(&mut self, pid: u32, _start: Option<u64>, image: &Path) {
+        self.adopt_host(pid, image);
+    }
     /// The host binary exists and answers `--check`.
     fn host_self_test(&mut self, launch: &HostLaunch) -> bool;
     /// `explorer.exe` by its full path, never through PATH or App Paths.
