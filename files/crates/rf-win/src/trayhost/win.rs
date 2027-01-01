@@ -269,6 +269,9 @@ fn clone_notify_icons(dw_data: usize, bytes: &mut [u8]) -> Vec<isize> {
         return owned;
     }
     let flags = u32::from_le_bytes(bytes[HEADER_LEN + off::FLAGS..HEADER_LEN + off::FLAGS + 4].try_into().unwrap());
+    let copy_balloon = flags & nif::INFO != 0
+        && bytes.len() >= HEADER_LEN + off::BALLOON_ICON + 4
+        && (u32::from_le_bytes(bytes[HEADER_LEN + off::INFO_FLAGS..HEADER_LEN + off::INFO_FLAGS + 4].try_into().unwrap()) & niif::ICON_MASK == niif::USER);
     let mut copy_at = |offset: usize| {
         let pos = HEADER_LEN + offset;
         if bytes.len() < pos + 4 {
@@ -291,11 +294,8 @@ fn clone_notify_icons(dw_data: usize, bytes: &mut [u8]) -> Vec<isize> {
     if flags & nif::ICON != 0 {
         copy_at(off::ICON);
     }
-    if flags & nif::INFO != 0 && bytes.len() >= HEADER_LEN + off::BALLOON_ICON + 4 {
-        let info_flags = u32::from_le_bytes(bytes[HEADER_LEN + off::INFO_FLAGS..HEADER_LEN + off::INFO_FLAGS + 4].try_into().unwrap());
-        if info_flags & niif::ICON_MASK == niif::USER {
-            copy_at(off::BALLOON_ICON);
-        }
+    if copy_balloon {
+        copy_at(off::BALLOON_ICON);
     }
     owned
 }

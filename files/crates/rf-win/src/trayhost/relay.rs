@@ -422,7 +422,8 @@ mod tests {
             }
         }
         let sender = std::sync::Arc::new(OrderSender { waiting: Mutex::new(HashSet::new()), log: Mutex::new(Vec::new()), discarded: Mutex::new(0) });
-        let r = RelayCore::new(FakeFinder::with(vec![win(200, 1234, Some("explorer.exe"))]), SharedSender(sender.clone()), me());
+        let finder = FakeFinder { windows: Arc::new(PMutex::new(vec![win(200, 1234, Some("explorer.exe"))])), lookups: Arc::new(AtomicUsize::new(0)) };
+        let r = RelayCore::new(finder, SharedSender(sender.clone()), me());
         // First message (Add) arrives while a WaitScope is active -> waits.
         {
             let _nested = WaitScope::enter();
