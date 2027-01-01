@@ -1890,13 +1890,14 @@ mod tests {
         r.win_up(VK_LWIN);
         assert_eq!(r.mask.sent(), 0);
         assert_eq!(r.posted(), vec![]);
-        // and with the Windows-key setting off altogether, the chords are not looked at either
+        // in shell mode (combos_on = true), Explorer's chords work even when the Start-key option is off (#9)
         let mut r = rig_with(false, true, false);
         r.shared.set_combos(true);
         r.win_down(VK_LWIN);
-        assert!(!r.feed.push_raw(KEY_E, SCAN_E, 0, true));
+        assert!(r.feed.push_raw(KEY_E, SCAN_E, 0, true));
+        assert!(r.feed.push_raw(KEY_E, SCAN_E, 0, false));
         r.win_up(VK_LWIN);
-        assert_eq!(r.posted(), vec![]);
+        assert_eq!(r.posted(), vec![Posted::WinCombo(crate::winkey::machine::Combo::Explorer)]);
     }
 
     #[test]
@@ -2094,13 +2095,16 @@ mod tests {
         r.win_up(VK_LWIN);
         assert_eq!(r.mask.sent(), 0);
         assert_eq!(r.posted(), vec![]);
-        // and with the Windows-key setting off altogether it is not looked at either
-        let mut off = rig_with(false, false, false);
-        off.shared.set_combos(true);
-        off.win_down(VK_LWIN);
-        off.feed.push_raw(VK_LSHIFT, SCAN_SHIFT, 0, true);
-        assert!(!off.feed.push_raw(KEY_S, SCAN_S, 0, true));
-        assert_eq!(off.posted(), vec![]);
+        // in shell mode (combos_on = true), Win+Shift+S works even when the Start-key option is off (#9)
+        let mut shell = rig_with(false, false, false);
+        shell.shared.set_combos(true);
+        shell.win_down(VK_LWIN);
+        shell.feed.push_raw(VK_LSHIFT, SCAN_SHIFT, 0, true);
+        assert!(shell.feed.push_raw(KEY_S, SCAN_S, 0, true));
+        assert!(shell.feed.push_raw(KEY_S, SCAN_S, 0, false));
+        shell.feed.push_raw(VK_LSHIFT, SCAN_SHIFT, 0, false);
+        shell.win_up(VK_LWIN);
+        assert_eq!(shell.posted(), vec![Posted::WinCombo(crate::winkey::machine::Combo::Snip)]);
     }
 
     #[test]
