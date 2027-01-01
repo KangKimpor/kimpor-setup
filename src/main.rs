@@ -144,8 +144,7 @@ fn check_autostart_handoff() -> bool {
                     Ok(_) => true,
                     Err(e) => {
                         log_autostart_fallback(&format!(
-                            "could not start Kimpor's Files ({}): {e}; starting macOS Dock instead",
-                            files_exe.display()
+                            "could not start Kimpor's Files ({files_exe}): {e}; starting macOS Dock instead",
                         ));
                         false
                     }
