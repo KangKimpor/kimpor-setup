@@ -2375,7 +2375,7 @@ fn backdrop_of(cx: &mut Context<StartView>) -> Stateful<Div> {
     div().id("start-overlay-backdrop").absolute().inset_0().on_mouse_down(MouseButton::Left, dismiss_listener(cx)).on_mouse_down(MouseButton::Right, dismiss_listener(cx))
 }
 
-pub(super) fn power_label(a: PowerAction) -> &'static str {
+pub(crate) fn power_label(a: PowerAction) -> &'static str {
     match a {
         PowerAction::Lock => t!("Kilitle"),
         PowerAction::Sleep => t!("Uyku"),
@@ -2387,7 +2387,7 @@ pub(super) fn power_label(a: PowerAction) -> &'static str {
     }
 }
 
-pub(super) fn power_icon(a: PowerAction) -> L {
+pub(crate) fn power_icon(a: PowerAction) -> L {
     match a {
         PowerAction::Lock => L::Lock,
         PowerAction::Sleep => L::Moon,
