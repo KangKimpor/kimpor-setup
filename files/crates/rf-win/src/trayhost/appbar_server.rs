@@ -30,6 +30,19 @@ pub const ABN_FULLSCREENAPP: usize = 2;
 pub const ABM_GETAUTOHIDEBAREX: u32 = 11;
 pub const ABM_SETAUTOHIDEBAREX: u32 = 12;
 
+/// Undocumented window message (`WM_USER + 239`) that `shell32!SHQueryUserNotificationState` sends to `Shell_TrayWnd`.
+pub const WM_QUERY_USER_NOTIFICATION_STATE: u32 = 0x04EF;
+/// `QUNS_ACCEPTS_NOTIFICATIONS`: ordinary desktop, programs (e.g. Discord) may show notification banners.
+pub const QUNS_ACCEPTS_NOTIFICATIONS: isize = 5;
+/// `QUNS_APP`: a Windows Store (UWP) app is full screen in the foreground.
+pub const QUNS_APP: isize = 7;
+
+/// What `0x04EF` answers when no Explorer owns `Shell_TrayWnd`: `QUNS_APP` (7) while a Store app is full screen, else
+/// `QUNS_ACCEPTS_NOTIFICATIONS` (5). Pure.
+pub fn notification_state(store_app_fullscreen: bool) -> isize {
+    if store_app_fullscreen { QUNS_APP } else { QUNS_ACCEPTS_NOTIFICATIONS }
+}
+
 /// A monitor known to the appbar server.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MonitorRect {
@@ -422,6 +435,20 @@ pub trait AppBarServer {
     fn notify(&self, _callbacks: &[AppBarCallback]) {}
     /// Updates the session work area of affected monitors if the host supports it.
     fn apply_work_areas(&self, _areas: &[(String, Rect)]) {}
+    /// Whether a Windows Store (UWP) app is full screen in the foreground (read directly without calling `SHQueryUserNotificationState`
+    /// so `Shell_TrayWnd` never recurses into its own `0x04EF` handler).
+    fn store_app_fullscreen(&self) -> bool {
+        false
+    }
+}
+
+/// Answers window messages other than `WM_COPYDATA` that belong to the shell tray when no Explorer is running.
+pub fn answer_window_message(server: &dyn AppBarServer, msg: u32) -> Option<isize> {
+    if msg == WM_QUERY_USER_NOTIFICATION_STATE {
+        Some(notification_state(server.store_app_fullscreen()))
+    } else {
+        None
+    }
 }
 
 /// The answer to an `SHAppBarMessage` request with no Explorer to pass it to, or `None` for one this tray does not answer.
@@ -598,5 +625,29 @@ mod tests {
         let none = Fake(None, Default::default());
         assert_eq!(answer(&none, &request(AbMessage::GetTaskbarPos)), None, "no band: nothing to tell");
         assert_eq!(answer(&none, &request(AbMessage::GetState)), Some(ABS_ALWAYSONTOP | ABS_AUTOHIDE));
+    }
+
+    struct FakeFs(bool);
+    impl AppBarServer for FakeFs {
+        fn band(&self) -> Option<(u32, Rect)> {
+            None
+        }
+        fn write(&self, _: &AppBarRequest, _: u32, _: Rect) -> bool {
+            false
+        }
+        fn store_app_fullscreen(&self) -> bool {
+            self.0
+        }
+    }
+
+    #[test]
+    fn notification_state_query_answers_accepts_or_store_app_fullscreen() {
+        assert_eq!(notification_state(false), QUNS_ACCEPTS_NOTIFICATIONS);
+        assert_eq!(notification_state(false), 5);
+        assert_eq!(notification_state(true), QUNS_APP);
+        assert_eq!(notification_state(true), 7);
+        assert_eq!(answer_window_message(&FakeFs(false), WM_QUERY_USER_NOTIFICATION_STATE), Some(5));
+        assert_eq!(answer_window_message(&FakeFs(true), WM_QUERY_USER_NOTIFICATION_STATE), Some(7));
+        assert_eq!(answer_window_message(&FakeFs(false), 0x04EE), None);
     }
 }

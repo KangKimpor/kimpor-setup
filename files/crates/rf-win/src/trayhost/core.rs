@@ -192,6 +192,11 @@ impl Core {
         bump(&self.shared.counters.other_messages_passed_on);
         match self.relay.relay(raw, method) {
             Relayed::Done(o) => reply_for(o),
+            Relayed::NoTarget if !self.cfg.log_only => self
+                .appbar
+                .get()
+                .and_then(|server| self.guarded(|| super::appbar_server::answer_window_message(server.as_ref(), raw.msg)).flatten())
+                .unwrap_or(0),
             Relayed::NoTarget => 0,
         }
     }
@@ -1033,6 +1038,39 @@ mod tests {
         assert_eq!(r.core.on_copydata(DW_NOTIFY_ICON, &add, raw()), 0);
         assert_eq!(r.core.on_copydata(DW_NOTIFY_ICON, &icon_block(Nim::Delete, 1, 1, 0, 0), raw()), 1);
         assert_eq!(r.core.shared.icon_count(true), 0);
+    }
+
+    #[test]
+    fn notification_state_message_answers_without_explorer_and_relays_with_explorer() {
+        struct FakeServer(bool);
+        impl super::super::appbar_server::AppBarServer for FakeServer {
+            fn band(&self) -> Option<(u32, crate::tray_wire::Rect)> {
+                None
+            }
+            fn write(&self, _: &crate::tray_wire::appbar::AppBarRequest, _: u32, _: crate::tray_wire::Rect) -> bool {
+                false
+            }
+            fn store_app_fullscreen(&self) -> bool {
+                self.0
+            }
+        }
+        let msg = Raw { msg: super::super::appbar_server::WM_QUERY_USER_NOTIFICATION_STATE, wparam: 0, lparam: 0 };
+        // Without Explorer: 5 normally, 7 while a Store app is full screen.
+        let r_normal = rig(None, CoreConfig::default());
+        r_normal.core.set_appbar_server(Box::new(FakeServer(false)));
+        assert_eq!(r_normal.core.on_other(msg, Method::Send), 5);
+        let r_fs = rig(None, CoreConfig::default());
+        r_fs.core.set_appbar_server(Box::new(FakeServer(true)));
+        assert_eq!(r_fs.core.on_other(msg, Method::Send), 7);
+        // Log-only answers 0 even without Explorer.
+        let r_log = rig(None, CoreConfig { log_only: true, ..Default::default() });
+        r_log.core.set_appbar_server(Box::new(FakeServer(false)));
+        assert_eq!(r_log.core.on_other(msg, Method::Send), 0);
+        // With Explorer present: relayed to Explorer instead of answered locally.
+        let r_exp = rig(Some(200), CoreConfig::default());
+        r_exp.core.set_appbar_server(Box::new(FakeServer(true)));
+        let _ = r_exp.core.on_other(msg, Method::Send);
+        assert_eq!(r_exp.relay.relayed().len(), 1);
     }
 
     // ---- the fuzz: nothing a program sends can keep a message from Explorer

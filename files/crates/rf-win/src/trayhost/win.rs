@@ -1134,6 +1134,23 @@ impl super::appbar_server::AppBarServer for Win32AppBar {
             }
         }
     }
+
+    fn store_app_fullscreen(&self) -> bool {
+        use windows::Win32::Foundation::POINT;
+        use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint};
+        let Some(fg) = crate::dock::fullscreen::foreground() else { return false };
+        if !fg.uwp_frame {
+            return false;
+        }
+        let center = POINT { x: fg.rect.left + fg.rect.width() / 2, y: fg.rect.top + fg.rect.height() / 2 };
+        let mut mi = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+        // SAFETY: plain read of the monitor rectangle for the foreground window's center.
+        if !unsafe { GetMonitorInfoW(MonitorFromPoint(center, MONITOR_DEFAULTTONEAREST), &mut mi) }.as_bool() {
+            return false;
+        }
+        let m = mi.rcMonitor;
+        crate::dock::fullscreen::is_fullscreen(Some(&fg), crate::dock::layout::Rect::new(m.left, m.top, m.right, m.bottom))
+    }
 }
 
 /// Delivers any pending `ABN_*` callbacks to registered appbar windows (called by the shell host).
