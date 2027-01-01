@@ -350,8 +350,13 @@ fn load_or_seed_pins(apps: &[AppEntry]) -> Option<PinFile> {
                     }
                 }
             }
-            let taskbar = rf_win::dock::pins::read_pins_checked();
-            let f = startpins::seeded_file(base, taskbar.as_deref(), apps)?;
+            // B-FIX B: in the Windows 11 look seed once from Windows' real Start layout (`Export-StartLayout`, read-only).
+            let source = if super::skin::win11() {
+                startpins::export_win11_start_pins().or_else(rf_win::dock::pins::read_pins_checked)
+            } else {
+                rf_win::dock::pins::read_pins_checked()
+            };
+            let f = startpins::seeded_file(base, source.as_deref(), apps)?;
             save_pins(f.clone());
             Some(f)
         }

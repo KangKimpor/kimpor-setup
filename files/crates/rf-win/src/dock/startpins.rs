@@ -458,6 +458,75 @@ fn known_folder_id(id: &str) -> Option<String> {
     Some(format!("{}\\{rest}", base.trim_end_matches('\\')))
 }
 
+/// Parses the JSON written by `Export-StartLayout -Path <file>` into pinned apps (in Start's order).
+/// Supports `packagedAppId`, `desktopAppId`, and `desktopAppLink` entries under `pinnedList`.
+pub fn parse_win11_start_layout(json: &str) -> Vec<PinnedApp> {
+    let trimmed = json.trim_start_matches('\u{feff}').trim();
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(trimmed) else { return Vec::new() };
+    let Some(list) = v.get("pinnedList").and_then(|x| x.as_array()) else { return Vec::new() };
+    let mut out = Vec::new();
+    for item in list {
+        let Some(obj) = item.as_object() else { continue };
+        if let Some(aumid) = obj.get("packagedAppId").and_then(|x| x.as_str()).filter(|s| !s.trim().is_empty()) {
+            let id = aumid.trim().to_string();
+            let name = id.split('!').next_back().unwrap_or(&id).split('.').next_back().unwrap_or(&id).to_string();
+            out.push(PinnedApp {
+                name,
+                aumid: Some(id.to_lowercase()),
+                exe: None,
+                launch: crate::dock::model::Launch::Packaged(id.clone()),
+                icon: crate::dock::model::IconSource::Packaged(id),
+            });
+        } else if let Some(id) = obj.get("desktopAppId").and_then(|x| x.as_str()).filter(|s| !s.trim().is_empty()) {
+            let id = id.trim().to_string();
+            let name = id.split(['\\', '/']).next_back().unwrap_or(&id).split('.').next_back().unwrap_or(&id).to_string();
+            out.push(PinnedApp {
+                name,
+                aumid: Some(id.to_lowercase()),
+                exe: None,
+                launch: crate::dock::model::Launch::Packaged(id.clone()),
+                icon: crate::dock::model::IconSource::Packaged(id),
+            });
+        } else if let Some(link) = obj.get("desktopAppLink").and_then(|x| x.as_str()).filter(|s| !s.trim().is_empty()) {
+            let expanded = crate::dock::pins::expand_vars(link.trim(), |k| std::env::var(k).ok());
+            let path = std::path::PathBuf::from(&expanded);
+            let name = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+            out.push(PinnedApp {
+                name,
+                aumid: None,
+                exe: Some(expanded.to_lowercase()),
+                launch: crate::dock::model::Launch::Link(path.clone()),
+                icon: crate::dock::model::IconSource::File(path),
+            });
+        }
+    }
+    out
+}
+
+/// Read-only export of the user's real Windows 11 Start pins using `Export-StartLayout` into a temporary file,
+/// deleted right after reading. Returns `None` on failure (never alters Windows' Start layout).
+pub fn export_win11_start_pins() -> Option<Vec<PinnedApp>> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let tmp = std::env::temp_dir().join(format!("rf-start-layout-{}.json", std::process::id()));
+    let cmd = format!("Export-StartLayout -Path '{}'", tmp.to_string_lossy().replace('\'', "''"));
+    let status = std::process::Command::new("powershell.exe")
+        .args(["-NoProfile", "-NonInteractive", "-Command", &cmd])
+        .creation_flags(CREATE_NO_WINDOW)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .ok()?;
+    let text = std::fs::read_to_string(&tmp).ok();
+    let _ = std::fs::remove_file(&tmp);
+    if !status.success() {
+        return None;
+    }
+    let parsed = parse_win11_start_layout(&text?);
+    (!parsed.is_empty()).then_some(parsed)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1065,6 +1134,17 @@ mod tests {
     }
 
     /// This PC's taskbar pins against its "All apps": which of them the dock's menu could pin in Start. A look, not a check.
+    #[test]
+    fn parses_win11_start_layout_json() {
+        let sample = "\u{feff}{\"pinnedList\":[{\"packagedAppId\":\"Microsoft.WindowsCalculator_8wekyb3d8bbwe!App\"},{\"desktopAppId\":\"MSEdge\"},{\"desktopAppLink\":\"%APPDATA%\\\\Microsoft\\\\Windows\\\\Start Menu\\\\Programs\\\\App.lnk\"},{\"unknown\":true}]}";
+        let got = parse_win11_start_layout(sample);
+        assert_eq!(got.len(), 3);
+        assert_eq!(got[0].aumid.as_deref(), Some("microsoft.windowscalculator_8wekyb3d8bbwe!app"));
+        assert_eq!(got[1].aumid.as_deref(), Some("msedge"));
+        assert_eq!(got[2].name, "App");
+        assert!(got[2].exe.is_some());
+    }
+
     #[test]
     #[ignore]
     fn the_taskbars_apps_in_all_apps_on_this_pc() {

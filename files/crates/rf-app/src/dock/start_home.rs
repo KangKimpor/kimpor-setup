@@ -447,7 +447,7 @@ impl StartView {
     /// Single-page Windows 11 26300 Start menu measured from `native-start.txt` (`NATIVE.md`):
     /// Pinned (2 rows of 6, 96×84 cells, Show all), Recommended (2×2, 268×56, 20 gap, Show all),
     /// and All (Category / Grid / List view switcher 142×34; Category cards 156×104, 22 gap) on one scrolling page.
-    fn render_home_win11(&mut self, pal: Palette, theme: ThemePalette, cx: &mut Context<Self>) -> AnyElement {
+    fn render_home_win11(&mut self, pal: Palette, _theme: ThemePalette, cx: &mut Context<Self>) -> AnyElement {
         let dark = pal.mix < 0.5;
         let text = pal.text().hsla();
         let secondary = pal.text_secondary().hsla();
@@ -484,8 +484,25 @@ impl StartView {
             let mut line = h_flex().w_full().h(px(84.));
             for i in row_idx..(row_idx + 6).min(pins_limit) {
                 let Some(app) = self.pin_cells.get(i).and_then(|&a| self.apps.get(a)).cloned() else { continue };
-                let icon = self.app_picture(&app, 32.0, pal, cx);
+                // M11: folders open the folder overlay instead of launching their first app.
+                let folder_opt = self.pin_folders.get(i).and_then(Option::as_ref).cloned();
+                let (tile_icon, tile_name): (AnyElement, SharedString) = if let Some(f) = &folder_opt {
+                    let mut mini = v_flex().size(px(36.)).p(px(4.)).gap(px(2.)).rounded(px(6.)).bg(card_bg).border_1().border_color(card_border).items_center().justify_center();
+                    for pair in f.apps.iter().take(4).copied().collect::<Vec<_>>().chunks(2) {
+                        let mut mr = h_flex().gap(px(2.));
+                        for &ai in pair {
+                            if let Some(a) = self.apps.get(ai).cloned() {
+                                mr = mr.child(self.app_picture(&a, 12.0, pal, cx));
+                            }
+                        }
+                        mini = mini.child(mr);
+                    }
+                    (mini.into_any_element(), f.name.clone().into())
+                } else {
+                    (self.app_picture(&app, 32.0, pal, cx).into_any_element(), app.name.clone().into())
+                };
                 let (a1, a2) = (app.clone(), app.clone());
+                let is_folder = folder_opt.is_some();
                 line = line.child(
                     v_flex()
                         .id(("win11-pin", i))
@@ -497,16 +514,26 @@ impl StartView {
                         .gap(px(6.))
                         .rounded(px(4.))
                         .cursor_pointer()
+                        .border_2()
+                        .border_color(transparent_black())
                         .hover(move |s| s.bg(hover))
                         .active(move |s| s.bg(pressed))
-                        .child(icon)
-                        .child(div().w_full().px(px(6.)).text_size(px(12.)).line_height(px(15.)).text_center().line_clamp(2).text_color(text).child(app.name))
+                        .child(tile_icon)
+                        .child(div().w_full().px(px(6.)).text_size(px(12.)).line_height(px(15.)).text_center().line_clamp(2).text_color(text).child(tile_name))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             if this.click_allowed() {
-                                this.launch_app(a1.clone(), cx)
+                                if is_folder {
+                                    this.open_folder(i, cx);
+                                } else {
+                                    this.launch_app(a1.clone(), cx);
+                                }
                             }
                         }))
-                        .on_mouse_down(MouseButton::Right, cx.listener(move |this, ev: &MouseDownEvent, _, cx| this.open_menu(a2.clone(), ev.position, cx))),
+                        .on_mouse_down(MouseButton::Right, cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                            if !is_folder {
+                                this.open_menu(a2.clone(), ev.position, cx);
+                            }
+                        })),
                 );
             }
             pin_rows = pin_rows.child(line);
@@ -726,40 +753,61 @@ impl StartView {
                 grid.into_any_element()
             }
             Win11AllView::List => {
-                let mut list = v_flex().w_full().pl(px(48.)).pr(px(48.)).gap(px(2.));
-                let rows: Vec<Row> = self.rows.iter().cloned().collect();
-                for (r, row) in rows.into_iter().enumerate() {
-                    match row {
-                        Row::Header(h) => {
-                            list = list.child(div().h(px(30.)).px(px(10.)).flex().items_center().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(secondary).child(h));
-                        }
-                        Row::App(ai) => {
-                            let Some(app) = self.apps.get(ai).cloned() else { continue };
-                            let ic = self.app_picture(&app, 24.0, pal, cx);
-                            let (a1, a2) = (app.clone(), app.clone());
-                            list = list.child(
-                                h_flex()
-                                    .id(("win11-alll", r))
+                // M12: use uniform_list so only visible rows are built and icons loaded lazily.
+                let n = self.rows.len();
+                let list = uniform_list(
+                    "win11-all-list",
+                    n,
+                    cx.processor(move |this, range: std::ops::Range<usize>, _window, cx| {
+                        let pal = super::super::panel::palette(cx);
+                        let dark = pal.mix < 0.5;
+                        let hover = super::super::skin::plate_hover(dark).hsla();
+                        let text = pal.text().hsla();
+                        let secondary = pal.text_secondary().hsla();
+                        let wanted: Vec<(usize, Row)> = range.filter_map(|r| this.rows.get(r).cloned().map(|row| (r, row))).collect();
+                        wanted
+                            .into_iter()
+                            .map(|(r, row)| match row {
+                                Row::Header(h) => div()
                                     .h(px(38.))
                                     .px(px(10.))
-                                    .gap(px(12.))
+                                    .flex()
                                     .items_center()
-                                    .rounded(px(4.))
-                                    .cursor_pointer()
-                                    .hover(move |s| s.bg(hover))
-                                    .child(ic)
-                                    .child(div().flex_1().min_w_0().truncate().text_size(px(13.)).text_color(text).child(app.name))
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        if this.click_allowed() {
-                                            this.launch_app(a1.clone(), cx)
-                                        }
-                                    }))
-                                    .on_mouse_down(MouseButton::Right, cx.listener(move |this, ev: &MouseDownEvent, _, cx| this.open_menu(a2.clone(), ev.position, cx))),
-                            );
-                        }
-                    }
-                }
-                list.into_any_element()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(secondary)
+                                    .child(h)
+                                    .into_any_element(),
+                                Row::App(ai) => {
+                                    let Some(app) = this.apps.get(ai).cloned() else { return div().h(px(38.)).into_any_element() };
+                                    let ic = this.app_picture(&app, 24.0, pal, cx);
+                                    let (a1, a2) = (app.clone(), app.clone());
+                                    h_flex()
+                                        .id(("win11-alll", r))
+                                        .h(px(38.))
+                                        .px(px(10.))
+                                        .gap(px(12.))
+                                        .items_center()
+                                        .rounded(px(4.))
+                                        .cursor_pointer()
+                                        .hover(move |s| s.bg(hover))
+                                        .child(ic)
+                                        .child(div().flex_1().min_w_0().truncate().text_size(px(13.)).text_color(text).child(app.name))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            if this.click_allowed() {
+                                                this.launch_app(a1.clone(), cx)
+                                            }
+                                        }))
+                                        .on_mouse_down(MouseButton::Right, cx.listener(move |this, ev: &MouseDownEvent, _, cx| this.open_menu(a2.clone(), ev.position, cx)))
+                                        .into_any_element()
+                                }
+                            })
+                            .collect::<Vec<_>>()
+                    }),
+                )
+                .h(px((n.min(12) as f32) * 38.0))
+                .w_full();
+                div().w_full().pl(px(48.)).pr(px(48.)).child(list).into_any_element()
             }
         };
 
