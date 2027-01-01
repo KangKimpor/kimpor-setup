@@ -15,14 +15,12 @@ mod xwayland;
 pub use linux_stubs::{dock, shell, video_thumb};
 #[cfg(target_os = "linux")]
 pub(crate) use linux_stubs::{
-    admin_helper, convert_video_helper, cursor_blur, desktop_page, dock_page, fast_start, glass,
+    convert_video_helper, cursor_blur, desktop_page, dock_page, fast_start, glass,
     glass_watch, gpui_platform_windows, installer, picker, seer, shell_view, shellless, snip,
     taskbar_preview, update_splash, video_thumb_helper,
 };
 
 mod actions;
-#[cfg(windows)]
-mod admin_helper;
 mod torrent_choice;
 mod state_api;
 mod convert_audio;
@@ -174,8 +172,6 @@ mod taskbar_preview;
 mod update_splash;
 mod shelf_view;
 mod status_center;
-mod stopped_drives;
-mod usb_hotkey;
 mod transfer_view;
 mod tags;
 mod undo;
@@ -1643,18 +1639,13 @@ mod dialog_copy_tests {
 }
 
 /// Whether the Store edition has changed something in Windows that its uninstall would leave behind: the default file manager, the
-/// Open/Save dialogs, Start with Windows, Explorer's auto-hide turned on by the Dock, the helper for the jobs that need administrator
-/// rights, or add-ons. What the launcher outside the package undoes (crates/rf-launcher/src/open.rs).
+/// Open/Save dialogs, Start with Windows, Explorer's auto-hide turned on by the Dock, or add-ons. What the launcher outside the package undoes (crates/rf-launcher/src/open.rs).
 fn store_leaves_something() -> bool {
-    let helper = std::env::var_os("ProgramW6432")
-        .or_else(|| std::env::var_os("ProgramFiles"))
-        .is_some_and(|pf| std::path::Path::new(&pf).join(r"rustyfiles-helper\rustyfiles-elevated.exe").exists());
     let autohide = crate::settings::path().and_then(|p| p.parent().map(|d| d.join(rf_win::taskbar_autohide::NOTE_FILE))).is_some_and(|n| n.exists());
     rf_win::default_fm::is_enabled(rf_win::default_fm::CLASSES)
         || rf_win::dialog_reg::any_ours(rf_win::dialog_reg::CLASSES)
         || rf_win::dialogs::starts_with_windows()
         || autohide
-        || helper
         || crate::addons::root().is_some_and(|r| r.exists())
 }
 
@@ -2006,7 +1997,6 @@ pub(crate) fn activate_main_services(cx: &mut App) {
     organizer::init(cx);
     // Ferry (off until the user turns it on): only the main process listens
     ferry::init(cx);
-    cx.background_spawn(async { crate::admin_helper::check_version() }).detach();
 }
 
 fn open_main_window_handle(
@@ -2978,8 +2968,6 @@ pub fn main() {
             rf_win::default_fm::is_enabled(rf_win::default_fm::CLASSES),
             std::sync::atomic::Ordering::Relaxed,
         );
-        // the switch for the jobs that need administrator rights shows whether the helper's task is there
-        crate::admin_helper::refresh_state();
         // Store edition: while something here would outlive an uninstall (which runs none of our code), the launcher outside the
         // package looks at each sign-in whether the package is still there, and puts it all back when it is not
         // (rf_win::package::sync_uninstall_check, notes/design/2026-12-16-store-uninstall-safety.md)
@@ -3206,7 +3194,6 @@ pub fn main() {
         settings::apply_window_theme(cx);
         settings::prewarm_icon_pack(cx);
         cx.set_global(tags::load());
-        cx.set_global(stopped_drives::StoppedDrives::default());
         // (the file manager alone tidies the tags: the dock process has its own copy of them, and one writer is enough)
         if !background::DOCK_PROCESS.load(std::sync::atomic::Ordering::Relaxed) {
             tags::prune_gone(cx);
@@ -3411,7 +3398,6 @@ pub fn main() {
         }
         last_window::start_gpu_log();
         quick_search::init(cx);
-        usb_hotkey::init(cx);
         // GPUI would quit by itself when the last window closes (QuitMode::Default on Windows):
         // that cut running copies in half and makes background mode impossible. We decide.
         cx.set_quit_mode(QuitMode::Explicit);

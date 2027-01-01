@@ -45,12 +45,12 @@ The user: "For the dock dark mode, the color still does not perfectly match, so 
 `36,31,36` was only what the real bar showed over one wallpaper. The wallpaper has changed since; the real bar is now 54,28,18 at its left end, 45,29,24 near the middle and 23,39,42 at its right. A fixed fill (`BAR_DARK_RGB`, `Style::Solid`) can therefore never match. The real bar is Windows' acrylic over what is behind it:
 1. take the picture behind the bar, only the bar's own rectangle, edge pixels repeated outwards (nothing of a window above the bar bleeds in);
 2. real Gaussian blur, deviation 30 dip (37.5 px at 125 %), no bending, no zoom, no rim;
-3. tint T = #222222, luminosity 0.96, colour 0.55, on sRGB-encoded values 0..1, lum(c) = 0.3 r + 0.59 g + 0.11 b:
+3. tint T = #222222, luminosity 0.96, colour 0.52, on sRGB-encoded values 0..1, lum(c) = 0.3 r + 0.59 g + 0.11 b:
    a = c * (1 - 0.96) + setlum(c, lum(T)) * 0.96
-   out = a * (1 - 0.55) + setlum(T, lum(a)) * 0.55
+   out = a * (1 - 0.52) + setlum(T, lum(a)) * 0.52
    setlum(c, l): add l - lum(c) to every channel, then clip: n = min, m = max, L = lum; if n < 0: c = L + (c - L) * L / (L - n); if m > 1: c = L + (c - L) * (1 - L) / (m - L).
-   (T is grey, so setlum(T, lum(a)) is simply the grey lum(a): the colour is kept at 45 %.)
+   (T is grey, so setlum(T, lum(a)) is simply the grey lum(a): the colour is kept at 48 %.)
 4. grain about +-1 of 255 that stands still; then the 1 px top line, white 15 %.
-No extra saturation, contrast or brightness step. Checked against the real bar over two different wallpapers: mean difference 0.5 and 0.2 of 255, largest 1.4 and 0.5 (the fixed colour today: mean 10, largest 18). Program and pictures: `native\colour\acr.py`, `fin.py`, `desk.png` (the desktop), `bar-now.png` (the real bar at the same moment), `t001.img` with `native-bar.png` the earlier pair.
+No extra saturation, contrast or brightness step. Checked against the real bar over two different wallpapers at some 20 places each: mean difference 0.3 of 255 on both, largest about 1 (colour 0.55, the first try: 0.5 and 0.9, largest 1.3 and 2.4; the fixed colour before: mean 10, largest 18). Program and pictures: `native\colour\acr.py`, `fin.py`, `desk.png` (the desktop), `bar-now.png` (the real bar at the same moment), `t001.img` with `native-bar.png` the earlier pair.
 With Windows' transparency switched off: solid #1C1C1C. With `ColorPrevalence` 1 the accent shade as before. NOT measured: light colours (start from Windows' documented light acrylic: tint #F3F3F3, colour 0, luminosity 0.9; off: #EEEEEE) and the panels.
 Panels (Start, Quick Settings, calendar, menus, previews): the same four steps through the same shader path, with Windows' documented dark values for panels, tint #2C2C2C, colour 0.15, luminosity 0.96, until a picture of the real ones is there. Keep the numbers together in one place so that they can be changed.

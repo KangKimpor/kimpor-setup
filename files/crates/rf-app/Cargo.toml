@@ -59,7 +59,6 @@ unicode-segmentation = "1"
 [target.'cfg(windows)'.dependencies]
 crossbeam-channel.workspace = true
 rf-win.workspace = true
-rf-elevate = { path = "../rf-elevate" }
 # installer and auto-update (GitHub Releases)
 velopack = { version = "=1.2.161", features = ["public-utils"] }
 

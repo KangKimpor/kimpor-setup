@@ -2246,11 +2246,6 @@ pub struct Settings {
     /// Keep the emoji panel open after inserting an emoji, kaomoji or symbol instead of closing immediately (issue 5761).
     /// Off by default so the panel closes on Enter or click as before; clipboard history entries always close it.
     pub emoji_panel_stay_open: bool,
-    /// A global shortcut force-stops the first removable USB drive, or reconnects a stopped one when there is one (#3065,
-    /// `usb_hotkey.rs`). Off by default: stopping a drive can lose unsaved data, so nobody gets it without asking for it.
-    pub usb_stop_hotkey: bool,
-    /// Its shortcut, in GPUI's syntax ("ctrl-alt-u"). Empty while the shortcut was never chosen.
-    pub usb_stop_hotkey_keys: String,
 
     // ---- Dock (dock/: `rustyfiles --dock`, a separate process; experimental)
     /// The dock runs: started with rustyfiles and when this is switched on, stopped when it is switched off.
@@ -3211,8 +3206,6 @@ impl Default for Settings {
             tab_focus_cycle: false,
             emoji_panel: false,
             emoji_panel_stay_open: false,
-            usb_stop_hotkey: false,
-            usb_stop_hotkey_keys: String::new(),
             dock_enabled: false,
             dock_reserve: true,
             dock_maximized_backdrop: DockMaximizedBackdrop::Off,
