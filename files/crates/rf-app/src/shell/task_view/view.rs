@@ -14,7 +14,7 @@ use rf_ui::FluentBuilder as _;
 use rf_ui::IconName as L;
 use rf_win::dock::icons::icon_bgra_chain;
 use rf_win::dock::layout::Rect;
-use rf_win::dock::winops::{WinRef, close_window};
+use rf_win::dock::winops::{WinRef, close_window_any_desktop};
 use rf_win::switcher::SwitchItem;
 use rf_win::switcher::thumbs::{Dwm, Picture, ThumbSet};
 use rf_win::vdesk::model::Desktop;
@@ -36,12 +36,30 @@ enum DragState {
     Desktop { id: u64 },
 }
 
+/// Why Task View is closing (Finding 11).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CloseReason {
+    /// User chose a window card (switch to its desktop if needed, then activate it).
+    ActivateWindow(isize),
+    /// User pressed Escape or clicked the empty backdrop (restore the window that had focus).
+    CancelRestorePrevious,
+    /// User switched to another desktop (never steal focus back to the previous desktop!).
+    SwitchDesktop,
+}
+
+/// Finding 11: only cancelling (Escape / backdrop click) restores the previously focused window.
+pub fn should_restore_previous_fg(reason: CloseReason) -> bool {
+    matches!(reason, CloseReason::CancelRestorePrevious)
+}
+
 /// One window shown in Task View, enriched with its real screen rect for the 200 ms glide motion.
 #[derive(Clone, Debug)]
 pub struct CardEntry {
     pub item: SwitchItem,
     pub real_rect: Rect,
     pub source_size: Option<(i32, i32)>,
+    /// Optional synthetic card tint used ONLY by `--task-view-preview` so no real user windows are touched.
+    pub preview_accent: Option<(u32, &'static str)>,
 }
 
 pub struct TaskView {
@@ -78,8 +96,8 @@ pub struct TaskView {
     drop_desk: Option<usize>,
     opened_at: Instant,
     closing_at: Option<Instant>,
-    /// When set, `finish` activates this window (after switching desktop if needed).
-    closing_target: Option<isize>,
+    /// Reason for closing (Finding 11: only `CancelRestorePrevious` restores `previous_fg`).
+    closing_reason: Option<CloseReason>,
     /// Only used when previewing a synthetic test set (never touches real user windows).
     preview_only: bool,
     focus: FocusHandle,
@@ -183,21 +201,42 @@ impl TaskView {
         let sizes: Vec<Option<(i32, i32)>> = shown_windows.iter().map(|e| e.source_size).collect();
         let layout = layout::plan(monitor_rect.width(), monitor_rect.height(), scale, &sizes, snap.desktops.len(), primary);
 
-        let icon_px = (20.0 * scale).round().max(16.0) as u32;
-        let mut icons = HashMap::new();
-        for e in &all_windows {
-            let key = e.item.icon_key(icon_px);
-            if !icons.contains_key(&key)
-                && let Ok(bgra) = icon_bgra_chain(&e.item.icon_chain(), icon_px)
-                && let Some(img) = to_render_image(bgra)
-            {
-                icons.insert(key, img);
-            }
-        }
-
         let focus_desk = snap.desktops.iter().position(|d| d.id == snap.current).unwrap_or(0);
         let animations = rf_win::sysparams::client_area_animation();
         let focus = cx.focus_handle();
+
+        // Finding 14: load icons asynchronously on the background executor, never on the UI thread.
+        let icon_px = (20.0 * scale).round().max(16.0) as u32;
+        let icon_jobs: Vec<(String, Vec<rf_win::dock::model::IconSource>)> = all_windows
+            .iter()
+            .filter(|e| e.preview_accent.is_none())
+            .map(|e| (e.item.icon_key(icon_px), e.item.icon_chain()))
+            .collect();
+        let icons = HashMap::new();
+        if !icon_jobs.is_empty() {
+            cx.spawn(async move |this, cx| {
+                let loaded = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let mut out = HashMap::new();
+                        for (key, chain) in icon_jobs {
+                            if !out.contains_key(&key)
+                                && let Ok(bgra) = icon_bgra_chain(&chain, icon_px)
+                                && let Some(img) = to_render_image(bgra)
+                            {
+                                out.insert(key, img);
+                            }
+                        }
+                        out
+                    })
+                    .await;
+                let _ = this.update(cx, |v, cx| {
+                    v.icons.extend(loaded);
+                    cx.notify();
+                });
+            })
+            .detach();
+        }
 
         TaskView {
             hwnd,
@@ -231,7 +270,7 @@ impl TaskView {
             drop_desk: None,
             opened_at: Instant::now(),
             closing_at: None,
-            closing_target: None,
+            closing_reason: None,
             preview_only,
             focus,
         }
@@ -239,6 +278,11 @@ impl TaskView {
 
     pub fn hwnd(&self) -> isize {
         self.hwnd
+    }
+
+    pub fn set_blurred_wallpaper(&mut self, img: Option<Arc<RenderImage>>, cx: &mut Context<Self>) {
+        self.blurred_wall = img;
+        cx.notify();
     }
 
     pub fn on_shown(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -275,7 +319,7 @@ impl TaskView {
     fn register_thumbs(&mut self) {
         self.thumbs = None;
         self.desk_thumbs = None;
-        if self.hwnd == 0 {
+        if self.hwnd == 0 || self.preview_only {
             return;
         }
         let progress = self.motion_progress();
@@ -337,7 +381,7 @@ impl TaskView {
             }
             return;
         }
-        let target = self.closing_target;
+        let reason = self.closing_reason;
         cx.spawn(async move |this, cx| {
             let steps = (layout::MOTION_MS as u64 / 16).max(1);
             for _ in 0..=steps {
@@ -355,7 +399,7 @@ impl TaskView {
             }
             if closing {
                 let _ = this.update(cx, |v, cx| {
-                    v.closing_target = target;
+                    v.closing_reason = reason;
                     v.finish_close(cx);
                 });
             }
@@ -390,11 +434,11 @@ impl TaskView {
         self.relayout(cx);
     }
 
-    pub fn request_close(&mut self, activate_hwnd: Option<isize>, cx: &mut Context<Self>) {
+    pub fn request_close(&mut self, reason: CloseReason, cx: &mut Context<Self>) {
         if self.closing_at.is_some() {
             return;
         }
-        self.closing_target = activate_hwnd;
+        self.closing_reason = Some(reason);
         self.closing_at = Some(Instant::now());
         if self.animations {
             self.run_motion(true, cx);
@@ -403,37 +447,51 @@ impl TaskView {
         }
     }
 
+    /// Finding 3: NEVER call `close_all_windows(cx)` synchronously inside `this.update` (it would
+    /// re-borrow the entity inside GPUI and panic!). Always defer like `shell/switcher/view.rs:512`.
     fn finish_close(&mut self, cx: &mut Context<Self>) {
         self.thumbs = None;
         self.desk_thumbs = None;
-        let target = self.closing_target.take();
+        let reason = self.closing_reason.take().unwrap_or(CloseReason::CancelRestorePrevious);
         let prev = self.previous_fg;
         let preview_only = self.preview_only;
-        super::close_all_windows(cx);
-        if let Some(h) = target {
-            if !preview_only {
-                let _ = vdesk::switch_to_window(h);
+        cx.defer(move |cx| {
+            super::close_all_windows(cx);
+            match reason {
+                CloseReason::ActivateWindow(h) => {
+                    if !preview_only {
+                        vdesk::switch_to_window(h);
+                        std::thread::spawn(move || {
+                            let mut ops = rf_win::switcher::activate::Win32Ops;
+                            let _ = rf_win::switcher::activate::activate(&mut ops, h);
+                        });
+                    }
+                }
+                CloseReason::CancelRestorePrevious => {
+                    // Finding 11: restore previous foreground ONLY on Escape / cancel.
+                    if should_restore_previous_fg(reason) && prev != 0 && !preview_only {
+                        std::thread::spawn(move || {
+                            let mut ops = rf_win::switcher::activate::Win32Ops;
+                            let _ = rf_win::switcher::activate::activate(&mut ops, prev);
+                        });
+                    }
+                }
+                CloseReason::SwitchDesktop => {
+                    // vdesk::switch_to activates the target desktop's own remembered front window.
+                }
             }
-            std::thread::spawn(move || {
-                let mut ops = rf_win::switcher::activate::Win32Ops;
-                let _ = rf_win::switcher::activate::activate(&mut ops, h);
-            });
-        } else if prev != 0 && !preview_only {
-            std::thread::spawn(move || {
-                let mut ops = rf_win::switcher::activate::Win32Ops;
-                let _ = rf_win::switcher::activate::activate(&mut ops, prev);
-            });
-        }
+        });
     }
 
     fn close_card_window(&mut self, idx: usize, cx: &mut Context<Self>) {
         let Some(entry) = self.shown_windows.get(idx).cloned() else { return };
-        if !self.preview_only {
-            close_window(WinRef { hwnd: entry.item.hwnd, pid: entry.item.pid });
+        // Finding 17: verify close request actually succeeded before removing the card!
+        let closed = self.preview_only || close_window_any_desktop(WinRef { hwnd: entry.item.hwnd, pid: entry.item.pid });
+        if closed {
+            self.all_windows.retain(|e| e.item.hwnd != entry.item.hwnd);
+            self.window_desktops.remove(&entry.item.hwnd);
+            self.relayout(cx);
         }
-        self.all_windows.retain(|e| e.item.hwnd != entry.item.hwnd);
-        self.window_desktops.remove(&entry.item.hwnd);
-        self.relayout(cx);
     }
 
     fn activate_desktop_slot(&mut self, slot_idx: usize, cx: &mut Context<Self>) {
@@ -446,18 +504,19 @@ impl TaskView {
                     self.desktops.push(Desktop { id: next_id, name: format!("Desktop {next_id}") });
                     self.relayout(cx);
                 } else {
-                    let _ = vdesk::new_desktop(None);
+                    vdesk::new_desktop(None);
                     self.sync_from_vdesk(cx);
                 }
             }
             Some(i) => {
                 let Some(id) = self.desktops.get(i).map(|d| d.id) else { return };
                 if !self.preview_only {
-                    let _ = vdesk::switch_to(id);
+                    vdesk::switch_to(id);
                 }
                 self.current_desktop = id;
                 self.preview_desktop = None;
-                self.request_close(None, cx);
+                // Finding 11: NEVER give focus back to the previous desktop's window!
+                self.request_close(CloseReason::SwitchDesktop, cx);
             }
         }
     }
@@ -541,14 +600,14 @@ impl TaskView {
             if !preview_only {
                 super::snap_window(hwnd, work, true);
             }
-            let _ = entity.update(cx, |v, cx| v.request_close(Some(hwnd), cx));
+            let _ = entity.update(cx, |v, cx| v.request_close(CloseReason::ActivateWindow(hwnd), cx));
         }));
         let entity2 = cx.entity().clone();
         items.push(Item::action(t!("Sağa yasla"), MenuIcon::Lucide(L::PanelRight), move |_, cx| {
             if !preview_only {
                 super::snap_window(hwnd, work, false);
             }
-            let _ = entity2.update(cx, |v, cx| v.request_close(Some(hwnd), cx));
+            let _ = entity2.update(cx, |v, cx| v.request_close(CloseReason::ActivateWindow(hwnd), cx));
         }));
         items.push(Item::Separator);
 
@@ -564,12 +623,13 @@ impl TaskView {
         let ent_new = cx.entity().clone();
         items.push(Item::action(t!("Yeni masaüstüne taşı"), MenuIcon::Lucide(L::Plus), move |_, cx| {
             let _ = ent_new.update(cx, |v, cx| {
+                let nid = v.desktops.iter().map(|d| d.id).max().unwrap_or(0) + 1;
                 if v.preview_only {
-                    let nid = v.desktops.iter().map(|d| d.id).max().unwrap_or(0) + 1;
                     v.desktops.push(Desktop { id: nid, name: format!("Desktop {nid}") });
                     v.move_window_to_desktop(hwnd, Some(nid), cx);
-                } else if let Some(nid) = vdesk::new_desktop(None) {
-                    v.move_window_to_desktop(hwnd, Some(nid), cx);
+                } else {
+                    vdesk::new_desktop_and_move_window(hwnd);
+                    v.sync_from_vdesk(cx);
                 }
             });
         }));
@@ -592,14 +652,15 @@ impl TaskView {
 
         let ent_close = cx.entity().clone();
         items.push(Item::action(t!("Kapat"), MenuIcon::Lucide(L::X), move |_, cx| {
-            if !preview_only {
-                close_window(WinRef { hwnd, pid });
+            // Finding 17: only drop the card when closing actually succeeded.
+            let closed = preview_only || close_window_any_desktop(WinRef { hwnd, pid });
+            if closed {
+                let _ = ent_close.update(cx, |v, cx| {
+                    v.all_windows.retain(|e| e.item.hwnd != hwnd);
+                    v.window_desktops.remove(&hwnd);
+                    v.relayout(cx);
+                });
             }
-            let _ = ent_close.update(cx, |v, cx| {
-                v.all_windows.retain(|e| e.item.hwnd != hwnd);
-                v.window_desktops.remove(&hwnd);
-                v.relayout(cx);
-            });
         }));
 
         fluent_menu::show_on_glass(Menu { quick: Vec::new(), items }, pos, window, cx);
@@ -634,7 +695,7 @@ impl TaskView {
         }
 
         match key {
-            "escape" => self.request_close(None, cx),
+            "escape" => self.request_close(CloseReason::CancelRestorePrevious, cx),
             "tab" => {
                 if self.primary {
                     self.focus_row = match self.focus_row {
@@ -675,7 +736,7 @@ impl TaskView {
             "enter" => match self.focus_row {
                 FocusRow::Windows => {
                     if let Some(e) = self.shown_windows.get(self.focus_win) {
-                        self.request_close(Some(e.item.hwnd), cx);
+                        self.request_close(CloseReason::ActivateWindow(e.item.hwnd), cx);
                     }
                 }
                 FocusRow::Desktops => self.activate_desktop_slot(self.focus_desk, cx),
@@ -725,7 +786,7 @@ impl Render for TaskView {
                 if this.renaming.is_some() {
                     this.commit_rename(cx);
                 } else {
-                    this.request_close(None, cx);
+                    this.request_close(CloseReason::CancelRestorePrevious, cx);
                 }
             }));
 
@@ -803,7 +864,7 @@ impl Render for TaskView {
                         cx.stop_propagation();
                         if matches!(this.drag, Some(DragState::Window { hwnd: d }) if d == hwnd) {
                             this.drag = None;
-                            this.request_close(Some(hwnd), cx);
+                            this.request_close(CloseReason::ActivateWindow(hwnd), cx);
                         }
                     }))
                     .on_mouse_down(MouseButton::Right, cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
@@ -830,6 +891,7 @@ impl Render for TaskView {
                                         .flex()
                                         .items_center()
                                         .justify_center()
+                                        .text_color(header_fg)
                                         .hover(|s| s.bg(rgb(0xC42B1C)).text_color(rgb(0xFFFFFF)))
                                         .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
                                             cx.stop_propagation();
@@ -840,16 +902,33 @@ impl Render for TaskView {
                                 )
                             }),
                     )
-                    .child(
-                        div()
+                    .child({
+                        let body = div()
                             .w_full()
                             .h(lg((card_rect.height() - header_h).max(0)))
                             .bg(if self.dark { rgba(0x11111590) } else { rgba(0x00000010) })
                             .flex()
+                            .flex_col()
                             .items_center()
                             .justify_center()
-                            .when(!live, |d| d.when_some(icon.clone(), |d, img| d.child(gpui::img(img).size(px(48.0))))),
-                    ),
+                            .gap(px(8.0));
+                        if let Some((tint, subtitle)) = entry.preview_accent {
+                            body.bg(rgb(tint))
+                                .child(
+                                    div()
+                                        .px(px(12.0))
+                                        .py(px(6.0))
+                                        .rounded(px(6.0))
+                                        .bg(rgba(0x00000044))
+                                        .text_color(rgb(0xFFFFFF))
+                                        .text_size(px(13.0))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .child(subtitle),
+                                )
+                        } else {
+                            body.when(!live, |d| d.when_some(icon.clone(), |d, img| d.child(gpui::img(img).size(px(48.0)))))
+                        }
+                    }),
             );
         }
 
@@ -979,6 +1058,7 @@ impl Render for TaskView {
                                                     .flex()
                                                     .items_center()
                                                     .justify_center()
+                                                    .text_color(header_fg)
                                                     .hover(|s| s.bg(rgb(0xC42B1C)).text_color(rgb(0xFFFFFF)))
                                                     .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
                                                         cx.stop_propagation();
@@ -989,15 +1069,59 @@ impl Render for TaskView {
                                             )
                                         }),
                                 )
-                                .child(
-                                    div()
+                                .child({
+                                    let thumb_box = div()
+                                        .relative()
                                         .w_full()
                                         .h(lg(slot.thumb.height()))
                                         .rounded(px(6.0))
                                         .bg(card_bg)
                                         .border_2()
-                                        .border_color(border),
-                                ),
+                                        .border_color(border)
+                                        .overflow_hidden();
+                                    if self.preview_only {
+                                        let mut tb = thumb_box;
+                                        let tw = slot.thumb.width().max(1) as f32;
+                                        let th = slot.thumb.height().max(1) as f32;
+                                        let mw = self.monitor_rect.width().max(1) as f32;
+                                        let mh = self.monitor_rect.height().max(1) as f32;
+                                        let mut shown_mini = 0usize;
+                                        for e in &self.all_windows {
+                                            let on_d = match self.window_desktops.get(&e.item.hwnd) {
+                                                Some(Some(d)) => *d == desk.id,
+                                                Some(None) | None => true,
+                                            };
+                                            if !on_d {
+                                                continue;
+                                            }
+                                            if let Some((tint, _)) = e.preview_accent {
+                                                let rx = ((e.real_rect.left - self.monitor_rect.left) as f32 / mw).clamp(0.04, 0.72);
+                                                let ry = ((e.real_rect.top - self.monitor_rect.top) as f32 / mh).clamp(0.08, 0.65);
+                                                let rw = (e.real_rect.width() as f32 / mw).clamp(0.18, 0.55);
+                                                let rh = (e.real_rect.height() as f32 / mh).clamp(0.24, 0.62);
+                                                tb = tb.child(
+                                                    div()
+                                                        .absolute()
+                                                        .left(lg((rx * tw).round() as i32))
+                                                        .top(lg((ry * th).round() as i32))
+                                                        .w(lg((rw * tw).round() as i32))
+                                                        .h(lg((rh * th).round() as i32))
+                                                        .rounded(px(2.0))
+                                                        .bg(rgb(tint))
+                                                        .border_1()
+                                                        .border_color(rgba(0xFFFFFF30)),
+                                                );
+                                                shown_mini += 1;
+                                                if shown_mini >= 4 {
+                                                    break;
+                                                }
+                                            }
+                                        }
+                                        tb
+                                    } else {
+                                        thumb_box
+                                    }
+                                }),
                         );
                     }
                     None => {
@@ -1056,5 +1180,17 @@ impl Render for TaskView {
         }
 
         root.into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn finding_11_only_cancel_restores_previous_foreground() {
+        assert!(should_restore_previous_fg(CloseReason::CancelRestorePrevious));
+        assert!(!should_restore_previous_fg(CloseReason::SwitchDesktop));
+        assert!(!should_restore_previous_fg(CloseReason::ActivateWindow(42)));
     }
 }

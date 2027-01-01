@@ -497,15 +497,15 @@ impl Actions for GpuiActions<'_> {
     }
 
     fn new_desktop(&mut self) {
-        let _ = rf_win::vdesk::new_desktop_and_switch();
+        rf_win::vdesk::new_desktop_and_switch();
     }
 
     fn close_desktop(&mut self) {
-        let _ = rf_win::vdesk::close_current_desktop();
+        rf_win::vdesk::close_current_desktop();
     }
 
     fn switch_desktop(&mut self, delta: i32) {
-        let _ = rf_win::vdesk::switch_dir(delta);
+        rf_win::vdesk::switch_dir(delta);
     }
 
     fn open_windows_settings(&mut self) {

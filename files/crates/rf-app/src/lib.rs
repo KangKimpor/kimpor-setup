@@ -2744,7 +2744,8 @@ pub fn main() {
     let desktop_preview = std::env::args().nth(1).as_deref() == Some(shell::desktop::args::ARG);
     // `--switcher-preview`: our window switcher, shown once (see shell::switcher); also treated like the bar preview below
     let switcher_preview = std::env::args().nth(1).as_deref() == Some(shell::switcher::ARG);
-    let bar_preview = desktop_preview || switcher_preview || std::env::args().nth(1).as_deref() == Some("--bar-preview");
+    let task_view_preview = std::env::args().nth(1).as_deref() == Some(shell::task_view::ARG);
+    let bar_preview = desktop_preview || switcher_preview || task_view_preview || std::env::args().nth(1).as_deref() == Some("--bar-preview");
     // `--quick-search`: the quick search window, as its hotkey opens it (a shortcut of the
     // user's own can run this)
     let quick_search = std::env::args().nth(1).as_deref() == Some(quick_search::LAUNCH_ARG);
@@ -3252,6 +3253,12 @@ pub fn main() {
             // (when no window could be made the process would stay with nothing on the screen and no tray icon: it ends here)
             None if switcher_preview => {
                 if !shell::switcher::open_preview(cx) {
+                    cx.quit();
+                }
+            }
+            None if task_view_preview => {
+                let args: Vec<String> = std::env::args().skip(2).collect();
+                if !shell::task_view::open_cli_preview(&args, cx) {
                     cx.quit();
                 }
             }

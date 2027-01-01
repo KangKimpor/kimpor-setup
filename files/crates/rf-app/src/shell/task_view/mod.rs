@@ -6,6 +6,7 @@
 //! - [`close`]
 //! - [`is_open`]
 //! - [`show_switch_osd`] (brief slide/fade banner on `Win+Ctrl+Left/Right/D/F4`)
+//! - [`open_cli_preview`] (`--task-view-preview [--light|--dark] [--osd]`, only with `KIMPORS_FILES_CONFIG_DIR` set)
 
 pub mod layout;
 mod osd;
@@ -15,10 +16,14 @@ mod wallpaper_blur;
 use gpui::*;
 use rf_win::dock::layout::Rect;
 use rf_win::shellhost::ShellMode;
-use rf_win::switcher::{ComRoute, Options};
+use rf_win::switcher::{ComRoute, Options, SwitchItem};
+use rf_win::vdesk::model::Desktop;
 use rf_win::vdesk::{self, SwitchNotice};
 
-pub use view::{CardEntry, TaskView};
+pub use view::{CardEntry, CloseReason, TaskView};
+
+/// Command-line flag to inspect Task View in an isolated test copy (`KIMPORS_FILES_CONFIG_DIR` required).
+pub const ARG: &str = "--task-view-preview";
 
 struct Active {
     windows: Vec<(WindowHandle<TaskView>, isize)>,
@@ -71,7 +76,6 @@ pub fn open(cx: &mut App) -> bool {
         return true;
     }
     if super::live::current() != Some(ShellMode::Shell) {
-        // Explorer owns the shell: send Win+Tab so Windows' own Task View opens.
         return rf_win::dock::triggers::send(&rf_win::dock::triggers::win_chord(Some(0x09)));
     }
     open_ours(cx)
@@ -87,16 +91,80 @@ pub fn open_ours(cx: &mut App) -> bool {
     for item in listing.items {
         let real_rect = rect_of(item.hwnd);
         let source_size = (real_rect.width() > 0 && real_rect.height() > 0).then_some((real_rect.width(), real_rect.height()));
-        entries.push(CardEntry { item, real_rect, source_size });
+        entries.push(CardEntry { item, real_rect, source_size, preview_accent: None });
     }
     let snap = vdesk::snapshot();
-    open_with_entries(entries, snap, false, cx)
+    open_with_entries(entries, snap, rf_win::accent::system_is_dark(), false, cx)
 }
 
-/// Opens our Task View showing ONLY the supplied entries (used for testing/screenshots with our
-/// own test windows, never touching other programs' windows).
+/// Opens our Task View showing ONLY made-up windows and desktops (used by `--task-view-preview`).
+/// Refuses unless `KIMPORS_FILES_CONFIG_DIR` is set so a real profile is never touched.
+pub fn open_cli_preview(args: &[String], cx: &mut App) -> bool {
+    if std::env::var_os("KIMPORS_FILES_CONFIG_DIR").is_none_or(|s| s.is_empty()) {
+        log::warn!("task_view: --task-view-preview requires KIMPORS_FILES_CONFIG_DIR");
+        return false;
+    }
+    let dark = if args.iter().any(|a| a == "--light") {
+        false
+    } else if args.iter().any(|a| a == "--dark") {
+        true
+    } else {
+        rf_win::accent::system_is_dark()
+    };
+    if args.iter().any(|a| a == "--osd") {
+        osd::show_themed(SwitchNotice { from: 1, to: 2, name: "Desktop 2 — Work".into(), direction: 1 }, dark, cx);
+        return true;
+    }
+    let mk = |hwnd: isize, title: &str, x: i32, y: i32, w: i32, h: i32, tint: u32, sub: &'static str| CardEntry {
+        item: SwitchItem {
+            hwnd,
+            title: title.into(),
+            pid: 0,
+            exe: None,
+            app_id: None,
+            group: title.into(),
+            minimized: false,
+            suspended: false,
+            other_desktop: false,
+        },
+        real_rect: Rect::from_xywh(x, y, w, h),
+        source_size: Some((w, h)),
+        preview_accent: Some((tint, sub)),
+    };
+    let entries = vec![
+        mk(1001, "Kimpor's Files — Documents", 90, 70, 980, 620, 0x2B4C6F, "Documents · 24 items"),
+        mk(1002, "Visual Studio Code — vdesk", 520, 120, 1020, 680, 0x1E2633, "rf-win/src/vdesk/mod.rs"),
+        mk(1003, "Browser — Release Notes", 220, 180, 900, 620, 0x3A304A, "Windows 11 Task View"),
+        mk(1004, "Notes — Checklist", 1180, 110, 560, 660, 0x4C4430, "All items checked"),
+        mk(1005, "Music Player", 260, 140, 880, 580, 0x2D463E, "Playing on Desktop 2"),
+        mk(1006, "Terminal — Logs", 860, 220, 860, 540, 0x252B36, "cargo test"),
+        mk(1007, "Photos — Trip", 320, 110, 960, 640, 0x4A3A30, "12 photos"),
+    ];
+    let snap = vdesk::Snapshot {
+        active: true,
+        current: 1,
+        desktops: vec![
+            Desktop { id: 1, name: "Desktop 1".into() },
+            Desktop { id: 2, name: "Work".into() },
+            Desktop { id: 3, name: "Media".into() },
+        ],
+        window_desktops: vec![
+            (1001, Some(1)),
+            (1002, Some(1)),
+            (1003, Some(1)),
+            (1004, Some(1)),
+            (1005, Some(2)),
+            (1006, Some(2)),
+            (1007, Some(3)),
+        ],
+        hidden: vec![],
+    };
+    open_with_entries(entries, snap, dark, true, cx)
+}
+
+/// Opens our Task View showing ONLY the supplied entries (used for testing/screenshots).
 pub fn open_preview_entries(entries: Vec<CardEntry>, snap: vdesk::Snapshot, cx: &mut App) -> bool {
-    open_with_entries(entries, snap, true, cx)
+    open_with_entries(entries, snap, rf_win::accent::system_is_dark(), true, cx)
 }
 
 fn rect_of(hwnd: isize) -> Rect {
@@ -110,15 +178,20 @@ fn rect_of(hwnd: isize) -> Rect {
     }
 }
 
-fn open_with_entries(entries: Vec<CardEntry>, snap: vdesk::Snapshot, preview_only: bool, cx: &mut App) -> bool {
+fn open_with_entries(entries: Vec<CardEntry>, snap: vdesk::Snapshot, dark: bool, preview_only: bool, cx: &mut App) -> bool {
     let displays = rf_win::dock::monitors::displays();
     if displays.is_empty() {
         log::warn!("task_view: no monitors found");
         return false;
     }
-    let previous_fg = rf_win::dock::foreground_root();
-    let dark = rf_win::accent::system_is_dark();
-    let blurred = wallpaper_blur::load_blurred_wallpaper();
+    let displays = if preview_only {
+        displays.into_iter().filter(|d| d.primary).collect::<Vec<_>>()
+    } else {
+        displays
+    };
+    let previous_fg = if preview_only { 0 } else { rf_win::dock::foreground_root() };
+    // Finding 14: real monitor list passed to wallpaper loader, loaded off the UI thread.
+    let wall_monitors: Vec<(String, Rect)> = displays.iter().map(|d| (d.name.clone(), d.info.rect)).collect();
 
     let mut opened: Vec<(WindowHandle<TaskView>, isize)> = Vec::new();
     for d in &displays {
@@ -156,10 +229,9 @@ fn open_with_entries(entries: Vec<CardEntry>, snap: vdesk::Snapshot, preview_onl
                 .collect()
         };
         let snap_c = snap.clone();
-        let blurred_c = blurred.clone();
         let primary = d.primary;
         match cx.open_window_sync(opts, move |window, cx| {
-            cx.new(|cx| TaskView::new(mon.rect, mon.work, scale, primary, dark, previous_fg, mon_entries, snap_c, blurred_c, preview_only, window, cx))
+            cx.new(|cx| TaskView::new(mon.rect, mon.work, scale, primary, dark, previous_fg, mon_entries, snap_c, None, preview_only, window, cx))
         }) {
             Ok(handle) => {
                 let hwnd = handle.update(cx, |v, _, _| v.hwnd()).unwrap_or(0);
@@ -176,7 +248,23 @@ fn open_with_entries(entries: Vec<CardEntry>, snap: vdesk::Snapshot, preview_onl
         .zip(displays.iter())
         .map(|((h, hwnd), d)| (*h, *hwnd, d.info.rect, d.primary))
         .collect();
+    let handles_for_wall: Vec<WindowHandle<TaskView>> = opened.iter().map(|(h, _)| *h).collect();
     cx.set_global(Active { windows: opened });
+
+    // Load and blur wallpaper off the UI thread (Finding 14).
+    cx.spawn(async move |cx| {
+        let blurred = cx
+            .background_executor()
+            .spawn(async move { wallpaper_blur::load_blurred_wallpaper(&wall_monitors) })
+            .await;
+        let _ = cx.update(|cx| {
+            for h in handles_for_wall {
+                let _ = h.update(cx, |v, _, cx| v.set_blurred_wallpaper(blurred.clone(), cx));
+            }
+        });
+    })
+    .detach();
+
     cx.spawn(async move |cx| {
         for (_, hwnd, rect, primary) in &show_list {
             if *hwnd != 0 {

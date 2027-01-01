@@ -154,6 +154,10 @@ pub mod shell {
         pub const ARG: &str = "--switcher-preview";
         pub fn open_preview(_cx: &mut gpui::App) -> bool { false }
     }
+    pub mod task_view {
+        pub const ARG: &str = "--task-view-preview";
+        pub fn open_cli_preview(_args: &[String], _cx: &mut gpui::App) -> bool { false }
+    }
     pub mod probe {
         pub const ARG: &str = "--shell-probe";
         pub fn run() -> i32 { 0 }
