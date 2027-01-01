@@ -1410,6 +1410,11 @@ fn type_width_in(width: f32, others: f32, room: f32) -> f32 {
     width.min((room - others).max(LEAST))
 }
 
+/// Room left for the non-Name columns in the list, honoring a manually sized Name column.
+fn type_col_room(content_w: f32, sides: f32, gutter: f32, name_fixed: Option<f32>) -> f32 {
+    content_w - sides - 4. - gutter - name_fixed.unwrap_or(180.)
+}
+
 /// `widths` (columns side by side from 0) with the one that `edge` cuts through narrowed to its part before the edge.
 fn cut_at(widths: &[f32], edge: f32) -> Vec<f32> {
     let mut left = 0.;
@@ -1578,6 +1583,12 @@ mod col_order_tests {
         assert_eq!(super::type_width_in(220., 250., 400.), 150.);
         assert_eq!(super::type_width_in(220., 250., 300.), 96., "never narrower than its least width");
         assert_eq!(super::type_width_in(80., 250., 300.), 80., "a narrow one stays as it is");
+        // With a 760 px list (Finder row sides 60, border 4), manually sized Name 300, Modified 160, Type 190, Size 90:
+        // room is 396 (not 516), so Type narrows from 190 to 146 and Size keeps all 90 px.
+        let room = super::type_col_room(760., 60., 0., Some(300.));
+        assert_eq!(room, 396.);
+        assert_eq!(super::type_width_in(190., 160. + 90., room), 146.);
+        assert_eq!(super::type_col_room(760., 60., 0., None), 516., "auto Name still reserves 180");
     }
 }
 /// The Details list's sideways scrollbar thumb in the hand.
@@ -10966,7 +10977,7 @@ impl FolderView {
             if !finder_dates_default() || self.col_live.is_some() || self.col_dragged & (1 << 2) != 0 || self.content_width <= px(0.) {
                 return px(w[2]);
             }
-            let room = f32::from(self.content_width) - row_sides() - 4. - self.gutter() - 180.;
+            let room = type_col_room(f32::from(self.content_width), row_sides(), self.gutter(), self.name_fixed(cx));
             px(type_width_in(w[2], self.used_width_but_type(cx), room))
         }
     }
