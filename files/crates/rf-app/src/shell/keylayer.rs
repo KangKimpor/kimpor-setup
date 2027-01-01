@@ -146,6 +146,22 @@ pub trait Actions {
     fn close_desktop(&mut self) {}
     /// Win+Ctrl+Left / Right with no Explorer: switch virtual desktop (`-1` or `+1`).
     fn switch_desktop(&mut self, _delta: i32) {}
+    /// Win+Arrows / Win+Shift+Arrows with no Explorer: snap or move the foreground window.
+    fn snap_window(&mut self, _action: rf_win::shellhost::snap::SnapAction) {}
+    /// Win+M with no Explorer: minimize all windows.
+    fn minimize_all(&mut self) {}
+    /// Win+Shift+M with no Explorer: undo minimize all.
+    fn undo_minimize_all(&mut self) {}
+    /// Win+T with no Explorer: cycle through taskbar windows.
+    fn cycle_apps(&mut self) -> bool { false }
+    /// Win+B with no Explorer: focus the notification area tray strip.
+    fn focus_tray(&mut self) -> bool { false }
+    /// Win+Home with no Explorer: minimize or restore all windows except the active one.
+    fn minimize_others(&mut self) -> bool { false }
+    /// Win+P with no Explorer: launch DisplaySwitch.exe (project).
+    fn open_project(&mut self) -> bool { false }
+    /// Win+K with no Explorer: open Cast / connected devices Settings page.
+    fn open_cast(&mut self) {}
     /// Win+Shift+S: our screen snip.
     fn start_snip(&mut self);
     /// Win+. or Win+V: open our panel if enabled, otherwise the corresponding Windows view.
@@ -306,6 +322,74 @@ pub fn handle(p: Posted, log_only: bool, shared: &Shared, a: &mut dyn Actions) {
             } else {
                 a.switch_desktop(1);
                 a.log("win+ctrl+right: next desktop");
+            }
+        }
+        Posted::WinCombo(Combo::SnapLeft) => snap_cmd(log_only, a, rf_win::shellhost::snap::SnapAction::Left, "win+left"),
+        Posted::WinCombo(Combo::SnapRight) => snap_cmd(log_only, a, rf_win::shellhost::snap::SnapAction::Right, "win+right"),
+        Posted::WinCombo(Combo::SnapUp) => snap_cmd(log_only, a, rf_win::shellhost::snap::SnapAction::Up, "win+up"),
+        Posted::WinCombo(Combo::SnapDown) => snap_cmd(log_only, a, rf_win::shellhost::snap::SnapAction::Down, "win+down"),
+        Posted::WinCombo(Combo::MoveMonitorLeft) => snap_cmd(log_only, a, rf_win::shellhost::snap::SnapAction::MoveMonitorLeft, "win+shift+left"),
+        Posted::WinCombo(Combo::MoveMonitorRight) => snap_cmd(log_only, a, rf_win::shellhost::snap::SnapAction::MoveMonitorRight, "win+shift+right"),
+        Posted::WinCombo(Combo::StretchVertical) => snap_cmd(log_only, a, rf_win::shellhost::snap::SnapAction::StretchVertical, "win+shift+up"),
+        Posted::WinCombo(Combo::RestoreOrMinimize) => snap_cmd(log_only, a, rf_win::shellhost::snap::SnapAction::RestoreOrMinimize, "win+shift+down"),
+        Posted::WinCombo(Combo::MinimizeAll) => {
+            if log_only {
+                a.log("win+m: would minimize all windows (log only)");
+            } else {
+                a.minimize_all();
+                a.log("win+m: minimized all windows");
+            }
+        }
+        Posted::WinCombo(Combo::UndoMinimizeAll) => {
+            if log_only {
+                a.log("win+shift+m: would undo minimize all (log only)");
+            } else {
+                a.undo_minimize_all();
+                a.log("win+shift+m: restored minimized windows");
+            }
+        }
+        Posted::WinCombo(Combo::CycleApps) => {
+            if log_only {
+                a.log("win+t: would cycle taskbar windows (log only)");
+            } else if a.cycle_apps() {
+                a.log("win+t: cycled taskbar window");
+            } else {
+                a.log("win+t: no taskbar window to cycle");
+            }
+        }
+        Posted::WinCombo(Combo::FocusTray) => {
+            if log_only {
+                a.log("win+b: would focus the tray strip (log only)");
+            } else if a.focus_tray() {
+                a.log("win+b: focused tray strip");
+            } else {
+                a.log("win+b: no tray strip to focus");
+            }
+        }
+        Posted::WinCombo(Combo::MinimizeOthers) => {
+            if log_only {
+                a.log("win+home: would toggle minimize other windows (log only)");
+            } else if a.minimize_others() {
+                a.log("win+home: toggled minimize other windows");
+            } else {
+                a.log("win+home: nothing to minimize or restore");
+            }
+        }
+        Posted::WinCombo(Combo::Project) => {
+            if log_only {
+                a.log("win+p: would open DisplaySwitch (log only)");
+            } else if a.open_project() {
+                a.log("win+p: launched DisplaySwitch");
+            } else {
+                a.log("win+p: DisplaySwitch could not be launched");
+            }
+        }
+        Posted::WinCombo(Combo::Cast) => {
+            if log_only {
+                a.log("win+k: would open connected devices settings (log only)");
+            } else {
+                a.open_cast();
+                a.log("win+k: opened connected devices settings");
             }
         }
         Posted::WinCombo(Combo::Search) => {
@@ -574,6 +658,49 @@ impl Actions for GpuiActions<'_> {
         let _ = rf_win::vdesk::switch_dir(delta);
     }
 
+    fn snap_window(&mut self, action: rf_win::shellhost::snap::SnapAction) {
+        self.cx.background_executor().spawn(async move {
+            let _ = rf_win::shellhost::snap::snap_foreground(action);
+        }).detach();
+    }
+
+    fn minimize_all(&mut self) {
+        send_desktop_cmd(DesktopCmd::MinimizeAll);
+    }
+
+    fn undo_minimize_all(&mut self) {
+        send_desktop_cmd(DesktopCmd::UndoMinimizeAll);
+    }
+
+    fn cycle_apps(&mut self) -> bool {
+        self.cx.background_executor().spawn(async move {
+            let _ = rf_win::shellhost::snap::cycle_taskbar_window();
+        }).detach();
+        true
+    }
+
+    fn focus_tray(&mut self) -> bool {
+        crate::dock::focus_tray_strip(self.cx)
+    }
+
+    fn minimize_others(&mut self) -> bool {
+        self.cx.background_executor().spawn(async move {
+            let _ = rf_win::shellhost::snap::toggle_minimize_others();
+        }).detach();
+        true
+    }
+
+    fn open_project(&mut self) -> bool {
+        self.cx.background_executor().spawn(async move {
+            let _ = rf_win::shellhost::snap::open_display_switch();
+        }).detach();
+        true
+    }
+
+    fn open_cast(&mut self) {
+        crate::dock::panel_parts::open_uri("ms-settings:connecteddevices");
+    }
+
     fn open_windows_settings(&mut self) {
         // (as the Start menu's Settings: lets Settings come to the front, opens on a thread of its own)
         crate::dock::panel_parts::open_uri("ms-settings:");
@@ -584,9 +711,18 @@ impl Actions for GpuiActions<'_> {
     }
 
     fn show_input_panel(&mut self, view: View) {
+        if view == View::Dictation {
+            self.cx.background_executor().spawn(async move {
+                if let Err(e) = input_panel::show(View::Dictation) {
+                    log::info!("win+h: voice typing could not be opened: {e}");
+                }
+            }).detach();
+            return;
+        }
         let ours = match view {
             View::Emoji => emoji_enabled(self.cx),
             View::Clipboard => crate::clip_panel::status(self.cx) == crate::clip_panel::Status::Ready,
+            View::Dictation => false,
         };
         crate::emoji_panel::toggle(view, ours, self.shared.clone(), self.cx);
     }
@@ -669,15 +805,26 @@ impl Actions for GpuiActions<'_> {
 
 /// Our Show Desktop. The driver remembers which windows it minimized, so it lives as long as the process; the work is done on a thread
 /// of its own (it enumerates every window and asks each to minimize or restore, without waiting).
-pub(crate) fn toggle_show_desktop() {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DesktopCmd {
+    Toggle,
+    MinimizeAll,
+    UndoMinimizeAll,
+}
+
+fn send_desktop_cmd(cmd: DesktopCmd) {
     use rf_win::desktop::showdesktop::{Driver, SystemOps};
-    static QUEUE: OnceLock<Option<std::sync::mpsc::Sender<()>>> = OnceLock::new();
+    static QUEUE: OnceLock<Option<std::sync::mpsc::Sender<DesktopCmd>>> = OnceLock::new();
     let queue = QUEUE.get_or_init(|| {
         let (tx, rx) = std::sync::mpsc::channel();
         let spawned = std::thread::Builder::new().name("rf-show-desktop".into()).spawn(move || {
             let mut driver = Driver::new(SystemOps);
-            while rx.recv().is_ok() {
-                toggle_show_desktop_once(&mut driver);
+            while let Ok(cmd) = rx.recv() {
+                match cmd {
+                    DesktopCmd::Toggle => toggle_show_desktop_once(&mut driver),
+                    DesktopCmd::MinimizeAll => driver.minimize_all(),
+                    DesktopCmd::UndoMinimizeAll => driver.undo_minimize_all(),
+                }
             }
         });
         match spawned {
@@ -688,8 +835,21 @@ pub(crate) fn toggle_show_desktop() {
             }
         }
     });
-    if queue.as_ref().is_some_and(|tx| tx.send(()).is_err()) {
+    if queue.as_ref().is_some_and(|tx| tx.send(cmd).is_err()) {
         log::warn!("win+d: the worker stopped before handling the request");
+    }
+}
+
+pub(crate) fn toggle_show_desktop() {
+    send_desktop_cmd(DesktopCmd::Toggle);
+}
+
+fn snap_cmd(log_only: bool, a: &mut dyn Actions, action: rf_win::shellhost::snap::SnapAction, label: &str) {
+    if log_only {
+        a.log(&format!("{label}: would snap window (log only)"));
+    } else {
+        a.snap_window(action);
+        a.log(&format!("{label}: snap window"));
     }
 }
 
@@ -1773,5 +1933,89 @@ mod tests {
         assert_eq!(ready_line(true, false, true, false), "keys: ready - a tap of the Windows key opens our Start panel; Win+E opens a file window, Win+D shows the desktop, Win+R opens Run, Win+Shift+S starts the screen snip, and Win+. and Win+V ask for the Windows input panel");
         assert_eq!(ready_line(true, true, false, false), "keys: ready - a tap of the Windows key opens our Start panel; Win+E, Win+D, Win+R, Win+Shift+S, Win+. and Win+V are left to Explorer; Alt+Tab opens our switcher");
         assert_eq!(ready_line(false, true, false, true), "keys: ready - Alt+Tab opens our switcher (log only: nothing is swallowed, sent or opened)");
+    }
+
+    #[test]
+    fn new_shell_combos_dispatch_and_respect_log_only() {
+        use rf_win::shellhost::snap::SnapAction;
+        use rf_win::winkey::Combo;
+        #[derive(Default)]
+        struct Rec {
+            snaps: Vec<SnapAction>,
+            min_all: usize,
+            undo_min: usize,
+            cycles: usize,
+            trays: usize,
+            others: usize,
+            projects: usize,
+            casts: usize,
+            panels: Vec<View>,
+            lines: Vec<String>,
+        }
+        impl Actions for Rec {
+            fn toggle_start(&mut self) -> bool { false }
+            fn windows_start(&mut self) {}
+            fn open_switcher(&mut self, _: Scope, _: bool, _: u16) -> bool { false }
+            fn open_files_window(&mut self) {}
+            fn show_desktop(&mut self) {}
+            fn open_run_dialog(&mut self) -> bool { false }
+            fn open_quick_search(&mut self) {}
+            fn open_windows_settings(&mut self) {}
+            fn open_system_menu(&mut self) -> bool { false }
+            fn open_task_view(&mut self) -> bool { false }
+            fn start_snip(&mut self) {}
+            fn show_input_panel(&mut self, v: View) { self.panels.push(v); }
+            fn clip_key(&mut self, _: ClipKey) {}
+            fn emoji_key(&mut self, _: EmojiKey, _: u16) {}
+            fn next_layout(&mut self) {}
+            fn dock_app(&mut self, _: u8) {}
+            fn open_search(&mut self) -> bool { false }
+            fn toggle_control_centre(&mut self) -> bool { false }
+            fn toggle_notifications(&mut self) -> bool { false }
+            fn open_task_manager(&mut self) {}
+            fn apply(&mut self, _: Effect) {}
+            fn close_switcher(&mut self) -> bool { false }
+            fn log(&mut self, line: &str) { self.lines.push(line.to_string()); }
+            fn snap_window(&mut self, a: SnapAction) { self.snaps.push(a); }
+            fn minimize_all(&mut self) { self.min_all += 1; }
+            fn undo_minimize_all(&mut self) { self.undo_min += 1; }
+            fn cycle_apps(&mut self) -> bool { self.cycles += 1; true }
+            fn focus_tray(&mut self) -> bool { self.trays += 1; true }
+            fn minimize_others(&mut self) -> bool { self.others += 1; true }
+            fn open_project(&mut self) -> bool { self.projects += 1; true }
+            fn open_cast(&mut self) { self.casts += 1; }
+        }
+        let all = [
+            Combo::SnapLeft,
+            Combo::SnapRight,
+            Combo::SnapUp,
+            Combo::SnapDown,
+            Combo::MoveMonitorLeft,
+            Combo::MoveMonitorRight,
+            Combo::StretchVertical,
+            Combo::RestoreOrMinimize,
+            Combo::MinimizeAll,
+            Combo::UndoMinimizeAll,
+            Combo::CycleApps,
+            Combo::FocusTray,
+            Combo::MinimizeOthers,
+            Combo::Project,
+            Combo::Cast,
+            Combo::InputPanel(View::Dictation),
+        ];
+        let mut dry = Rec::default();
+        for c in all {
+            handle(Posted::WinCombo(c), true, &shared(), &mut dry);
+        }
+        assert!(dry.snaps.is_empty() && dry.min_all == 0 && dry.undo_min == 0 && dry.cycles == 0 && dry.trays == 0 && dry.others == 0 && dry.projects == 0 && dry.casts == 0 && dry.panels.is_empty());
+        assert!(dry.lines.iter().all(|l| l.contains("would")), "{:?}", dry.lines);
+
+        let mut live = Rec::default();
+        for c in all {
+            handle(Posted::WinCombo(c), false, &shared(), &mut live);
+        }
+        assert_eq!(live.snaps.len(), 8);
+        assert_eq!((live.min_all, live.undo_min, live.cycles, live.trays, live.others, live.projects, live.casts), (1, 1, 1, 1, 1, 1, 1));
+        assert_eq!(live.panels, vec![View::Dictation]);
     }
 }
