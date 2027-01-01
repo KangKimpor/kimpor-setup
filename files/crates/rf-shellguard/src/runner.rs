@@ -179,13 +179,21 @@ impl Runner<'_, '_> {
                 }
             },
             Action::ProbeExplorer => self.sys.procs.explorer_shell_up(0),
-            Action::StartExplorer => match self.sys.procs.start_explorer() {
-                Ok(()) => true,
-                Err(e) => {
-                    (self.log)(&format!("explorer.exe did not start: {e}"));
-                    false
+            Action::StartExplorer => {
+                // If the host never started any start-up program, give the volatile start-up markers back so Explorer runs them.
+                if let Some(dir) = &self.cfg.hidden_windows_in
+                    && crate::win::procs::clear_startup_markers_if_unused(dir)
+                {
+                    (self.log)("action: cleared unused start-up markers so Explorer runs the start-up list");
                 }
-            },
+                match self.sys.procs.start_explorer() {
+                    Ok(()) => true,
+                    Err(e) => {
+                        (self.log)(&format!("explorer.exe did not start: {e}"));
+                        false
+                    }
+                }
+            }
             Action::WaitExplorerUp { ms } => self.sys.procs.explorer_shell_up(*ms),
             Action::SelfTest => self.sys.procs.host_self_test(&self.cfg.launch),
             Action::WriteState(p) => self.update(|f| {

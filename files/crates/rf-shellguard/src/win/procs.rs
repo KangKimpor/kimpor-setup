@@ -194,6 +194,77 @@ pub fn startup_marker_path(session: u32, marker: &str) -> String {
 /// ShellAppRuntime as their parent). The host's own start-up run (`rf_win::startup`) starts them, the switches honoured. Explorer
 /// writes both markers before its two passes (Run keys and Startup folder), and a Windows component that checks which pass has
 /// run may look for either name, so both are written here. The keys are volatile: they go with the session, as Explorer's own do.
+/// Whether THIS guard process wrote `STARTUP_MARKERS` for the current session.
+static MARKED_STARTUP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static MARKED_AT: std::sync::OnceLock<std::time::SystemTime> = std::sync::OnceLock::new();
+
+/// True if `shell-startup-session.txt` indicates the host has already begun or finished starting programs.
+pub fn startup_file_shows_progress(contents: &str) -> bool {
+    let mut lines = contents.lines().map(str::trim).filter(|l| !l.is_empty());
+    let Some(_key) = lines.next() else {
+        return false;
+    };
+    let rest: Vec<&str> = lines.collect();
+    if rest.is_empty() {
+        // Legacy single-line marker means the whole session already ran.
+        return true;
+    }
+    rest.iter().any(|l| {
+        *l == "DONE"
+            || l.starts_with("STARTED ")
+            || l.starts_with("ABOUT ")
+            || l.starts_with("ENDED ")
+            || l.starts_with("ENTRY ")
+    })
+}
+
+/// Removes the volatile start-up marker keys under `parent` (`HKCU\<parent>\<marker>`). Returns true if no delete failed.
+fn delete_markers_under(parent: &str) -> bool {
+    use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS};
+    use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RegDeleteKeyW};
+    let mut ok = true;
+    for marker in STARTUP_MARKERS {
+        let path = wide(&format!(r"{parent}\{marker}"));
+        let rc = unsafe { RegDeleteKeyW(HKEY_CURRENT_USER, PCWSTR(path.as_ptr())) };
+        if rc != ERROR_SUCCESS && rc != ERROR_FILE_NOT_FOUND {
+            ok = false;
+        }
+    }
+    ok
+}
+
+/// When falling back to Explorer, clears `STARTUP_MARKERS` if this guard wrote them AND the host has not started any
+/// start-up program yet, so Explorer runs the user's start-up list normally instead of skipping everything.
+pub fn clear_startup_markers_if_unused(state_dir: &Path) -> bool {
+    use windows::Win32::System::RemoteDesktop::ProcessIdToSessionId;
+    if !MARKED_STARTUP.load(std::sync::atomic::Ordering::Acquire) {
+        return false;
+    }
+    let marker_file = state_dir.join("shell-startup-session.txt");
+    if let Ok(meta) = std::fs::metadata(&marker_file) {
+        let modified_after_mark = match (meta.modified(), MARKED_AT.get()) {
+            (Ok(m), Some(started)) => m >= *started,
+            _ => true,
+        };
+        if modified_after_mark
+            && let Ok(text) = std::fs::read_to_string(&marker_file)
+            && startup_file_shows_progress(&text)
+        {
+            return false;
+        }
+    }
+    let mut session = 0u32;
+    if unsafe { ProcessIdToSessionId(std::process::id(), &mut session) }.is_err() {
+        return false;
+    }
+    let parent = format!(r"Software\Microsoft\Windows\CurrentVersion\Explorer\SessionInfo\{session}");
+    let cleared = delete_markers_under(&parent);
+    if cleared {
+        MARKED_STARTUP.store(false, std::sync::atomic::Ordering::Release);
+    }
+    cleared
+}
+
 pub fn mark_startup_run() -> bool {
     use windows::Win32::System::Registry::{HKEY, HKEY_CURRENT_USER, KEY_WRITE, REG_OPTION_VOLATILE, RegCloseKey, RegCreateKeyExW};
     use windows::Win32::System::RemoteDesktop::ProcessIdToSessionId;
@@ -213,6 +284,10 @@ pub fn mark_startup_run() -> bool {
             }
             let _ = RegCloseKey(key);
         }
+    }
+    if all {
+        let _ = MARKED_AT.set(std::time::SystemTime::now());
+        MARKED_STARTUP.store(true, std::sync::atomic::Ordering::Release);
     }
     all
 }
@@ -568,6 +643,31 @@ impl Drop for RealProcesses {
 
 #[cfg(test)]
 mod startup_mark_tests {
+    #[test]
+    fn startup_file_progress_is_detected_and_scratch_markers_delete_cleanly() {
+        use windows::Win32::Foundation::ERROR_SUCCESS;
+        use windows::Win32::System::Registry::{HKEY, HKEY_CURRENT_USER, KEY_WRITE, REG_OPTION_VOLATILE, RegCloseKey, RegCreateKeyExW, RegDeleteKeyW};
+        use windows::core::PCWSTR;
+        assert!(!super::startup_file_shows_progress(""));
+        assert!(!super::startup_file_shows_progress("1a-2b@99\nPARTIAL\n"));
+        assert!(super::startup_file_shows_progress("1a-2b@99\n"));
+        assert!(super::startup_file_shows_progress("1a-2b@99\nPARTIAL\nABOUT k - - - - -\n"));
+        assert!(super::startup_file_shows_progress("1a-2b@99\nPARTIAL\nSTARTED k\n"));
+        assert!(super::startup_file_shows_progress("1a-2b@99\nDONE\n"));
+
+        // Exercise delete_markers_under strictly against a scratch key we create and remove.
+        let parent = format!(r"Software\KimporsDock\TestScratch-{}", std::process::id());
+        for m in super::STARTUP_MARKERS {
+            let path = super::wide(&format!(r"{parent}\{m}"));
+            let mut key = HKEY::default();
+            assert_eq!(unsafe { RegCreateKeyExW(HKEY_CURRENT_USER, PCWSTR(path.as_ptr()), None, PCWSTR::null(), REG_OPTION_VOLATILE, KEY_WRITE, None, &mut key, None) }, ERROR_SUCCESS);
+            unsafe { let _ = RegCloseKey(key); }
+        }
+        assert!(super::delete_markers_under(&parent));
+        let p_wide = super::wide(&parent);
+        let _ = unsafe { RegDeleteKeyW(HKEY_CURRENT_USER, PCWSTR(p_wide.as_ptr())) };
+    }
+
     #[test]
     fn the_mark_is_explorers_key_for_the_session_and_it_is_there_afterwards() {
         assert_eq!(super::startup_marker_path(4, "RunStuffHasBeenRun"), r"Software\Microsoft\Windows\CurrentVersion\Explorer\SessionInfo\4\RunStuffHasBeenRun");
