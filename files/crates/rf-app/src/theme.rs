@@ -920,11 +920,6 @@ pub fn explorer_field_bg(p: &Palette) -> Hsla {
     if p.dark { hex(0x383838) } else { hex(0xFFFFFF) }
 }
 
-/// Subtle Windows 11 field border so the `#383838` address/search boxes match native Explorer.
-pub fn explorer_field_border(p: &Palette) -> Hsla {
-    if p.dark { hexa(0xFFFFFF, 0.04) } else { hexa(0x000000, 0.06) }
-}
-
 /// Exact measured line under the command bar (`rgb(58,58,58)` dark).
 pub fn explorer_cmd_border(p: &Palette) -> Hsla {
     if p.dark { hex(0x3A3A3A) } else { hexa(0x000000, 0.08) }
