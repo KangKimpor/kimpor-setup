@@ -23,11 +23,117 @@ pub(crate) fn follow(s: &Settings) {
     WIN11.store(on, Relaxed);
     rf_win::dock::layout::set_win11(on);
     rf_win::dock::layout::set_rtl(on && is_rtl());
+    rf_win::dock::layout::set_win11_align_left(on && !align_center());
+}
+
+/// Read-only snapshot of Windows 11's own taskbar settings (registry).
+pub(crate) fn os_settings() -> rf_win::dock::win11_settings::Win11TaskbarSettings {
+    rf_win::dock::win11_settings::current()
+}
+
+/// Whether Windows 11's search box is hidden, icon-only, or field (follows `SearchboxTaskbarMode`).
+pub(crate) fn search_pref() -> Option<rf_win::dock::monitors::Search> {
+    use rf_win::dock::monitors::Search;
+    use rf_win::dock::win11_settings::SearchBoxMode;
+    if rf_win::toasts::fake_from_env().is_some() {
+        match std::env::var("KIMPORS_DOCK_TEST_SEARCH").as_deref() {
+            Ok("0") => return None,
+            Ok("1") => return Some(Search::Button),
+            Ok("2") | Ok("3") => return Some(Search::Field),
+            _ => {}
+        }
+    }
+    match os_settings().search_mode {
+        SearchBoxMode::Hidden => None,
+        SearchBoxMode::IconOnly => Some(Search::Button),
+        SearchBoxMode::Box | SearchBoxMode::IconAndLabel => Some(Search::Field),
+    }
+}
+
+/// Whether the Task View button is shown (`ShowTaskViewButton`).
+pub(crate) fn show_task_view() -> bool {
+    os_settings().show_task_view
+}
+
+/// Whether taskbar buttons are centred (`TaskbarAl`: 0 left, 1 or missing centre).
+pub(crate) fn align_center() -> bool {
+    os_settings().align_center
+}
+
+/// Whether seconds are shown in the system clock (`ShowSecondsInSystemClock`).
+pub(crate) fn show_seconds() -> bool {
+    os_settings().show_seconds
+}
+
+/// Whether the Show desktop strip at the far edge is enabled (`TaskbarSd`).
+pub(crate) fn show_desktop_strip() -> bool {
+    os_settings().show_desktop
+}
+
+/// Whether notification badges on taskbar icons are enabled (`TaskbarBadges`).
+pub(crate) fn show_badges() -> bool {
+    os_settings().badges
+}
+
+/// Whether flashing attention indicators are enabled (`TaskbarFlashing`).
+pub(crate) fn show_flashing() -> bool {
+    os_settings().flashing
+}
+
+/// Whether Windows' accent colour fills the taskbar background (`ColorPrevalence`).
+pub(crate) fn accent_on_taskbar() -> bool {
+    os_settings().accent_on_taskbar
 }
 
 /// Whether the interface is currently laid out right-to-left.
 pub(crate) fn is_rtl() -> bool {
     gpui::layout_rtl()
+}
+
+/// Active system light/dark setting for the Windows 11 look (`SystemUsesLightTheme`, NOT `AppsUseLightTheme`).
+/// In automated test runs (`RUSTYFILES_TOASTS_FAKE` set), `KIMPORS_DOCK_TEST_DARK=0|1` overrides it without touching the registry.
+pub(crate) fn is_dark() -> bool {
+    if rf_win::toasts::fake_from_env().is_some() {
+        match std::env::var("KIMPORS_DOCK_TEST_DARK").as_deref() {
+            Ok("0") => return false,
+            Ok("1") => return true,
+            _ => {}
+        }
+    }
+    os_settings().dark
+}
+
+/// Whether transparency effects are enabled for the Windows 11 look (`EnableTransparency`).
+/// In automated test runs (`RUSTYFILES_TOASTS_FAKE` set), `KIMPORS_DOCK_TEST_TRANSPARENT=0|1` overrides it without touching the registry.
+pub(crate) fn transparency_enabled() -> bool {
+    if rf_win::toasts::fake_from_env().is_some() {
+        match std::env::var("KIMPORS_DOCK_TEST_TRANSPARENT").as_deref() {
+            Ok("0") => return false,
+            Ok("1") => return true,
+            _ => {}
+        }
+    }
+    os_settings().transparency
+}
+
+/// Windows 11 flyout opening/closing motion: short vertical slide and fade, disabled when animations are off.
+pub(crate) fn flyout_frame(elapsed_ms: u32, opening: bool, animate: bool) -> rf_win::dock::panel::Frame {
+    if !animate || elapsed_ms >= FLYOUT_ANIM_MS {
+        return rf_win::dock::panel::Frame {
+            opacity: if opening { 1.0 } else { 0.0 },
+            drop_px: if opening { 0.0 } else { FLYOUT_SLIDE_PX },
+            done: true,
+        };
+    }
+    let t = (elapsed_ms as f32 / FLYOUT_ANIM_MS as f32).clamp(0.0, 1.0);
+    // Cubic ease-out for opening, quick ease-in for closing.
+    let e = if opening { 1.0 - (1.0 - t).powi(3) } else { t * t };
+    let u = if opening { e } else { 1.0 - e };
+    rf_win::dock::panel::Frame {
+        opacity: u,
+        drop_px: (1.0 - u) * FLYOUT_SLIDE_PX,
+        done: false,
+    }
 }
 
 // ---------------------------------------------------------------- measures (logical px at 100 %)
@@ -37,35 +143,55 @@ pub const FONT_FAMILY: &str = "Segoe UI Variable Text";
 
 /// Full-width taskbar height, flush with the bottom edge (reserved work area is exactly this).
 pub const BAR_H: f32 = rf_win::dock::layout::WIN11_HEIGHT;
-/// Gap between buttons in the centred group.
+/// Gap between buttons in the centred group (real Windows 11 build 26300: 0 px).
 pub const CELL_GAP: f32 = rf_win::dock::layout::WIN11_CELL_GAP;
-/// Outer button cell (44 × 44) and inner hover/pressed plate (40 × 40, radius 4).
+/// Outer button cell (44 × 48, no gaps) and inner hover/pressed plate (40 × 40, radius 4).
 pub const CELL_SIZE: f32 = 44.0;
 pub const PLATE_SIZE: f32 = 40.0;
 pub const PLATE_RADIUS: f32 = 4.0;
-/// App icon size inside a 44 × 44 cell.
+/// App icon size inside a 44 × 48 cell (y 12..36).
 pub const ICON_SIZE: f32 = 24.0;
-/// Running indicator line under the icon.
+/// Start logo size (23 × 23 dip measured on build 26300).
+pub const START_LOGO_SIZE: f32 = 23.0;
+/// Running indicator line under the icon: top y = 40, bottom y = 43 (5 dip from bottom of 48 dip bar).
 pub const INDICATOR_INACTIVE_W: f32 = 6.0;
 pub const INDICATOR_ACTIVE_W: f32 = 16.0;
 pub const INDICATOR_H: f32 = 3.0;
 pub const INDICATOR_RADIUS: f32 = 1.5;
-pub const INDICATOR_BOTTOM: f32 = 2.0;
+pub const INDICATOR_BOTTOM: f32 = 4.2;
 
 /// Search pill width on the Windows 11 taskbar when shown as a field.
 pub const SEARCH_FIELD_W: f32 = 216.0;
 pub const SEARCH_FIELD_H: f32 = 32.0;
 
-/// Right-side tray icons, clock, and show desktop strip.
+/// Right-side tray icons, language, Quick Settings button, clock, and show desktop strip (measured on build 26300).
 pub const TRAY_ICON_SIZE: f32 = 16.0;
-pub const TRAY_CELL_W: f32 = 24.0;
+pub const TRAY_CELL_W: f32 = 32.0;
+pub const CHEVRON_CELL_W: f32 = 32.0;
+pub const RIGHT_PAD_START: f32 = 0.0;
+pub const RIGHT_PAD_END: f32 = 12.0;
+pub const SYSTEM_BTN_PAD_X: f32 = 4.0;
+pub const SYSTEM_ICON_SIZE: f32 = 16.0;
+pub const SYSTEM_ICON_GAP: f32 = 4.0;
+pub const SYSTEM_NET_W: f32 = 24.0;
+pub const SYSTEM_VOL_W: f32 = 24.0;
+pub const SYSTEM_BAT_W: f32 = 28.0;
+pub const LANG_BTN_W: f32 = 44.0;
+pub const BELL_BTN_W: f32 = 36.0;
+pub const CLOCK_PAD_LEFT: f32 = 4.0;
+/// Right edge of clock text ends 19 dip from the screen's edge (7 dip before the 12 dip show-desktop strip).
+pub const CLOCK_PAD_RIGHT_WITH_STRIP: f32 = 7.0;
+pub const CLOCK_PAD_RIGHT_NO_STRIP: f32 = 12.0;
 pub const CLOCK_TEXT_SIZE: f32 = 12.0;
-pub const CLOCK_LINE_H: f32 = 15.0;
+pub const CLOCK_LINE_H: f32 = 16.0;
+/// Conservative per-character advance for 12 px Segoe UI Variable Text so no date or time string clips.
+pub const CLOCK_CHAR_W: f32 = 6.8;
+pub const CLOCK_MIN_W: f32 = 56.0;
 pub const SHOW_DESKTOP_W: f32 = 12.0;
 
-/// Flyout measures (logical px at 100 %).
-pub const START_W: f32 = 640.0;
-pub const START_GAP: f32 = 24.0;
+/// Flyout measures (logical px at 100 %, measured from Windows 11 build 26300 in NATIVE.md).
+pub const START_W: f32 = 641.0;
+pub const START_GAP: f32 = 12.0;
 pub const QUICK_SETTINGS_W: f32 = 360.0;
 pub const FLYOUT_GAP: f32 = 12.0;
 pub const FLYOUT_RADIUS: f32 = 8.0;
@@ -81,7 +207,7 @@ pub const PRESS_MS: u32 = 80;
 
 // ---------------------------------------------------------------- colours
 
-pub const BAR_DARK_RGB: u32 = 0x202020;
+pub const BAR_DARK_RGB: u32 = 0x241F24;
 pub const BAR_LIGHT_RGB: u32 = 0xF3F3F3;
 pub const BAR_ACRYLIC_ALPHA: f32 = 0.85;
 
@@ -89,9 +215,21 @@ pub const FLYOUT_DARK_RGB: u32 = 0x2C2C2C;
 pub const FLYOUT_LIGHT_RGB: u32 = 0xF9F9F9;
 pub const FLYOUT_ACRYLIC_ALPHA: f32 = 0.92;
 
-/// Windows 11 Start button blue gradient (top-left light blue -> bottom-right Windows blue).
-pub const START_BLUE_FROM: u32 = 0x4CC2FF;
-pub const START_BLUE_TO: u32 = 0x0078D4;
+/// Windows 11 Start button cyan-to-blue gradient (sampled from build 26300: top-left 116,240,255 -> bottom-right 16,161,255).
+/// Slightly extended past the corners to compensate for the per-tile gradient interpolation.
+pub const START_BLUE_FROM: u32 = 0x7FF6FF;
+pub const START_BLUE_TO: u32 = 0x0093FF;
+
+/// Taskbar surface fill: accent dark shade when `ColorPrevalence` is on, otherwise system dark/light tint.
+pub fn bar_fill_rgb(dark: bool, accent_prevalence: bool, accent: u32) -> u32 {
+    if accent_prevalence {
+        if dark { rf_win::accent::from_color(accent).shades[5] } else { rf_win::accent::from_color(accent).base() }
+    } else if dark {
+        BAR_DARK_RGB
+    } else {
+        BAR_LIGHT_RGB
+    }
+}
 
 /// Taskbar surface fill: acrylic tint at 85 % while transparency effects are on, solid at 100 % when off.
 pub fn bar_fill(dark: bool, transparency: bool) -> Tint {
@@ -100,9 +238,9 @@ pub fn bar_fill(dark: bool, transparency: bool) -> Tint {
     Tint::new(rgb, alpha)
 }
 
-/// 1 px top hairline border of the Windows 11 taskbar.
+/// 1 px top hairline border of the Windows 11 taskbar (measured on build 26300: white 15 % -> 69,66,69 over 36,31,36).
 pub fn bar_top_line(dark: bool) -> Tint {
-    if dark { Tint::new(0xFFFFFF, 0.08) } else { Tint::new(0x000000, 0.06) }
+    if dark { Tint::new(0xFFFFFF, 0.15) } else { Tint::new(0x000000, 0.08) }
 }
 
 /// Blended opaque RGB of the 1 px top line over the solid bar fill (for GDI layered rendering).
@@ -112,7 +250,7 @@ pub fn bar_top_line_rgb(dark: bool) -> u32 {
     Tint::mix(bg, Tint::new(fg.rgb, 1.0), fg.alpha).rgb
 }
 
-/// Hover plate: white 6 % dark, black 4 % light.
+/// Hover plate: white 6 % dark (measured 51,48,47 over 36,31,36), black 4 % light.
 pub fn plate_hover(dark: bool) -> Tint {
     if dark { Tint::new(0xFFFFFF, 0.06) } else { Tint::new(0x000000, 0.04) }
 }
@@ -122,14 +260,19 @@ pub fn plate_pressed(dark: bool) -> Tint {
     if dark { Tint::new(0xFFFFFF, 0.04) } else { Tint::new(0x000000, 0.025) }
 }
 
-/// Active/open app plate behind the focused window's button.
+/// Active/open app plate behind the focused window's button (measured white ~6.5 % on build 26300).
 pub fn plate_active(dark: bool) -> Tint {
-    if dark { Tint::new(0xFFFFFF, 0.085) } else { Tint::new(0x000000, 0.055) }
+    if dark { Tint::new(0xFFFFFF, 0.068) } else { Tint::new(0x000000, 0.05) }
 }
 
-/// Hairline border around the active/hovered button plate.
+/// Hairline border around the active/hovered button plate (composited over active fill: ~59, matching native 55,52,51).
 pub fn plate_border(dark: bool) -> Tint {
-    if dark { Tint::new(0xFFFFFF, 0.07) } else { Tint::new(0x000000, 0.05) }
+    if dark { Tint::new(0xFFFFFF, 0.04) } else { Tint::new(0x000000, 0.05) }
+}
+
+/// Subtle top-edge highlight of the active button plate (composited over active fill: ~65, matching native 66,63,63).
+pub fn plate_border_top(dark: bool) -> Tint {
+    if dark { Tint::new(0xFFFFFF, 0.07) } else { Tint::new(0x000000, 0.06) }
 }
 
 /// Attention plate behind a flashing app's button (warm amber).
@@ -151,19 +294,23 @@ pub const fn running_indicator_size(active: bool) -> (f32, f32) {
     if active { (INDICATOR_ACTIVE_W, INDICATOR_H) } else { (INDICATOR_INACTIVE_W, INDICATOR_H) }
 }
 
-/// Running indicator line colour: grey inactive, accent colour active.
+/// Running indicator line colour: grey (measured 156,155,154) inactive, accent light 2 (dark) / dark 1 (light) active.
 pub fn running_indicator_color(dark: bool, active: bool, accent: u32) -> Tint {
     if active {
         let rgb = if dark {
-            rf_win::accent::from_color(accent).light2()
+            if rf_win::accent::override_color().is_none() && accent == rf_win::accent::color() {
+                rf_win::accent::system_palette().map_or_else(|| rf_win::accent::from_color(accent).light2(), |p| p.light2())
+            } else {
+                rf_win::accent::from_color(accent).light2()
+            }
         } else {
             rf_win::accent::from_color(accent).dark1()
         };
         Tint::new(rgb, 1.0)
     } else if dark {
-        Tint::new(0xFFFFFF, 0.50)
+        Tint::new(0x9C9B9A, 1.0)
     } else {
-        Tint::new(0x000000, 0.45)
+        Tint::new(0x747474, 1.0)
     }
 }
 
@@ -284,6 +431,17 @@ pub fn left_group_width(show_logo: bool, search: Option<rf_win::dock::monitors::
     w
 }
 
+/// Pure layout result for the Windows 11 middle group (Task View + whole app cells + optional overflow button).
+#[derive(Clone, Debug, PartialEq)]
+pub struct MiddleLayout {
+    pub width: f32,
+    pub visible_apps: usize,
+    pub overflow_apps: usize,
+    pub task_view_x: f32,
+    pub app_xs: Vec<f32>,
+    pub overflow_x: Option<f32>,
+}
+
 /// Pure width rule for the centred Windows 11 group's middle half (Task View button + apps).
 pub fn middle_group_width(app_count: usize, show_task_view: bool) -> f32 {
     let items = app_count + usize::from(show_task_view);
@@ -293,23 +451,115 @@ pub fn middle_group_width(app_count: usize, show_task_view: bool) -> f32 {
     items as f32 * CELL_SIZE + (items - 1) as f32 * CELL_GAP
 }
 
+/// Computes exact x-positions for Task View, whole 44 px app cells, and (if constrained by `max_width`)
+/// a 44 px overflow `…` button so an icon is NEVER clipped in half.
+pub fn layout_middle(app_count: usize, show_task_view: bool, max_width: f32, rtl: bool) -> MiddleLayout {
+    let step = CELL_SIZE + CELL_GAP;
+    let max_slots = if max_width.is_finite() {
+        ((max_width.max(0.0) + CELL_GAP) / step).floor().max(0.0) as usize
+    } else {
+        usize::MAX
+    };
+    let tv = usize::from(show_task_view);
+    let (visible_apps, overflow_apps) = if tv + app_count <= max_slots {
+        (app_count, 0)
+    } else {
+        let app_room = max_slots.saturating_sub(tv + 1);
+        let vis = app_room.min(app_count);
+        (vis, app_count - vis)
+    };
+    let has_overflow = overflow_apps > 0;
+    let total_slots = tv + visible_apps + usize::from(has_overflow);
+    let width = if total_slots == 0 {
+        0.0
+    } else {
+        total_slots as f32 * CELL_SIZE + (total_slots - 1) as f32 * CELL_GAP
+    };
+    let mut app_xs = Vec::with_capacity(visible_apps);
+    let (task_view_x, overflow_x) = if rtl {
+        let tv_x = if show_task_view { (width - CELL_SIZE).max(0.0) } else { 0.0 };
+        let ov_x = has_overflow.then_some(0.0);
+        let apps_start = if has_overflow { step } else { 0.0 };
+        for i in 0..visible_apps {
+            app_xs.push(apps_start + (visible_apps - 1 - i) as f32 * step);
+        }
+        (tv_x, ov_x)
+    } else {
+        let apps_start = if show_task_view { step } else { 0.0 };
+        for i in 0..visible_apps {
+            app_xs.push(apps_start + i as f32 * step);
+        }
+        let ov_x = has_overflow.then_some(apps_start + visible_apps as f32 * step);
+        (0.0, ov_x)
+    };
+    MiddleLayout { width, visible_apps, overflow_apps, task_view_x, app_xs, overflow_x }
+}
+
+/// Pure width rule for the Windows 11 clock block (12 px Segoe UI Variable Text, right-aligned).
+/// Always wide enough for the longer of `time` and `date` plus left/right padding (ending 19 dip from screen edge with strip).
+pub fn clock_box_width_for(time: &str, date: &str, show_desktop: bool) -> f32 {
+    let measure = |s: &str| -> f32 {
+        s.chars()
+            .map(|c| {
+                if (c as u32) > 0x2E7F { CLOCK_TEXT_SIZE } else { CLOCK_CHAR_W }
+            })
+            .sum()
+    };
+    let text_w = measure(time).max(measure(date));
+    let pad_r = if show_desktop { CLOCK_PAD_RIGHT_WITH_STRIP } else { CLOCK_PAD_RIGHT_NO_STRIP };
+    (text_w + CLOCK_PAD_LEFT + pad_r).max(CLOCK_MIN_W).ceil()
+}
+
+pub fn clock_box_width(time: &str, date: &str) -> f32 {
+    clock_box_width_for(time, date, show_desktop_strip())
+}
+
+/// Pure width rule for the combined Windows 11 Quick Settings button (network 24 + volume 24 + battery 28, 4 px gaps).
+pub fn system_button_width(has_net: bool, has_vol: bool, has_bat: bool) -> f32 {
+    let mut w = 0.0;
+    let mut count = 0usize;
+    if has_net { w += SYSTEM_NET_W; count += 1; }
+    if has_vol { w += SYSTEM_VOL_W; count += 1; }
+    if has_bat { w += SYSTEM_BAT_W; count += 1; }
+    if count == 0 {
+        return 0.0;
+    }
+    2.0 * SYSTEM_BTN_PAD_X + w + (count - 1) as f32 * SYSTEM_ICON_GAP
+}
+
+/// Single pure width rule for the entire Windows 11 right group (shared between layout sizing and rendering).
+pub fn right_group_width(tray_extra: f32, extra_buttons: usize, has_net: bool, has_vol: bool, has_bat: bool, clock_w: f32, show_bell: bool, show_desktop: bool) -> f32 {
+    let others_w = extra_buttons as f32 * LANG_BTN_W;
+    let sys_w = system_button_width(has_net, has_vol, has_bat);
+    let bell_w = if show_bell { BELL_BTN_W } else { 0.0 };
+    // Trailing edge holds the 12 px show-desktop strip flush with the screen edge (or 0 when hidden because clock has right inset).
+    let end_w = if show_desktop { SHOW_DESKTOP_W } else { 0.0 };
+    RIGHT_PAD_START + tray_extra + others_w + sys_w + clock_w + bell_w + end_w
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn bar_and_button_measures_match_design_spec() {
+    fn bar_and_button_measures_match_native_spec() {
         assert_eq!(BAR_H, 48.0);
         assert_eq!(CELL_SIZE, 44.0);
-        assert_eq!(CELL_GAP, 4.0);
+        assert_eq!(CELL_GAP, 0.0);
         assert_eq!(PLATE_SIZE, 40.0);
         assert_eq!(PLATE_RADIUS, 4.0);
         assert_eq!(ICON_SIZE, 24.0);
+        assert_eq!(START_LOGO_SIZE, 23.0);
         assert_eq!(running_indicator_size(false), (6.0, 3.0));
         assert_eq!(running_indicator_size(true), (16.0, 3.0));
+        assert_eq!(INDICATOR_BOTTOM, 4.2, "indicator top at y=40.8, bottom at y=43.8 (50..53 px at 125 %)");
         assert_eq!(INDICATOR_RADIUS, 1.5);
-        assert_eq!(START_W, 640.0);
-        assert_eq!(START_GAP, 24.0);
+        assert_eq!(TRAY_CELL_W, 32.0);
+        assert_eq!(CHEVRON_CELL_W, 32.0);
+        assert_eq!(LANG_BTN_W, 44.0);
+        assert_eq!(SHOW_DESKTOP_W, 12.0);
+        assert_eq!(START_W, 641.0);
+        assert_eq!(START_GAP, 12.0);
         assert_eq!(QUICK_SETTINGS_W, 360.0);
         assert_eq!(FLYOUT_GAP, 12.0);
         assert_eq!(FLYOUT_RADIUS, 8.0);
@@ -318,14 +568,14 @@ mod tests {
 
     #[test]
     fn bar_material_switches_to_solid_when_transparency_is_off() {
-        assert_eq!(bar_fill(true, true), Tint::new(0x202020, 0.85));
+        assert_eq!(bar_fill(true, true), Tint::new(0x241F24, 0.85));
         assert_eq!(bar_fill(false, true), Tint::new(0xF3F3F3, 0.85));
-        assert_eq!(bar_fill(true, false), Tint::new(0x202020, 1.0));
+        assert_eq!(bar_fill(true, false), Tint::new(0x241F24, 1.0));
         assert_eq!(bar_fill(false, false), Tint::new(0xF3F3F3, 1.0));
-        assert_eq!(bar_top_line(true), Tint::new(0xFFFFFF, 0.08));
-        assert_eq!(bar_top_line(false), Tint::new(0x000000, 0.06));
-        assert_eq!(bar_top_line_rgb(true), 0x323232);
-        assert_eq!(bar_top_line_rgb(false), 0xE4E4E4);
+        assert_eq!(bar_top_line(true), Tint::new(0xFFFFFF, 0.15));
+        assert_eq!(bar_top_line(false), Tint::new(0x000000, 0.08));
+        assert_eq!(bar_top_line_rgb(true), 0x454145);
+        assert_eq!(bar_top_line_rgb(false), 0xE0E0E0);
     }
 
     #[test]
@@ -340,25 +590,26 @@ mod tests {
 
     #[test]
     fn running_indicator_uses_grey_when_inactive_and_accent_when_active() {
-        assert_eq!(running_indicator_color(true, false, 0x0078D4).rgb, 0xFFFFFF);
-        assert_eq!(running_indicator_color(false, false, 0x0078D4).rgb, 0x000000);
+        assert_eq!(running_indicator_color(true, false, 0x0078D4).rgb, 0x9C9B9A);
+        assert_eq!(running_indicator_color(false, false, 0x0078D4).rgb, 0x747474);
         let active_dark = running_indicator_color(true, true, 0xFF0000);
         let active_light = running_indicator_color(false, true, 0xFF0000);
-        assert_ne!(active_dark.rgb, 0xFFFFFF);
-        assert_ne!(active_light.rgb, 0x000000);
+        assert_ne!(active_dark.rgb, 0x9C9B9A);
+        assert_ne!(active_light.rgb, 0x747474);
         assert_eq!(active_dark.alpha, 1.0);
         assert_eq!(active_light.alpha, 1.0);
     }
 
     #[test]
-    fn centred_group_widths_keep_exact_44px_cells_and_4px_gaps() {
+    fn centred_group_widths_keep_exact_44px_cells_with_no_gaps() {
         use rf_win::dock::monitors::Search;
         assert_eq!(left_group_width(true, None), 44.0);
-        assert_eq!(left_group_width(true, Some(Search::Button)), 44.0 + 4.0 + 44.0);
-        assert_eq!(left_group_width(true, Some(Search::Field)), 44.0 + 4.0 + SEARCH_FIELD_W);
+        assert_eq!(left_group_width(true, Some(Search::Button)), 88.0);
+        assert_eq!(left_group_width(true, Some(Search::Field)), 44.0 + SEARCH_FIELD_W);
         assert_eq!(middle_group_width(0, false), 0.0);
         assert_eq!(middle_group_width(0, true), 44.0);
-        assert_eq!(middle_group_width(4, true), 5.0 * 44.0 + 4.0 * 4.0);
+        assert_eq!(middle_group_width(4, true), 5.0 * 44.0);
+        assert_eq!(left_group_width(true, None) + middle_group_width(6, true), 8.0 * 44.0);
     }
 
     #[test]
@@ -451,5 +702,62 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(effective_settings(&saved), saved);
+    }
+
+    #[test]
+    fn middle_group_fits_whole_cells_and_overflows_cleanly_at_all_scales_and_sizes() {
+        let sizes = [0.75_f32, 0.85, 1.0, 1.2, 1.4, 1.5];
+        for scale in [1.0_f32, 1.25, 1.5] {
+            for size in sizes {
+                let unit = rf_win::dock::size::unit(scale, size);
+                let screen_w = 1920.0 / unit;
+                let max_mid = (screen_w - left_group_width(true, Some(rf_win::dock::monitors::Search::Field)) - 320.0).max(CELL_SIZE * 2.0);
+                for count in [0usize, 1, 2, 10, 30] {
+                    for rtl in [false, true] {
+                        let lay = layout_middle(count, true, max_mid, rtl);
+                        assert!(lay.width <= max_mid + 0.01, "count={count} scale={scale} size={size} rtl={rtl}: {} > {}", lay.width, max_mid);
+                        assert_eq!(lay.visible_apps + lay.overflow_apps, count);
+                        assert_eq!(lay.app_xs.len(), lay.visible_apps);
+                        assert!(lay.task_view_x + CELL_SIZE <= lay.width + 0.01);
+                        for &x in &lay.app_xs {
+                            assert!(x >= -0.01 && x + CELL_SIZE <= lay.width + 0.01, "cell clipped: x={x}, w={}", lay.width);
+                        }
+                        if let Some(ox) = lay.overflow_x {
+                            assert!(lay.overflow_apps > 0);
+                            assert!(ox >= -0.01 && ox + CELL_SIZE <= lay.width + 0.01);
+                        } else {
+                            assert_eq!(lay.overflow_apps, 0);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn right_group_fits_longest_clock_and_date_with_12px_inset() {
+        for (time, date) in [("12:00 PM", "12/30/2027"), ("23:59:59", "30.12.2027"), ("9:05 AM", "1/1/2027")] {
+            let cw_strip = clock_box_width_for(time, date, true);
+            let cw_nostrip = clock_box_width_for(time, date, false);
+            let min_text = (time.len().max(date.len()) as f32) * 6.8;
+            assert!(cw_strip >= min_text + CLOCK_PAD_LEFT + CLOCK_PAD_RIGHT_WITH_STRIP - 0.1, "clock box too narrow: {cw_strip}");
+            assert!(cw_nostrip >= min_text + CLOCK_PAD_LEFT + 12.0 - 0.1, "clock box too narrow without strip: {cw_nostrip}");
+            let rw_strip = right_group_width(0.0, 1, true, true, true, cw_strip, false, true);
+            let used_strip = RIGHT_PAD_START + LANG_BTN_W + system_button_width(true, true, true) + cw_strip + SHOW_DESKTOP_W;
+            assert_eq!(rw_strip, used_strip);
+            assert_eq!(system_button_width(true, true, true), 92.0);
+            let rw_inset = right_group_width(0.0, 1, true, true, true, cw_nostrip, false, false);
+            assert!(rw_inset >= RIGHT_PAD_START + LANG_BTN_W + system_button_width(true, true, true) + min_text + 12.0);
+        }
+    }
+
+    #[test]
+    fn flyout_frame_slides_when_animated_and_snaps_when_off() {
+        let off = flyout_frame(0, true, false);
+        assert!(off.done && off.opacity == 1.0 && off.drop_px == 0.0);
+        let mid = flyout_frame(FLYOUT_ANIM_MS / 2, true, true);
+        assert!(!mid.done && mid.opacity > 0.0 && mid.opacity < 1.0 && mid.drop_px > 0.0);
+        let end = flyout_frame(FLYOUT_ANIM_MS, true, true);
+        assert!(end.done && end.opacity == 1.0 && end.drop_px == 0.0);
     }
 }

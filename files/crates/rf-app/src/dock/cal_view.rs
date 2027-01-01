@@ -636,12 +636,13 @@ impl Render for CalView {
         let grown = super::grow_host::view_frame(super::panel::CALENDAR, cx);
         let win11 = super::skin::win11();
         let fill = if win11 {
-            super::skin::flyout_fill(look.dark, rf_win::accent::transparency_enabled()).hsla()
+            super::skin::flyout_fill(look.dark, super::skin::transparency_enabled()).hsla()
         } else {
             glass_watch::dock_panel_fill(look.dark, grown.map_or_else(|| self.popup.as_ref().is_none_or(|g| g.fallback()), |g| g.plain))
         };
         let frame = match (self.anim, grown) {
             (_, Some(_)) | (None, None) => geo::Frame { opacity: 1.0, drop_px: 0.0, done: true },
+            (Some((t, opening)), None) if super::skin::win11() => super::skin::flyout_frame(t.elapsed().as_millis() as u32, opening, crate::settings::animations()),
             (Some((t, opening)), None) => geo::frame(t.elapsed().as_millis() as u32, opening, crate::settings::animations()),
         };
         if !frame.done || grown.is_some_and(|g| g.moving) {

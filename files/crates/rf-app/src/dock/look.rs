@@ -120,7 +120,7 @@ impl Env {
     /// The environment for a dock of this size factor (1.0 is the default size).
     pub fn read_sized(scale: f32, size: f32) -> Env {
         Env {
-            dark: rf_win::accent::system_is_dark(),
+            dark: if super::skin::win11() { super::skin::is_dark() } else { rf_win::accent::system_is_dark() },
             accent: rf_win::accent::color(),
             scale: if scale > 0.0 { scale } else { 1.0 },
             size: rf_win::dock::size::sane(size),

@@ -20,6 +20,16 @@ use super::tray_order::Dest;
 pub const ICON: f32 = 16.0;
 /// A cell of the strip: the picture and room around it. The cell's HEIGHT always; its width unless the tray is compact.
 pub const CELL: f32 = 24.0;
+/// A cell's width in the native Windows 11 taskbar look (measured from build 26300).
+pub const WIN11_CELL: f32 = 32.0;
+/// The chevron's cell width in the native Windows 11 taskbar look (measured from build 26300).
+pub const WIN11_CHEVRON_W: f32 = 32.0;
+/// Whether the Windows 11 tray strip currently shows its overflow chevron (on the left of the icons).
+static WIN11_CHEVRON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn set_win11_chevron(shown: bool) {
+    WIN11_CHEVRON.store(shown, std::sync::atomic::Ordering::Relaxed);
+}
 /// A cell's width in the compact tray: the 16 px picture and one px on each side (issue 34, with a picture of Windows' tray under a
 /// mod that sets "Tray icon width: 18": "Been using these mod and it makes tray compact").
 pub const CELL_COMPACT: f32 = 18.0;
@@ -40,7 +50,20 @@ pub fn set_compact(on: bool) -> bool {
 
 /// A cell's width now, logical px.
 pub fn cell_w() -> f32 {
+    if super::layout::win11() {
+        return WIN11_CELL;
+    }
     cell_width_for(COMPACT.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+/// The overflow chevron cell's width now, logical px.
+pub fn chevron_w() -> f32 {
+    if super::layout::win11() { WIN11_CHEVRON_W } else { CHEVRON_W }
+}
+
+/// Leading horizontal offset before the tray strip block inside the right island, logical px.
+pub fn side_pad() -> f32 {
+    if super::layout::win11() { 0.0 } else { SIDE_PAD }
 }
 
 // Two rows (issue 34: "compact is too small on a wide screen", two rows at the normal size, as Windows 7's taller taskbar had): the
@@ -90,11 +113,19 @@ pub fn cell_box_for(j: usize, rows: usize, cell_w: f32) -> [f32; 4] {
 
 /// Cell `j`'s box now.
 pub fn cell_box(j: usize) -> [f32; 4] {
-    cell_box_for(j, rows(), cell_w())
+    let mut b = cell_box_for(j, rows(), cell_w());
+    if super::layout::win11() && WIN11_CHEVRON.load(std::sync::atomic::Ordering::Relaxed) {
+        b[0] += WIN11_CHEVRON_W;
+    }
+    b
 }
 
 /// Where the chevron stands in the block (logical px from its left) after `visible` cells.
+/// In Windows 11 the chevron stands at the left end (`0.0`), before the tray icons.
 pub fn chevron_x(visible: usize) -> f32 {
+    if super::layout::win11() {
+        return 0.0;
+    }
     cols_for(visible, rows()) as f32 * cell_w()
 }
 /// The chevron's cell.
@@ -143,13 +174,21 @@ pub struct Layout {
 impl Layout {
     /// The strip block's width, logical px: the cells and the chevron.
     pub fn block_width(&self) -> f32 {
-        cols_for(self.visible.len(), rows()) as f32 * cell_w() + if self.chevron { CHEVRON_W } else { 0.0 }
+        cols_for(self.visible.len(), rows()) as f32 * cell_w() + if self.chevron { chevron_w() } else { 0.0 }
     }
 
-    /// What the strip adds to the right island's width: the block and the separator after it. Nothing without a strip (no icons and no
-    /// chevron).
+    /// What the strip adds to the right island's width: the block and the separator after it (no separator in Windows 11).
+    /// Nothing without a strip (no icons and no chevron).
     pub fn extra_width(&self) -> f32 {
-        if self.chevron || !self.visible.is_empty() { self.block_width() + 2.0 * SEP_GAP + SEP_W } else { 0.0 }
+        if self.chevron || !self.visible.is_empty() {
+            if super::layout::win11() {
+                self.block_width()
+            } else {
+                self.block_width() + 2.0 * SEP_GAP + SEP_W
+            }
+        } else {
+            0.0
+        }
     }
 }
 
@@ -181,15 +220,25 @@ pub fn cell_rect(glass: Rect, scale: f32, j: usize) -> Rect {
     // (each cell rounded on its own and added up, as the strip always was)
     let r = rows();
     let (w, h) = (px(cell_w(), scale), px(cell_height_for(r), scale));
+    let lead = if super::layout::win11() && WIN11_CHEVRON.load(std::sync::atomic::Ordering::Relaxed) {
+        px(WIN11_CHEVRON_W, scale)
+    } else {
+        0
+    };
     let block_top = glass.top + (glass.height() - r as i32 * h) / 2;
-    Rect::from_xywh(glass.left + px(SIDE_PAD, scale) + (j / r) as i32 * w, block_top + (j % r) as i32 * h, w, h)
+    Rect::from_xywh(glass.left + px(side_pad(), scale) + lead + (j / r) as i32 * w, block_top + (j % r) as i32 * h, w, h)
 }
 
 /// The chevron's cell when `visible` cells stand before it: one ordinary cell high, centred in the island.
+/// In Windows 11 the chevron stands on the left before the visible tray cells.
 pub fn chevron_rect(glass: Rect, scale: f32, visible: usize) -> Rect {
     let h = px(CELL, scale);
-    let left = glass.left + px(SIDE_PAD, scale) + cols_for(visible, rows()) as i32 * px(cell_w(), scale);
-    Rect::from_xywh(left, glass.top + (glass.height() - h) / 2, px(CHEVRON_W, scale), h)
+    let left = if super::layout::win11() {
+        glass.left + px(side_pad(), scale)
+    } else {
+        glass.left + px(SIDE_PAD, scale) + cols_for(visible, rows()) as i32 * px(cell_w(), scale)
+    };
+    Rect::from_xywh(left, glass.top + (glass.height() - h) / 2, px(chevron_w(), scale), h)
 }
 
 /// Where a dragged icon would land.
@@ -232,10 +281,18 @@ pub fn drop_target(g: &Geometry, cursor: (i32, i32)) -> DropTarget {
         return DropTarget::Nowhere;
     }
     let cell = px(cell_w(), g.scale).max(1);
-    let origin = g.glass.left + px(SIDE_PAD, g.scale);
+    let win11 = super::layout::win11();
+    let lead = if win11 && g.chevron { px(WIN11_CHEVRON_W, g.scale) } else { 0 };
+    let origin = g.glass.left + px(side_pad(), g.scale) + lead;
     let rows = rows();
     let end = origin + cols_for(g.visible, rows) as i32 * cell;
-    if x >= g.glass.left && x < end {
+    if win11 && g.chevron {
+        let chev_left = g.glass.left + px(side_pad(), g.scale);
+        if x >= chev_left && x < chev_left + lead {
+            return DropTarget::Chevron;
+        }
+    }
+    if x >= if win11 { origin } else { g.glass.left } && x < end {
         let raw = if rows == 1 {
             ((x - origin) as f32 / cell as f32 + 0.5).floor().max(0.0) as usize
         } else {
@@ -249,7 +306,7 @@ pub fn drop_target(g: &Geometry, cursor: (i32, i32)) -> DropTarget {
         };
         return DropTarget::Strip(raw.min(g.visible));
     }
-    if g.chevron && x >= end && x < end + px(CHEVRON_W, g.scale) {
+    if !win11 && g.chevron && x >= end && x < end + px(CHEVRON_W, g.scale) {
         return DropTarget::Chevron;
     }
     if x >= g.glass.left && x < g.glass.right {

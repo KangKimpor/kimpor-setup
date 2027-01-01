@@ -438,21 +438,19 @@ impl RightIsland {
     /// room; a secondary monitor's: the clock and, when there is room, the bell.
     fn wanted_width(&self, cx: &App) -> f32 {
         if super::skin::win11() {
-            let clock = plan::clock_width(&self.lines).max(68.0);
-            let strip = if self.mon.is_home() { super::skin::SHOW_DESKTOP_W } else { 0.0 };
+            let show_sd = self.mon.is_home() && show_desktop_on(cx);
+            let show_bell = self.content.bell && super::notif_state::badge(cx).unwrap_or(0) > 0;
+            let clock = super::skin::clock_box_width_for(&self.lines.time, &self.lines.date, show_sd);
             if !self.mon.is_home() {
-                return 8.0 + clock + if self.content.bell { 4.0 + 32.0 } else { 0.0 } + 4.0;
+                return super::skin::right_group_width(0.0, 0, false, false, false, clock, show_bell, false);
             }
             let buttons = self.status_buttons(cx);
-            let has_sys = buttons.iter().any(|b| matches!(b, Status::Network | Status::Volume | Status::Battery));
-            let sys_count = buttons.iter().filter(|b| matches!(b, Status::Network | Status::Volume | Status::Battery)).count();
-            let sys_w = if has_sys { sys_count as f32 * 22.0 + 12.0 } else { 0.0 };
-            let others_w: f32 = buttons
-                .iter()
-                .filter(|b| !matches!(b, Status::Network | Status::Volume | Status::Battery))
-                .map(|_| 32.0)
-                .sum();
-            return self.tray_extra + others_w + sys_w + 4.0 + clock + 32.0 + strip + 4.0;
+            let has_net = buttons.contains(&Status::Network);
+            let has_vol = buttons.contains(&Status::Volume);
+            let has_bat = buttons.contains(&Status::Battery);
+            let sys_count = usize::from(has_net) + usize::from(has_vol) + usize::from(has_bat);
+            let extra_buttons = buttons.len() - sys_count;
+            return super::skin::right_group_width(self.tray_extra, extra_buttons, has_net, has_vol, has_bat, clock, show_bell, show_sd);
         }
         if super::host::vertical(cx) {
             let buttons = self.status_buttons(cx).len();
@@ -1051,15 +1049,18 @@ fn open_notifications(mon: MonId, cx: &mut App) {
     }
 }
 
-/// The setting "Saatte saniyeleri göster". Always off in the Windows 11 look.
+/// The setting "Saatte saniyeleri göster". In Windows 11 look, follows `ShowSecondsInSystemClock`.
 pub fn clock_seconds_on(cx: &App) -> bool {
-    !super::skin::win11() && cx.try_global::<crate::settings::Settings>().is_some_and(|s| s.dock_clock_seconds)
+    if super::skin::win11() {
+        return super::skin::show_seconds();
+    }
+    cx.try_global::<crate::settings::Settings>().is_some_and(|s| s.dock_clock_seconds)
 }
 
 /// The clock's lines as the island shows them: the time, and the date unless the setting leaves it out (`dock_clock_hide_date`;
 /// an empty date is a clock of one line).
 pub fn clock_lines(seconds: bool, cx: &App) -> ClockLines {
-    let lines = clock::system_lines(seconds && !super::skin::win11());
+    let lines = clock::system_lines(seconds);
     let hide_date = !super::skin::win11() && cx.try_global::<crate::settings::Settings>().is_some_and(|s| s.dock_clock_hide_date);
     without_date(lines, hide_date)
 }
@@ -1068,9 +1069,12 @@ fn without_date(lines: ClockLines, hide_date: bool) -> ClockLines {
     if hide_date { ClockLines { date: String::new(), ..lines } } else { lines }
 }
 
-/// The setting "Masaüstünü göster şeridi" (issue 127). Always on in the Windows 11 look.
+/// The setting "Masaüstünü göster şeridi" (issue 127). In Windows 11 look, follows `TaskbarSd`.
 fn show_desktop_on(cx: &App) -> bool {
-    super::skin::win11() || cx.try_global::<crate::settings::Settings>().is_some_and(|s| s.dock_show_desktop)
+    if super::skin::win11() {
+        return super::skin::show_desktop_strip();
+    }
+    cx.try_global::<crate::settings::Settings>().is_some_and(|s| s.dock_show_desktop)
 }
 
 /// The "Show desktop" strip: a thin bar with a hairline on its left, as at the end of Windows' taskbar. A click minimizes every window
@@ -1351,16 +1355,20 @@ impl Render for RightIsland {
         let win11 = super::skin::win11();
         let rtl = win11 && super::skin::is_rtl();
         let dark = pal.mix < 0.5;
+        let show_sd = home && show_desktop_on(cx);
+        let show_bell = self.content.bell && (!win11 || badge.unwrap_or(0) > 0);
         let plate_r = px(if win11 { super::skin::PLATE_RADIUS } else { 8.0 } * k);
         let btn_h = px(if win11 { super::skin::PLATE_SIZE } else { plan::CLOCK_H } * k);
+        let clock_pad_r = if show_sd { super::skin::CLOCK_PAD_RIGHT_WITH_STRIP } else { super::skin::CLOCK_PAD_RIGHT_NO_STRIP };
         let clock = v_flex()
             .id("dock-clock")
             // (the gap after the separator that follows the buttons; without buttons there is no separator)
             .when(!vertical && !win11, |d| d.ml(px(if buttons.is_empty() { 0.0 } else { plan::RIGHT_SEP_GAP } * k)).w(px(plan::clock_width(&self.lines) * k)))
-            .when(!vertical && win11, |d| d.w(px(plan::clock_width(&self.lines).max(68.0) * k)))
+            .when(!vertical && win11, |d| d.flex_shrink_0().w(px(super::skin::clock_box_width_for(&self.lines.time, &self.lines.date, show_sd) * k)))
             .when(vertical, |d| d.mt(px(if buttons.is_empty() { 0.0 } else { plan::RIGHT_SEP_GAP } * k)).w_full())
             .h(if win11 { btn_h } else { px(clock_h * k) })
-            .px(px(plan::CLOCK_PAD / 2.0 * k))
+            .when(!win11, |d| d.px(px((plan::CLOCK_PAD / 2.0) * k)))
+            .when(win11, |d| d.pl(px(super::skin::CLOCK_PAD_LEFT * k)).pr(px(clock_pad_r * k)))
             .when(!vertical, |d| d.items_end()).when(vertical, |d| d.items_center())
             .justify_center()
             .rounded(plate_r)
@@ -1388,6 +1396,8 @@ impl Render for RightIsland {
         let status_row = (!buttons.is_empty()).then(|| {
             if win11 {
                 let mut row = h_flex().relative().flex_shrink_0().items_center().when(rtl, |d| d.flex_row_reverse());
+                let lang_hover = super::skin::plate_hover(dark).hsla();
+                let lang_press = super::skin::plate_pressed(dark).hsla();
                 for (i, which) in buttons.iter().copied().enumerate() {
                     if matches!(which, Status::Network | Status::Volume | Status::Battery) {
                         continue;
@@ -1396,7 +1406,28 @@ impl Render for RightIsland {
                         Status::Eject => icon_button("dock-eject", L::Eject, pal, k).into_any_element(),
                         Status::Security => icon_button("dock-security", L::ShieldCheck, pal, k).into_any_element(),
                         Status::Language if self.lang.ime_layout => ime_button(self.lang_icon(), pal, k),
-                        Status::Language => lang_button("dock-language", &self.lang.code, pal, k),
+                        Status::Language => {
+                            let code = if self.lang.code.is_empty() { String::new() } else { self.lang.code.clone() };
+                            div()
+                                .id("dock-language")
+                                .w(px(super::skin::LANG_BTN_W * k))
+                                .h(px(super::skin::PLATE_SIZE * k))
+                                .flex_shrink_0()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .rounded(plate_r)
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(lang_hover))
+                                .active(move |s| s.bg(lang_press))
+                                .text_color(pal.text().hsla())
+                                .child(if code.is_empty() {
+                                    Icon::new(L::Languages).size(px(16.0 * k)).text_color(pal.text().hsla()).into_any_element()
+                                } else {
+                                    div().text_size(px(12.0 * k)).line_height(px(16.0 * k)).font_weight(gpui::FontWeight::MEDIUM).child(SharedString::from(code)).into_any_element()
+                                })
+                                .into_any_element()
+                        }
                         Status::ImeMode if self.ime_off() => icon_button("dock-ime-mode", L::X, pal, k).into_any_element(),
                         Status::ImeMode => lang_button("dock-ime-mode", &self.lang.ime, pal, k),
                         _ => continue,
@@ -1418,25 +1449,92 @@ impl Render for RightIsland {
                 if has_net || has_vol || has_bat {
                     let sys_hover = super::skin::plate_hover(dark).hsla();
                     let sys_pressed = super::skin::plate_pressed(dark).hsla();
-                    let bat_icon = if has_bat {
-                        Some(battery_button(cx, pal, k))
-                    } else {
-                        None
-                    };
+                    let bat_snap = has_bat.then(|| cx.try_global::<super::sysstate::SysState>().map(|s| s.battery)).flatten();
                     let combo = h_flex()
                         .id("dock-win11-system")
+                        .flex_shrink_0()
                         .h(px(super::skin::PLATE_SIZE * k))
-                        .px(px(6.0 * k))
-                        .gap(px(6.0 * k))
+                        .px(px(super::skin::SYSTEM_BTN_PAD_X * k))
+                        .gap(px(super::skin::SYSTEM_ICON_GAP * k))
                         .items_center()
                         .justify_center()
                         .rounded(plate_r)
                         .cursor_pointer()
                         .hover(move |s| s.bg(sys_hover))
                         .active(move |s| s.bg(sys_pressed))
-                        .when(has_net, |d| d.child(Icon::new(network_icon).size(px(16.0 * k)).text_color(pal.text().hsla())))
-                        .when(has_vol, |d| d.child(Icon::new(volume_icon).size(px(16.0 * k)).text_color(pal.text().hsla())))
-                        .children(bat_icon)
+                        .when(has_net, |d| {
+                            d.child(
+                                div()
+                                    .w(px(super::skin::SYSTEM_NET_W * k))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .child(Icon::new(network_icon).size(px(18.0 * k)).text_color(pal.text().hsla())),
+                            )
+                        })
+                        .when(has_vol, |d| {
+                            d.child(
+                                div()
+                                    .w(px(super::skin::SYSTEM_VOL_W * k))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .child(Icon::new(volume_icon).size(px(18.0 * k)).text_color(pal.text().hsla())),
+                            )
+                        })
+                        .when_some(bat_snap, |d, snap| {
+                            let pct = (snap.percent.unwrap_or(100) as f32).clamp(0.0, 100.0) / 100.0;
+                            let plugged = snap.charging || snap.on_ac;
+                            let fill_rgb = if plugged {
+                                0x92E398
+                            } else if snap.percent.unwrap_or(100) <= 20 {
+                                0xFF99A4
+                            } else if dark {
+                                0xFFFFFF
+                            } else {
+                                0x000000
+                            };
+                            let outline = pal.text().hsla();
+                            let body_w = 19.0 * k;
+                            let body_h = 11.0 * k;
+                            let inner_w = (15.0 * pct).max(2.0) * k;
+                            d.child(
+                                div()
+                                    .w(px(super::skin::SYSTEM_BAT_W * k))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .child(
+                                        h_flex()
+                                            .items_center()
+                                            .child(
+                                                div()
+                                                    .relative()
+                                                    .w(px(body_w))
+                                                    .h(px(body_h))
+                                                    .rounded(px(2.5 * k))
+                                                    .border_1()
+                                                    .border_color(outline)
+                                                    .flex()
+                                                    .items_center()
+                                                    .px(px(1.0 * k))
+                                                    .child(div().w(px(inner_w)).h(px(7.0 * k)).rounded(px(1.2 * k)).bg(gpui::rgb(fill_rgb)))
+                                                    .when(plugged, |d| {
+                                                        d.child(
+                                                            div()
+                                                                .absolute()
+                                                                .inset_0()
+                                                                .flex()
+                                                                .items_center()
+                                                                .justify_center()
+                                                                .child(Icon::new(L::Zap).size(px(9.0 * k)).text_color(if dark { gpui::rgb(0x162216) } else { gpui::rgb(0xFFFFFF) })),
+                                                        )
+                                                    }),
+                                            )
+                                            .child(div().w(px(1.5 * k)).h(px(4.5 * k)).rounded_r(px(1.0 * k)).bg(outline)),
+                                    ),
+                            )
+                        })
                         .on_hover(cx.listener(|me, on: &bool, _, cx| me.own_hover(OwnTip::Status(Status::Volume), *on, cx)))
                         .on_mouse_down(MouseButton::Left, |_, _, cx| super::tray_tip::press(cx))
                         .on_click(|_, _, cx| open_controls(cx))
@@ -1527,7 +1625,7 @@ impl Render for RightIsland {
             h_flex()
                 .size_full()
                 .when(!vertical && !win11, |d| d.px(px(plan::SIDE_PAD * k)))
-                .when(!vertical && win11, |d| d.px(px(4.0 * k)).justify_end())
+                .when(!vertical && win11, |d| d.pl(px(super::skin::RIGHT_PAD_START * k)).pr(px(0.0)).justify_end())
                 .when(vertical, |d| d.flex_col().py(px(plan::SIDE_PAD * k)))
                 .when(rtl, |d| d.flex_row_reverse())
                 .items_center()
@@ -1538,7 +1636,7 @@ impl Render for RightIsland {
                     d.child(div().when(!vertical, |d| d.ml(px(plan::RIGHT_SEP_GAP * k)).w(px(rf_win::dock::layout::SEPARATOR_WIDTH * k)).h(px(plan::RIGHT_SEP_HEIGHT * k))).when(vertical, |d| d.mt(px(plan::RIGHT_SEP_GAP * k)).h(px(rf_win::dock::layout::SEPARATOR_WIDTH * k)).w(px(plan::RIGHT_SEP_HEIGHT * k))).bg(pal.separator().hsla()))
                 })
                 .child(clock)
-                .when(self.content.bell, |d| {
+                .when(show_bell, |d| {
                     d.child(
                         div()
                             .id("dock-bell-tip")
@@ -1549,7 +1647,7 @@ impl Render for RightIsland {
                             .child(bell_button(pal, badge, k, move |cx| open_notifications(mon, cx))),
                     )
                 })
-                .when(home && show_desktop_on(cx), |d| {
+                .when(show_sd, |d| {
                     d.child(
                         div()
                             .id("dock-show-desktop-tip")
@@ -1562,7 +1660,6 @@ impl Render for RightIsland {
                                 div()
                                     .id("dock-show-desktop")
                                     .w(px(super::skin::SHOW_DESKTOP_W * k))
-                                    .mr(px(-4.0 * k))
                                     .h_full()
                                     .flex_shrink_0()
                                     .when(!rtl, |d| d.border_l_1())

@@ -248,6 +248,10 @@ pub struct StartView {
     overview: bool,
     alphabet: Option<usize>,
     list_scroll: UniformListScrollHandle,
+    win11_scroll: ScrollHandle,
+    win11_pins_all: bool,
+    win11_recs_all: bool,
+    win11_all_view: Win11AllView,
     results_scroll: ScrollHandle,
     reveal_results: bool,
     app_menu: Option<AppMenu>,
@@ -493,6 +497,10 @@ impl StartView {
             overview: false,
             alphabet: None,
             list_scroll: UniformListScrollHandle::new(),
+            win11_scroll: ScrollHandle::new(),
+            win11_pins_all: false,
+            win11_recs_all: false,
+            win11_all_view: Win11AllView::Category,
             results_scroll: ScrollHandle::new(),
             reveal_results: false,
             app_menu: None,
@@ -1849,6 +1857,7 @@ impl Render for StartView {
         let fill = glass_watch::dock_panel_fill(dark, plain);
         let frame = match (self.anim, grown) {
             (_, Some(_)) => geo::Frame { opacity: 1.0, drop_px: 0.0, done: true },
+            (Some((t, opening)), None) if super::skin::win11() => super::skin::flyout_frame(t.elapsed().as_millis() as u32, opening, crate::settings::animations()),
             (Some((t, opening)), None) => geo::frame(t.elapsed().as_millis() as u32, opening, crate::settings::animations()),
             (None, None) => geo::Frame { opacity: 1.0, drop_px: 0.0, done: true },
         };
@@ -1912,7 +1921,7 @@ impl Render for StartView {
         let win11 = super::skin::win11();
         let dark = pal.mix < 0.5;
         let fill = if win11 {
-            super::skin::flyout_fill(dark, rf_win::accent::transparency_enabled()).hsla()
+            super::skin::flyout_fill(dark, super::skin::transparency_enabled()).hsla()
         } else {
             fill
         };
@@ -1950,9 +1959,39 @@ fn field_at(cx: &App) -> FieldAt {
     startkeys::field_at(super::grow_host::field_in_row(cx))
 }
 
+/// Which "All" section view is shown in the Windows 11 26300 single-page Start menu.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub(super) enum Win11AllView {
+    #[default]
+    Category,
+    Grid,
+    List,
+}
+
+impl Win11AllView {
+    pub(super) fn next(self) -> Self {
+        match self {
+            Self::Category => Self::Grid,
+            Self::Grid => Self::List,
+            Self::List => Self::Category,
+        }
+    }
+
+    pub(super) fn label(self) -> &'static str {
+        match self {
+            Self::Category => t!("Görünüm: Kategori"),
+            Self::Grid => t!("Görünüm: Izgara"),
+            Self::List => t!("Görünüm: Liste"),
+        }
+    }
+}
+
 /// The empty field's text: the panel's own sentence at the top; in the island's row the island's own word (that row reads "Ara" with
 /// the panel closed, and the sentence is wider than the pill's room for text).
 fn placeholder_for(field: FieldAt) -> &'static str {
+    if super::skin::win11() && matches!(field, FieldAt::Top) {
+        return t!("Uygulama, ayar ve belgelerde ara");
+    }
     match field {
         FieldAt::Top => t!("Uygulama, dosya ya da web'de ara"),
         FieldAt::Bottom => t!("Ara"),

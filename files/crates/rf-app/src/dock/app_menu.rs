@@ -801,11 +801,12 @@ impl Render for MenuView {
         let dark = pal.mix < 0.5;
         let win11 = super::skin::win11();
         let fill = if win11 {
-            super::skin::flyout_fill(dark, rf_win::accent::transparency_enabled()).hsla()
+            super::skin::flyout_fill(dark, super::skin::transparency_enabled()).hsla()
         } else {
             glass_watch::dock_panel_fill(dark, self.popup.as_ref().is_none_or(|g| g.fallback()))
         };
         let frame = match self.anim {
+            Some((t, opening)) if super::skin::win11() => super::skin::flyout_frame(t.elapsed().as_millis() as u32, opening, crate::settings::animations()),
             Some((t, opening)) => geo::frame(t.elapsed().as_millis() as u32, opening, crate::settings::animations()),
             None => geo::Frame { opacity: 1.0, drop_px: 0.0, done: true },
         };

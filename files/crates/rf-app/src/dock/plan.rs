@@ -102,6 +102,9 @@ pub fn set_search_mode(mode: crate::settings::DockSearch) {
 
 /// How the search shows on a monitor whose room allows `room` (a field, or a button on a narrow secondary monitor), with the setting.
 pub fn shown_search(room: rf_win::dock::monitors::Search) -> Option<rf_win::dock::monitors::Search> {
+    if super::skin::win11() {
+        return super::skin::search_pref();
+    }
     search_for(
         match SEARCH_MODE.load(std::sync::atomic::Ordering::Relaxed) {
             1 => crate::settings::DockSearch::Icon,

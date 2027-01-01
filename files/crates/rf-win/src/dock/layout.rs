@@ -60,10 +60,11 @@ pub fn edge_axes(rect: Rect, edge: DockEdge) -> Rect {
 pub const MARGIN_BOTTOM: f32 = 4.0;
 /// Windows 11 taskbar height in logical px (flush with bottom edge, no margin, no radius).
 pub const WIN11_HEIGHT: f32 = 48.0;
-/// Gap between buttons in the Windows 11 taskbar's centred group, logical px.
-pub const WIN11_CELL_GAP: f32 = 4.0;
+/// Gap between buttons in the centred group of the Windows 11 taskbar, logical px (real Windows 11: zero gap).
+pub const WIN11_CELL_GAP: f32 = 0.0;
 static WIN11: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static RTL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static WIN11_ALIGN_LEFT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Whether the Dock uses the Windows 11 taskbar geometry (48 px flat full-width bar flush to the edge).
 pub fn win11() -> bool { WIN11.load(std::sync::atomic::Ordering::Relaxed) }
@@ -73,6 +74,10 @@ pub fn set_win11(on: bool) { WIN11.store(on, std::sync::atomic::Ordering::Relaxe
 pub fn rtl() -> bool { RTL.load(std::sync::atomic::Ordering::Relaxed) }
 /// Sets right-to-left mirroring for the Windows 11 taskbar layout.
 pub fn set_rtl(on: bool) { RTL.store(on, std::sync::atomic::Ordering::Relaxed); }
+/// Whether Windows 11's taskbar buttons are aligned to the leading edge (`TaskbarAl == 0`) instead of centred.
+pub fn win11_align_left() -> bool { WIN11_ALIGN_LEFT.load(std::sync::atomic::Ordering::Relaxed) }
+/// Sets leading-edge alignment for the Windows 11 taskbar layout.
+pub fn set_win11_align_left(on: bool) { WIN11_ALIGN_LEFT.store(on, std::sync::atomic::Ordering::Relaxed); }
 
 static EDGE_GAP_BITS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0x4080_0000); // 4.0
 /// The chosen distance of the islands from the edge the dock stands at, logical px (issue 4359): `MARGIN_BOTTOM` unless chosen.
@@ -262,9 +267,15 @@ fn islands_sized_cross(work: Rect, scale: f32, side_scale: f32, widths: Widths, 
 }
 
 /// Windows 11 taskbar geometry: one 48 px row flush with the bottom edge.
-/// Start + Search (`left`) sit directly before Task View + apps (`middle`), centred together as one group;
-/// system tray + clock + bell + show desktop (`right`) sit flush with the trailing edge (left edge in RTL).
+/// Start + Search (`left`) sit directly before Task View + apps (`middle`), centred together on the screen's middle (or flush
+/// to the leading edge when `TaskbarAl == 0`) with zero gap between cells;
+/// system tray + clock + [bell] + show desktop (`right`) sit flush with the trailing edge (left edge in RTL).
 pub fn islands_win11(work: Rect, scale: f32, widths: Widths, mirrored: bool) -> Islands {
+    islands_win11_aligned(work, scale, widths, mirrored, win11_align_left())
+}
+
+/// [`islands_win11`] with an explicit leading-edge alignment flag (`align_left`).
+pub fn islands_win11_aligned(work: Rect, scale: f32, widths: Widths, mirrored: bool, align_left: bool) -> Islands {
     let h = px(WIN11_HEIGHT, scale);
     let bottom = work.bottom;
     let top = bottom - h;
@@ -276,7 +287,11 @@ pub fn islands_win11(work: Rect, scale: f32, widths: Widths, mirrored: bool) -> 
         let max_mw = (avail - lw - gap).max(0);
         let w = mw.min(max_mw);
         let group = lw + gap + w;
-        let group_right = (work.left + (work.width() + group) / 2).clamp(right.right + group, work.right.max(right.right + group));
+        let group_right = if align_left {
+            work.right
+        } else {
+            (work.left + (work.width() + group) / 2).clamp(right.right + group, work.right.max(right.right + group))
+        };
         let left = Rect::from_xywh((group_right - lw).max(right.right), top, lw, h);
         let middle = Rect::from_xywh((left.left - gap - w).max(right.right), top, w, h);
         return Islands { left, middle, right };
@@ -286,7 +301,11 @@ pub fn islands_win11(work: Rect, scale: f32, widths: Widths, mirrored: bool) -> 
     let max_mw = (avail - lw - gap).max(0);
     let w = mw.min(max_mw);
     let group = lw + gap + w;
-    let group_left = (work.left + (work.width() - group) / 2).clamp(work.left, (right.left - group).max(work.left));
+    let group_left = if align_left {
+        work.left
+    } else {
+        (work.left + (work.width() - group) / 2).clamp(work.left, (right.left - group).max(work.left))
+    };
     let left = Rect::from_xywh(group_left, top, lw, h);
     let middle = Rect::from_xywh(left.right + gap, top, w, h);
     Islands { left, middle, right }
@@ -543,16 +562,24 @@ mod tests {
             assert_eq!(i.middle.height(), h);
             assert_eq!(i.right.height(), h);
             assert_eq!(i.right.right, work.right, "right side sits flush with trailing edge");
-            assert_eq!(i.middle.left - i.left.right, px(WIN11_CELL_GAP, scale), "exact 4 px gap between Search and Task View/apps");
+            assert_eq!(i.middle.left - i.left.right, 0, "no gap between Start/Search and Task View/apps in native Windows 11");
             let group_mid = i.left.left + i.middle.right;
             assert!((group_mid - (work.left + work.right)).abs() <= 1, "group centred at scale {scale}");
+            // Leading-edge alignment (TaskbarAl == 0)
+            let l = islands_win11_aligned(work, scale, w, false, true);
+            assert_eq!(l.left.left, work.left);
+            assert_eq!(l.middle.left, l.left.right);
             // Mirrored RTL
-            let r = islands_win11(work, scale, w, true);
+            let r = islands_win11_aligned(work, scale, w, true, false);
             assert_eq!(r.right.left, work.left, "RTL right side sits flush at screen left");
-            assert_eq!(r.left.left - r.middle.right, px(WIN11_CELL_GAP, scale), "RTL keeps exact 4 px gap");
+            assert_eq!(r.left.left - r.middle.right, 0, "RTL keeps zero gap");
             assert!(r.left.left > r.middle.left, "RTL places Start/Search to the right of apps");
             let r_mid = r.middle.left + r.left.right;
             assert!((r_mid - (work.left + work.right)).abs() <= 1, "RTL group centred at scale {scale}");
+            // Mirrored RTL + leading-edge alignment
+            let rl = islands_win11_aligned(work, scale, w, true, true);
+            assert_eq!(rl.left.right, work.right);
+            assert_eq!(rl.middle.right, rl.left.left);
         }
         // Narrow screen clamps cleanly without overlap
         let narrow = Rect::from_xywh(0, 0, 480, 800);

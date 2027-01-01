@@ -677,6 +677,7 @@ pub fn strip_element(pal: Palette, cx: &App) -> Option<AnyElement> {
     let target = st.drag.as_ref().map(|d| d.target);
     let vertical = host::vertical(cx);
     let shadow = super::icon_shadow::opacity(pal, cx);
+    ts::set_win11_chevron(st.lay.chevron);
     let mut row = div().id("tray-strip").relative().flex_shrink_0().when(!vertical, |d| d.w(px(st.lay.block_width() * k)).h(px(ts::strip_h() * k))).when(vertical, |d| d.h(px(st.lay.block_width() * k)).w(px(ts::strip_h() * k)));
     for (j, &i) in st.lay.visible.iter().enumerate() {
         let key = st.icons()[i].key;
@@ -722,8 +723,8 @@ pub fn strip_element(pal: Palette, cx: &App) -> Option<AnyElement> {
         let chevron = div()
             .id("tray-chevron")
             .absolute()
-            .when(!vertical, |d| d.left(px(ts::chevron_x(n) * k)).top(px((ts::strip_h() - ts::CELL) / 2.0 * k)).w(px(ts::CHEVRON_W * k)).h(px(ts::CELL * k)))
-            .when(vertical, |d| d.top(px(ts::chevron_x(n) * k)).left(px((ts::strip_h() - ts::CELL) / 2.0 * k)).h(px(ts::CHEVRON_W * k)).w(px(ts::CELL * k)))
+            .when(!vertical, |d| d.left(px(ts::chevron_x(n) * k)).top(px((ts::strip_h() - ts::CELL) / 2.0 * k)).w(px(ts::chevron_w() * k)).h(px(ts::CELL * k)))
+            .when(vertical, |d| d.top(px(ts::chevron_x(n) * k)).left(px((ts::strip_h() - ts::CELL) / 2.0 * k)).h(px(ts::chevron_w() * k)).w(px(ts::CELL * k)))
             .flex()
             .items_center()
             .justify_center()

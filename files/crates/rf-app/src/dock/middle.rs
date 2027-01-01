@@ -383,7 +383,7 @@ impl MiddleIsland {
     /// The island's width at rest (logical px).
     pub fn width(&self) -> f32 {
         if super::skin::win11() {
-            return super::skin::middle_group_width(icon_count(&self.slots), true);
+            return super::skin::layout_middle(icon_count(&self.slots), super::skin::show_task_view(), f32::INFINITY, false).width;
         }
         if super::thin::window_titles() {
             return plan::task_width_at_rest(&self.slots, &self.running_flags());
@@ -1681,6 +1681,23 @@ struct Draw {
 }
 
 impl MiddleIsland {
+    /// Returns `(app, icon48, icon16, anchor_x, glass)` for the first running app (or first app) for test-pipe capture.
+    pub(super) fn first_app_for_test(
+        &self,
+        cx: &App,
+    ) -> Option<(rf_win::dock::DockApp, Option<std::sync::Arc<RenderImage>>, Option<std::sync::Arc<RenderImage>>, f32, Rc<RefCell<IslandGlass>>)> {
+        let pick = self
+            .items
+            .iter()
+            .enumerate()
+            .find(|(_, it)| matches!(it, DockItem::App(a) if a.running() && !a.windows.is_empty()))
+            .or_else(|| self.items.iter().enumerate().find(|(_, it)| matches!(it, DockItem::App(a) if a.running())))
+            .or_else(|| self.items.iter().enumerate().find(|(_, it)| matches!(it, DockItem::App(_))))?;
+        let (ix, DockItem::App(app)) = pick else { return None };
+        let anchor_x = self.icon_anchor_x(ix, cx).unwrap_or(960.0);
+        Some((app.clone(), self.icon_for(ix, 48.0, cx), self.icon_for(ix, 16.0, cx), anchor_x, self.glass.clone()))
+    }
+
     /// Dedicated Windows 11 taskbar render for the middle group: Task View button + pinned/running apps
     /// in uniform 44 × 44 cells, 4 px apart, 40 × 40 plates (radius 4), 24 px icons, no magnification/bounce/reflection.
     fn render_win11(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
@@ -1688,7 +1705,7 @@ impl MiddleIsland {
         let mon = self.mon;
         let env = host::env_on(mon, cx);
         let scale = env.scale.max(0.1);
-        let dark = rf_win::accent::system_is_dark();
+        let dark = skin::is_dark();
         let accent = rf_win::accent::color();
         let pal = look::Palette::of(dark);
         let rtl = skin::is_rtl();
@@ -1699,7 +1716,10 @@ impl MiddleIsland {
         let active_border = skin::plate_border(dark).hsla();
         let attention_bg = skin::plate_attention(dark).hsla();
         let icon_fg = skin::text(dark).hsla();
-        let icon_fg_dim = skin::text_secondary(dark).hsla();
+        let show_tv = skin::show_task_view();
+        let show_badges = skin::show_badges();
+        let show_flashing = skin::show_flashing();
+        let active_border_top = skin::plate_border_top(dark).hsla();
 
         let icon_indices: Vec<usize> = self
             .items
@@ -1707,26 +1727,29 @@ impl MiddleIsland {
             .enumerate()
             .filter_map(|(ix, it)| matches!(it, DockItem::App(_) | DockItem::Place(_)).then_some(ix))
             .collect();
-        let total_w = skin::middle_group_width(icon_indices.len(), true);
+        let wanted_w = skin::layout_middle(icon_indices.len(), show_tv, f32::INFINITY, false).width;
+        if (wanted_w - self.reported).abs() > 0.5 {
+            cx.spawn(async move |this, cx| {
+                let _ = this.update(cx, |me, cx| {
+                    let w = me.width();
+                    if (w - me.reported).abs() > 0.5 {
+                        me.reported = w;
+                        host::set_width(me.mon, Kind::Middle, w, cx);
+                    }
+                });
+            })
+            .detach();
+        }
         let size = window.viewport_size();
-        let vw = f32::from(size.width).max(total_w);
+        let vw = f32::from(size.width).max(skin::CELL_SIZE);
         let vh = f32::from(size.height).max(skin::BAR_H);
-
-        // Update flat full-height glass rectangle (radius 0) so hit testing covers the whole group.
-        let glass_local = [0.0, 0.0, vw, vh];
-        let glass_px = plan::to_device(glass_local, scale);
-        let parts = hit::parts(glass_px, 0.0, &[], (vw * scale).round() as i32, (vh * scale).round() as i32);
-        host::set_middle_frame(mon, &self.glass, glass_px, parts, cx);
-
-        let cell_step = skin::CELL_SIZE + skin::CELL_GAP;
-        let task_view_x = if rtl { (total_w - skin::CELL_SIZE).max(0.0) } else { 0.0 };
-        let apps_origin = if rtl { 0.0 } else { cell_step };
+        let lay = skin::layout_middle(icon_indices.len(), show_tv, vw, rtl);
 
         let mut spans = vec![(0.0, 0.0); self.items.len()];
         self.last_icons.clear();
-        for (pos, &ix) in icon_indices.iter().enumerate() {
-            let slot_idx = if rtl { icon_indices.len() - 1 - pos } else { pos };
-            let x = apps_origin + slot_idx as f32 * cell_step;
+        for pos in 0..lay.visible_apps {
+            let ix = icon_indices[pos];
+            let x = lay.app_xs[pos];
             spans[ix] = (x, skin::CELL_SIZE);
             self.last_icons.push(super::empty::IconBox {
                 ix,
@@ -1735,80 +1758,79 @@ impl MiddleIsland {
             });
         }
         self.last_slots = spans.clone();
-        self.last_glass = glass_local;
+        self.last_glass = [0.0, 0.0, vw, vh];
         self.last_edge = vh;
 
         let cell_top = (vh - skin::CELL_SIZE) / 2.0;
         let plate_inset = (skin::CELL_SIZE - skin::PLATE_SIZE) / 2.0;
+        let task_view_x = lay.task_view_x;
 
-        // Task View button: crisp layered two-window symbol drawn with rounded rects.
-        let tv_btn = div()
-            .id("dock-task-view")
-            .absolute()
-            .left(px(task_view_x))
-            .top(px(cell_top))
-            .size(px(skin::CELL_SIZE))
-            .flex()
-            .items_center()
-            .justify_center()
-            .cursor_pointer()
-            .child(
-                div()
-                    .id("dock-task-view-plate")
-                    .size(px(skin::PLATE_SIZE))
-                    .rounded(px(skin::PLATE_RADIUS))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .hover(move |s| s.bg(hover_bg))
-                    .active(move |s| s.bg(pressed_bg))
-                    .child(
-                        div()
-                            .relative()
-                            .size(px(20.0))
-                            // Back window outline
-                            .child(
-                                div()
-                                    .absolute()
-                                    .left(px(1.0))
-                                    .top(px(3.0))
-                                    .w(px(13.0))
-                                    .h(px(10.0))
-                                    .rounded(px(2.0))
-                                    .border_1()
-                                    .border_color(icon_fg_dim),
-                            )
-                            // Front window filled softly with crisp outline
-                            .child(
-                                div()
-                                    .absolute()
-                                    .right(px(1.0))
-                                    .bottom(px(3.0))
-                                    .w(px(13.0))
-                                    .h(px(10.0))
-                                    .rounded(px(2.0))
-                                    .bg(skin::bar_fill(dark, false).hsla())
-                                    .border_1()
-                                    .border_color(icon_fg),
-                            ),
-                    ),
-            )
-            .on_click(|_, _, cx| {
-                crate::shell::task_view::toggle(cx);
-            });
-
-        let mut cells: Vec<AnyElement> = Vec::with_capacity(icon_indices.len() + 1);
-        cells.push(tv_btn.into_any_element());
+        let mut cells: Vec<AnyElement> = Vec::with_capacity(lay.visible_apps + 2);
+        if show_tv {
+            // Task View button: native Windows 11 overlapping rounded filled squares (front solid white/dark, back translucent grey).
+            let tv_front = if dark { gpui::rgb(0xE5E5E5) } else { gpui::rgb(0x3A3A3A) };
+            let tv_back = if dark { gpui::hsla(0.0, 0.0, 0.78, 0.36) } else { gpui::hsla(0.0, 0.0, 0.45, 0.38) };
+            let tv_btn = div()
+                .id("dock-task-view")
+                .absolute()
+                .left(px(task_view_x))
+                .top(px(cell_top))
+                .size(px(skin::CELL_SIZE))
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor_pointer()
+                .child(
+                    div()
+                        .id("dock-task-view-plate")
+                        .size(px(skin::PLATE_SIZE))
+                        .rounded(px(skin::PLATE_RADIUS))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .hover(move |s| s.bg(hover_bg))
+                        .active(move |s| s.bg(pressed_bg))
+                        .child(
+                            div()
+                                .relative()
+                                .size(px(24.0))
+                                // Front square (top-right, solid light in dark mode)
+                                .child(
+                                    div()
+                                        .absolute()
+                                        .right(px(0.5))
+                                        .top(px(1.0))
+                                        .size(px(16.0))
+                                        .rounded(px(2.0))
+                                        .bg(tv_front),
+                                )
+                                // Back square (bottom-left, translucent grey overlapping front for native glass overlap)
+                                .child(
+                                    div()
+                                        .absolute()
+                                        .left(px(1.0))
+                                        .bottom(px(1.0))
+                                        .size(px(16.0))
+                                        .rounded(px(2.0))
+                                        .bg(tv_back),
+                                ),
+                        ),
+                )
+                .on_click(|_, _, cx| {
+                    crate::shell::task_view::toggle(cx);
+                });
+            cells.push(tv_btn.into_any_element());
+        }
 
         let drop_fill = hover_bg;
-        for &ix in &icon_indices {
+        for &ix in &icon_indices[..lay.visible_apps] {
             let item = &self.items[ix];
             let (x, _) = spans[ix];
             let (running, in_front) = match item {
                 DockItem::App(a) => (a.running(), a.active),
                 _ => (false, false),
             };
-            let wants = matches!(item, DockItem::App(a) if self.wanting.contains(&a.key));
+            let wants = show_flashing && matches!(item, DockItem::App(a) if self.wanting.contains(&a.key));
             let pressed = self.pressed_ix == Some(ix);
             let hovered = self.hover_ix == Some(ix);
             let icon_side = if pressed { skin::ICON_SIZE * skin::PRESS_SCALE } else { skin::ICON_SIZE };
@@ -1832,12 +1854,16 @@ impl MiddleIsland {
                     .child(plan::initial(&item_name(item)))
                     .into_any_element(),
             };
-            let badge = match item {
-                DockItem::App(a) => self.badges.iter().find(|p| p.key == a.key).and_then(|p| {
-                    let (k, side) = rf_win::dock::badges::drawn(p.src, icon_side * scale, p.images.len() as u32);
-                    p.images.get(k.max(1) as usize - 1).map(|img| (img.clone(), side / scale))
-                }),
-                _ => None,
+            let badge = if show_badges {
+                match item {
+                    DockItem::App(a) => self.badges.iter().find(|p| p.key == a.key).and_then(|p| {
+                        let (k, side) = rf_win::dock::badges::drawn(p.src, icon_side * scale, p.images.len() as u32);
+                        p.images.get(k.max(1) as usize - 1).map(|img| (img.clone(), side / scale))
+                    }),
+                    _ => None,
+                }
+            } else {
+                None
             };
 
             let plate_bg = if wants {
@@ -1870,7 +1896,11 @@ impl MiddleIsland {
                         .size(px(skin::PLATE_SIZE))
                         .rounded(px(skin::PLATE_RADIUS))
                         .bg(plate_bg)
-                        .when(show_border, |d| d.border_1().border_color(active_border))
+                        .when(show_border, |d| {
+                            d.border_1()
+                                .border_color(active_border)
+                                .child(div().absolute().top(px(0.0)).left(px(skin::PLATE_RADIUS)).right(px(skin::PLATE_RADIUS)).h(px(1.0)).bg(active_border_top))
+                        })
                         .when(!wants && !pressed && !(in_front && running), |d| d.hover(move |s| s.bg(hover_bg)))
                         .when(animate, |d| d)
                         .flex()
@@ -1919,6 +1949,47 @@ impl MiddleIsland {
                 .on_scroll(cx.listener(move |me, ev: &ScrollEvent, _, cx| me.item_scrolled(ix, ev, cx)))
                 .into_any_element();
             cells.push(cell);
+        }
+
+        if let Some(ox) = lay.overflow_x {
+            let extra = lay.overflow_apps;
+            cells.push(
+                div()
+                    .id("dock-win11-overflow")
+                    .absolute()
+                    .left(px(ox))
+                    .top(px(cell_top))
+                    .size(px(skin::CELL_SIZE))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .child(
+                        div()
+                            .id("dock-win11-overflow-plate")
+                            .size(px(skin::PLATE_SIZE))
+                            .rounded(px(skin::PLATE_RADIUS))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .hover(move |s| s.bg(hover_bg))
+                            .active(move |s| s.bg(pressed_bg))
+                            .tooltip(move |_, cx| rf_ui::tooltip::text(format!("+{extra}"), cx))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(3.0))
+                                    .child(div().size(px(3.0)).rounded_full().bg(icon_fg))
+                                    .child(div().size(px(3.0)).rounded_full().bg(icon_fg))
+                                    .child(div().size(px(3.0)).rounded_full().bg(icon_fg)),
+                            ),
+                    )
+                    .on_click(|_, _, cx| {
+                        crate::shell::task_view::toggle(cx);
+                    })
+                    .into_any_element(),
+            );
         }
 
         div()

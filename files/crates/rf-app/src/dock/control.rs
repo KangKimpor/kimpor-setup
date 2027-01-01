@@ -41,6 +41,10 @@ pub enum Command {
     ToggleStart,
     /// A test run only (as `ToggleNotifications`): open or close the Quick Settings / control centre panel.
     ToggleControls,
+    /// A test run only (as `ToggleNotifications`): open or close the app right-click menu for the first running app.
+    ToggleMenu,
+    /// A test run only (as `ToggleNotifications`): open or close the hover preview for the first running app.
+    TogglePreview,
     /// "ping", the hello of a second `--dock` launch, or anything unknown: nothing to do.
     Nothing,
 }
@@ -54,6 +58,8 @@ pub fn parse_command(line: &str) -> Command {
         "calendar" if rf_win::toasts::fake_from_env().is_some() => Command::ToggleCalendar,
         "start" if rf_win::toasts::fake_from_env().is_some() => Command::ToggleStart,
         "controls" if rf_win::toasts::fake_from_env().is_some() => Command::ToggleControls,
+        "menu" if rf_win::toasts::fake_from_env().is_some() => Command::ToggleMenu,
+        "preview" if rf_win::toasts::fake_from_env().is_some() => Command::TogglePreview,
         other => rf_win::dock::size_live::parse_message(other).map_or(Command::Nothing, Command::Size),
     }
 }

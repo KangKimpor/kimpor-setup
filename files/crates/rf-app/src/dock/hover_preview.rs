@@ -96,6 +96,8 @@ struct PreviewHost {
     basis: Option<(f32, Rect, i32)>,
     /// Each app's windows in the order they were first seen (`preview::keep_order`): the cards keep their places.
     orders: std::collections::HashMap<String, Vec<isize>>,
+    /// Kept open by the automated test pipe so `start_looking` does not dismiss when the real pointer is elsewhere.
+    test_hold: bool,
 }
 
 impl Global for PreviewHost {}
@@ -115,6 +117,7 @@ fn host_g(cx: &mut App) -> &mut PreviewHost {
             generation: 0,
             basis: None,
             orders: std::collections::HashMap::new(),
+            test_hold: false,
         });
     }
     cx.global_mut::<PreviewHost>()
@@ -195,6 +198,7 @@ fn updated_cards(cards: &[WinRef], before: &[isize], order: &[isize], lookup: im
 /// A button was pressed on an icon.
 pub fn clicked(cx: &mut App) {
     if cx.has_global::<PreviewHost>() {
+        cx.global_mut::<PreviewHost>().test_hold = false;
         feed(Input::Click, cx);
     }
 }
@@ -301,6 +305,26 @@ fn tick(cx: &mut App) {
     let out = cx.global_mut::<PreviewHost>().machine.tick(now);
     act(out, cx);
     rearm(cx);
+}
+
+/// Test-pipe helper: opens the preview immediately for `info` without moving the real pointer.
+pub(super) fn show_for_test(info: IconInfo, cx: &mut App) {
+    let key = info.app.key.clone();
+    let refs = winops::refs(&info.app.windows);
+    let h = host_g(cx);
+    h.machine = Machine::new();
+    h.info = Some(info);
+    h.refs = refs;
+    h.test_hold = true;
+    let now = h.t0.elapsed().as_millis() as u64;
+    let _ = h.machine.input(now, Input::Block(false));
+    let _ = h.machine.input(now, Input::Icon(Some(key.clone())));
+    let _ = h.machine.tick(now + preview::DWELL_MS + 10);
+    let started = Instant::now();
+    cx.spawn(async move |cx| {
+        cx.update(|cx| show_now(key, started, cx));
+    })
+    .detach();
 }
 
 /// Closes the preview now, whatever the pointer is doing.
@@ -422,7 +446,9 @@ fn show_now(key: String, started: Instant, cx: &mut App) {
                 if hidden > 0 { format!(", {hidden} windows not shown") } else { String::new() },
                 if made_now { "; window made for it" } else { "" }
             );
-            start_looking(generation, cx);
+            if !cx.try_global::<PreviewHost>().is_some_and(|h| h.test_hold) {
+                start_looking(generation, cx);
+            }
         });
     })
     .detach();
@@ -725,7 +751,7 @@ impl Render for PreviewView {
         let dark = pal.mix < 0.5;
         let win11 = super::skin::win11();
         let fill = if win11 {
-            super::skin::flyout_fill(dark, rf_win::accent::transparency_enabled()).hsla()
+            super::skin::flyout_fill(dark, super::skin::transparency_enabled()).hsla()
         } else {
             glass_watch::dock_panel_fill(dark, self.popup.as_ref().is_none_or(|g| g.fallback()))
         };

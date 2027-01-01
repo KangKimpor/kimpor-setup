@@ -1581,9 +1581,16 @@ impl CcView {
         let mut it = items.into_iter();
         while let Some(first) = it.next() {
             let mut row = h_flex().flex_shrink_0().gap(px(cc_model::GAP)).child(first);
+            let mut filled = 1usize;
             for _ in 1..per_row {
                 if let Some(next) = it.next() {
                     row = row.child(next);
+                    filled += 1;
+                }
+            }
+            if per_row == 3 {
+                for _ in filled..per_row {
+                    row = row.child(div().flex_1().min_w_0());
                 }
             }
             rows.push(row.into_any_element());
@@ -2521,12 +2528,13 @@ impl Render for CcView {
         let panel_width = grown.map_or(f32::from(window.viewport_size().width), |frame| frame.area[2]).max(0.0);
         let win11 = super::skin::win11();
         let fill = if win11 {
-            super::skin::flyout_fill(dark, rf_win::accent::transparency_enabled()).hsla()
+            super::skin::flyout_fill(dark, super::skin::transparency_enabled()).hsla()
         } else {
             glass_watch::dock_panel_fill(dark, grown.map_or_else(|| self.popup.as_ref().is_none_or(|g| g.fallback()), |g| g.plain))
         };
         let frame = match (self.anim, grown) {
             (_, Some(_)) | (None, None) => geo::Frame { opacity: 1.0, drop_px: 0.0, done: true },
+            (Some((t, opening)), None) if super::skin::win11() => super::skin::flyout_frame(t.elapsed().as_millis() as u32, opening, crate::settings::animations()),
             (Some((t, opening)), None) => geo::frame(t.elapsed().as_millis() as u32, opening, crate::settings::animations()),
         };
         let now = self.now_ms();

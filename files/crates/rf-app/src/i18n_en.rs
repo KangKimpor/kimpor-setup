@@ -4378,6 +4378,20 @@ pub const EN: &[(&str, &str)] = &[
     ("Eflatun", "Magenta"),
     ("Camgöbeği", "Teal"),
     ("Özel renk…", "Custom color…"),
+    // Windows 11 26300 single-page Start menu
+    ("Uygulama, ayar ve belgelerde ara", "Search for apps, settings, and documents"),
+    ("Tümünü göster", "Show all"),
+    ("Daha az göster", "Show less"),
+    ("Görünüm: Kategori", "View: Category"),
+    ("Görünüm: Izgara", "View: Grid"),
+    ("Görünüm: Liste", "View: List"),
+    ("Verimlilik", "Productivity"),
+    ("Geliştirme", "Development"),
+    ("İnternet", "Internet"),
+    ("Medya", "Media"),
+    ("Sistem", "System"),
+    ("Araçlar", "Utilities"),
+    ("Diğer uygulamalar", "Other apps"),
 ];
 
 

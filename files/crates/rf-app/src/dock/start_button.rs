@@ -557,17 +557,17 @@ pub fn logo(frames: [Frame; DIAGONALS], k: f32, scale_factor: f32, light: f32, s
     div().relative().flex_none().size(logical(side as f32)).children(squares).children(caps)
 }
 
-/// The Windows 11 Start logo: four crisp blue squares in a 2 x 2 grid with a 2 px gap and subtle 1 px corners.
-/// Shrinks cleanly on press with no wave or bounce.
+/// The Windows 11 Start logo: four crisp blue squares (23 × 23 dip, 1 px gap, measured from build 26300)
+/// with the exact cyan-to-blue gradient. Shrinks cleanly on press with no wave or bounce.
 pub fn win11_logo(scale_factor: f32, pressed: bool) -> impl IntoElement {
     let s = if scale_factor > 0.0 { scale_factor } else { 1.0 };
     let scale = if pressed { super::skin::PRESS_SCALE } else { 1.0 };
-    let total_dev = (super::skin::ICON_SIZE * scale * s).round().max(12.0);
-    let gap_dev = (2.0 * scale * s).round().max(1.0);
+    let total_dev = (super::skin::START_LOGO_SIZE * scale * s).round().max(12.0);
+    let gap_dev = (1.0 * scale * s).round().max(1.0);
     let sq_dev = ((total_dev - gap_dev) / 2.0).floor().max(4.0);
     let box_dev = 2.0 * sq_dev + gap_dev;
     let logical = move |d: f32| px(d / s);
-    let rad = px((1.0 * scale * s).round().max(1.0) / s);
+    let rad = px((0.75 * scale * s).round().max(0.5) / s);
     let mut squares = Vec::with_capacity(4);
     for i in 0..4usize {
         let (row, col) = (i / 2, i % 2);

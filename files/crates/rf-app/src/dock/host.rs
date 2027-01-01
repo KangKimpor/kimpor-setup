@@ -938,7 +938,7 @@ pub fn island_box(pal: Palette, fallback: bool, size: f32) -> Div {
 /// still turning from one look to the other.
 pub fn frame_palette(glass: &RefCell<IslandGlass>, window: &mut Window) -> (Palette, bool) {
     if super::skin::win11() {
-        let dark = rf_win::accent::system_is_dark();
+        let dark = super::skin::is_dark();
         return (Palette::of(dark), false);
     }
     let now = backdrop::now_ms();
@@ -1140,9 +1140,10 @@ pub fn request_layout(cx: &mut App) {
             dock.geo = Some(geo);
             let drop = side_drop_for(tall, layout::edge_axes(geo.glass(Kind::Left), edge).height(), geo.unit, geo.side_unit, &sq);
             dock.side_drop = drop;
+            let win11 = super::skin::win11();
             for p in &dock.placed {
                 let pl = geo.placement(p.kind);
-                let own = p.kind != Kind::Middle;
+                let own = !win11 && p.kind != Kind::Middle;
                 if own {
                     p.glass.borrow_mut().set_shape(lowered_on_edge(pl.glass_in_window(), drop, edge));
                 }
@@ -1279,12 +1280,9 @@ pub(super) fn backdrop_inputs(cx: &App) -> Option<Vec<super::band_backdrop::MonI
     let host = cx.try_global::<Host>()?;
     if super::skin::win11() {
         let dark = cx.try_global::<Env>().is_none_or(|e| e.dark);
-        let transparent = rf_win::accent::transparency_enabled() && crate::settings::glass_available();
-        let style = if transparent { rf_win::dock::band_backdrop::Style::Blur } else { rf_win::dock::band_backdrop::Style::Solid };
-        let solid_theme = Some((
-            if dark { super::skin::BAR_DARK_RGB } else { super::skin::BAR_LIGHT_RGB },
-            super::skin::bar_top_line_rgb(dark),
-        ));
+        let style = rf_win::dock::band_backdrop::Style::Solid;
+        let fill_rgb = super::skin::bar_fill_rgb(dark, super::skin::accent_on_taskbar(), rf_win::accent::color());
+        let solid_theme = Some((fill_rgb, super::skin::bar_top_line_rgb(dark)));
         let mons = host
             .docks
             .iter()
@@ -1307,7 +1305,7 @@ pub(super) fn backdrop_inputs(cx: &App) -> Option<Vec<super::band_backdrop::MonI
                     read_pending: false,
                     style,
                     dark,
-                    use_glass: transparent,
+                    use_glass: false,
                     edge: DockEdge::Bottom,
                     band,
                     left_glass: Some(band),
@@ -1770,8 +1768,16 @@ fn on_system_event(ev: SystemEvent, cx: &mut App) {
             crate::shell::live::layout_changed(cx);
         }
         SystemEvent::ThemeChanged => {
+            rf_win::dock::win11_settings::refresh();
+            if super::skin::win11() {
+                rf_win::dock::layout::set_win11_align_left(!super::skin::align_center());
+            }
             let scale = cx.try_global::<Env>().map_or(1.0, |e| e.scale);
             publish_env(scale, cx);
+            if super::skin::win11() {
+                request_layout(cx);
+                super::band_backdrop::refresh(cx);
+            }
         }
         SystemEvent::Fullscreen(on) => {
             // Windows says a full-screen program is in front again while a panel or a menu of the dock is open over it (the click
@@ -2080,13 +2086,15 @@ struct Setup {
 }
 
 fn setup_jobs(dock: &Dock, geo: &Geo) -> Vec<Setup> {
+    let win11 = super::skin::win11();
     dock.placed
         .iter()
         .map(|p| {
             let pl = geo.placement(p.kind);
             let unit = if p.kind == Kind::Middle { geo.unit } else { geo.side_unit };
             p.glass.borrow_mut().set_shape(pl.glass_in_window());
-            Setup { job: Job { hwnd: p.hwnd, window: pl.window, parts: Some(rest_parts(&pl, unit)) }, glass: p.glass.clone(), unit }
+            let parts = (!win11).then(|| rest_parts(&pl, unit));
+            Setup { job: Job { hwnd: p.hwnd, window: pl.window, parts }, glass: p.glass.clone(), unit }
         })
         .collect()
 }
@@ -2095,7 +2103,8 @@ fn setup_jobs(dock: &Dock, geo: &Geo) -> Vec<Setup> {
 fn start_windows(setup: Vec<Setup>, dark: bool) {
     let win11 = super::skin::win11();
     for s in &setup {
-        if let Err(e) = island::make_island(s.job.hwnd) {
+        let style_res = if win11 { island::make_popup(s.job.hwnd) } else { island::make_island(s.job.hwnd) };
+        if let Err(e) = style_res {
             log::warn!("dock: island style: {e:#}");
         }
         island::place(s.job.hwnd, s.job.window);
@@ -3263,7 +3272,16 @@ pub fn run(messages: Option<UnboundedReceiver<String>>, cx: &mut App) {
     cx.set_global(env);
 
     let lines = super::right::clock_lines(super::right::clock_seconds_on(cx), cx);
-    let widths = Widths { left: plan::left_width(None), middle: plan::middle_width_at_rest(2, 0), right: plan::right_width(&lines) };
+    let widths = if super::skin::win11() {
+        let show_sd = super::skin::show_desktop_strip();
+        Widths {
+            left: super::skin::left_group_width(true, plan::shown_search(rf_win::dock::monitors::Search::Field)),
+            middle: super::skin::middle_group_width(2, super::skin::show_task_view()),
+            right: super::skin::right_group_width(0.0, 1, true, true, true, super::skin::clock_box_width_for(&lines.time, &lines.date, show_sd), false, show_sd),
+        }
+    } else {
+        Widths { left: plan::left_width(None), middle: plan::middle_width_at_rest(2, 0), right: plan::right_width(&lines) }
+    };
     let geo = geo_for(&monitor, area, widths, size, side_size, prefs.side_tall, prefs.apps_left, prefs.left_centre, prefs.position);
 
     let mut home = Dock {
@@ -3340,6 +3358,33 @@ pub fn run(messages: Option<UnboundedReceiver<String>>, cx: &mut App) {
                 .spawn(async move { rf_win::dock::linkicon::set_own_app_icon(Some(&wanted), false) })
                 .await;
             let _ = cx.update(refresh_apps);
+        })
+        .detach();
+    }
+    // Watch Windows 11's own taskbar settings (SearchboxTaskbarMode, ShowTaskViewButton, TaskbarAl, etc.) read-only.
+    if super::skin::win11() {
+        let (os_tx, mut os_rx) = futures::channel::mpsc::unbounded::<()>();
+        rf_win::dock::win11_settings::watch(move |_| {
+            let _ = os_tx.unbounded_send(());
+        });
+        cx.spawn(async move |cx| {
+            use futures::StreamExt;
+            while os_rx.next().await.is_some() {
+                let _ = cx.update(|cx| {
+                    if !super::skin::win11() {
+                        return;
+                    }
+                    rf_win::dock::layout::set_win11_align_left(!super::skin::align_center());
+                    let scale = cx.try_global::<Env>().map_or(1.0, |e| e.scale);
+                    publish_env(scale, cx);
+                    if let Some(right) = cx.try_global::<Host>().and_then(|h| h.home().right.clone()) {
+                        right.update(cx, |r, cx| r.clock_setting_changed(cx));
+                    }
+                    request_layout(cx);
+                    super::band_backdrop::refresh(cx);
+                    cx.refresh_windows();
+                });
+            }
         })
         .detach();
     }
@@ -3488,6 +3533,27 @@ pub fn run(messages: Option<UnboundedReceiver<String>>, cx: &mut App) {
                     Command::ToggleCalendar => cx.update(|cx| super::panel::toggle_calendar_on(MonId::HOME, cx)),
                     Command::ToggleStart => cx.update(|cx| super::panel::toggle_start_on(MonId::HOME, cx)),
                     Command::ToggleControls => cx.update(|cx| super::panel::toggle_control_centre_on(MonId::HOME, cx)),
+                    Command::ToggleMenu => cx.update(|cx| {
+                        if super::app_menu::is_open(cx) {
+                            super::app_menu::close(rf_win::dock::panel::CloseCause::Button, cx);
+                        } else if let Some(mid) = middle_island_on(MonId::HOME, cx) {
+                            if let Some((app, icon, _, anchor_x, glass)) = mid.read(cx).first_app_for_test(cx) {
+                                super::app_menu::open(super::app_menu::MenuRequest { app, icon, anchor_x, glass }, cx);
+                            }
+                        }
+                    }),
+                    Command::TogglePreview => cx.update(|cx| {
+                        if super::hover_preview::is_shown(cx) {
+                            super::hover_preview::clicked(cx);
+                        } else if let Some(mid) = middle_island_on(MonId::HOME, cx) {
+                            if let Some((app, icon, icon_small, anchor_x, glass)) = mid.read(cx).first_app_for_test(cx) {
+                                super::hover_preview::show_for_test(
+                                    super::hover_preview::IconInfo { app, icon, icon_small, anchor_x, reach: 0.0, glass },
+                                    cx,
+                                );
+                            }
+                        }
+                    }),
                     Command::Size(m) => cx.update(|cx| on_size_message(m, cx)),
                     Command::Nothing => {}
                 }
