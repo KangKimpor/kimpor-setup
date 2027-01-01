@@ -409,7 +409,6 @@ pub(crate) const WORDS: &[(&str, &str)] = &[
     ("Hızlı dosya işlemleri", "copy move speed slow stuck engine kopyala taşı hız yavaş takılıyor motor"),
     ("Başka programlardan açılan klasörler şurada açılsın", "new tab new window separate windows open folder tabs explorer win+e double click desktop yeni sekme yeni pencere ayrı pencere klasör aç sekmeler masaüstü disable tabs no tabs virtual desktop open in new window sekmesiz"),
     ("Klasörler, Win+E ve Dosya Gezgini rustyfiles'ta açılsın", "default file explorer win+e replace explorer open folders varsayılan dosya gezgini explorer yerine default explorer instead of explorer hijack file explorer opens win+r disable file explorer explorer.exe varsayılan dosya yöneticisi"),
-    ("Explorer pencereleri rustyfiles'a taşınsın", "file explorer windows replace explorer catch dosya gezgini explorer yerine open folders file explorer opens"),
     ("Pencere kapatılınca arka planda çalışmaya devam et", "background tray fast start win+e speed arka plan tepsi hızlı açılış"),
     ("Windows başladığında rustyfiles'ı aç", "startup autostart boot sign in başlangıç otomatik başlat açılış"),
     ("Oturum açıldığında rustyfiles'ı aç", "startup autostart boot sign in login başlangıç otomatik başlat açılış"),
@@ -484,7 +483,6 @@ const OLD_NAMES: &[(&str, &[&str])] = &[
     ("Güncelleme kanalı", &["Take beta versions too"]),
     ("Programların tepsi simgeleri Dock'ta", &["Let Kimpor's Files collect tray icons too"]),
     ("Alt+Tab rustyfiles'ın pencere değiştiricisini açsın", &["Alt+Tab opens Kimpor's Files' window switcher (experimental)"]),
-    ("Explorer pencereleri rustyfiles'a taşınsın", &["Catch Explorer windows", "Explorer windows other programs open", "Folder windows opened in File Explorer", "Explorer'da açılan klasör pencereleri"]),
     ("Klasörler, Win+E ve Dosya Gezgini rustyfiles'ta açılsın", &["Make Kimpor's Files the default file manager", "Default file manager (experimental)", "Folders and Win+E open in Kimpor's Files", "Set as default file manager", "Varsayılan dosya yöneticisi olarak ayarla"]),
     ("Win+V ile rustyfiles pano geçmişini aç", &["Own clipboard history (experimental)"]),
     ("rustyfiles masaüstü (duvar kâğıdı ve simgeler)", &["Use Windows' own desktop", "Windows'un kendi masaüstünü kullan"]),
@@ -633,7 +631,6 @@ const POPULAR: &[&str] = &[
     "Menü arka planı",
     "Dock boyutu",
     "Animasyonlar",
-    "Explorer pencereleri rustyfiles'a taşınsın",
 ];
 
 /// The tables' titles, fields and switches by the title as drawn now (in whatever language is active).
@@ -1114,7 +1111,7 @@ mod tests {
             // (as it was typed, capitals kept)
             assert_eq!(search(docs, "OBS")[0].why, Why::Word("OBS".into()));
             // typos still find their setting somewhere
-            for (q, want) in [("transparancy", "Dock saydamlığı"), ("explroer", "Explorer pencereleri rustyfiles'a taşınsın")] {
+            for (q, want) in [("transparancy", "Dock saydamlığı"), ("explroer", "Klasörler, Win+E ve Dosya Gezgini rustyfiles'ta açılsın")] {
                 assert!(search(docs, q).iter().any(|h| docs[h.index].title == t(want)), "{q:?}");
             }
             // Alt+Tab has its own switch since M28 (design 6.1): it comes first, and its page's rows are near the top

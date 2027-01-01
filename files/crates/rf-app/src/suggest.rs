@@ -13,8 +13,6 @@ const DAY_MS: i64 = 24 * 3600 * 1000;
 pub enum Tip {
     /// Win+E and the desktop's folders still open Explorer.
     FileManager,
-    /// Folders open here, but the Explorer windows other programs open do not.
-    CatchExplorer,
     /// An archive was browsed here: Windows' default app for archives can be rustyfiles too.
     Archives,
     /// After some days of use: the Dock.
@@ -25,12 +23,11 @@ pub enum Tip {
 }
 
 impl Tip {
-    pub const ALL: [Tip; 5] = [Tip::FileManager, Tip::CatchExplorer, Tip::Archives, Tip::Dock, Tip::Background];
+    pub const ALL: [Tip; 4] = [Tip::FileManager, Tip::Archives, Tip::Dock, Tip::Background];
 
     pub fn key(self) -> &'static str {
         match self {
             Tip::FileManager => "file-manager",
-            Tip::CatchExplorer => "catch-explorer",
             Tip::Archives => "archives",
             Tip::Dock => "dock",
             Tip::Background => "background",
@@ -59,8 +56,6 @@ fn settled(t: Tip, s: &Settings, f: &Facts) -> bool {
     s.tips_done.iter().any(|d| d == t.key())
         || match t {
             Tip::FileManager => f.file_manager,
-            // Explorer-window interception is intentionally disabled in Kimpor's Files.
-            Tip::CatchExplorer => true,
             Tip::Archives => s.quick_setup_clicked.iter().any(|k| k == "archives"),
             // Kimpor's Dock already owns the dock, taskbar, top bar, launcher, and Alt+Tab.
             Tip::Dock => true,
@@ -92,7 +87,7 @@ pub fn due(s: &Settings, f: &Facts) -> Option<Tip> {
     let days = (f.now_ms - s.first_start_ms) / DAY_MS;
     let after = |t: Tip, d: i64| (days >= d && !settled(t, s, f)).then_some(t);
     if f.file_manager {
-        after(Tip::CatchExplorer, 2)
+        None
     } else {
         after(Tip::FileManager, 2)
     }
@@ -232,7 +227,7 @@ mod tests {
         assert_eq!(due(&used_for(0, 3), &at(NOW)), None, "a new install has Quick setup, no tip");
         assert_eq!(due(&used_for(2, 5), &at(NOW)), Some(Tip::FileManager));
         let f = Facts { file_manager: true, ..at(NOW) };
-        assert_eq!(due(&used_for(2, 5), &f), None, "catch-explorer and dock tips are silenced in Kimpor's Files");
+        assert_eq!(due(&used_for(2, 5), &f), None, "dock tip is silenced in Kimpor's Files");
         let s = used_for(3, 12);
         assert_eq!(due(&s, &f), None, "dock tip is silenced in Kimpor's Files");
     }
@@ -289,7 +284,6 @@ use crate::theme::{self, Palette};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Item {
     FileManager,
-    CatchExplorer,
     Dock,
     Glass,
     Archives,
@@ -298,10 +292,9 @@ enum Item {
     StartWithWindows,
 }
 
-const ITEMS: [Item; 8] = [
+const ITEMS: [Item; 7] = [
     Item::Dock,
     Item::FileManager,
-    Item::CatchExplorer,
     Item::Glass,
     Item::Archives,
     Item::Dialogs,
@@ -361,11 +354,6 @@ impl Item {
                 t!("Klasörler rustyfiles'ta açılsın"),
                 t!("Win+E, masaüstündeki klasörler ve diğer programların \"Klasörde göster\" komutu"),
             ),
-            Item::CatchExplorer => (
-                L::ExternalLink,
-                t!("Explorer pencerelerini yakala"),
-                t!("Explorer'da açılan bir klasör, onu kim açmış olursa olsun rustyfiles'ta açılır"),
-            ),
             Item::Dock => (L::PanelBottom, t!("Kimpor's Dock"), crate::i18n::tx("Masaüstünde Dock, uygulama başlatıcı ve üst çubuk", "The Dock, app launcher and top bar on your desktop")),
             Item::Glass => (L::Sparkles, "HyperGlass", t!("Pencerelerin arkası cam gibi buzlu görünür")),
             Item::Archives => (
@@ -388,7 +376,7 @@ impl Item {
             Item::Dialogs => tx("Diğer programlar dosyayı burada seçer", "Other apps pick their files here"),
             Item::Background => tx("Pencere kapandıktan sonra klasörler daha hızlı açılır", "Folders open faster after the window closes"),
             Item::StartWithWindows => tx("Oturum açtığınızda hazır olur", "Ready when you sign in"),
-            Item::Dock | Item::Glass | Item::CatchExplorer => self.texts().2,
+            Item::Dock | Item::Glass => self.texts().2,
         }
     }
 
@@ -396,7 +384,7 @@ impl Item {
     fn tile(self) -> &'static str {
         match self {
             Item::Dock => include_str!("../assets/setup/dock.svg"),
-            Item::FileManager | Item::CatchExplorer => include_str!("../assets/settings/files.svg"),
+            Item::FileManager => include_str!("../assets/settings/files.svg"),
             Item::Glass => include_str!("../assets/setup/glass.svg"),
             Item::Archives => include_str!("../assets/setup/archives.svg"),
             Item::Dialogs => include_str!("../assets/setup/dialogs.svg"),
@@ -425,7 +413,6 @@ impl Item {
             return false;
         }
         match self {
-            Item::CatchExplorer => false,
             // (the Dock is inside the finished program only: a build without it has nothing to start)
             Item::Dock => cfg!(all(windows, kimpor_dock_embedded)),
             Item::Dialogs => n.has_dialog_dll || n.dialogs,
@@ -436,7 +423,6 @@ impl Item {
     fn is_on(self, s: &Settings, n: &Now) -> bool {
         match self {
             Item::FileManager => n.file_manager,
-            Item::CatchExplorer => s.catch_explorer_windows,
             Item::Dock => s.kimpor_dock_enabled,
             Item::Glass => s.backdrop == BackdropPref::Glass,
             Item::Archives => s.quick_setup_clicked.iter().any(|k| k == "archives"),
@@ -479,7 +465,6 @@ fn turn(item: Item, on: bool, cx: &mut App) {
                 let _ = done.recv();
             });
         }
-        Item::CatchExplorer => settings::update(cx, |s| s.catch_explorer_windows = on),
         Item::Dock => settings::update(cx, |s| s.kimpor_dock_enabled = on),
         Item::Glass => settings::update(cx, |s| {
             s.backdrop = if on {
@@ -808,11 +793,6 @@ impl Tip {
     fn texts(self) -> (L, &'static str, &'static str) {
         match self {
             Tip::FileManager => (L::AppWindow, t!("Win+E ve masaüstündeki klasörler hâlâ Explorer'ı açıyor. rustyfiles'ta açılsınlar mı?"), t!("Aç")),
-            Tip::CatchExplorer => (
-                L::ExternalLink,
-                t!("Bazı programlar Explorer'ı kendileri açıyor. O pencereler de rustyfiles'ta açılsın mı?"),
-                t!("Aç"),
-            ),
             Tip::Archives => (
                 L::FileArchive,
                 t!("Arşivler çift tıklayınca da rustyfiles'ta açılabilir: Windows'un sayfasında rustyfiles'ı seçin."),
@@ -830,7 +810,6 @@ impl Tip {
     fn take(self, window: &mut Window, cx: &mut App) {
         match self {
             Tip::FileManager => turn_asked(Item::FileManager, true, window, cx),
-            Tip::CatchExplorer => turn(Item::CatchExplorer, true, cx),
             Tip::Archives => turn(Item::Archives, true, cx),
             Tip::Dock => turn(Item::Dock, true, cx),
             Tip::Background => turn(Item::Background, true, cx),
