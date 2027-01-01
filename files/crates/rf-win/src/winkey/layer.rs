@@ -2840,6 +2840,7 @@ mod tests {
 
     #[test]
     fn bare_print_screen_starts_snip_only_without_explorer_and_when_not_left() {
+        use crate::winkey::Combo;
         // Beside Explorer: passes untouched.
         let mut beside = rig();
         beside.shared.set_combos(false);
@@ -2875,6 +2876,7 @@ mod tests {
 
     #[test]
     fn win_arrows_and_shell_keys_are_swallowed_only_without_explorer() {
+        use crate::shellhost::input_panel::View;
         use crate::winkey::Combo;
         let cases = [
             (VK_LEFT, 0x4B, Combo::SnapLeft),
