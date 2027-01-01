@@ -395,6 +395,10 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
         }
         WM_MOUSEWHEEL | WM_MOUSEHWHEEL => push(Event::Wheel(id, (wp.0 >> 16) as i16 as f32 / 120.0)),
         WM_KEYDOWN => push(Event::Key(id, wp.0 as u16)),
+        WM_SYSKEYDOWN if id == Id::Bar && wp.0 as u16 == VK_F10.0 => {
+            push(Event::Key(id, wp.0 as u16));
+            return LRESULT(0);
+        }
         // Characters outside the basic plane come in halves.
         WM_CHAR => {
             static HIGH: AtomicU32 = AtomicU32::new(0);

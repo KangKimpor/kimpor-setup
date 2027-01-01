@@ -5,7 +5,7 @@
 
 use std::io::{self, Read, Write};
 
-pub const PROTOCOL_VERSION: u32 = 1;
+pub const PROTOCOL_VERSION: u32 = 2;
 pub const MAX_FRAME_LEN: usize = 16 * 1024 * 1024;
 pub const MAX_TRAY_ICONS: usize = 512;
 pub const MAX_WINDOWS: usize = 1024;
@@ -103,6 +103,8 @@ pub enum KeyAction {
     VolumeUp,
     VolumeDown,
     VolumeMute,
+    FocusTray,
+    SwitchClose,
 }
 
 /// One top-level window on the current virtual desktop.
@@ -400,6 +402,8 @@ impl HostMsg {
                     KeyAction::VolumeUp => w.u8(9),
                     KeyAction::VolumeDown => w.u8(10),
                     KeyAction::VolumeMute => w.u8(11),
+                    KeyAction::FocusTray => w.u8(12),
+                    KeyAction::SwitchClose => w.u8(13),
                 }
                 w.finish()
             }
@@ -459,6 +463,8 @@ impl HostMsg {
                     9 => KeyAction::VolumeUp,
                     10 => KeyAction::VolumeDown,
                     11 => KeyAction::VolumeMute,
+                    12 => KeyAction::FocusTray,
+                    13 => KeyAction::SwitchClose,
                     v => return Err(ProtoError::InvalidEnum(v)),
                 };
                 HostMsg::KeyAction(kind)
@@ -711,6 +717,8 @@ mod tests {
             HostMsg::KeyAction(KeyAction::VolumeUp),
             HostMsg::KeyAction(KeyAction::VolumeDown),
             HostMsg::KeyAction(KeyAction::VolumeMute),
+            HostMsg::KeyAction(KeyAction::FocusTray),
+            HostMsg::KeyAction(KeyAction::SwitchClose),
             HostMsg::Windows {
                 list: vec![WindowEntry {
                     hwnd: 0x123456,
