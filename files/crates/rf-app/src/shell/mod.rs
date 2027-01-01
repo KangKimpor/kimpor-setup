@@ -32,7 +32,6 @@ pub mod task_view;
 pub mod theme;
 pub mod timing;
 pub mod switcher;
-pub mod task_view;
 pub mod trayhost;
 pub mod taskbar_hide;
 
