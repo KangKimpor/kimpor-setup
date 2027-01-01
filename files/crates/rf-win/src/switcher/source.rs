@@ -93,7 +93,8 @@ fn class_of(h: HWND) -> String {
 
 fn facts_of(h: HWND) -> WindowFacts {
     let raw = h.0 as isize;
-    let visible = unsafe { IsWindowVisible(h) }.as_bool();
+    let vdesk_hidden = crate::vdesk::is_hidden(raw);
+    let visible = unsafe { IsWindowVisible(h) }.as_bool() || vdesk_hidden;
     let ex_style = unsafe { GetWindowLongPtrW(h, GWL_EXSTYLE) } as u32;
     let root = unsafe { GetAncestor(h, GA_ROOTOWNER) };
     let popup = unsafe { GetLastActivePopup(h) };
@@ -110,7 +111,7 @@ fn facts_of(h: HWND) -> WindowFacts {
         return f;
     }
     f.off_taskbar = crate::tasklist::off_taskbar(raw);
-    f.cloak = cloak_bits(h);
+    f.cloak = if vdesk_hidden { super::rules::CLOAKED_SHELL } else { cloak_bits(h) };
     f.minimized = unsafe { IsIconic(h) }.as_bool();
     f.class = class_of(h);
     f.title = title_of(h);
@@ -170,10 +171,24 @@ pub fn desktops(hwnds: Vec<isize>, route: ComRoute) -> HashMap<isize, Desktop> {
     if hwnds.is_empty() {
         return HashMap::new();
     }
-    match route {
-        ComRoute::CallingThread => ask_desktops(&hwnds),
-        ComRoute::OwnThread => crate::sta::call_desktops(DESKTOP_LIMIT, move || ask_desktops(&hwnds)).unwrap_or_default(),
+    let mut out = HashMap::new();
+    let mut ask = Vec::new();
+    for h in hwnds {
+        if crate::vdesk::is_hidden(h) {
+            out.insert(h, Desktop::Other);
+        } else {
+            ask.push(h);
+        }
     }
+    if ask.is_empty() {
+        return out;
+    }
+    let rest = match route {
+        ComRoute::CallingThread => ask_desktops(&ask),
+        ComRoute::OwnThread => crate::sta::call_desktops(DESKTOP_LIMIT, move || ask_desktops(&ask)).unwrap_or_default(),
+    };
+    out.extend(rest);
+    out
 }
 
 // ---------------------------------------------------------------- the monitor

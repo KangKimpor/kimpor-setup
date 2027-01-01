@@ -76,7 +76,10 @@ by the skin and not by the saved `dock_*` settings, so the macOS-like island set
 | Right side | chevron for hidden icons, tray icons 16, language, one button for network + volume + battery, clock in two lines 12 px right-aligned, bell |
 | Font | Segoe UI Variable Text |
 
-- **Start**: 640 wide, 24 above the bar, radius 8: search field, *Pinned* (6 columns, "All"), *Recommended*, footer with the user and power.
+The measure of all of this is the real thing: `docs/native/windows-11-taskbar-and-start.md` has the user's own taskbar and Start, measured. Where it differs
+from this table, it is right. The bar follows Windows' own taskbar settings (search box, Task View, alignment, seconds). No blue outlines anywhere, in either look.
+
+- **Start**: 641 wide, 12 above the bar, radius 8, one scrolling page: search field, *Pinned* (6 columns), *Recommended*, *All* (category, grid, list), footer with the user and power.
 - **Quick Settings**: 360 wide, bottom right, 12 from the edges: tiles 3 per row, brightness, volume, battery, settings button.
 - **Clock / bell**: notifications above, calendar under it, as Windows 11.
 - App right-click menu (jump list, pin, close), hover previews (live, with close), drag to reorder, middle click for a new window, tooltips, badges,

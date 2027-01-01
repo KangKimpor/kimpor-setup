@@ -429,7 +429,7 @@ pub(crate) const WORDS: &[(&str, &str)] = &[
     ("Orta ada yan adalar kadar alçak olsun", "grow growing bigger zoom low keep it small büyüme küçük kalsın"),
     ("Güncellemeleri kendiliğinden denetle ve indir", "never check stop update notifications updates güncelleme denetleme"),
     ("HyperIsland: ses, medya ve aygıtlar için açılan ada (deneysel)", "media pop up popup dynamic island notch music island now playing pill island volume popup osd medya ada ses penceresi"),
-    ("rustyfiles nasıl çalışsın", "default file manager default explorer replace explorer instead of explorer hijack win+e win+r open folders use explorer again disable file explorer give explorer back explorer.exe varsayılan dosya yöneticisi dosya gezgini explorer yerine gezgini geri getir"),
+    ("Windows Gezgini'nin yerini al", "default file manager default explorer replace explorer instead of explorer hijack win+e win+r open folders use explorer again disable file explorer give explorer back explorer.exe varsayılan dosya yöneticisi dosya gezgini explorer yerine gezgini geri getir"),
     ("Dock için ekranda yer ayır", "windows under the dock reserve room space maximized one bar"),
     ("Dock tarzı", "one bar merged fused unify islands single bar solid taskbar like windows taskbar everything together tek çubuk birleşik"),
     ("Görev çubuğu düzeni", "center centre centered middle windows 11 style like win11 start in the middle search in the middle align ortala ortada windows 11 gibi apps left like windows 10 taskbar layout"),
@@ -576,7 +576,7 @@ const PHRASES: &[(&str, &[&str], &str)] = &[
     ("Simge büyütme", &["animations magnify", "animation dock", "no magnify"], "Animasyonlar ayarı yalnızca yumuşak geçişleri kaldırır; büyümeyi durdurmak için burada Kapalı'yı seçin."),
     ("Dock için ekranda yer ayır", &["one bar does not work", "one bar not working", "islands come back"], "Tek çubuk için “Dock için ekranda yer ayır” açık olmalı; otomatik gizleme açık kalabilir."),
     ("Klasörler, Win+E ve Dosya Gezgini rustyfiles'ta açılsın", &["folders open in explorer", "explorer opens instead", "win+e opens this pc", "replace file explorer", "default manager", "default file manager", "disable file explorer"], "Klasörler ve Win+E rustyfiles'ta açılır."),
-    ("rustyfiles nasıl çalışsın", &["i want file explorer back", "disable rustyfiles explorer", "use the default explorer", "explorer back"], "“Explorer'ın yanında” seçeneğini seçin."),
+    ("Windows Gezgini'nin yerini al", &["i want file explorer back", "disable rustyfiles explorer", "use the default explorer", "explorer back"], "Kapatın; Windows Gezgini bir sonraki oturum açışınızda geri gelir."),
     ("Windows başladığında rustyfiles'ı aç", &["stop opening", "opens when windows starts", "starts with windows"], "“Windows başladığında rustyfiles'ı aç” ayarını kapatın."),
     ("Hareketli duvar kâğıtlarıyla çalış (Wallpaper Engine, Lively)", &["wallpaper engine not working", "duplicate desktop icons", "black desktop"], ""),
     ("Windows tuşu rustyfiles Başlat'ını açsın", &["two start menus", "windows start menu opens"], ""),
@@ -605,7 +605,7 @@ const PHRASES: &[(&str, &[&str], &str)] = &[
 
 /// The settings people ask about most (faq-discord section 1, in its order): among equals, the first gets 30 points, the last 1.
 const POPULAR: &[&str] = &[
-    "rustyfiles nasıl çalışsın",
+    "Windows Gezgini'nin yerini al",
     "Klasörler, Win+E ve Dosya Gezgini rustyfiles'ta açılsın",
     "Pencere arka planı",
     "Düz Dock (camsız)",
@@ -971,7 +971,7 @@ mod tests {
         ("Kar tanesi boyutu", Sub::GeneralSeasonal),
         ("Düşme hızı", Sub::GeneralSeasonal),
         ("Yana salınım", Sub::GeneralSeasonal),
-        ("rustyfiles nasıl çalışsın", Sub::WindowsExplorer),
+        ("Windows Gezgini'nin yerini al", Sub::WindowsExplorer),
         ("Windows başladığında rustyfiles'ı aç", Sub::WindowsStartup),
         ("Oturum açıldığında rustyfiles'ı aç", Sub::WindowsStartup),
         ("Ayarları dışa aktar", Sub::GeneralBackup),
@@ -984,7 +984,7 @@ mod tests {
     ];
 
     /// The source of the pages that draw the rows of [`DRAWN_WITH_CX`].
-    const PAGES_SOURCE: &[&str] = &[include_str!("settings_view.rs")];
+    const PAGES_SOURCE: &[&str] = &[include_str!("settings_view.rs"), include_str!("settings_simple.rs")];
 
     /// Every key the search's tables use names a setting the pages draw today (design 5.2 #7: "every key is an existing setting"):
     /// a `LABELS` title, a Dock or desktop entry's title, or one of [`DRAWN_WITH_CX`]; and every sentence shown under a result has
@@ -1073,7 +1073,7 @@ mod tests {
             ("dock bigger", "Dock boyutu"),
             ("center start", "Görev çubuğu düzeni"),
             ("default file manager", "Klasörler, Win+E ve Dosya Gezgini rustyfiles'ta açılsın"),
-            ("give explorer back", "rustyfiles nasıl çalışsın"),
+            ("give explorer back", "Windows Gezgini'nin yerini al"),
             ("take beta versions too", "Güncelleme kanalı"),
             ("autohdie", "Dock'u otomatik gizle"),
             ("zero growth", "Pencere büyütülünce Dock küçülsün"),

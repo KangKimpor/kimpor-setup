@@ -237,13 +237,24 @@ fn on_other_desktops() -> Vec<isize> {
     unsafe {
         let _ = EnumWindows(Some(each), LPARAM(&mut cloaked as *mut Vec<isize> as isize));
     }
-    desktops(cloaked, ComRoute::OwnThread).into_iter().filter(|(_, d)| *d == Desktop::Other).map(|(h, _)| h).collect()
+    let mut out: Vec<isize> = desktops(cloaked, ComRoute::OwnThread).into_iter().filter(|(_, d)| *d == Desktop::Other).map(|(h, _)| h).collect();
+    // Include windows hidden by our own virtual desktop service (shell mode).
+    for h in crate::vdesk::hidden_hwnds() {
+        if !out.contains(&h) {
+            out.push(h);
+        }
+    }
+    out
 }
 
-/// `elsewhere`: the windows that are tasks although they are cloaked ([`on_other_desktops`]).
+/// `elsewhere`: the windows that are tasks although they are cloaked or hidden by `vdesk` ([`on_other_desktops`]).
 fn task_of(h: HWND, elsewhere: &[isize]) -> Option<Task> {
     unsafe {
-        if !IsWindowVisible(h).as_bool() || !top_level(h) || !task_candidate(h, elsewhere) {
+        let vdesk_hidden = crate::vdesk::is_hidden(h.0 as isize);
+        if vdesk_hidden && !elsewhere.contains(&(h.0 as isize)) {
+            return None;
+        }
+        if (!IsWindowVisible(h).as_bool() && !vdesk_hidden) || !top_level(h) || !task_candidate(h, elsewhere) {
             return None;
         }
         let mut r = RECT::default();
@@ -340,7 +351,16 @@ pub fn tasks_on(all_desktops: bool) -> Vec<Task> {
     unsafe {
         let _ = EnumWindows(Some(each), LPARAM(&mut walk as *mut Walk as isize));
     }
-    let Walk { elsewhere, out } = walk;
+    let Walk { elsewhere, mut out } = walk;
+    if all_desktops {
+        for &h in &elsewhere {
+            if !out.iter().any(|t| t.hwnd == h)
+                && let Some(t) = task_of(HWND(h as *mut _), &elsewhere)
+            {
+                out.push(t);
+            }
+        }
+    }
     // The windows seen before, and the one in front, that the enumeration did not give: still tasks while they pass the same rules.
     // WHY (issue 60): a game behind Easy Anti-Cheat showed in the dock only while it had the focus, and left it about a minute after;
     // its reporter found that EnumWindows from another program does not return the game's window at all, though it is on screen and

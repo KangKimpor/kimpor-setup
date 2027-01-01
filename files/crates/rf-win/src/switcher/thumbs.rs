@@ -140,6 +140,15 @@ impl<A: ThumbApi> ThumbSet<A> {
         self.registered.len()
     }
 
+    /// Moves registered thumbnail `index` to fit inside `boxr` (for open/close glide animations).
+    pub fn move_in(&mut self, index: usize, boxr: Rect) {
+        let Some(&thumb) = self.registered.get(index) else { return };
+        let size = self.api.source_size(thumb).unwrap_or((0, 0));
+        let at = fit_picture(size, boxr);
+        let sent = Rect::new(at.left + self.origin.0, at.top + self.origin.1, at.right + self.origin.0, at.bottom + self.origin.1);
+        let _ = self.api.place(thumb, sent);
+    }
+
     /// Unregisters every picture. The switcher calls it when it closes; dropping the set does the same.
     pub fn clear(&mut self) {
         for t in self.registered.drain(..) {
