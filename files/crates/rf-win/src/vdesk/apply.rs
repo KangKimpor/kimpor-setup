@@ -1,45 +1,37 @@
 //! Applying virtual desktop hide/show changes to windows without blocking on hung programs.
 //!
 //! All Win32 calls sit behind [`WindowOps`] so identity verification, window-property markers,
-//! bounded `IsWindowVisible` checks, late-hide recovery, family handling, and owner-before-dialog
-//! ordering are tested thoroughly with a fake.
+//! unreadable identity handling, bounded `IsWindowVisible` checks, late-hide recovery, family
+//! rollback, and owner-before-dialog ordering are tested with a fake.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use super::journal::HiddenEntry;
+use super::journal::{HiddenEntry, IdentityCheck, LiveIdentity, check_identity};
 
 /// Bounded wait step and attempt count when checking `IsWindowVisible` after `ShowWindowAsync`.
 pub const VERIFY_STEP: Duration = Duration::from_millis(25);
-pub const VERIFY_TRIES: usize = 12;
+pub const VERIFY_BUDGET: Duration = Duration::from_millis(300);
 /// Short extra delay in recovery to catch asynchronous hide requests that landed late.
 pub const LATE_HIDE_DELAY: Duration = Duration::from_millis(150);
 
-/// Full identity of a window: handle reuse is caught even within the same process by `marker`
-/// (a random value written via `SetPropW` before hiding).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct WindowIdentity {
-    pub pid: u32,
-    /// Process creation time in FILETIME ticks (0 = unavailable -> cannot safely hide).
-    pub start: u64,
-    pub session_id: u32,
-    pub class: String,
-}
-
-impl WindowIdentity {
-    /// True when the window has enough identity to be safely recorded and recovered.
-    pub fn is_complete(&self) -> bool {
-        self.pid != 0 && self.start != 0 && !self.class.is_empty()
-    }
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RestoreResult {
-    /// Identity + marker matched, `ShowWindowAsync` succeeded, and the window is confirmed visible.
+    /// Show was queued after the last hide and the window was confirmed visible (marker cleared).
     Shown,
-    /// Window is gone or its pid/start/session/class/marker no longer matches: forgotten, never shown.
+    /// Window is confirmed gone or confirmed another window (all readable fields differ).
     Forgotten,
-    /// Identity matched, but showing failed or the window is not yet confirmed visible: keep in journal.
+    /// Identity unreadable, show refused, or not yet confirmed visible: keep entry & marker.
     Unresolved,
+}
+
+/// Returns true when `live` has every field needed to safely record and hide a window.
+pub fn is_complete_identity(live: &LiveIdentity) -> bool {
+    live.exists
+        && live.pid.is_some_and(|p| p != 0)
+        && live.start.is_some_and(|s| s != 0)
+        && live.session_id.is_some()
+        && live.class.as_deref().is_some_and(|c| !c.is_empty())
+        && !live.marker_unreadable
 }
 
 /// The window operations the service needs. Faked in tests.
@@ -48,15 +40,14 @@ pub trait WindowOps {
     fn is_visible(&self, hwnd: isize) -> bool;
     fn is_minimized(&self, hwnd: isize) -> bool;
     fn is_topmost(&self, hwnd: isize) -> bool;
-    fn identity(&self, hwnd: isize) -> Option<WindowIdentity>;
-    fn get_marker(&self, hwnd: isize) -> Option<u64>;
+    /// Reads full live window identity using `Option` fields so unreadable != mismatched.
+    fn identity(&self, hwnd: isize) -> LiveIdentity;
     fn set_marker(&mut self, hwnd: isize, marker: u64) -> bool;
     fn clear_marker(&mut self, hwnd: isize);
     fn owner_of(&self, hwnd: isize) -> Option<isize>;
     /// Last enabled visible popup for activation (never activates a disabled owner behind a modal dialog).
     fn last_enabled_popup(&self, hwnd: isize) -> isize;
     fn is_foreground(&self, hwnd: isize) -> bool;
-    /// Whether this window is a regular top-level app window we may manage.
     /// Excludes shell/Dock/desktop windows, hosted child windows, hidden helpers, and app-cloaked windows.
     fn is_managed(&self, hwnd: isize) -> bool;
     fn enum_windows(&self) -> Vec<isize>;
@@ -65,45 +56,38 @@ pub trait WindowOps {
     fn activate(&mut self, hwnd: isize) -> bool;
     fn activate_desktop(&mut self);
     fn sleep(&mut self, d: Duration);
+    fn now(&self) -> Instant {
+        Instant::now()
+    }
 }
 
-/// Verifies every identity field **and** the window-property marker.
-pub fn matches_entry(entry: &HiddenEntry, now: &WindowIdentity, live_marker: Option<u64>) -> bool {
-    now.pid == entry.pid
-        && now.start == entry.start
-        && now.session_id == entry.session_id
-        && now.class == entry.class
-        && entry.marker != 0
-        && live_marker == Some(entry.marker)
-}
-
-/// Waits briefly (bounded) until `ops.is_visible(hwnd) == want`.
+/// Waits briefly (bounded by [`VERIFY_BUDGET`]) until `ops.is_visible(hwnd) == want`.
 pub fn wait_visible<O: WindowOps>(ops: &mut O, hwnd: isize, want: bool) -> bool {
-    for _ in 0..VERIFY_TRIES {
+    let deadline = ops.now() + VERIFY_BUDGET;
+    loop {
         if !ops.exists(hwnd) {
             return !want;
         }
         if ops.is_visible(hwnd) == want {
             return true;
         }
-        ops.sleep(VERIFY_STEP);
+        if ops.now() >= deadline {
+            return false;
+        }
+        let left = deadline.saturating_duration_since(ops.now());
+        ops.sleep(VERIFY_STEP.min(left));
     }
-    ops.exists(hwnd) && ops.is_visible(hwnd) == want
 }
 
-/// Checks full identity + marker before showing `entry`. Confirms visibility with a bounded wait.
-/// Removes the marker only after the window is confirmed visible.
+/// Single-entry check/show following Rules 1 & 2:
+/// - `Unreadable` keeps the entry (never dropped).
+/// - `Match` ALWAYS queues `show_async`, even if `is_visible` is currently true!
 pub fn restore_entry<O: WindowOps>(ops: &mut O, entry: &HiddenEntry) -> RestoreResult {
-    let Some(now) = ops.identity(entry.hwnd) else {
-        return RestoreResult::Forgotten;
-    };
-    let live_marker = ops.get_marker(entry.hwnd);
-    if !matches_entry(entry, &now, live_marker) {
-        return RestoreResult::Forgotten;
-    }
-    if ops.is_visible(entry.hwnd) {
-        ops.clear_marker(entry.hwnd);
-        return RestoreResult::Shown;
+    let live = ops.identity(entry.hwnd);
+    match check_identity(entry, &live) {
+        IdentityCheck::GoneOrDifferent => return RestoreResult::Forgotten,
+        IdentityCheck::Unreadable => return RestoreResult::Unresolved,
+        IdentityCheck::Match => {}
     }
     let minimized = entry.minimized || ops.is_minimized(entry.hwnd);
     if !ops.show_async(entry.hwnd, minimized) {
@@ -179,17 +163,11 @@ fn marker_prop_name() -> windows::core::PCWSTR {
     windows::core::w!("Kimpors.VdeskMarker")
 }
 
-fn session_id_of(pid: u32) -> u32 {
-    use windows::Win32::System::RemoteDesktop::ProcessIdToSessionId;
-    let mut sid = 0u32;
-    if unsafe { ProcessIdToSessionId(pid, &mut sid) }.is_ok() { sid } else { 0 }
-}
-
-fn class_of(h: windows::Win32::Foundation::HWND) -> String {
+fn class_of(h: windows::Win32::Foundation::HWND) -> Option<String> {
     use windows::Win32::UI::WindowsAndMessaging::GetClassNameW;
     let mut buf = [0u16; 128];
     let n = unsafe { GetClassNameW(h, &mut buf) };
-    String::from_utf16_lossy(&buf[..n.max(0) as usize])
+    (n > 0).then(|| String::from_utf16_lossy(&buf[..n as usize]))
 }
 
 impl WindowOps for Win32Ops {
@@ -213,29 +191,34 @@ impl WindowOps for Win32Ops {
         hwnd != 0 && (unsafe { GetWindowLongPtrW(hwnd_of(hwnd), GWL_EXSTYLE) } as u32 & WS_EX_TOPMOST.0) != 0
     }
 
-    fn identity(&self, hwnd: isize) -> Option<WindowIdentity> {
-        use windows::Win32::UI::WindowsAndMessaging::{GetWindowThreadProcessId, IsWindow};
-        if hwnd == 0 || !unsafe { IsWindow(Some(hwnd_of(hwnd))).as_bool() } {
-            return None;
-        }
-        let mut pid = 0u32;
-        unsafe { GetWindowThreadProcessId(hwnd_of(hwnd), Some(&mut pid)) };
-        if pid == 0 {
-            return None;
-        }
-        let start = rf_shellguard::win::tbwin::process_start_time(pid).unwrap_or(0);
-        let session_id = session_id_of(pid);
-        let class = class_of(hwnd_of(hwnd));
-        Some(WindowIdentity { pid, start, session_id, class })
-    }
-
-    fn get_marker(&self, hwnd: isize) -> Option<u64> {
-        use windows::Win32::UI::WindowsAndMessaging::GetPropW;
+    fn identity(&self, hwnd: isize) -> LiveIdentity {
+        use windows::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_SUCCESS, GetLastError, SetLastError};
+        use windows::Win32::System::RemoteDesktop::ProcessIdToSessionId;
+        use windows::Win32::UI::WindowsAndMessaging::{GetPropW, GetWindowThreadProcessId, IsWindow};
         if hwnd == 0 {
-            return None;
+            return LiveIdentity { exists: false, pid: None, start: None, session_id: None, class: None, marker: None, marker_unreadable: false };
         }
-        let h = unsafe { GetPropW(hwnd_of(hwnd), marker_prop_name()) };
-        if h.0.is_null() { None } else { Some(h.0 as usize as u64) }
+        let h = hwnd_of(hwnd);
+        unsafe {
+            if !IsWindow(Some(h)).as_bool() {
+                return LiveIdentity { exists: false, pid: None, start: None, session_id: None, class: None, marker: None, marker_unreadable: false };
+            }
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(h, Some(&mut pid));
+            let pid_opt = (pid != 0).then_some(pid);
+            let start = pid_opt.and_then(rf_shellguard::win::tbwin::process_start_time).filter(|&t| t != 0);
+            let mut sid = 0u32;
+            let session_id = pid_opt.and_then(|p| ProcessIdToSessionId(p, &mut sid).ok().map(|()| sid));
+            let class = class_of(h);
+            SetLastError(ERROR_SUCCESS);
+            let prop = GetPropW(h, marker_prop_name());
+            let (marker, marker_unreadable) = if !prop.0.is_null() {
+                (Some(prop.0 as usize as u64), false)
+            } else {
+                (None, GetLastError() == ERROR_ACCESS_DENIED)
+            };
+            LiveIdentity { exists: true, pid: pid_opt, start, session_id, class, marker, marker_unreadable }
+        }
     }
 
     fn set_marker(&mut self, hwnd: isize, marker: u64) -> bool {
@@ -314,7 +297,7 @@ impl WindowOps for Win32Ops {
         let shell_window = crate::switcher::is_shell_window(hwnd);
         let ex_style = unsafe { GetWindowLongPtrW(h, GWL_EXSTYLE) } as u32;
         let minimized = unsafe { IsIconic(h).as_bool() };
-        let class = class_of(h);
+        let Some(class) = class_of(h) else { return false };
         let mut cloak: u32 = 0;
         let _ = unsafe { DwmGetWindowAttribute(h, DWMWA_CLOAKED, &mut cloak as *mut u32 as *mut _, 4) };
         let mut r = RECT::default();
@@ -380,25 +363,36 @@ mod tests {
     use super::*;
 
     struct FakeOps {
-        ids: std::collections::HashMap<isize, WindowIdentity>,
-        markers: std::collections::HashMap<isize, u64>,
+        ids: std::collections::HashMap<isize, LiveIdentity>,
         visible: std::collections::HashSet<isize>,
         shown: Vec<(isize, bool)>,
     }
 
     impl WindowOps for FakeOps {
-        fn exists(&self, h: isize) -> bool { self.ids.contains_key(&h) }
+        fn exists(&self, h: isize) -> bool { self.ids.get(&h).is_some_and(|i| i.exists) }
         fn is_visible(&self, h: isize) -> bool { self.visible.contains(&h) }
         fn is_minimized(&self, _h: isize) -> bool { false }
         fn is_topmost(&self, _h: isize) -> bool { false }
-        fn identity(&self, h: isize) -> Option<WindowIdentity> { self.ids.get(&h).cloned() }
-        fn get_marker(&self, h: isize) -> Option<u64> { self.markers.get(&h).copied() }
-        fn set_marker(&mut self, h: isize, m: u64) -> bool { self.markers.insert(h, m); true }
-        fn clear_marker(&mut self, h: isize) { self.markers.remove(&h); }
+        fn identity(&self, h: isize) -> LiveIdentity {
+            self.ids.get(&h).cloned().unwrap_or(LiveIdentity {
+                exists: false, pid: None, start: None, session_id: None, class: None, marker: None, marker_unreadable: false,
+            })
+        }
+        fn set_marker(&mut self, h: isize, m: u64) -> bool {
+            if let Some(i) = self.ids.get_mut(&h) {
+                i.marker = Some(m);
+            }
+            true
+        }
+        fn clear_marker(&mut self, h: isize) {
+            if let Some(i) = self.ids.get_mut(&h) {
+                i.marker = None;
+            }
+        }
         fn owner_of(&self, _h: isize) -> Option<isize> { None }
         fn last_enabled_popup(&self, h: isize) -> isize { h }
         fn is_foreground(&self, _h: isize) -> bool { false }
-        fn is_managed(&self, h: isize) -> bool { self.ids.contains_key(&h) }
+        fn is_managed(&self, h: isize) -> bool { self.exists(h) }
         fn enum_windows(&self) -> Vec<isize> { self.ids.keys().copied().collect() }
         fn hide_async(&mut self, h: isize) -> bool { self.visible.remove(&h); true }
         fn show_async(&mut self, h: isize, min: bool) -> bool {
@@ -413,28 +407,34 @@ mod tests {
 
     #[test]
     fn restore_rejects_reused_handle_even_within_same_process_via_marker() {
-        let mut ops = FakeOps { ids: Default::default(), markers: Default::default(), visible: Default::default(), shown: Vec::new() };
-        // Same pid, start, session, class, BUT marker differs (handle reused inside same process!).
-        ops.ids.insert(10, WindowIdentity { pid: 100, start: 500, session_id: 1, class: "Notepad".into() });
-        ops.markers.insert(10, 222);
+        let mut ops = FakeOps { ids: Default::default(), visible: Default::default(), shown: Vec::new() };
+        ops.ids.insert(10, LiveIdentity::readable(100, 500, 1, "Notepad", Some(222)));
         let entry = HiddenEntry { hwnd: 10, pid: 100, start: 500, session_id: 1, class: "Notepad".into(), marker: 111, minimized: false, topmost: false, depth: 0 };
         assert_eq!(restore_entry(&mut ops, &entry), RestoreResult::Forgotten);
         assert!(ops.shown.is_empty(), "marker mismatch must NEVER show the window");
 
-        // Matching marker shows it and clears the marker.
-        ops.markers.insert(10, 111);
+        ops.ids.insert(10, LiveIdentity::readable(100, 500, 1, "Notepad", Some(111)));
         assert_eq!(restore_entry(&mut ops, &entry), RestoreResult::Shown);
         assert_eq!(ops.shown, vec![(10, false)]);
-        assert_eq!(ops.get_marker(10), None);
+        assert_eq!(ops.identity(10).marker, None);
     }
 
     #[test]
-    fn restore_rejects_session_or_class_mismatch() {
-        let now = WindowIdentity { pid: 100, start: 500, session_id: 2, class: "Other".into() };
-        let base = HiddenEntry { hwnd: 10, pid: 100, start: 500, session_id: 1, class: "Other".into(), marker: 7, minimized: false, topmost: false, depth: 0 };
-        assert!(!matches_entry(&base, &now, Some(7)), "session mismatch");
-        let class_bad = HiddenEntry { session_id: 2, class: "Notepad".into(), ..base };
-        assert!(!matches_entry(&class_bad, &now, Some(7)), "class mismatch");
+    fn restore_keeps_entry_unresolved_when_identity_unreadable() {
+        let mut ops = FakeOps { ids: Default::default(), visible: Default::default(), shown: Vec::new() };
+        ops.ids.insert(10, LiveIdentity { exists: true, pid: Some(100), start: None, session_id: Some(1), class: Some("App".into()), marker: Some(42), marker_unreadable: false });
+        let entry = HiddenEntry { hwnd: 10, pid: 100, start: 500, session_id: 1, class: "App".into(), marker: 42, minimized: false, topmost: false, depth: 0 };
+        assert_eq!(restore_entry(&mut ops, &entry), RestoreResult::Unresolved, "unreadable start time MUST stay unresolved");
+    }
+
+    #[test]
+    fn restore_always_queues_show_even_if_window_is_currently_visible() {
+        let mut ops = FakeOps { ids: Default::default(), visible: Default::default(), shown: Vec::new() };
+        ops.ids.insert(10, LiveIdentity::readable(100, 500, 1, "App", Some(42)));
+        ops.visible.insert(10);
+        let entry = HiddenEntry { hwnd: 10, pid: 100, start: 500, session_id: 1, class: "App".into(), marker: 42, minimized: false, topmost: false, depth: 0 };
+        assert_eq!(restore_entry(&mut ops, &entry), RestoreResult::Shown);
+        assert_eq!(ops.shown, vec![(10, false)], "must queue show even when already visible");
     }
 
     #[test]
@@ -443,7 +443,7 @@ mod tests {
         assert!(is_manageable_style("Notepad", 0, false, false, 0, false, true));
         assert!(!is_manageable_style("Notepad", 0, true, false, 0, true, false));
         assert!(!is_manageable_style("Notepad", 0, false, true, 0, true, false));
-        assert!(!is_manageable_style("Notepad", 0, false, false, 1, true, false)); // DWM_CLOAKED_APP
+        assert!(!is_manageable_style("Notepad", 0, false, false, 1, true, false));
         assert!(!is_manageable_style("Shell_TrayWnd", 0, false, false, 0, true, false));
         assert!(!is_manageable_style("MyTool", 0x80, false, false, 0, true, false));
         assert!(!is_manageable_style("Overlay", 0x0800_0000, false, false, 0, true, false));

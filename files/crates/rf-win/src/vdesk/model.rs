@@ -58,6 +58,8 @@ pub struct ClosePlan {
     pub closed: u64,
     pub moved_to: u64,
     pub moved_windows: Vec<isize>,
+    /// Windows moved onto the CURRENT desktop that are currently hidden and must be shown (owners before dialogs).
+    pub to_show: Vec<isize>,
     pub switch: Option<SwitchPlan>,
 }
 
@@ -240,8 +242,22 @@ impl DesktopModel {
         } else {
             None
         };
+        // Finding 12: when closing a non-current desktop whose windows move onto the CURRENT desktop,
+        // those hidden windows must be shown right away (owners before dialogs).
+        let mut to_show = Vec::new();
+        if switch.is_none() && neighbor == self.current {
+            for &h in &moved_windows {
+                if let Some(w) = self.windows.get(&h)
+                    && w.hidden_by_us
+                    && w.was_visible
+                {
+                    to_show.push(h);
+                }
+            }
+            self.sort_owners_first(&mut to_show);
+        }
         self.desktops.remove(idx);
-        Some(ClosePlan { closed: id, moved_to: neighbor, moved_windows, switch })
+        Some(ClosePlan { closed: id, moved_to: neighbor, moved_windows, to_show, switch })
     }
 
     /// Computes the root owner (cycle-safe) for a window given its immediate owner.
@@ -742,5 +758,24 @@ mod tests {
         let plan2 = m.close_desktop(1).unwrap();
         assert_eq!(plan2.moved_to, d2);
         assert_eq!(m.desktop_of(10), Some(Some(d2)));
+    }
+
+    #[test]
+    fn finding_12_closing_non_current_desktop_shows_windows_moved_to_current() {
+        let mut m = DesktopModel::new();
+        let d2 = m.new_desktop(None);
+        m.track_window(10, None, false, true, false, false);
+        m.switch_to(d2);
+        m.track_window(20, None, false, true, false, false);
+        m.track_window(21, Some(20), false, true, false, false);
+        m.mark_hidden(20, true, false, false);
+        m.mark_hidden(21, true, false, false);
+
+        // Stay on Desktop 1, close Desktop 2: its windows move to Desktop 1 (current) and MUST be shown!
+        m.switch_to(1);
+        let plan = m.close_desktop(d2).unwrap();
+        assert!(plan.switch.is_none());
+        assert_eq!(plan.moved_to, 1);
+        assert_eq!(plan.to_show, vec![20, 21], "owner before dialog");
     }
 }

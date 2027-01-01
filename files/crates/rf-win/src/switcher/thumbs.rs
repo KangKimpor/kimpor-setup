@@ -74,7 +74,7 @@ pub struct ThumbSet<A: ThumbApi> {
     dest: isize,
     /// Added to every destination rectangle before DWM gets it (see [`ThumbSet::with_origin`]).
     origin: (i32, i32),
-    registered: Vec<isize>,
+    registered: Vec<Option<isize>>,
 }
 
 /// The smallest source, a side, that counts as a picture of a minimized window (its stub on a desktop without a taskbar is about
@@ -97,20 +97,21 @@ impl<A: ThumbApi> ThumbSet<A> {
         self
     }
 
-    /// Registers a picture for each `(source window, minimized, picture box)` and returns what each card shows, in the same
-    /// order. A minimized window shows the last picture DWM has of it, or its icon when DWM has none. A failure on one card is
-    /// that card's icon, not an error.
+    /// Shows `cards` and returns what each card shows, keeping 1:1 index alignment with `cards`
+    /// even when a registration fails or a minimized window has no usable picture.
     pub fn show(&mut self, cards: &[(isize, bool, Rect)]) -> Vec<Picture> {
         cards
             .iter()
             .map(|&(source, minimized, boxr)| {
                 if source == 0 {
+                    self.registered.push(None);
                     return Picture::Icon;
                 }
                 let thumb = match self.api.register(self.dest, source) {
                     Ok(t) => t,
                     Err(e) => {
                         log::debug!("switcher: no picture of {source:#x}: {e:#}");
+                        self.registered.push(None);
                         return Picture::Icon;
                     }
                 };
@@ -118,9 +119,10 @@ impl<A: ThumbApi> ThumbSet<A> {
                 if minimized && (size.0 < MIN_SOURCE || size.1 < MIN_SOURCE) {
                     // (nothing worth showing: the registration is given back now, not kept invisible until the cards go)
                     self.api.unregister(thumb);
+                    self.registered.push(None);
                     return Picture::Icon;
                 }
-                self.registered.push(thumb);
+                self.registered.push(Some(thumb));
                 let at = fit_picture(size, boxr);
                 let sent = Rect::new(at.left + self.origin.0, at.top + self.origin.1, at.right + self.origin.0, at.bottom + self.origin.1);
                 match self.api.place(thumb, sent) {
@@ -137,12 +139,12 @@ impl<A: ThumbApi> ThumbSet<A> {
 
     /// How many pictures are registered now.
     pub fn count(&self) -> usize {
-        self.registered.len()
+        self.registered.iter().filter(|t| t.is_some()).count()
     }
 
     /// Moves registered thumbnail `index` to fit inside `boxr` (for open/close glide animations).
     pub fn move_in(&mut self, index: usize, boxr: Rect) {
-        let Some(&thumb) = self.registered.get(index) else { return };
+        let Some(Some(thumb)) = self.registered.get(index).copied() else { return };
         let size = self.api.source_size(thumb).unwrap_or((0, 0));
         let at = fit_picture(size, boxr);
         let sent = Rect::new(at.left + self.origin.0, at.top + self.origin.1, at.right + self.origin.0, at.bottom + self.origin.1);
@@ -151,7 +153,7 @@ impl<A: ThumbApi> ThumbSet<A> {
 
     /// Unregisters every picture. The switcher calls it when it closes; dropping the set does the same.
     pub fn clear(&mut self) {
-        for t in self.registered.drain(..) {
+        for t in self.registered.drain(..).flatten() {
             self.api.unregister(t);
         }
     }
@@ -454,5 +456,26 @@ mod tests {
         let mut set = ThumbSet::new(api, 1);
         let pics = set.show(&[(0x10, false, BOX)]);
         assert_eq!(pics[0], Picture::Live(BOX));
+    }
+
+    #[test]
+    fn finding_16_failed_thumbnail_does_not_shift_later_cards() {
+        let log = Rc::new(RefCell::new(Log::default()));
+        let mut api = Fake::new(&log);
+        api.refuse = vec![0x10];
+        let mut set = ThumbSet::new(api, 1);
+        let pics = set.show(&[(0x10, false, BOX), (0x20, false, BOX)]);
+        assert_eq!(pics[0], Picture::Icon);
+        assert!(matches!(pics[1], Picture::Live(_)));
+        assert_eq!(set.count(), 1);
+
+        log.borrow_mut().calls.clear();
+        let moved = Rect::from_xywh(10, 20, 100, 80);
+        // Card 0 failed -> moving index 0 must do nothing.
+        set.move_in(0, moved);
+        assert!(log.borrow().calls.iter().all(|c| !c.starts_with("place ")), "index 0 has no thumbnail");
+        // Card 1 succeeded -> moving index 1 must move thumbnail for 0x20, NOT fail or misalign.
+        set.move_in(1, moved);
+        assert!(log.borrow().calls.iter().any(|c| c.starts_with("place ")), "index 1 must move its own thumbnail");
     }
 }

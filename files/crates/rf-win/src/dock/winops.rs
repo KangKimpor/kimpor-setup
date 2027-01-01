@@ -108,6 +108,16 @@ pub fn close_window(w: WinRef) -> bool {
     close_window_with(&Win32, w)
 }
 
+/// Closes a window that may currently be hidden on another virtual desktop (skips visibility check,
+/// still verifies the handle belongs to `w.pid`).
+pub fn close_window_any_desktop_with(api: &dyn WinApi, w: WinRef) -> bool {
+    api.owner(w.hwnd) == Some(w.pid) && api.post_close(w.hwnd)
+}
+
+pub fn close_window_any_desktop(w: WinRef) -> bool {
+    close_window_any_desktop_with(&Win32, w)
+}
+
 // ---------------------------------------------------------------- end task
 
 /// The window class of the frame Windows puts around every packaged (Store) app's own window. All such frames belong to ONE
@@ -303,6 +313,18 @@ mod tests {
         let hidden = fake(vec![(10, 500, false)]);
         assert!(!close_window_with(&hidden, seen));
         assert!(gone.posted.borrow().is_empty() && hidden.posted.borrow().is_empty());
+    }
+
+    #[test]
+    fn finding_17_close_window_any_desktop_closes_hidden_window_when_pid_matches() {
+        let seen = WinRef { hwnd: 10, pid: 500 };
+        let hidden = fake(vec![(10, 500, false)]);
+        assert!(close_window_any_desktop_with(&hidden, seen));
+        assert_eq!(*hidden.posted.borrow(), vec![10]);
+
+        let wrong_pid = fake(vec![(10, 999, false)]);
+        assert!(!close_window_any_desktop_with(&wrong_pid, seen));
+        assert!(wrong_pid.posted.borrow().is_empty());
     }
 
     #[test]
