@@ -1428,8 +1428,11 @@ impl App {
         if !managed {
             rows.push(Row::Check("Open at Login".into(), login::enabled(), Do::AtLogin));
         }
-        rows.push(Row::Line);
-        rows.push(Row::Action("Quit Kimpor's Dock".into(), Do::Quit));
+        // (as the shell's own bar there is nothing to quit to: the host would only start it again)
+        if !managed {
+            rows.push(Row::Line);
+            rows.push(Row::Action("Quit Kimpor's Dock".into(), Do::Quit));
+        }
         rows
     }
 

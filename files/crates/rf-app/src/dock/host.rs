@@ -3156,7 +3156,7 @@ fn start_alive_pulse() {
     });
 }
 
-fn show_failover_notice(reason: String, cx: &mut App) {
+fn show_failover_notice(cx: &mut App) {
     let dark = cx.try_global::<Env>().is_some_and(|e| e.dark);
     let (bg, border, fg, muted) = if dark {
         (rgb(0x202124), rgba(0xffffff28), rgb(0xf4f4f5), rgb(0xb4b4bb))
@@ -3175,7 +3175,8 @@ fn show_failover_notice(reason: String, cx: &mut App) {
         ..Default::default()
     };
     let title = SharedString::from(crate::t!("Kimpor's Dock"));
-    let body = SharedString::from(reason);
+    // (why it ended is for the log)
+    let body = SharedString::from(crate::t!("macOS görünümlü Dock birkaç kez kapandı. Oturumu yeniden açana dek Windows 11 görev çubuğu kullanılacak."));
     let opened = cx.open_window(options, move |_, cx| {
         cx.new(move |_| FailoverNotice { title, body, bg, border, fg, muted })
     });
@@ -3737,7 +3738,7 @@ pub fn run(messages: Option<UnboundedReceiver<String>>, cx: &mut App) {
                     log::error!("shell: managed Dock failed over to Windows 11 bar: {reason}");
                     sync_shell_bar(cx);
                     // Non-blocking notice of our own, shown after the fallback bar is open (#6).
-                    show_failover_notice(reason, cx);
+                    show_failover_notice(cx);
                 });
             }
         })

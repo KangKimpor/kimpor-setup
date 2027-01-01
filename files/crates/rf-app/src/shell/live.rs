@@ -350,9 +350,11 @@ fn sync_work_area(cx: &App) {
     if current() != Some(ShellMode::Shell) && !holds_edges() {
         return;
     }
-    let home = super::taskbar_hide::current_band().unwrap_or_else(|| band_thickness(cx));
+    // (the macOS look's Dock tells its own bands over its pipe: until the Windows 11 bar was on screen once, nothing is known of that
+    // bar's band, and guessing it here would keep room for a bar nobody sees)
+    let home = super::taskbar_hide::current_band().unwrap_or_else(|| if super::managed_dock::is_active() { None } else { band_thickness(cx) });
     let others = super::taskbar_hide::other_bands();
-    let docked = crate::dock::secondary_dock_monitors(cx);
+    let mut docked = crate::dock::secondary_dock_monitors(cx);
     let edge = crate::dock::dock_edge(cx);
     let spawned = std::thread::Builder::new().name("rf-workarea-sync".into()).spawn(move || {
         let mut g = WORK.lock().unwrap_or_else(|p| p.into_inner());
@@ -376,7 +378,6 @@ fn sync_work_area(cx: &App) {
             rf_win::dock::system::set_own_band(None);
             return;
         }
-        let plan = work_plan(&displays, home, &others, &docked);
         // Combine dock bands with managed Dock shell bands and live registered appbars (#19).
         let mon_rects: Vec<rf_win::trayhost::appbar_server::MonitorRect> = displays
             .iter()
@@ -393,6 +394,13 @@ fn sync_work_area(cx: &App) {
         if !dead_cbs.is_empty() {
             rf_win::trayhost::win::notify_appbar_callbacks(&dead_cbs);
         }
+        // (a monitor without a dock of ours is kept too while another program's bar stands on it)
+        for (m, (name, area)) in mon_rects.iter().zip(&combined_areas) {
+            if *area != m.rect && !docked.contains(name) {
+                docked.push(name.clone());
+            }
+        }
+        let plan = work_plan(&displays, home, &others, &docked);
         // a monitor that left the plan (its dock went) gets back what it had; one that is gone is forgotten
         for (name, k) in g.iter_mut() {
             if k.active()

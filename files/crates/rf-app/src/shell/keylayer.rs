@@ -509,7 +509,7 @@ static HOST_SWITCHER_OPEN: std::sync::atomic::AtomicBool = std::sync::atomic::At
 
 /// Minimal clickable Win+X menu used when no Windows 11 left island exists (macOS Dock mode, #10).
 fn open_standalone_sys_menu(cx: &mut App) -> bool {
-    let bounds = Bounds::centered(None, size(px(230.0), px(252.0)), cx);
+    let bounds = Bounds::centered(None, size(px(230.0), px(220.0)), cx);
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
         kind: WindowKind::PopUp,
@@ -521,12 +521,27 @@ fn open_standalone_sys_menu(cx: &mut App) -> bool {
         ..Default::default()
     };
     let dark = cx.try_global::<crate::dock::look::Env>().is_some_and(|e| e.dark);
-    cx.open_window(options, move |_, cx| cx.new(move |_| StandaloneSysMenu { dark })).detach();
+    cx.open_window(options, move |window, cx| {
+        cx.new(move |cx| {
+            // a click elsewhere closes it, as every menu
+            cx.observe_window_activation(window, |_, window, _| {
+                if !window.is_window_active() {
+                    window.remove_window();
+                }
+            })
+            .detach();
+            let focus = cx.focus_handle();
+            focus.focus(window, cx);
+            StandaloneSysMenu { dark, focus }
+        })
+    })
+    .detach();
     true
 }
 
 struct StandaloneSysMenu {
     dark: bool,
+    focus: FocusHandle,
 }
 
 impl Render for StandaloneSysMenu {
@@ -553,6 +568,12 @@ impl Render for StandaloneSysMenu {
         };
         div()
             .id("standalone-sys-menu")
+            .track_focus(&self.focus)
+            .on_key_down(|e, window, _| {
+                if e.keystroke.key == "escape" {
+                    window.remove_window();
+                }
+            })
             .size_full()
             .p_2()
             .bg(bg)
@@ -568,7 +589,6 @@ impl Render for StandaloneSysMenu {
             .child(row("sx-run", crate::t!("Çalıştır"), || { let _ = rf_win::shell::open_run_dialog(); }))
             .child(row("sx-term", crate::t!("Terminal"), || crate::dock::panel_parts::open_uri("ms-terminal:")))
             .child(row("sx-devmgmt", crate::t!("Aygıt Yöneticisi"), || { let _ = std::process::Command::new("mmc.exe").arg("devmgmt.msc").spawn(); }))
-            .child(row("sx-close", crate::t!("Kapat"), || {}))
     }
 }
 

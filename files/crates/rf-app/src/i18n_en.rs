@@ -2,6 +2,7 @@
 
 pub const EN: &[(&str, &str)] = &[
     ("Kimpor's Dock", "Kimpor's Dock"),
+    ("macOS görünümlü Dock birkaç kez kapandı. Oturumu yeniden açana dek Windows 11 görev çubuğu kullanılacak.", "The macOS Dock kept closing, so the Windows 11 taskbar is used until you sign in again."),
     ("Files görünümü", "Files look"),
     ("Dock görünümü", "Dock look"),
     ("Seçtiğiniz Dock başlamadı. Önceki ayar geri geldi.", "The Dock you chose did not start, so the previous setting is back."),

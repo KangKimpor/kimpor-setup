@@ -649,7 +649,9 @@ fn supervise(
                         }
                     }
                 }
-                std::thread::sleep(Duration::from_millis(400));
+                // (nobody at the PC: the list is looked at less often, for the battery)
+                let idle = rf_win::indexer::idle_for() > Duration::from_secs(60);
+                std::thread::sleep(Duration::from_millis(if idle { 2000 } else { 400 }));
             }
         });
     }

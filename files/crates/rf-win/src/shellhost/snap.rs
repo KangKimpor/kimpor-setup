@@ -412,13 +412,12 @@ pub fn enqueue_snap(hwnd: isize, action: SnapAction) {
 
 /// Performs `action` on the specified `hwnd` captured at key-press time (#13, #14).
 pub fn snap_window(hwnd: isize, action: SnapAction) -> bool {
-    use windows::Win32::Foundation::{HWND, RECT};
-    use windows::Win32::Graphics::Dwm::{DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute};
+    use windows::Win32::Foundation::HWND;
     use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow};
     use windows::Win32::System::Threading::GetCurrentProcessId;
     use windows::Win32::UI::HiDpi::GetDpiForWindow;
     use windows::Win32::UI::WindowsAndMessaging::{
-        GWL_STYLE, GetClassNameW, GetWindowLongPtrW, GetWindowPlacement, GetWindowRect,
+        GWL_STYLE, GetClassNameW, GetWindowLongPtrW, GetWindowPlacement,
         GetWindowThreadProcessId, IsIconic, IsWindow, IsZoomed, WINDOWPLACEMENT, WS_THICKFRAME,
     };
 
@@ -443,21 +442,7 @@ pub fn snap_window(hwnd: isize, action: SnapAction) -> bool {
     if crate::dock::fullscreen::is_shell_class(&class) {
         return false;
     }
-    let mut outer_r = RECT::default();
-    if unsafe { GetWindowRect(h, &mut outer_r) }.is_err() {
-        return false;
-    }
-    let outer = WorkRect::new(outer_r.left, outer_r.top, outer_r.right, outer_r.bottom);
-    let mut frame_r = outer_r;
-    let _ = unsafe {
-        DwmGetWindowAttribute(
-            h,
-            DWMWA_EXTENDED_FRAME_BOUNDS,
-            (&mut frame_r as *mut RECT).cast(),
-            size_of::<RECT>() as u32,
-        )
-    };
-    let frame = WorkRect::new(frame_r.left, frame_r.top, frame_r.right, frame_r.bottom);
+    let Some((outer, frame)) = measure(h) else { return false };
     let mut wp = WINDOWPLACEMENT { length: size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
     let normal = if unsafe { GetWindowPlacement(h, &mut wp) }.is_ok() {
         let nr = wp.rcNormalPosition;
@@ -495,6 +480,36 @@ pub fn snap_window(hwnd: isize, action: SnapAction) -> bool {
     apply_decision(h, outer, frame, state.maximized || state.minimized, decision)
 }
 
+/// The window's rectangle and the part of it that is seen (without the invisible resize borders).
+fn measure(h: windows::Win32::Foundation::HWND) -> Option<(WorkRect, WorkRect)> {
+    use windows::Win32::Foundation::RECT;
+    use windows::Win32::Graphics::Dwm::{DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute};
+    use windows::Win32::UI::WindowsAndMessaging::GetWindowRect;
+    let mut outer = RECT::default();
+    unsafe { GetWindowRect(h, &mut outer) }.ok()?;
+    let mut frame = outer;
+    let _ = unsafe { DwmGetWindowAttribute(h, DWMWA_EXTENDED_FRAME_BOUNDS, (&mut frame as *mut RECT).cast(), size_of::<RECT>() as u32) };
+    let rect = |r: RECT| WorkRect::new(r.left, r.top, r.right, r.bottom);
+    Some((rect(outer), rect(frame)))
+}
+
+/// Brings a maximized or minimized window back to its normal size and measures it again: a maximized window hangs over the
+/// screen's edges on all four sides, so its borders say nothing about the normal one's (the title bar would end up above the screen).
+/// Runs on the snap worker; a program that does not answer is given up on after a moment.
+fn restore_and_measure(h: windows::Win32::Foundation::HWND) -> Option<(WorkRect, WorkRect)> {
+    use windows::Win32::UI::WindowsAndMessaging::{IsIconic, IsZoomed, SW_RESTORE, ShowWindowAsync};
+    unsafe {
+        let _ = ShowWindowAsync(h, SW_RESTORE);
+        for _ in 0..30 {
+            if !IsZoomed(h).as_bool() && !IsIconic(h).as_bool() {
+                return measure(h);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+    None
+}
+
 fn apply_decision(
     h: windows::Win32::Foundation::HWND,
     outer: WorkRect,
@@ -506,26 +521,28 @@ fn apply_decision(
         SW_MAXIMIZE, SW_RESTORE, SW_SHOWMINNOACTIVE, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOSIZE,
         SWP_NOZORDER, SetWindowPos, ShowWindowAsync,
     };
+    let moves = matches!(decision, SnapDecision::Place(_) | SnapDecision::MoveOnly(..) | SnapDecision::MoveAndMaximize(_));
+    let (outer, frame) = if moves && restore_first {
+        match restore_and_measure(h) {
+            Some(m) => m,
+            None => return false,
+        }
+    } else {
+        (outer, frame)
+    };
     unsafe {
         match decision {
             SnapDecision::Place(t) => {
                 let adj = compensate_frame(t, outer, frame);
-                if restore_first {
-                    let _ = ShowWindowAsync(h, SW_RESTORE);
-                }
                 SetWindowPos(h, None, adj.left, adj.top, adj.width(), adj.height(), SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS).is_ok()
             }
             SnapDecision::MoveOnly(x, y) => {
                 let dl = frame.left - outer.left;
                 let dt = frame.top - outer.top;
-                if restore_first {
-                    let _ = ShowWindowAsync(h, SW_RESTORE);
-                }
                 SetWindowPos(h, None, x - dl, y - dt, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS).is_ok()
             }
             SnapDecision::MoveAndMaximize(t) => {
                 let adj = compensate_frame(t, outer, frame);
-                let _ = ShowWindowAsync(h, SW_RESTORE);
                 let ok = SetWindowPos(h, None, adj.left, adj.top, adj.width(), adj.height(), SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS).is_ok();
                 let _ = ShowWindowAsync(h, SW_MAXIMIZE);
                 ok
