@@ -86,8 +86,10 @@ impl StartView {
                 }
             }))
             .on_mouse_down(MouseButton::Right, cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
-                cx.stop_propagation();
-                this.open_folder_menu(i, ev.position, cx);
+                if super::super::skin::win11() {
+                    cx.stop_propagation();
+                    this.open_folder_menu(i, ev.position, cx);
+                }
             }))
             .on_mouse_down(
                 MouseButton::Left,

@@ -426,25 +426,6 @@ pub(crate) fn right_controls(tray: &[(RightControl, [f32; 4])], tray_w: f32, but
     out
 }
 
-/// Progress bar track and fill colours (normal / paused / error).
-pub fn progress_color(state: ProgressState, dark: bool) -> Tint {
-    match (state, dark) {
-        (ProgressState::Normal, true) => Tint::new(0x6CCB5F, 1.0),
-        (ProgressState::Normal, false) => Tint::new(0x0F7B0F, 1.0),
-        (ProgressState::Paused, true) => Tint::new(0xFCE100, 1.0),
-        (ProgressState::Paused, false) => Tint::new(0x9D5D00, 1.0),
-        (ProgressState::Error, true) => Tint::new(0xFF99A4, 1.0),
-        (ProgressState::Error, false) => Tint::new(0xC42B1C, 1.0),
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ProgressState {
-    Normal,
-    Paused,
-    Error,
-}
-
 // ---------------------------------------------------------------- fixed settings overlay
 
 /// Returns a working copy of `s` with the Windows 11 look's fixed values laid over the islands' `dock_*` settings.
