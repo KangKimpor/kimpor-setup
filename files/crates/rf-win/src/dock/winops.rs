@@ -44,6 +44,8 @@ pub trait WinApi {
     /// The process the window belongs to now; `None` when there is no such window.
     fn owner(&self, hwnd: isize) -> Option<u32>;
     fn visible(&self, hwnd: isize) -> bool;
+    /// For the frame around a Store app: the process of the app's own window inside it. `None` for every other window.
+    fn inner_owner(&self, hwnd: isize) -> Option<u32>;
     /// Posts the window the command its own close button gives (`WM_SYSCOMMAND` with `SC_CLOSE`). False when it could not be posted.
     fn post_close(&self, hwnd: isize) -> bool;
 }
@@ -63,6 +65,17 @@ impl WinApi for Win32 {
 
     fn visible(&self, hwnd: isize) -> bool {
         hwnd != 0 && unsafe { IsWindowVisible(h(hwnd)).as_bool() }
+    }
+
+    fn inner_owner(&self, hwnd: isize) -> Option<u32> {
+        if class_of(hwnd) != FRAME_CLASS {
+            return None;
+        }
+        let class = crate::wide::wide(CORE_CLASS);
+        let child = unsafe { FindWindowExW(Some(h(hwnd)), None, windows::core::PCWSTR(class.as_ptr()), None) }.ok()?;
+        let mut pid = 0u32;
+        unsafe { GetWindowThreadProcessId(child, Some(&mut pid)) };
+        (pid != 0).then_some(pid)
     }
 
     fn post_close(&self, hwnd: isize) -> bool {
@@ -108,37 +121,23 @@ pub fn close_window(w: WinRef) -> bool {
     close_window_with(&Win32, w)
 }
 
-/// Closes a window that may currently be hidden on another virtual desktop (skips visibility check,
-/// still verifies the handle belongs to `w.pid`, or for a Store `ApplicationFrameWindow` matches
-/// the inner `CoreWindow` process id — M8).
-pub fn close_window_any_desktop_with(api: &dyn WinApi, w: WinRef) -> bool {
-    api.owner(w.hwnd) == Some(w.pid) && api.post_close(w.hwnd)
+/// Whether the handle still names a window of `w.pid`, hidden on another virtual desktop or not. A Store app is known by the process
+/// inside its frame, so that one counts as well (M8).
+pub fn same_window_with(api: &dyn WinApi, w: WinRef) -> bool {
+    api.owner(w.hwnd).is_some_and(|owner| owner == w.pid || api.inner_owner(w.hwnd) == Some(w.pid))
 }
 
-/// Pure M8 owner check: matches the window's own PID, or for a Store `ApplicationFrameWindow`
-/// matches its inner `CoreWindow` process id.
-pub fn owner_matches_pid(owner_pid: u32, is_frame: bool, inner_pid: Option<u32>, want_pid: u32) -> bool {
-    owner_pid == want_pid || (is_frame && inner_pid.is_some_and(|p| p != 0 && p == want_pid))
+pub fn same_window(w: WinRef) -> bool {
+    same_window_with(&Win32, w)
+}
+
+/// Closes a window that may currently be hidden on another virtual desktop ([`close_window`] leaves hidden windows alone).
+pub fn close_window_any_desktop_with(api: &dyn WinApi, w: WinRef) -> bool {
+    same_window_with(api, w) && api.post_close(w.hwnd)
 }
 
 pub fn close_window_any_desktop(w: WinRef) -> bool {
-    let matches_pid = Win32.owner(w.hwnd).is_some_and(|owner_pid| {
-        let is_frame = class_of(w.hwnd) == FRAME_CLASS;
-        let inner_pid = if is_frame && owner_pid != w.pid {
-            let class = crate::wide::wide(CORE_CLASS);
-            unsafe { FindWindowExW(Some(h(w.hwnd)), None, windows::core::PCWSTR(class.as_ptr()), None) }
-                .ok()
-                .map(|child| {
-                    let mut p = 0u32;
-                    unsafe { GetWindowThreadProcessId(child, Some(&mut p)) };
-                    p
-                })
-        } else {
-            None
-        };
-        owner_matches_pid(owner_pid, is_frame, inner_pid, w.pid)
-    });
-    matches_pid && Win32.post_close(w.hwnd)
+    close_window_any_desktop_with(&Win32, w)
 }
 
 // ---------------------------------------------------------------- end task
@@ -252,6 +251,8 @@ mod tests {
     struct Fake {
         windows: Vec<(isize, u32, bool)>,
         posted: RefCell<Vec<isize>>,
+        /// (a frame, the process inside it)
+        inner: Option<(isize, u32)>,
     }
 
     impl WinApi for Fake {
@@ -261,6 +262,9 @@ mod tests {
         fn visible(&self, hwnd: isize) -> bool {
             self.windows.iter().any(|w| w.0 == hwnd && w.2)
         }
+        fn inner_owner(&self, hwnd: isize) -> Option<u32> {
+            self.inner.filter(|(h, _)| *h == hwnd).map(|(_, p)| p)
+        }
         fn post_close(&self, hwnd: isize) -> bool {
             self.posted.borrow_mut().push(hwnd);
             true
@@ -268,7 +272,7 @@ mod tests {
     }
 
     fn fake(windows: Vec<(isize, u32, bool)>) -> Fake {
-        Fake { windows, posted: RefCell::new(Vec::new()) }
+        Fake { windows, posted: RefCell::new(Vec::new()), inner: None }
     }
 
     #[test]
@@ -349,10 +353,10 @@ mod tests {
         assert!(!close_window_any_desktop_with(&wrong_pid, seen));
         assert!(wrong_pid.posted.borrow().is_empty());
 
-        // M8: Store app frame belongs to ApplicationFrameHost (77), inner CoreWindow to app (90).
-        assert!(owner_matches_pid(77, true, Some(90), 90));
-        assert!(!owner_matches_pid(77, true, Some(91), 90));
-        assert!(!owner_matches_pid(77, false, Some(90), 90));
+        // a Store app's frame belongs to the host of all frames; the app is the process inside it
+        let store = Fake { inner: Some((10, 90)), ..fake(vec![(10, 77, false)]) };
+        assert!(close_window_any_desktop_with(&store, WinRef { hwnd: 10, pid: 90 }));
+        assert!(!close_window_any_desktop_with(&store, WinRef { hwnd: 10, pid: 91 }));
     }
 
     #[test]

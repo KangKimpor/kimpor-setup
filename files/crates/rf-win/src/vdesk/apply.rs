@@ -3,6 +3,7 @@
 //! All Win32 calls sit behind [`WindowOps`] so mark write/read-back, integrity checks, family
 //! rollback, and bounded visibility checks are tested cleanly with fakes.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 /// Bounded wait step and total budget when checking `IsWindowVisible` after `ShowWindowAsync`.
@@ -50,6 +51,14 @@ pub trait WindowOps {
     fn show_async(&mut self, hwnd: isize, minimized: bool) -> bool;
     fn activate(&mut self, hwnd: isize) -> bool;
     fn activate_desktop(&mut self);
+    /// Is `hwnd` still a window of the program it belonged to when the user picked it? Handles are used again.
+    fn is_window_of(&self, _hwnd: isize, _pid: u32) -> bool {
+        true
+    }
+    /// Shows every window that carries our mark, known to the model or not. How many are back.
+    fn recover_marked(&mut self) -> usize {
+        0
+    }
     fn sleep(&mut self, d: Duration);
     fn now(&self) -> Instant {
         Instant::now()
@@ -127,6 +136,29 @@ pub fn is_owned_palette(style: u32, ex_style: u32, owned: bool) -> bool {
     owned && style & WS_CAPTION == WS_CAPTION && ex_style & WS_EX_NOACTIVATE == 0
 }
 
+/// How long a desktop switch waits for a window to come to the front (a minimized one is restored first).
+const ACTIVATE_BUDGET: Duration = Duration::from_millis(600);
+static ACTIVATING: AtomicBool = AtomicBool::new(false);
+
+/// Runs `job` on a thread of its own and waits for it at most `budget`. `None`: it is not done yet (a program that hangs), or the one
+/// before it in the same `slot` still is not, and it was not started. So there is never more than one stuck thread.
+pub fn on_helper<T: Send + 'static>(slot: &'static AtomicBool, budget: Duration, job: impl FnOnce() -> T + Send + 'static) -> Option<T> {
+    if slot.swap(true, Ordering::AcqRel) {
+        return None;
+    }
+    let (tx, rx) = std::sync::mpsc::channel();
+    let spawned = std::thread::Builder::new().name("rf-vdesk-help".into()).spawn(move || {
+        let done = job();
+        slot.store(false, Ordering::Release);
+        let _ = tx.send(done);
+    });
+    if spawned.is_err() {
+        slot.store(false, Ordering::Release);
+        return None;
+    }
+    rx.recv_timeout(budget).ok()
+}
+
 /// Real Win32 implementation. Never sends synchronous messages to target windows.
 pub struct Win32Ops;
 
@@ -180,9 +212,17 @@ fn process_integrity_rid(pid: u32) -> Option<u32> {
     }
 }
 
+const MEDIUM_INTEGRITY: u32 = 0x2000;
+
+/// May a window of a program with integrity `theirs` be hidden by us? Only when the guard, which always runs with ordinary rights, can
+/// bring it back after our end, so never above medium, whatever our own rights are.
+pub fn may_hide_integrity(theirs: Option<u32>, ours: u32) -> bool {
+    theirs.is_some_and(|t| t <= ours.min(MEDIUM_INTEGRITY))
+}
+
 fn own_integrity_rid() -> u32 {
     static OWN: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-    *OWN.get_or_init(|| process_integrity_rid(std::process::id()).unwrap_or(0x2000))
+    *OWN.get_or_init(|| process_integrity_rid(std::process::id()).unwrap_or(MEDIUM_INTEGRITY))
 }
 
 impl WindowOps for Win32Ops {
@@ -328,12 +368,7 @@ impl WindowOps for Win32Ops {
         if pid == 0 {
             return false;
         }
-        // Never hide a window whose integrity level is higher than ours (or unreadable): a normal host
-        // could not reliably show it again.
-        match process_integrity_rid(pid) {
-            Some(rid) => rid <= own_integrity_rid(),
-            None => false,
-        }
+        may_hide_integrity(process_integrity_rid(pid), own_integrity_rid())
     }
 
     fn enum_windows(&self) -> Vec<isize> {
@@ -367,19 +402,29 @@ impl WindowOps for Win32Ops {
     }
 
     fn activate(&mut self, hwnd: isize) -> bool {
-        let mut ops = crate::switcher::activate::Win32Ops;
         let target = self.last_enabled_popup(hwnd);
-        !matches!(crate::switcher::activate::activate(&mut ops, target), crate::switcher::activate::Outcome::Gone)
+        let until = Instant::now() + ACTIVATE_BUDGET;
+        on_helper(&ACTIVATING, ACTIVATE_BUDGET, move || {
+            crate::switcher::activate::activate(&mut crate::switcher::activate::Unattached { until }, target) != crate::switcher::activate::Outcome::Gone
+        })
+        .unwrap_or(false)
     }
 
     fn activate_desktop(&mut self) {
         use windows::Win32::UI::WindowsAndMessaging::{GetShellWindow, SetForegroundWindow};
-        let shell = unsafe { GetShellWindow() };
-        if !shell.0.is_null() {
-            unsafe {
-                let _ = SetForegroundWindow(shell);
-            }
+        // (asked here: a helper thread starts on the user's own desktop, whichever one this thread works on)
+        let shell = unsafe { GetShellWindow() }.0 as isize;
+        if shell != 0 {
+            let _ = on_helper(&ACTIVATING, ACTIVATE_BUDGET, move || unsafe { SetForegroundWindow(hwnd_of(shell)).as_bool() });
         }
+    }
+
+    fn is_window_of(&self, hwnd: isize, pid: u32) -> bool {
+        crate::dock::winops::same_window(crate::dock::winops::WinRef { hwnd, pid })
+    }
+
+    fn recover_marked(&mut self) -> usize {
+        super::journal::recover(&mut |s| log::info!("{s}")).shown
     }
 
     fn sleep(&mut self, d: Duration) {
@@ -390,6 +435,31 @@ impl WindowOps for Win32Ops {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_window_with_more_than_ordinary_rights_is_never_hidden() {
+        assert!(may_hide_integrity(Some(0x2000), 0x2000));
+        assert!(may_hide_integrity(Some(0x1000), 0x2000));
+        assert!(!may_hide_integrity(Some(0x3000), 0x2000));
+        assert!(!may_hide_integrity(Some(0x3000), 0x3000), "the guard could not bring it back");
+        assert!(!may_hide_integrity(None, 0x3000));
+    }
+
+    #[test]
+    fn a_stuck_helper_holds_nobody_up_and_has_no_company() {
+        static SLOT: AtomicBool = AtomicBool::new(false);
+        let (free, wait) = std::sync::mpsc::channel::<()>();
+        let t0 = Instant::now();
+        assert_eq!(on_helper(&SLOT, Duration::from_millis(40), move || wait.recv().is_ok()), None);
+        assert_eq!(on_helper(&SLOT, Duration::from_secs(5), || 1), None, "not started beside the stuck one");
+        assert!(t0.elapsed() < Duration::from_secs(2));
+        free.send(()).unwrap();
+        let end = Instant::now() + Duration::from_secs(5);
+        while SLOT.load(Ordering::Acquire) && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(on_helper(&SLOT, Duration::from_secs(5), || 2), Some(2));
+    }
 
     #[test]
     fn a_palette_goes_with_its_program_and_a_tooltip_does_not() {

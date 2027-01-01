@@ -110,6 +110,76 @@ pub fn activate(ops: &mut dyn ActivateOps, hwnd: isize) -> Outcome {
 /// The real calls.
 pub struct Win32Ops;
 
+/// [`Win32Ops`] for a caller that must not wait for the other program (the virtual desktops' worker): the input queues are never
+/// attached, and the window is raised by a request its program carries out when it gets to it. After `until` nothing is brought to
+/// the front any more: the caller has stopped waiting and the user may be somewhere else.
+pub struct Unattached {
+    pub until: std::time::Instant,
+}
+
+impl Unattached {
+    fn late(&self) -> bool {
+        std::time::Instant::now() >= self.until
+    }
+
+    fn raise(hwnd: isize) {
+        use windows::Win32::UI::WindowsAndMessaging::{HWND_TOP, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetWindowPos};
+        unsafe {
+            let _ = SetWindowPos(crate::dock::launch::focus_target(h(hwnd)), Some(HWND_TOP), 0, 0, 0, 0, SWP_ASYNCWINDOWPOS | SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        }
+    }
+}
+
+impl ActivateOps for Unattached {
+    fn exists(&mut self, hwnd: isize) -> bool {
+        Win32Ops.exists(hwnd)
+    }
+    fn is_minimized(&mut self, hwnd: isize) -> bool {
+        Win32Ops.is_minimized(hwnd)
+    }
+    fn is_cloaked(&mut self, hwnd: isize) -> bool {
+        Win32Ops.is_cloaked(hwnd)
+    }
+    fn restore(&mut self, hwnd: isize) -> bool {
+        Win32Ops.restore(hwnd)
+    }
+    fn switch_to(&mut self, hwnd: isize) {
+        if !self.late() {
+            Win32Ops.switch_to(hwnd);
+        }
+    }
+    fn sleep_ms(&mut self, ms: u64) {
+        Win32Ops.sleep_ms(ms);
+    }
+    fn set_foreground(&mut self, hwnd: isize) -> bool {
+        if self.late() {
+            return false;
+        }
+        let ok = unsafe { windows::Win32::UI::WindowsAndMessaging::SetForegroundWindow(crate::dock::launch::focus_target(h(hwnd))).as_bool() };
+        if ok {
+            Self::raise(hwnd);
+        }
+        ok
+    }
+    fn foreground_root(&mut self) -> isize {
+        Win32Ops.foreground_root()
+    }
+    fn root_of(&mut self, hwnd: isize) -> isize {
+        Win32Ops.root_of(hwnd)
+    }
+    fn raise_attached(&mut self, hwnd: isize) {
+        if !self.late() {
+            Self::raise(hwnd);
+            self.set_foreground(hwnd);
+        }
+    }
+    fn flash(&mut self, hwnd: isize) {
+        if !self.late() {
+            Win32Ops.flash(hwnd);
+        }
+    }
+}
+
 fn h(hwnd: isize) -> windows::Win32::Foundation::HWND {
     windows::Win32::Foundation::HWND(hwnd as *mut _)
 }

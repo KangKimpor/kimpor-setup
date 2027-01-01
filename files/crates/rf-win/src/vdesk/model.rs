@@ -407,6 +407,17 @@ impl DesktopModel {
         }
     }
 
+    /// Takes over a window that a host before us has hidden and that could not be shown yet: it belongs to the current desktop, and
+    /// stays "hidden by us" until it is back.
+    pub fn adopt_hidden(&mut self, hwnd: isize, owner: Option<isize>, minimized: bool, topmost: bool) {
+        self.track_window(hwnd, owner, false, true, minimized, topmost);
+        let current = self.current;
+        if let Some(w) = self.windows.get_mut(&hwnd) {
+            w.desktop = Some(current);
+            w.hidden_by_us = true;
+        }
+    }
+
     pub fn untrack_window(&mut self, hwnd: isize) -> Option<TrackedWindow> {
         self.last_active.retain(|_, &mut h| h != hwnd);
         for list in self.mru.values_mut() {
@@ -481,6 +492,7 @@ impl DesktopModel {
     pub fn finalize_unhideable_shown(&mut self, hwnd: isize) {
         if let Some(w) = self.windows.get_mut(&hwnd) {
             w.hidden_by_us = false;
+            w.was_visible = true;
             if w.unhideable {
                 w.desktop = None;
                 w.pinned = false;

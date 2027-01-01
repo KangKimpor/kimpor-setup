@@ -23,15 +23,16 @@ pub mod apply;
 pub mod journal;
 pub mod model;
 pub mod pictures;
+pub mod saved;
 
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
-use apply::{VERIFY_BUDGET, VERIFY_STEP, Win32Ops, WindowOps};
+use apply::{LATE_HIDE_DELAY, VERIFY_BUDGET, VERIFY_STEP, Win32Ops, WindowOps};
 use model::{Desktop, DesktopModel, ReshowAction, SwitchPlan};
 pub use pictures::{CAPTURE_BUDGET, CaptureOutcome, KeptPicture, PictureStore};
 
@@ -91,6 +92,8 @@ pub enum WinEvent {
 const IN_FLIGHT_WINDOW: Duration = Duration::from_millis(600);
 /// Retry delays (seconds) for windows that could not be shown (H8).
 const RETRY_BACKOFF_SECS: [u64; 4] = [2, 5, 15, 30];
+/// A program that did not hide its window in time may still do it: Windows calls it hung only after 5 s without an answer.
+const OVERDUE_HIDE: Duration = Duration::from_secs(6);
 
 /// Orchestrator combining [`DesktopModel`] and [`WindowOps`] using window marks only.
 pub struct VdeskCore<O: WindowOps> {
@@ -102,6 +105,9 @@ pub struct VdeskCore<O: WindowOps> {
     in_flight: HashMap<isize, (bool, Instant)>,
     /// Windows that could not be shown yet: `(retry_attempt, next_try_at)` (H8).
     pub unresolved: HashMap<isize, (u32, Instant)>,
+    /// Windows whose hide was asked for and not carried out in time, with the moment it was asked. Their mark stays until it is certain
+    /// that the hide will not come any more.
+    overdue: HashMap<isize, Instant>,
     /// Last pictures captured just before hiding (memory only, max 40).
     pub pictures: PictureStore,
     /// Set once a capture ran out of time; no other runs until that one has come back (`WindowOps::capture_free`).
@@ -110,12 +116,17 @@ pub struct VdeskCore<O: WindowOps> {
 
 impl<O: WindowOps> VdeskCore<O> {
     pub fn new(ops: O, stop_flag: Arc<AtomicBool>) -> Self {
+        Self::with_model(ops, stop_flag, DesktopModel::new())
+    }
+
+    pub fn with_model(ops: O, stop_flag: Arc<AtomicBool>, model: DesktopModel) -> Self {
         Self {
-            model: DesktopModel::new(),
+            model,
             ops,
             stop_flag,
             in_flight: HashMap::new(),
             unresolved: HashMap::new(),
+            overdue: HashMap::new(),
             pictures: PictureStore::new(),
             capture_stuck: false,
         }
@@ -146,11 +157,30 @@ impl<O: WindowOps> VdeskCore<O> {
         entry.0 = entry.0.saturating_add(1);
     }
 
-    /// Reads existing windows (and any marks left by a previous host) into the model.
+    /// The window is gone (or its handle is another window's now): nothing that was known about it applies.
+    fn forget(&mut self, hwnd: isize) {
+        self.in_flight.remove(&hwnd);
+        self.unresolved.remove(&hwnd);
+        self.overdue.remove(&hwnd);
+        self.pictures.remove(hwnd);
+        self.model.untrack_window(hwnd);
+    }
+
+    /// Reads existing windows into the model. One that still carries a mark was hidden by a host before us and could not be shown at
+    /// our start: it is ours now, whatever kind of window it is, and is tried again until it is back.
     pub fn adopt_existing(&mut self) {
         let hwnds = self.ops.enum_windows();
         for h in hwnds {
-            if !self.ops.is_managed(h) {
+            if self.ops.get_marker(h).is_some() && !self.model.is_hidden_by_us(h) {
+                if self.ops.is_visible(h) {
+                    self.overdue.insert(h, self.ops.now());
+                } else {
+                    let (owner, min, top) = (self.ops.owner_of(h), self.ops.is_minimized(h), self.ops.is_topmost(h));
+                    self.model.adopt_hidden(h, owner, min, top);
+                }
+                self.record_unresolved(h);
+            }
+            if self.model.is_hidden_by_us(h) || !self.ops.is_managed(h) {
                 continue;
             }
             let owner = self.ops.owner_of(h);
@@ -257,10 +287,16 @@ impl<O: WindowOps> VdeskCore<O> {
                 let min = self.ops.is_minimized(h);
                 let top = self.ops.is_topmost(h);
                 self.mark_in_flight(h, true);
-                if self.ops.hide_async(h) && apply::wait_visible(&mut self.ops, h, false) {
+                let asked = self.ops.now();
+                let taken = self.ops.hide_async(h);
+                if taken && apply::wait_visible(&mut self.ops, h, false) {
                     self.model.mark_hidden(h, true, min, top);
+                    self.overdue.remove(&h);
                 } else {
                     self.in_flight.remove(&h);
+                    if taken {
+                        self.overdue.insert(h, asked);
+                    }
                     failed = true;
                     break;
                 }
@@ -287,7 +323,8 @@ impl<O: WindowOps> VdeskCore<O> {
     }
 
     /// Shows `hwnds` (owners before dialogs) using one common deadline.
-    /// Keeps the mark, `hidden_by_us`, desktop membership, and schedules retry if a window stays hidden (H8).
+    /// Keeps the mark, `hidden_by_us`, desktop membership, and schedules retry if a window stays hidden (H8), or if a hide that was
+    /// asked of it may still come.
     fn show_windows(&mut self, hwnds: &[isize]) -> Vec<isize> {
         if hwnds.is_empty() {
             return Vec::new();
@@ -300,8 +337,7 @@ impl<O: WindowOps> VdeskCore<O> {
         let mut pending = Vec::new();
         for h in ordered {
             if !self.ops.exists(h) {
-                self.unresolved.remove(&h);
-                self.model.untrack_window(h);
+                self.forget(h);
                 continue;
             }
             let min = self.ops.is_minimized(h);
@@ -320,8 +356,7 @@ impl<O: WindowOps> VdeskCore<O> {
             let mut next = Vec::new();
             for h in pending {
                 if !self.ops.exists(h) {
-                    self.unresolved.remove(&h);
-                    self.model.untrack_window(h);
+                    self.forget(h);
                 } else if self.ops.is_visible(h) {
                     confirmed.push(h);
                 } else {
@@ -336,11 +371,23 @@ impl<O: WindowOps> VdeskCore<O> {
             self.ops.sleep(VERIFY_STEP.min(left));
         }
 
-        for &h in &confirmed {
-            self.ops.clear_marker(h);
-            self.unresolved.remove(&h);
-            self.model.finalize_unhideable_shown(h);
+        if confirmed.iter().any(|h| self.overdue.contains_key(h)) {
+            self.ops.sleep(LATE_HIDE_DELAY);
         }
+        confirmed.retain(|&h| {
+            // (looked at once more right before its mark goes: a window without one that is hidden after all is lost)
+            let settled = self.ops.is_visible(h)
+                && self.overdue.get(&h).is_none_or(|&asked| self.ops.now() >= asked + OVERDUE_HIDE && !self.ops.is_hung(h));
+            if settled {
+                self.ops.clear_marker(h);
+                self.unresolved.remove(&h);
+                self.overdue.remove(&h);
+                self.model.finalize_unhideable_shown(h);
+            } else {
+                pending.push(h);
+            }
+            settled
+        });
         // H8: unresolved windows stay hidden_by_us with their desktop intact and retry later!
         for h in pending {
             self.record_unresolved(h);
@@ -348,18 +395,21 @@ impl<O: WindowOps> VdeskCore<O> {
         confirmed
     }
 
-    /// Retries any unresolved windows (called at desktop switch, unlock, wake, or backoff expiry).
-    pub fn retry_unresolved(&mut self, force: bool) {
+    /// Retries the unresolved windows that belong on the screen now (called at desktop switch, unlock, wake, or backoff expiry). One
+    /// of another desktop waits until the user goes there. True: there was something to try.
+    pub fn retry_unresolved(&mut self, force: bool) -> bool {
         let now = self.ops.now();
         let due: Vec<isize> = self
             .unresolved
             .iter()
             .filter(|(_, (_, next_at))| force || *next_at <= now)
             .map(|(&h, _)| h)
+            .filter(|&h| !self.model.is_hidden_by_us(h) || self.model.is_on_current_desktop(h))
             .collect();
         if !due.is_empty() {
             let _ = self.show_windows(&due);
         }
+        !due.is_empty()
     }
 
     /// Captures last pictures of `hwnds` (MRU first) within one shared 80 ms budget before hiding.
@@ -441,6 +491,11 @@ impl<O: WindowOps> VdeskCore<O> {
     pub fn switch_dir(&mut self, delta: i32) -> Option<SwitchNotice> {
         let plan = self.model.switch_dir(delta)?;
         Some(self.apply_switch_plan(plan, None))
+    }
+
+    /// Is `hwnd` still the window the user picked?
+    fn is_picked(&self, hwnd: isize, pid: Option<u32>) -> bool {
+        pid.is_none_or(|p| self.ops.is_window_of(hwnd, p))
     }
 
     /// M3: single ordered operation — switch to `hwnd`'s desktop, show its windows, then activate.
@@ -543,10 +598,9 @@ impl<O: WindowOps> VdeskCore<O> {
         match ev {
             WinEvent::Created(h) => {
                 // A new window with the handle of one we had hidden: what is known about the old one does not apply.
-                if self.model.is_hidden_by_us(h) && self.ops.get_marker(h).is_none() {
-                    self.in_flight.remove(&h);
-                    self.unresolved.remove(&h);
-                    self.model.untrack_window(h);
+                self.pictures.remove(h);
+                if (self.model.is_hidden_by_us(h) || self.unresolved.contains_key(&h)) && self.ops.get_marker(h).is_none() {
+                    self.forget(h);
                 }
                 if self.ops.is_managed(h) {
                     let owner = self.ops.owner_of(h);
@@ -562,10 +616,7 @@ impl<O: WindowOps> VdeskCore<O> {
                 if self.ops.exists(h) {
                     return None;
                 }
-                self.in_flight.remove(&h);
-                self.unresolved.remove(&h);
-                self.pictures.remove(h);
-                self.model.untrack_window(h);
+                self.forget(h);
                 None
             }
             WinEvent::Hidden(h) => {
@@ -627,7 +678,7 @@ impl<O: WindowOps> VdeskCore<O> {
             }
         }
         let mut seen = self.show_windows(&to_show).len();
-        seen += journal::recover(&mut |_| {}).shown;
+        seen += self.ops.recover_marked();
         self.pictures.clear();
         seen
     }
@@ -659,16 +710,16 @@ enum Cmd {
     Event(WinEvent),
     SwitchTo(u64),
     SwitchDir(i32),
-    SwitchAndActivate(isize),
+    /// The window and, when the caller knew it, the process it belonged to: a handle may be another window's by the time it is used.
+    SwitchAndActivate(isize, Option<u32>),
     NewDesktop(Option<String>),
     NewDesktopAndSwitch,
-    NewDesktopAndMoveWindow(isize),
+    NewDesktopAndMoveWindow(isize, Option<u32>),
     CloseDesktop(u64),
     CloseCurrentDesktop,
     RenameDesktop(u64, String),
     ReorderDesktop(u64, usize),
-    MoveWindow(isize, Option<u64>),
-    PinWindow(isize, bool),
+    MoveWindow(isize, Option<u32>, Option<u64>),
     RetryUnresolved,
     Stop(mpsc::Sender<()>),
 }
@@ -686,14 +737,56 @@ static PICTURES: OnceLock<RwLock<HashMap<isize, KeptPicture>>> = OnceLock::new()
 static ON_SWITCH: Mutex<Option<SwitchCallback>> = Mutex::new(None);
 static ON_CHANGE: Mutex<Vec<ChangeCallback>> = Mutex::new(Vec::new());
 
+/// Held by the one process (its worker thread) whose windows the marks are: only it may show them while it lives. Windows gives it
+/// away when that process ends, however it ends.
+struct Owner(windows::Win32::Foundation::HANDLE);
+
+impl Owner {
+    fn claim(wait: Duration) -> Option<Owner> {
+        use windows::Win32::Foundation::{CloseHandle, WAIT_ABANDONED, WAIT_OBJECT_0};
+        use windows::Win32::System::Threading::{CreateMutexW, WaitForSingleObject};
+        // SAFETY: the handle is made here and closed once, here or when the owner is dropped.
+        unsafe {
+            let h = CreateMutexW(None, false, windows::core::w!("Local\\Kimpors.VdeskOwner")).ok()?;
+            let got = WaitForSingleObject(h, wait.as_millis() as u32);
+            if got == WAIT_OBJECT_0 || got == WAIT_ABANDONED {
+                return Some(Owner(h));
+            }
+            let _ = CloseHandle(h);
+            None
+        }
+    }
+}
+
+impl Drop for Owner {
+    fn drop(&mut self) {
+        // SAFETY: claimed on this thread, closed once.
+        unsafe {
+            let _ = windows::Win32::System::Threading::ReleaseMutex(self.0);
+            let _ = windows::Win32::Foundation::CloseHandle(self.0);
+        }
+    }
+}
+
+/// The last thing a worker does. One that was told to stop looks whether it is wanted again by now.
+struct AfterWorker(Arc<AtomicBool>);
+impl Drop for AfterWorker {
+    fn drop(&mut self) {
+        if self.0.load(Ordering::Acquire) {
+            settle_soon();
+        }
+    }
+}
+
 struct WorkerGuard;
 impl Drop for WorkerGuard {
     fn drop(&mut self) {
-        WORKER_ALIVE.store(false, Ordering::Release);
         publish_snapshot(Snapshot::default());
         publish_pictures(HashMap::new());
         // M5: best-effort recovery if the worker exits or unwinds unexpectedly.
         let _ = journal::recover(&mut |s| log::warn!("{s}"));
+        // (only now: until here no other worker may start)
+        WORKER_ALIVE.store(false, Ordering::Release);
     }
 }
 
@@ -754,17 +847,15 @@ pub fn subscribe_while(cb: impl Fn() -> bool + Send + Sync + 'static) {
 }
 
 fn emit_change() {
-    let cbs: Vec<ChangeCallback> = ON_CHANGE.lock().unwrap_or_else(|p| p.into_inner()).clone();
-    let mut drop_any = false;
-    for cb in &cbs {
-        if !cb() {
-            drop_any = true;
-        }
-    }
-    if drop_any {
-        if let Ok(mut g) = ON_CHANGE.lock() {
-            g.retain(|cb| cb());
-        }
+    tell(&ON_CHANGE);
+}
+
+/// Calls each listener once and lets go of those that want no more.
+fn tell(listeners: &Mutex<Vec<ChangeCallback>>) {
+    let cbs: Vec<ChangeCallback> = listeners.lock().unwrap_or_else(|p| p.into_inner()).clone();
+    let gone: Vec<ChangeCallback> = cbs.into_iter().filter(|cb| !cb()).collect();
+    if !gone.is_empty() {
+        listeners.lock().unwrap_or_else(|p| p.into_inner()).retain(|cb| !gone.iter().any(|g| Arc::ptr_eq(g, cb)));
     }
 }
 
@@ -777,13 +868,14 @@ fn emit_switch(notice: Option<SwitchNotice>) {
     emit_change();
 }
 
-/// One-shot mark recovery (used in beside mode or on clean-up). Safe twice or concurrently.
+/// Shows the windows a dead host left hidden (beside Explorer). Not while a host that hid them lives.
 pub fn recover_marked_once() {
     static DONE: AtomicBool = AtomicBool::new(false);
     if DONE.swap(true, Ordering::SeqCst) {
         return;
     }
     let _ = std::thread::Builder::new().name("rf-vdesk-recover".into()).spawn(|| {
+        let Some(_owner) = Owner::claim(Duration::ZERO) else { return };
         let mut logs = Vec::new();
         let rec = journal::recover(&mut |s| logs.push(s.to_string()));
         for l in logs {
@@ -795,13 +887,62 @@ pub fn recover_marked_once() {
     });
 }
 
-/// Starts the virtual desktop worker thread (shell mode only, guarded session only).
-/// H6: refuses to start while a previous worker thread is still alive.
-/// M5: refuses to hide and recovers all marked windows if the WinEvent watcher fails to install.
-pub fn start(_config_dir: &Path) {
-    let mut g = WORKER.lock().unwrap_or_else(|p| p.into_inner());
-    if g.is_some() || WORKER_ALIVE.load(Ordering::Acquire) {
-        return;
+/// The settings folder while virtual desktops are wanted, `None` while they are not.
+static WANTED: Mutex<Option<PathBuf>> = Mutex::new(None);
+/// One start or stop at a time.
+static LIFE: Mutex<()> = Mutex::new(());
+
+/// Says whether virtual desktops are wanted now (only as the real shell, in a session the guard watches), and never waits. What counts
+/// is the last word: when Explorer comes and goes while a start or a stop is under way, that one is finished first and then followed
+/// by whatever is wanted by then.
+pub fn set_wanted(dir: Option<&Path>) {
+    *WANTED.lock().unwrap_or_else(|p| p.into_inner()) = dir.map(Path::to_path_buf);
+    if dir.is_some() != is_active() {
+        settle_soon();
+    }
+}
+
+fn settle_soon() {
+    if let Err(e) = std::thread::Builder::new().name("rf-vdesk-settle".into()).spawn(settle) {
+        log::warn!("vdesk: could not start or stop: {e}");
+    }
+}
+
+fn settle() {
+    let _one = LIFE.lock().unwrap_or_else(|p| p.into_inner());
+    settle_with(
+        || WANTED.lock().unwrap_or_else(|p| p.into_inner()).clone(),
+        is_active,
+        |dir| start_now(dir),
+        stop_now,
+    );
+}
+
+/// Starts or stops until what runs is what is wanted. A start that is not possible yet ends it: the worker that is in the way settles
+/// again when it is gone ([`AfterWorker`]).
+fn settle_with(wanted: impl Fn() -> Option<PathBuf>, runs: impl Fn() -> bool, mut start: impl FnMut(&Path) -> bool, mut stop: impl FnMut()) {
+    loop {
+        match (wanted(), runs()) {
+            (Some(dir), false) => {
+                if !start(&dir) {
+                    return;
+                }
+            }
+            (None, true) => stop(),
+            _ => return,
+        }
+    }
+}
+
+/// Starts the worker thread. False: a worker is still cleaning up (H6), or the WinEvent watcher could not be installed (M5), without
+/// which nothing may be hidden. Waits for the watcher, so never on the UI thread.
+fn start_now(dir: &Path) -> bool {
+    if WORKER_ALIVE.load(Ordering::Acquire) {
+        return false;
+    }
+    // (a worker that ended by itself leaves its handle and its watcher)
+    if let Some(old) = WORKER.lock().unwrap_or_else(|p| p.into_inner()).take() {
+        stop_watcher(old.watch_thread);
     }
     let stop_flag = Arc::new(AtomicBool::new(false));
     let worker_stop = stop_flag.clone();
@@ -810,30 +951,38 @@ pub fn start(_config_dir: &Path) {
         Ok(tid) => tid,
         Err(e) => {
             log::warn!("vdesk: WinEvent watcher failed to install ({e}); recovering and staying inactive");
-            let _ = journal::recover(&mut |s| log::warn!("{s}"));
-            return;
+            if let Some(_owner) = Owner::claim(Duration::ZERO) {
+                let _ = journal::recover(&mut |s| log::warn!("{s}"));
+            }
+            return false;
         }
     };
 
+    let dir = dir.to_path_buf();
     WORKER_ALIVE.store(true, Ordering::Release);
     let spawned = std::thread::Builder::new().name("rf-vdesk-worker".into()).spawn(move || {
+        let _after = AfterWorker(worker_stop.clone());
+        let Some(_owner) = Owner::claim(Duration::from_secs(4)) else {
+            WORKER_ALIVE.store(false, Ordering::Release);
+            log::warn!("vdesk: another host still keeps windows on virtual desktops; staying inactive");
+            return;
+        };
         let _guard = WorkerGuard;
         let _ = journal::recover(&mut |s| log::info!("{s}"));
-        let mut core = VdeskCore::new(Win32Ops, worker_stop.clone());
+        let mut core = VdeskCore::with_model(Win32Ops, worker_stop.clone(), saved::load(&dir));
+        let mut kept = saved::write_out(&core.model);
         core.adopt_existing();
         publish_snapshot(core.snapshot(true));
         emit_change();
 
         while !worker_stop.load(Ordering::Acquire) {
-            let Ok(first) = rx.recv_timeout(Duration::from_secs(2)) else {
-                // Periodic retry check for any unresolved windows (H8).
-                if !core.unresolved.is_empty() {
-                    core.retry_unresolved(false);
-                    publish_snapshot(core.snapshot(true));
-                    emit_change();
-                }
-                continue;
-            };
+            let first = rx.recv_timeout(Duration::from_secs(2));
+            // Windows that could not be shown are tried again when it is time (H8), however busy the session is.
+            if core.retry_unresolved(false) {
+                publish_snapshot(core.snapshot(true));
+                emit_change();
+            }
+            let Ok(first) = first else { continue };
             // M4: drain consecutive queued commands/events in one batch before publishing snapshot.
             let mut batch = vec![first];
             while let Ok(more) = rx.try_recv() {
@@ -862,7 +1011,10 @@ pub fn start(_config_dir: &Path) {
                             dirty = true;
                         }
                     }
-                    Cmd::SwitchAndActivate(h) => {
+                    Cmd::SwitchAndActivate(h, pid) => {
+                        if !core.is_picked(h, pid) {
+                            continue;
+                        }
                         if let Some(n) = core.switch_and_activate(h) {
                             notice = Some(n);
                         }
@@ -876,7 +1028,10 @@ pub fn start(_config_dir: &Path) {
                         notice = Some(core.new_desktop_and_switch());
                         dirty = true;
                     }
-                    Cmd::NewDesktopAndMoveWindow(h) => {
+                    Cmd::NewDesktopAndMoveWindow(h, pid) => {
+                        if !core.is_picked(h, pid) {
+                            continue;
+                        }
                         let id = core.new_desktop(None);
                         dirty = core.move_window(h, Some(id)) || true;
                     }
@@ -900,15 +1055,11 @@ pub fn start(_config_dir: &Path) {
                     Cmd::ReorderDesktop(id, idx) => {
                         dirty |= core.reorder_desktop(id, idx);
                     }
-                    Cmd::MoveWindow(h, target) => {
-                        dirty |= core.move_window(h, target);
-                    }
-                    Cmd::PinWindow(h, all) => {
-                        dirty |= core.pin_window(h, all);
+                    Cmd::MoveWindow(h, pid, target) => {
+                        dirty |= core.is_picked(h, pid) && core.move_window(h, target);
                     }
                     Cmd::RetryUnresolved => {
-                        core.retry_unresolved(true);
-                        dirty = true;
+                        dirty |= core.retry_unresolved(true);
                     }
                     Cmd::Stop(done) => {
                         stop_reply = Some(done);
@@ -925,6 +1076,13 @@ pub fn start(_config_dir: &Path) {
                 publish_pictures(HashMap::new());
                 let _ = done.send(());
                 return;
+            }
+            let now = saved::write_out(&core.model);
+            if now != kept {
+                if let Err(e) = saved::save(&dir, &now) {
+                    log::warn!("vdesk: the desktops' names were not saved: {e}");
+                }
+                kept = now;
             }
             if dirty {
                 publish_pictures(core.pictures.snapshot());
@@ -944,15 +1102,22 @@ pub fn start(_config_dir: &Path) {
         WORKER_ALIVE.store(false, Ordering::Release);
         stop_watcher(watch_thread);
         log::warn!("vdesk: could not start worker thread: {e}");
-        return;
+        return false;
     }
-    *g = Some(Handle { tx, stop_flag, watch_thread });
+    *WORKER.lock().unwrap_or_else(|p| p.into_inner()) = Some(Handle { tx, stop_flag, watch_thread });
     log::info!("vdesk: started (mark-only, shell mode)");
+    true
 }
 
-/// Signals the worker to stop immediately (H6: checked before every single hide) and waits up to
-/// 4 s on a background call; never starts a second worker while the old one lives.
+/// The host ends: no more virtual desktops, and every window is back. Bounded.
 pub fn stop() {
+    *WANTED.lock().unwrap_or_else(|p| p.into_inner()) = None;
+    let _one = LIFE.lock().unwrap_or_else(|p| p.into_inner());
+    stop_now();
+}
+
+/// Signals the worker to stop immediately (H6: checked before every single hide) and waits up to 4 s for it.
+fn stop_now() {
     let handle = WORKER.lock().unwrap_or_else(|p| p.into_inner()).take();
     let Some(h) = handle else { return };
     h.stop_flag.store(true, Ordering::Release);
@@ -968,13 +1133,17 @@ pub fn stop() {
     emit_change();
 }
 
-/// Non-blocking stop trigger for the UI thread (H6).
-pub fn stop_async() {
-    let _ = std::thread::Builder::new().name("rf-vdesk-stop".into()).spawn(stop);
-}
-
-/// Best-effort panic-hook recovery using window marks (no file I/O).
+/// Best-effort panic-hook recovery using window marks (no file I/O). Only in the host that hid them: an ordinary Files window that
+/// fails has no business with the desktops of a host that runs on.
 pub fn restore_on_panic() {
+    if !WORKER_ALIVE.load(Ordering::Acquire) {
+        return;
+    }
+    if let Ok(g) = WORKER.try_lock()
+        && let Some(h) = g.as_ref()
+    {
+        h.stop_flag.store(true, Ordering::Release);
+    }
     let _ = journal::recover(&mut |_| {});
 }
 
@@ -1030,12 +1199,9 @@ pub fn switch_dir(delta: i32) {
     let _ = send_cmd(Cmd::SwitchDir(delta));
 }
 
-pub fn switch_to_window(hwnd: isize) {
-    let _ = send_cmd(Cmd::SwitchAndActivate(hwnd));
-}
-
-pub fn switch_and_activate(hwnd: isize) {
-    let _ = send_cmd(Cmd::SwitchAndActivate(hwnd));
+/// Goes to the window's desktop and brings it to the front; `pid`: the process it belonged to when it was picked, if that is known.
+pub fn switch_and_activate(hwnd: isize, pid: Option<u32>) {
+    let _ = send_cmd(Cmd::SwitchAndActivate(hwnd, pid));
 }
 
 pub fn new_desktop(name: Option<String>) {
@@ -1046,8 +1212,8 @@ pub fn new_desktop_and_switch() {
     let _ = send_cmd(Cmd::NewDesktopAndSwitch);
 }
 
-pub fn new_desktop_and_move_window(hwnd: isize) {
-    let _ = send_cmd(Cmd::NewDesktopAndMoveWindow(hwnd));
+pub fn new_desktop_and_move_window(hwnd: isize, pid: Option<u32>) {
+    let _ = send_cmd(Cmd::NewDesktopAndMoveWindow(hwnd, pid));
 }
 
 pub fn close_desktop(id: u64) {
@@ -1066,12 +1232,9 @@ pub fn reorder_desktop(id: u64, to_index: usize) {
     let _ = send_cmd(Cmd::ReorderDesktop(id, to_index));
 }
 
-pub fn move_window(hwnd: isize, target: Option<u64>) {
-    let _ = send_cmd(Cmd::MoveWindow(hwnd, target));
-}
-
-pub fn pin_window(hwnd: isize, all: bool) {
-    let _ = send_cmd(Cmd::PinWindow(hwnd, all));
+/// To desktop `target`, or on all of them (`None`).
+pub fn move_window(hwnd: isize, pid: Option<u32>, target: Option<u64>) {
+    let _ = send_cmd(Cmd::MoveWindow(hwnd, pid, target));
 }
 
 /// Does `hwnd` have a window of its own in front of it that wants an answer ("Save changes?")?
@@ -1163,7 +1326,15 @@ fn spawn_watcher(tx: Sender<Cmd>) -> std::io::Result<u32> {
             let _ = ready_tx.send(Err("SetWinEventHook returned null".into()));
             return;
         }
-        let _ = ready_tx.send(Ok(unsafe { GetCurrentThreadId() }));
+        if ready_tx.send(Ok(unsafe { GetCurrentThreadId() })).is_err() {
+            // (too late: nobody waits for it any more)
+            for h in hooks {
+                unsafe {
+                    let _ = UnhookWinEvent(h);
+                }
+            }
+            return;
+        }
         let mut msg = MSG::default();
         unsafe {
             while GetMessageW(&mut msg, None, 0, 0).as_bool() {
@@ -1178,8 +1349,8 @@ fn spawn_watcher(tx: Sender<Cmd>) -> std::io::Result<u32> {
         }
     })?;
     ready_rx
-        .recv()
-        .map_err(|_| std::io::Error::other("watcher exited"))?
+        .recv_timeout(Duration::from_secs(3))
+        .map_err(|_| std::io::Error::other("no answer"))?
         .map_err(std::io::Error::other)
 }
 
@@ -1213,6 +1384,11 @@ mod tests {
         cap_hide_during: HashSet<isize>,
         foreground: isize,
         calls: Vec<String>,
+        /// A hide that is carried out only when its program gets to it: the moment it lands.
+        late_hide: HashMap<isize, Instant>,
+        /// The process each handle belongs to (none given: whichever is asked about).
+        pids: HashMap<isize, u32>,
+        recovered: usize,
         stop_on_hide_count: Option<(usize, Arc<AtomicBool>)>,
         hide_count: usize,
         now: Option<Instant>,
@@ -1307,7 +1483,18 @@ mod tests {
         }
         fn sleep(&mut self, d: Duration) {
             let mut w = self.0.borrow_mut();
-            w.now = Some(w.now.unwrap_or_else(Instant::now) + d);
+            let now = w.now.unwrap_or_else(Instant::now) + d;
+            w.now = Some(now);
+            let landed: Vec<isize> = w.late_hide.iter().filter(|(_, at)| **at <= now).map(|(&h, _)| h).collect();
+            for h in landed {
+                w.late_hide.remove(&h);
+                w.visible.remove(&h);
+            }
+        }
+        fn is_window_of(&self, h: isize, pid: u32) -> bool { self.0.borrow().pids.get(&h).is_none_or(|&p| p == pid) }
+        fn recover_marked(&mut self) -> usize {
+            self.0.borrow_mut().recovered += 1;
+            0
         }
         fn now(&self) -> Instant { self.0.borrow().now.unwrap_or_else(Instant::now) }
     }
@@ -1457,6 +1644,147 @@ mod tests {
         assert!(w.borrow().visible.contains(&1));
         assert!(w.borrow().visible.contains(&2));
         assert!(w.borrow().marks.is_empty());
+    }
+
+    #[test]
+    fn a_window_that_could_not_be_recovered_at_the_start_is_taken_over_and_tried_again() {
+        let w = Rc::new(RefCell::new(World { now: Some(Instant::now()), ..Default::default() }));
+        // hidden by the host before this one; not a window that would take part otherwise
+        w.borrow_mut().windows.insert(10);
+        w.borrow_mut().marks.insert(10, 7);
+        w.borrow_mut().cannot_hide.insert(10);
+        let (mut core, _) = new_core(w.clone());
+        core.adopt_existing();
+        assert!(core.model.is_hidden_by_us(10));
+        assert!(!core.retry_unresolved(false), "not at once");
+        core.ops.sleep(Duration::from_secs(3));
+        assert!(core.retry_unresolved(false));
+        assert!(w.borrow().visible.contains(&10));
+        assert!(w.borrow().marks.is_empty());
+        assert!(!core.model.is_hidden_by_us(10) && core.unresolved.is_empty());
+    }
+
+    #[test]
+    fn a_hide_that_lands_after_the_roll_back_does_not_lose_the_window() {
+        let w = Rc::new(RefCell::new(World { now: Some(Instant::now()), ..Default::default() }));
+        w.borrow_mut().windows.insert(10);
+        w.borrow_mut().visible.insert(10);
+        w.borrow_mut().hung_hide.insert(10);
+        let (mut core, _) = new_core(w.clone());
+        core.adopt_existing();
+        let lands = w.borrow().now.unwrap() + Duration::from_secs(4);
+        w.borrow_mut().late_hide.insert(10, lands);
+        core.new_desktop_and_switch();
+        assert!(w.borrow().visible.contains(&10), "still there, and on every desktop from now on");
+        assert!(w.borrow().marks.contains_key(&10), "its mark stays: the hide may still come");
+        core.ops.sleep(Duration::from_secs(5));
+        assert!(!w.borrow().visible.contains(&10), "now it came");
+        core.on_event(WinEvent::Hidden(10));
+        core.retry_unresolved(false);
+        assert!(w.borrow().visible.contains(&10));
+        core.ops.sleep(Duration::from_secs(10));
+        core.retry_unresolved(false);
+        assert!(w.borrow().marks.is_empty() && core.unresolved.is_empty() && core.overdue.is_empty());
+    }
+
+    #[test]
+    fn a_program_that_hangs_keeps_its_mark_until_it_answers() {
+        let w = Rc::new(RefCell::new(World { now: Some(Instant::now()), ..Default::default() }));
+        w.borrow_mut().windows.insert(10);
+        w.borrow_mut().visible.insert(10);
+        w.borrow_mut().hung_hide.insert(10);
+        w.borrow_mut().hung_app.insert(10);
+        let (mut core, _) = new_core(w.clone());
+        core.adopt_existing();
+        core.new_desktop_and_switch();
+        for _ in 0..5 {
+            core.ops.sleep(Duration::from_secs(40));
+            core.retry_unresolved(false);
+            assert!(w.borrow().marks.contains_key(&10));
+        }
+        w.borrow_mut().hung_app.clear();
+        core.ops.sleep(Duration::from_secs(40));
+        core.retry_unresolved(false);
+        assert!(w.borrow().marks.is_empty());
+    }
+
+    #[test]
+    fn a_retry_never_shows_a_window_of_another_desktop() {
+        let w = Rc::new(RefCell::new(World { now: Some(Instant::now()), ..Default::default() }));
+        w.borrow_mut().windows.insert(10);
+        w.borrow_mut().visible.insert(10);
+        let (mut core, _) = new_core(w.clone());
+        core.adopt_existing();
+        let d2 = core.new_desktop_and_switch().to;
+        w.borrow_mut().refuse_show.insert(10);
+        core.switch_to(1);
+        assert!(core.unresolved.contains_key(&10));
+        // it could be shown again, but the user is on the other desktop by now
+        w.borrow_mut().refuse_show.clear();
+        core.switch_to(d2);
+        core.retry_unresolved(true);
+        assert!(!w.borrow().visible.contains(&10));
+        core.switch_to(1);
+        assert!(w.borrow().visible.contains(&10));
+        assert!(w.borrow().marks.is_empty());
+    }
+
+    #[test]
+    fn a_handle_that_is_another_programs_by_now_is_not_the_window_that_was_picked() {
+        let w = Rc::new(RefCell::new(World { now: Some(Instant::now()), ..Default::default() }));
+        w.borrow_mut().windows.insert(10);
+        w.borrow_mut().visible.insert(10);
+        w.borrow_mut().pids.insert(10, 500);
+        let (mut core, _) = new_core(w.clone());
+        core.adopt_existing();
+        assert!(core.is_picked(10, Some(500)) && core.is_picked(10, None) && !core.is_picked(10, Some(900)));
+        // the picture of the old window goes when a new one is made with its handle
+        core.new_desktop_and_switch();
+        assert!(core.pictures.get(10).is_some());
+        core.on_event(WinEvent::Created(10));
+        assert!(core.pictures.get(10).is_none());
+    }
+
+    #[test]
+    fn restoring_goes_through_the_window_operations_only() {
+        let w = Rc::new(RefCell::new(World { now: Some(Instant::now()), ..Default::default() }));
+        let (mut core, _) = new_core(w.clone());
+        core.restore_all();
+        assert_eq!(w.borrow().recovered, 1);
+    }
+
+    #[test]
+    fn a_listener_hears_of_a_change_once_also_when_another_one_leaves() {
+        use std::sync::atomic::AtomicUsize;
+        let heard = Arc::new(AtomicUsize::new(0));
+        let h = heard.clone();
+        let list: Mutex<Vec<ChangeCallback>> = Mutex::new(vec![
+            Arc::new(move || {
+                h.fetch_add(1, Ordering::SeqCst);
+                true
+            }),
+            Arc::new(|| false),
+        ]);
+        tell(&list);
+        assert_eq!((heard.load(Ordering::SeqCst), list.lock().unwrap().len()), (1, 1));
+    }
+
+    #[test]
+    fn what_is_wanted_last_is_what_runs_in_the_end() {
+        use std::cell::Cell;
+        let dir = || Some(PathBuf::from("d"));
+        // Explorer comes and goes while the stop is under way: started again after it
+        let (want, runs) = (RefCell::new(None), Cell::new(true));
+        settle_with(|| want.borrow().clone(), || runs.get(), |_| { runs.set(true); true }, || { runs.set(false); *want.borrow_mut() = dir(); });
+        assert!(runs.get());
+        // Explorer comes while the start is under way: stopped again
+        let (want, runs) = (RefCell::new(dir()), Cell::new(false));
+        settle_with(|| want.borrow().clone(), || runs.get(), |_| { runs.set(true); *want.borrow_mut() = None; true }, || runs.set(false));
+        assert!(!runs.get());
+        // a start that is not possible yet is not tried in a circle
+        let tries = Cell::new(0);
+        settle_with(dir, || false, |_| { tries.set(tries.get() + 1); false }, || {});
+        assert_eq!(tries.get(), 1);
     }
 
     #[test]

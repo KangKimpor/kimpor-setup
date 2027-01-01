@@ -14,7 +14,7 @@ use rf_ui::FluentBuilder as _;
 use rf_ui::IconName as L;
 use rf_win::dock::icons::icon_bgra_chain;
 use rf_win::dock::layout::Rect;
-use rf_win::dock::winops::{WinRef, close_window_any_desktop};
+use rf_win::dock::winops::{WinRef, close_window_any_desktop, same_window};
 use rf_win::switcher::SwitchItem;
 use rf_win::switcher::thumbs::{Dwm, Picture, ThumbSet};
 use rf_win::vdesk::model::Desktop;
@@ -40,7 +40,7 @@ enum DragState {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CloseReason {
     /// User chose a window card (switch to its desktop if needed, then activate it).
-    ActivateWindow(isize),
+    ActivateWindow(WinRef),
     /// User pressed Escape or clicked the empty backdrop (restore the window that had focus).
     CancelRestorePrevious,
     /// User switched to another desktop (never steal focus back to the previous desktop!).
@@ -505,11 +505,18 @@ impl TaskView {
         cx.notify();
     }
 
+    /// The window a card stands for, as it was when Task View opened.
+    fn card_ref(&self, hwnd: isize) -> Option<WinRef> {
+        self.all_windows.iter().find(|e| e.item.hwnd == hwnd).map(|e| WinRef { hwnd, pid: e.item.pid })
+    }
+
     fn sync_from_vdesk(&mut self, cx: &mut Context<Self>) {
         if self.preview_only {
             self.relayout(cx);
             return;
         }
+        // (a window that is gone, or whose handle another program's window has now, has no card any more)
+        self.all_windows.retain(|e| same_window(WinRef { hwnd: e.item.hwnd, pid: e.item.pid }));
         let snap = vdesk::snapshot();
         self.desktops = snap.desktops;
         self.current_desktop = snap.current;
@@ -544,10 +551,10 @@ impl TaskView {
         cx.defer(move |cx| {
             super::close_all_windows(cx);
             match reason {
-                CloseReason::ActivateWindow(h) => {
+                CloseReason::ActivateWindow(w) => {
                     if !preview_only {
                         // M3: single ordered worker command (switch, show, then activate popup/window).
-                        vdesk::switch_and_activate(h);
+                        vdesk::switch_and_activate(w.hwnd, Some(w.pid));
                     }
                 }
                 CloseReason::CancelRestorePrevious => {
@@ -584,7 +591,7 @@ impl TaskView {
             for delay_ms in [150u64, 250, 500] {
                 cx.background_executor().timer(Duration::from_millis(delay_ms)).await;
                 // (a program that closes to the tray hides its window instead; on another desktop that cannot be told)
-                let exists = rf_win::window::exists(hwnd) && (was_other || vdesk::is_shown(hwnd));
+                let exists = same_window(WinRef { hwnd, pid }) && (was_other || vdesk::is_shown(hwnd));
                 if should_remove_card_after_close(exists) {
                     let _ = this.update(cx, |v, cx| {
                         v.all_windows.retain(|e| e.item.hwnd != hwnd);
@@ -595,7 +602,7 @@ impl TaskView {
                 }
             }
             if was_other && vdesk::has_prompt(hwnd) {
-                vdesk::switch_and_activate(hwnd);
+                vdesk::switch_and_activate(hwnd, Some(pid));
             }
         })
         .detach();
@@ -677,7 +684,7 @@ impl TaskView {
             self.window_desktops.insert(hwnd, target);
             self.relayout(cx);
         } else {
-            let _ = vdesk::move_window(hwnd, target);
+            vdesk::move_window(hwnd, self.card_ref(hwnd).map(|w| w.pid), target);
             self.sync_from_vdesk(cx);
         }
     }
@@ -700,6 +707,7 @@ impl TaskView {
         let Some(entry) = self.shown_windows.get(idx).cloned() else { return };
         let hwnd = entry.item.hwnd;
         let pid = entry.item.pid;
+        let seen = WinRef { hwnd, pid };
         let work = self.work_rect;
         let on_all = self.window_desktops.get(&hwnd) == Some(&None);
         let desks = self.desktops.clone();
@@ -709,17 +717,17 @@ impl TaskView {
         let mut items: Vec<Item> = Vec::new();
         // Snap left / Snap right
         items.push(Item::action(t!("Sola yasla"), MenuIcon::Lucide(L::PanelLeft), move |_, cx| {
-            if !preview_only {
+            if !preview_only && same_window(seen) {
                 super::snap_window(hwnd, work, true);
             }
-            let _ = entity.update(cx, |v, cx| v.request_close(CloseReason::ActivateWindow(hwnd), cx));
+            let _ = entity.update(cx, |v, cx| v.request_close(CloseReason::ActivateWindow(seen), cx));
         }));
         let entity2 = cx.entity().clone();
         items.push(Item::action(t!("Sağa yasla"), MenuIcon::Lucide(L::PanelRight), move |_, cx| {
-            if !preview_only {
+            if !preview_only && same_window(seen) {
                 super::snap_window(hwnd, work, false);
             }
-            let _ = entity2.update(cx, |v, cx| v.request_close(CloseReason::ActivateWindow(hwnd), cx));
+            let _ = entity2.update(cx, |v, cx| v.request_close(CloseReason::ActivateWindow(seen), cx));
         }));
         items.push(Item::Separator);
 
@@ -740,7 +748,7 @@ impl TaskView {
                     v.desktops.push(Desktop { id: nid, name: format!("Desktop {nid}") });
                     v.move_window_to_desktop(hwnd, Some(nid), cx);
                 } else {
-                    vdesk::new_desktop_and_move_window(hwnd);
+                    vdesk::new_desktop_and_move_window(hwnd, Some(pid));
                     v.sync_from_vdesk(cx);
                 }
             });
@@ -840,7 +848,7 @@ impl TaskView {
             "enter" => match self.focus_row {
                 FocusRow::Windows => {
                     if let Some(e) = self.shown_windows.get(self.focus_win) {
-                        self.request_close(CloseReason::ActivateWindow(e.item.hwnd), cx);
+                        self.request_close(CloseReason::ActivateWindow(WinRef { hwnd: e.item.hwnd, pid: e.item.pid }), cx);
                     }
                 }
                 FocusRow::Desktops => self.activate_desktop_slot(self.focus_desk, cx),
@@ -968,7 +976,9 @@ impl Render for TaskView {
                         cx.stop_propagation();
                         if matches!(this.drag, Some(DragState::Window { hwnd: d }) if d == hwnd) {
                             this.drag = None;
-                            this.request_close(CloseReason::ActivateWindow(hwnd), cx);
+                            if let Some(w) = this.card_ref(hwnd) {
+                                this.request_close(CloseReason::ActivateWindow(w), cx);
+                            }
                         }
                     }))
                     .on_mouse_down(MouseButton::Right, cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
@@ -1315,7 +1325,7 @@ mod tests {
     fn finding_11_only_cancel_restores_previous_foreground() {
         assert!(should_restore_previous_fg(CloseReason::CancelRestorePrevious));
         assert!(!should_restore_previous_fg(CloseReason::SwitchDesktop));
-        assert!(!should_restore_previous_fg(CloseReason::ActivateWindow(42)));
+        assert!(!should_restore_previous_fg(CloseReason::ActivateWindow(rf_win::dock::winops::WinRef { hwnd: 42, pid: 1 })));
     }
 
     #[test]

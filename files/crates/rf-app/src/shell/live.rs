@@ -95,13 +95,8 @@ pub fn start(cx: &mut App) {
     let mode = current().unwrap_or_else(rf_win::shellhost::mode::detect);
     CURRENT.store(code(mode), Ordering::Relaxed);
     start_vdesk_bridge(cx);
-    if let Some(dir) = crate::settings::app_dir() {
-        // H10: only hide windows in a session started and watched by the guard as the shell.
-        if mode == ShellMode::Shell && is_guarded_shell() {
-            rf_win::vdesk::start(&dir);
-        } else {
-            rf_win::vdesk::recover_marked_once();
-        }
+    if !sync_vdesk(mode) {
+        rf_win::vdesk::recover_marked_once();
     }
     sync_keys(cx);
     sync_minimized();
@@ -162,7 +157,9 @@ pub fn on_shell_changed(mode: ShellMode, cx: &mut App) {
         log::info!("{l}");
     }
     CURRENT.store(code(mode), Ordering::Relaxed);
-    sync_vdesk(prev, mode, cx);
+    if !sync_vdesk(mode) && super::task_view::is_open(cx) {
+        super::task_view::close(cx);
+    }
     super::cover::shell_changed(cx);
     // Win+E and Win+D follow who owns the shell window
     super::keylayer::shell_changed(cx);
@@ -171,23 +168,12 @@ pub fn on_shell_changed(mode: ShellMode, cx: &mut App) {
     sync_work_area(cx);
 }
 
-fn sync_vdesk(prev: Option<ShellMode>, mode: ShellMode, cx: &mut App) {
-    // H10: virtual desktops only run when the guard started us as the real shell.
-    if mode == ShellMode::Shell && is_guarded_shell() {
-        if prev != Some(ShellMode::Shell) || !rf_win::vdesk::is_active() {
-            if let Some(dir) = crate::settings::app_dir() {
-                rf_win::vdesk::start(&dir);
-            }
-        }
-    } else {
-        if super::task_view::is_open(cx) {
-            super::task_view::close(cx);
-        }
-        if rf_win::vdesk::is_active() {
-            // H6: never wait on the UI thread when Explorer takes over.
-            rf_win::vdesk::stop_async();
-        }
-    }
+/// Virtual desktops of our own run only when the guard started us as the real shell (H10), and as long as Explorer is not there.
+/// Returns whether they are wanted now.
+fn sync_vdesk(mode: ShellMode) -> bool {
+    let dir = (mode == ShellMode::Shell && is_guarded_shell()).then(crate::settings::app_dir).flatten();
+    rf_win::vdesk::set_wanted(dir.as_deref());
+    dir.is_some()
 }
 
 /// The dock's layout changed, or a dock's band did (the work areas the host keeps follow). Beside Explorer it costs a comparison.

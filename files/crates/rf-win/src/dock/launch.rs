@@ -360,7 +360,7 @@ pub(crate) fn focus_target(h: HWND) -> HWND {
 /// without waiting (a window that hangs must not hang the dock).
 pub fn activate(hwnd: isize) {
     if crate::vdesk::is_active() && !crate::vdesk::is_on_current_desktop(hwnd) {
-        crate::vdesk::switch_and_activate(hwnd);
+        crate::vdesk::switch_and_activate(hwnd, None);
         return;
     }
     let h = HWND(hwnd as *mut _);
