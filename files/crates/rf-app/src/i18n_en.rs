@@ -4378,6 +4378,7 @@ pub const EN: &[(&str, &str)] = &[
     ("Oturumu bitir", "End session"),
     ("Bildirimleri temizle", "Clear all"),
     ("Yeni bildirim yok", "No new notifications"),
+    ("Klasörü dağıt", "Ungroup folder"),
 ];
 
 

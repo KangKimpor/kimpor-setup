@@ -255,6 +255,8 @@ pub struct StartView {
     results_scroll: ScrollHandle,
     reveal_results: bool,
     app_menu: Option<AppMenu>,
+    /// Right-click menu for a folder tile in the pinned grid: `(tile_index, position)`.
+    folder_menu: Option<(usize, Point<Pixels>)>,
     /// The row of the app menu the keyboard is on.
     app_hi: usize,
     power: PowerMenu,
@@ -510,6 +512,7 @@ impl StartView {
             results_scroll: ScrollHandle::new(),
             reveal_results: false,
             app_menu: None,
+            folder_menu: None,
             app_hi: 0,
             power: PowerMenu::Closed,
             power_hi: 0,
@@ -641,6 +644,7 @@ impl StartView {
     pub fn show_power_menu(&mut self, cx: &mut Context<Self>) {
         if self.open() && self.shown {
             self.app_menu = None;
+            self.folder_menu = None;
             self.power_hi = 0;
             self.set_power(PowerMenu::Open, cx);
         } else {
@@ -1546,6 +1550,7 @@ impl StartView {
             match key {
                 "escape" => {
                     self.app_menu = None;
+            self.folder_menu = None;
                     cx.stop_propagation();
                     cx.notify();
                 }
@@ -2224,6 +2229,7 @@ impl StartView {
 
         // ---- the open folder (under the app menu, which an app in it opens)
         out.extend(self.render_folder(pal, view_w, view_h, cx));
+        out.extend(self.render_folder_menu(pal, view_w, view_h, cx));
 
         // ---- the app menu
         if let Some(m) = &self.app_menu {
@@ -2233,6 +2239,8 @@ impl StartView {
             let label_of = |it: AppMenuItem| match it {
                 AppMenuItem::Pin if pinned => (L::PinOff, t!("Sabitlemeyi kaldır")),
                 AppMenuItem::Pin => (L::Pin, t!("Başlat'a sabitle")),
+                AppMenuItem::PinDock if dock_pinned && super::skin::win11() => (L::PinOff, t!("Görev çubuğundan kaldır")),
+                AppMenuItem::PinDock if super::skin::win11() => (L::Pin, t!("Görev çubuğuna sabitle")),
                 AppMenuItem::PinDock if dock_pinned => (L::PinOff, t!("Dock'tan kaldır")),
                 AppMenuItem::PinDock => (L::Pin, t!("Dock'a sabitle")),
                 AppMenuItem::Admin => (L::ShieldCheck, t!("Yönetici olarak çalıştır")),

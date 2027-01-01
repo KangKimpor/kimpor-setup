@@ -530,7 +530,10 @@ impl StartView {
                             }
                         }))
                         .on_mouse_down(MouseButton::Right, cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
-                            if !is_folder {
+                            cx.stop_propagation();
+                            if is_folder {
+                                this.open_folder_menu(i, ev.position, cx);
+                            } else {
                                 this.open_menu(a2.clone(), ev.position, cx);
                             }
                         })),
@@ -627,7 +630,15 @@ impl StartView {
                 .when(recs_limit > 0, |d| d.child(div().pl(px(51.)).child(rec_rows)))
         });
 
-        // 3. All section (view chooser: Category / Grid / List)
+        // 3. All section (view chooser: Category / Grid / List) — single page scroll virtualization (M12 / B-FIX3 #7):
+        // compute only the rows intersecting the outer scroll viewport, keeping exact top/bottom spacers.
+        let scroll_y = (-f32::from(self.win11_scroll.offset().y)).max(0.0);
+        let view_h = f32::from(self.win11_scroll.bounds().size.height).max(480.0);
+        let pins_rows_n = pins_limit.div_ceil(6);
+        let recs_rows_n = recs_limit.div_ceil(2);
+        let all_section_top = 36.0 + (pins_rows_n as f32) * 84.0
+            + if self.recs_wanted { 18.0 + 36.0 + (recs_rows_n as f32) * 60.0 } else { 0.0 }
+            + 18.0 + 40.0 + 6.0;
         let view_label = self.win11_all_view.label();
         let all_body: AnyElement = match self.win11_all_view {
             Win11AllView::Category => {
@@ -640,10 +651,18 @@ impl StartView {
                         cats.push((cat, vec![app.clone()]));
                     }
                 }
+                let chunks: Vec<&[(&'static str, Vec<AppEntry>)]> = cats.chunks(3).collect();
+                let row_h = 104.0 + 20.0 + 14.0;
+                let range = win11_visible_range(scroll_y, view_h, all_section_top, row_h, chunks.len(), 2);
+                let top_pad = (range.start as f32) * row_h;
+                let bot_pad = (chunks.len().saturating_sub(range.end) as f32) * row_h;
                 let mut grid = v_flex().w_full().pl(px(62.)).gap(px(14.));
-                for chunk in cats.chunks(3) {
+                if top_pad > 0.0 {
+                    grid = grid.child(div().h(px(top_pad)).flex_shrink_0());
+                }
+                for chunk in &chunks[range] {
                     let mut row = h_flex().gap(px(22.));
-                    for (cat_name, apps) in chunk {
+                    for (cat_name, apps) in *chunk {
                         let big_n = apps.len().min(2);
                         let small_n = apps.len().saturating_sub(2).min(4);
                         let mut top_icons = h_flex().gap(px(8.)).items_center().justify_center();
@@ -715,21 +734,34 @@ impl StartView {
                     }
                     grid = grid.child(row);
                 }
+                if bot_pad > 0.0 {
+                    grid = grid.child(div().h(px(bot_pad)).flex_shrink_0());
+                }
                 grid.into_any_element()
             }
             Win11AllView::Grid => {
                 let apps: Vec<AppEntry> = self.apps.iter().cloned().collect();
+                let total_rows = apps.len().div_ceil(6);
+                let row_h = 84.0;
+                let range = win11_visible_range(scroll_y, view_h, all_section_top, row_h, total_rows, 2);
+                let top_pad = (range.start as f32) * row_h;
+                let bot_pad = (total_rows.saturating_sub(range.end) as f32) * row_h;
                 let mut grid = v_flex().w_full().pl(px(31.));
-                for (r_i, chunk) in apps.chunks(6).enumerate() {
-                    let mut line = h_flex().w_full().h(px(84.));
-                    for (c_i, app) in chunk.iter().enumerate() {
+                if top_pad > 0.0 {
+                    grid = grid.child(div().h(px(top_pad)).flex_shrink_0());
+                }
+                for r_i in range {
+                    let start_i = r_i * 6;
+                    let end_i = (start_i + 6).min(apps.len());
+                    let mut line = h_flex().w_full().h(px(row_h)).flex_shrink_0();
+                    for (c_i, app) in apps[start_i..end_i].iter().enumerate() {
                         let ic = self.app_picture(app, 32.0, pal, cx);
                         let (a1, a2) = (app.clone(), app.clone());
                         line = line.child(
                             v_flex()
-                                .id(("win11-allg", r_i * 6 + c_i))
+                                .id(("win11-allg", start_i + c_i))
                                 .w(px(96.))
-                                .h(px(84.))
+                                .h(px(row_h))
                                 .flex_shrink_0()
                                 .items_center()
                                 .pt(px(12.))
@@ -750,64 +782,67 @@ impl StartView {
                     }
                     grid = grid.child(line);
                 }
+                if bot_pad > 0.0 {
+                    grid = grid.child(div().h(px(bot_pad)).flex_shrink_0());
+                }
                 grid.into_any_element()
             }
             Win11AllView::List => {
-                // M12: use uniform_list so only visible rows are built and icons loaded lazily.
+                // Single-page scroll virtualization (no nested scrolling container).
+                let row_h = 38.0;
                 let n = self.rows.len();
-                let list = uniform_list(
-                    "win11-all-list",
-                    n,
-                    cx.processor(move |this, range: std::ops::Range<usize>, _window, cx| {
-                        let pal = super::super::panel::palette(cx);
-                        let dark = pal.mix < 0.5;
-                        let hover = super::super::skin::plate_hover(dark).hsla();
-                        let text = pal.text().hsla();
-                        let secondary = pal.text_secondary().hsla();
-                        let wanted: Vec<(usize, Row)> = range.filter_map(|r| this.rows.get(r).cloned().map(|row| (r, row))).collect();
-                        wanted
-                            .into_iter()
-                            .map(|(r, row)| match row {
-                                Row::Header(h) => div()
-                                    .h(px(38.))
-                                    .px(px(10.))
-                                    .flex()
-                                    .items_center()
-                                    .text_xs()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(secondary)
-                                    .child(h)
-                                    .into_any_element(),
-                                Row::App(ai) => {
-                                    let Some(app) = this.apps.get(ai).cloned() else { return div().h(px(38.)).into_any_element() };
-                                    let ic = this.app_picture(&app, 24.0, pal, cx);
-                                    let (a1, a2) = (app.clone(), app.clone());
-                                    h_flex()
-                                        .id(("win11-alll", r))
-                                        .h(px(38.))
-                                        .px(px(10.))
-                                        .gap(px(12.))
-                                        .items_center()
-                                        .rounded(px(4.))
-                                        .cursor_pointer()
-                                        .hover(move |s| s.bg(hover))
-                                        .child(ic)
-                                        .child(div().flex_1().min_w_0().truncate().text_size(px(13.)).text_color(text).child(app.name))
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            if this.click_allowed() {
-                                                this.launch_app(a1.clone(), cx)
-                                            }
-                                        }))
-                                        .on_mouse_down(MouseButton::Right, cx.listener(move |this, ev: &MouseDownEvent, _, cx| this.open_menu(a2.clone(), ev.position, cx)))
-                                        .into_any_element()
-                                }
-                            })
-                            .collect::<Vec<_>>()
-                    }),
-                )
-                .h(px((n.min(12) as f32) * 38.0))
-                .w_full();
-                div().w_full().pl(px(48.)).pr(px(48.)).child(list).into_any_element()
+                let range = win11_visible_range(scroll_y, view_h, all_section_top, row_h, n, 4);
+                let top_pad = (range.start as f32) * row_h;
+                let bot_pad = (n.saturating_sub(range.end) as f32) * row_h;
+                let rows_slice: Vec<(usize, Row)> = range.filter_map(|r| self.rows.get(r).cloned().map(|row| (r, row))).collect();
+                let mut list = v_flex().w_full().pl(px(48.)).pr(px(48.));
+                if top_pad > 0.0 {
+                    list = list.child(div().h(px(top_pad)).flex_shrink_0());
+                }
+                for (r, row) in rows_slice {
+                    let el = match row {
+                        Row::Header(h) => div()
+                            .h(px(row_h))
+                            .px(px(10.))
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(secondary)
+                            .child(h)
+                            .into_any_element(),
+                        Row::App(ai) => {
+                            let Some(app) = self.apps.get(ai).cloned() else { continue };
+                            let ic = self.app_picture(&app, 24.0, pal, cx);
+                            let (a1, a2) = (app.clone(), app.clone());
+                            h_flex()
+                                .id(("win11-alll", r))
+                                .h(px(row_h))
+                                .px(px(10.))
+                                .gap(px(12.))
+                                .flex_shrink_0()
+                                .items_center()
+                                .rounded(px(4.))
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(hover))
+                                .child(ic)
+                                .child(div().flex_1().min_w_0().truncate().text_size(px(13.)).text_color(text).child(app.name))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if this.click_allowed() {
+                                        this.launch_app(a1.clone(), cx)
+                                    }
+                                }))
+                                .on_mouse_down(MouseButton::Right, cx.listener(move |this, ev: &MouseDownEvent, _, cx| this.open_menu(a2.clone(), ev.position, cx)))
+                                .into_any_element()
+                        }
+                    };
+                    list = list.child(el);
+                }
+                if bot_pad > 0.0 {
+                    list = list.child(div().h(px(bot_pad)).flex_shrink_0());
+                }
+                list.into_any_element()
             }
         };
 
@@ -1000,6 +1035,21 @@ impl StartView {
     }
 }
 
+/// Computes the visible row range for a section inside the single-scrolling Windows 11 Start page,
+/// reserving full height with spacers so only rows near the viewport are built (no nested scroll container).
+pub(super) fn win11_visible_range(scroll_y: f32, view_h: f32, section_top: f32, row_h: f32, count: usize, overscan: usize) -> std::ops::Range<usize> {
+    if count == 0 || row_h <= 0.0 {
+        return 0..0;
+    }
+    let rel_top = (scroll_y - section_top).max(0.0);
+    let rel_bot = (scroll_y + view_h - section_top).max(0.0);
+    let first = (rel_top / row_h).floor() as usize;
+    let last = (rel_bot / row_h).ceil() as usize;
+    let start = first.saturating_sub(overscan).min(count);
+    let end = last.saturating_add(overscan).min(count);
+    start..end.max(start)
+}
+
 /// Simple deterministic category bucket for the Windows 11 26300 Start menu's Category view.
 pub(super) fn win11_category(app: &AppEntry) -> &'static str {
     let name = app.name.to_lowercase();
@@ -1128,5 +1178,14 @@ mod tests {
         assert!(keep_icon_on_hide(&key(r"c:\A\new.DOCX"), &now), "the key is case-insensitive like the path");
         assert!(!keep_icon_on_hide(&key(r"C:\a\Old.docx"), &now), "a document that is no longer recommended is let go");
         assert!(!keep_icon_on_hide(r"file:c:\found.txt", &now), "a found file's picture is let go as before");
+    }
+
+    #[test]
+    fn win11_single_page_visible_range_clips_and_adds_overscan() {
+        // Section starts at y=400, 100 rows of 38 dip, viewport 500 dip scrolled to 0 -> rows 0..17 visible+overscan
+        assert_eq!(super::win11_visible_range(0.0, 500.0, 400.0, 38.0, 100, 2), 0..5);
+        // Scrolled deep into section: only visible window + 2 overscan above and below
+        assert_eq!(super::win11_visible_range(1000.0, 400.0, 400.0, 38.0, 100, 2), 13..29);
+        assert_eq!(super::win11_visible_range(0.0, 400.0, 400.0, 38.0, 0, 2), 0..0);
     }
 }
