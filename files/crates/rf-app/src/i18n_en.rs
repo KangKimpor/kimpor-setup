@@ -4395,6 +4395,14 @@ pub const EN: &[(&str, &str)] = &[
     ("Eflatun", "Magenta"),
     ("Camgöbeği", "Teal"),
     ("Özel renk…", "Custom color…"),
+    ("Sola yasla", "Snap left"),
+    ("Sağa yasla", "Snap right"),
+    ("Taşı:", "Move to"),
+    ("Yeni masaüstüne taşı", "Move to new desktop"),
+    ("Yalnızca bu masaüstünde göster", "Show only on this desktop"),
+    ("Bu pencereyi tüm masaüstlerinde göster", "Show this window on all desktops"),
+    ("Bu masaüstünde açık pencere yok", "No open windows on this desktop"),
+    ("Yeni masaüstü", "New desktop"),
 ];
 
 

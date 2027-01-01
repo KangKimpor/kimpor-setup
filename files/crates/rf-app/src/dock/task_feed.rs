@@ -69,6 +69,8 @@ pub fn subscribe(tx: UnboundedSender<()>) {
         rf_win::dock::badges::on_change(|| on_change(Changes { list: false, titles: false, active: true }));
         // and so is a window that changed its own icon
         rf_win::dock::iconwatch::start(|| on_change(Changes { list: false, titles: false, active: true }));
+        // and virtual desktop membership changes (shell mode)
+        rf_win::vdesk::subscribe(|| on_change(Changes { list: true, titles: false, active: true }));
         // Windows' notification banners stand right above the dock, not where Windows' own margin puts them
         rf_win::dock::toastpos::start();
     }

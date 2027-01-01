@@ -1,0 +1,1027 @@
+//! Full-screen Windows 11-style Task View overlay (one window per monitor).
+//!
+//! Draws over a dimmed blur of the wallpaper, renders live DWM thumbnails of the current (or
+//! hovered) desktop's windows laid out in aspect-preserving rows with icon/title/close above each
+//! picture, and draws the bottom desktop strip on the primary monitor with small live previews,
+//! inline rename, close button, drag-to-move/reorder, and "New desktop".
+
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use gpui::*;
+use rf_ui::IconName as L;
+use rf_win::dock::icons::icon_bgra_chain;
+use rf_win::dock::layout::Rect;
+use rf_win::dock::winops::{WinRef, close_window};
+use rf_win::switcher::SwitchItem;
+use rf_win::switcher::thumbs::{Dwm, Picture, ThumbSet};
+use rf_win::vdesk::model::Desktop;
+use rf_win::vdesk::{self, Snapshot};
+
+use super::layout::{self, MonitorLayout, WindowCard};
+use crate::fluent_menu::{self, Item, Menu, MenuIcon};
+use crate::t;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FocusRow {
+    Windows,
+    Desktops,
+}
+
+#[derive(Clone, Debug)]
+enum DragState {
+    Window { hwnd: isize },
+    Desktop { id: u64 },
+}
+
+/// One window shown in Task View, enriched with its real screen rect for the 200 ms glide motion.
+#[derive(Clone, Debug)]
+pub struct CardEntry {
+    pub item: SwitchItem,
+    pub real_rect: Rect,
+    pub source_size: Option<(i32, i32)>,
+}
+
+pub struct TaskView {
+    hwnd: isize,
+    wid: WindowId,
+    monitor_rect: Rect,
+    work_rect: Rect,
+    scale: f32,
+    primary: bool,
+    dark: bool,
+    animations: bool,
+    previous_fg: isize,
+    blurred_wall: Option<Arc<RenderImage>>,
+    /// All known windows (for switching/previewing other desktops on hover).
+    all_windows: Vec<CardEntry>,
+    /// Windows currently displayed in the grid (current desktop or hovered desktop preview).
+    shown_windows: Vec<CardEntry>,
+    desktops: Vec<Desktop>,
+    current_desktop: u64,
+    preview_desktop: Option<u64>,
+    window_desktops: HashMap<isize, Option<u64>>,
+    layout: MonitorLayout,
+    thumbs: Option<ThumbSet<Dwm>>,
+    pictures: Vec<Picture>,
+    desk_thumbs: Option<ThumbSet<Dwm>>,
+    icons: HashMap<String, Arc<RenderImage>>,
+    focus_row: FocusRow,
+    focus_win: usize,
+    focus_desk: usize,
+    hovered_win: Option<usize>,
+    hovered_desk: Option<usize>,
+    renaming: Option<(u64, String)>,
+    drag: Option<DragState>,
+    drop_desk: Option<usize>,
+    opened_at: Instant,
+    closing_at: Option<Instant>,
+    /// When set, `finish` activates this window (after switching desktop if needed).
+    closing_target: Option<isize>,
+    /// Only used when previewing a synthetic test set (never touches real user windows).
+    preview_only: bool,
+    focus: FocusHandle,
+}
+
+fn to_render_image(b: rf_win::thumbs::Bgra) -> Option<Arc<RenderImage>> {
+    let buf = image::RgbaImage::from_raw(b.width, b.height, b.data)?;
+    Some(Arc::new(RenderImage::new(vec![image::Frame::new(buf)])))
+}
+
+fn window_rect(hwnd: isize) -> Rect {
+    use windows::Win32::Foundation::{HWND, RECT};
+    use windows::Win32::UI::WindowsAndMessaging::GetWindowRect;
+    let mut r = RECT::default();
+    if hwnd != 0 && unsafe { GetWindowRect(HWND(hwnd as *mut _), &mut r) }.is_ok() {
+        Rect::new(r.left, r.top, r.right, r.bottom)
+    } else {
+        Rect::from_xywh(100, 100, 640, 400)
+    }
+}
+
+fn filter_for_desktop(
+    all: &[CardEntry],
+    window_desktops: &HashMap<isize, Option<u64>>,
+    desk_id: u64,
+) -> Vec<CardEntry> {
+    all.iter()
+        .filter(|e| match window_desktops.get(&e.item.hwnd) {
+            Some(Some(d)) => *d == desk_id,
+            Some(None) => true,
+            None => true,
+        })
+        .cloned()
+        .collect()
+}
+
+fn desktop_window_rects(
+    desktop: &Desktop,
+    all: &[CardEntry],
+    window_desktops: &HashMap<isize, Option<u64>>,
+    mon_rect: Rect,
+    thumb_slot: Rect,
+) -> Vec<(isize, bool, Rect)> {
+    let mw = mon_rect.width().max(1) as f32;
+    let mh = mon_rect.height().max(1) as f32;
+    let mut out = Vec::new();
+    for e in all {
+        let on_desk = match window_desktops.get(&e.item.hwnd) {
+            Some(Some(d)) => *d == desktop.id,
+            Some(None) | None => true,
+        };
+        if !on_desk {
+            continue;
+        }
+        let rr = e.real_rect;
+        let rx0 = ((rr.left - mon_rect.left) as f32 / mw).clamp(0.0, 0.92);
+        let ry0 = ((rr.top - mon_rect.top) as f32 / mh).clamp(0.0, 0.92);
+        let rx1 = ((rr.right - mon_rect.left) as f32 / mw).clamp(rx0 + 0.08, 1.0);
+        let ry1 = ((rr.bottom - mon_rect.top) as f32 / mh).clamp(ry0 + 0.08, 1.0);
+        let boxr = Rect::new(
+            thumb_slot.left + (rx0 * thumb_slot.width() as f32).round() as i32,
+            thumb_slot.top + (ry0 * thumb_slot.height() as f32).round() as i32,
+            thumb_slot.left + (rx1 * thumb_slot.width() as f32).round() as i32,
+            thumb_slot.top + (ry1 * thumb_slot.height() as f32).round() as i32,
+        );
+        out.push((e.item.hwnd, e.item.minimized, boxr));
+        if out.len() >= 4 {
+            break;
+        }
+    }
+    out
+}
+
+impl TaskView {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        monitor_rect: Rect,
+        work_rect: Rect,
+        scale: f32,
+        primary: bool,
+        dark: bool,
+        previous_fg: isize,
+        all_windows: Vec<CardEntry>,
+        snap: Snapshot,
+        blurred_wall: Option<Arc<RenderImage>>,
+        preview_only: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+        let hwnd = match window.window_handle().ok().map(|w| w.as_raw()) {
+            Some(RawWindowHandle::Win32(h)) => h.hwnd.get(),
+            _ => 0,
+        };
+        let window_id = window.window_handle().map(|h| h.window_id()).unwrap_or_else(|_| cx.window_handle().window_id());
+
+        let window_desktops: HashMap<isize, Option<u64>> = snap.window_desktops.into_iter().collect();
+        let shown_windows = filter_for_desktop(&all_windows, &window_desktops, snap.current);
+        let sizes: Vec<Option<(i32, i32)>> = shown_windows.iter().map(|e| e.source_size).collect();
+        let layout = layout::plan(monitor_rect.width(), monitor_rect.height(), scale, &sizes, snap.desktops.len(), primary);
+
+        let icon_px = (20.0 * scale).round().max(16.0) as u32;
+        let mut icons = HashMap::new();
+        for e in &all_windows {
+            let key = e.item.icon_key(icon_px);
+            if !icons.contains_key(&key)
+                && let Some(bgra) = icon_bgra_chain(&e.item.icon_chain(), icon_px)
+                && let Some(img) = to_render_image(bgra)
+            {
+                icons.insert(key, img);
+            }
+        }
+
+        let focus_desk = snap.desktops.iter().position(|d| d.id == snap.current).unwrap_or(0);
+        let animations = rf_win::sysparams::client_area_animation();
+        let focus = cx.focus_handle();
+
+        TaskView {
+            hwnd,
+            wid: window_id,
+            monitor_rect,
+            work_rect,
+            scale,
+            primary,
+            dark,
+            animations,
+            previous_fg,
+            blurred_wall,
+            all_windows,
+            shown_windows,
+            desktops: snap.desktops,
+            current_desktop: snap.current,
+            preview_desktop: None,
+            window_desktops,
+            layout,
+            thumbs: None,
+            pictures: Vec::new(),
+            desk_thumbs: None,
+            icons,
+            focus_row: FocusRow::Windows,
+            focus_win: 0,
+            focus_desk,
+            hovered_win: None,
+            hovered_desk: None,
+            renaming: None,
+            drag: None,
+            drop_desk: None,
+            opened_at: Instant::now(),
+            closing_at: None,
+            closing_target: None,
+            preview_only,
+            focus,
+        }
+    }
+
+    pub fn hwnd(&self) -> isize {
+        self.hwnd
+    }
+
+    pub fn on_shown(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        window.focus(&self.focus, cx);
+        self.register_thumbs();
+        if self.animations {
+            self.run_motion(false, cx);
+        }
+        cx.notify();
+    }
+
+    fn active_desk_id(&self) -> u64 {
+        self.preview_desktop.unwrap_or(self.current_desktop)
+    }
+
+    fn motion_progress(&self) -> f32 {
+        if let Some(t) = self.closing_at {
+            1.0 - layout::ease_progress(t.elapsed().as_millis() as f32, self.animations)
+        } else {
+            layout::ease_progress(self.opened_at.elapsed().as_millis() as f32, self.animations)
+        }
+    }
+
+    fn local_real_rect(&self, entry: &CardEntry) -> Rect {
+        let r = entry.real_rect;
+        Rect::new(
+            r.left - self.monitor_rect.left,
+            r.top - self.monitor_rect.top,
+            r.right - self.monitor_rect.left,
+            r.bottom - self.monitor_rect.top,
+        )
+    }
+
+    fn register_thumbs(&mut self) {
+        self.thumbs = None;
+        self.desk_thumbs = None;
+        if self.hwnd == 0 {
+            return;
+        }
+        let progress = self.motion_progress();
+        let mut set = ThumbSet::new(Dwm, self.hwnd);
+        let cards: Vec<(isize, bool, Rect)> = self
+            .layout
+            .cards
+            .iter()
+            .filter_map(|c| {
+                let e = self.shown_windows.get(c.index)?;
+                let boxr = if progress < 0.999 {
+                    layout::lerp_rect(self.local_real_rect(e), c.thumb, progress)
+                } else {
+                    c.thumb
+                };
+                Some((e.item.hwnd, e.item.minimized, boxr))
+            })
+            .collect();
+        self.pictures = set.show(&cards);
+        self.thumbs = Some(set);
+
+        if self.primary {
+            let mut dset = ThumbSet::new(Dwm, self.hwnd);
+            let mut dcards = Vec::new();
+            for slot in &self.layout.desktops {
+                let Some(idx) = slot.desktop_index else { continue };
+                let Some(desk) = self.desktops.get(idx) else { continue };
+                dcards.extend(desktop_window_rects(desk, &self.all_windows, &self.window_desktops, self.monitor_rect, slot.thumb));
+            }
+            let _ = dset.show(&dcards);
+            self.desk_thumbs = Some(dset);
+        }
+    }
+
+    fn update_motion_thumbs(&mut self) {
+        let progress = self.motion_progress();
+        if let Some(thumbs) = &mut self.thumbs {
+            for (i, c) in self.layout.cards.iter().enumerate() {
+                if let Some(e) = self.shown_windows.get(c.index) {
+                    let boxr = layout::lerp_rect(self.local_real_rect(e), c.thumb, progress);
+                    thumbs.move_in(i, boxr);
+                }
+            }
+        }
+    }
+
+    fn run_motion(&mut self, closing: bool, cx: &mut Context<Self>) {
+        if !self.animations {
+            if closing {
+                self.finish_close(cx);
+            }
+            return;
+        }
+        let target = self.closing_target;
+        cx.spawn(async move |this, cx| {
+            let steps = (layout::MOTION_MS as u64 / 16).max(1);
+            for _ in 0..=steps {
+                cx.background_executor().timer(Duration::from_millis(16)).await;
+                let keep_going = this
+                    .update(cx, |v, cx| {
+                        v.update_motion_thumbs();
+                        cx.notify();
+                        true
+                    })
+                    .unwrap_or(false);
+                if !keep_going {
+                    return;
+                }
+            }
+            if closing {
+                let _ = this.update(cx, |v, cx| {
+                    v.closing_target = target;
+                    v.finish_close(cx);
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn relayout(&mut self, cx: &mut Context<Self>) {
+        let desk = self.active_desk_id();
+        self.shown_windows = filter_for_desktop(&self.all_windows, &self.window_desktops, desk);
+        let sizes: Vec<Option<(i32, i32)>> = self.shown_windows.iter().map(|e| e.source_size).collect();
+        self.layout = layout::plan(self.monitor_rect.width(), self.monitor_rect.height(), self.scale, &sizes, self.desktops.len(), self.primary);
+        if self.focus_win >= self.shown_windows.len() {
+            self.focus_win = self.shown_windows.len().saturating_sub(1);
+        }
+        if self.focus_desk > self.desktops.len() {
+            self.focus_desk = self.desktops.len();
+        }
+        self.register_thumbs();
+        cx.notify();
+    }
+
+    fn sync_from_vdesk(&mut self, cx: &mut Context<Self>) {
+        if self.preview_only {
+            self.relayout(cx);
+            return;
+        }
+        let snap = vdesk::snapshot();
+        self.desktops = snap.desktops;
+        self.current_desktop = snap.current;
+        self.window_desktops = snap.window_desktops.into_iter().collect();
+        self.relayout(cx);
+    }
+
+    pub fn request_close(&mut self, activate_hwnd: Option<isize>, cx: &mut Context<Self>) {
+        if self.closing_at.is_some() {
+            return;
+        }
+        self.closing_target = activate_hwnd;
+        self.closing_at = Some(Instant::now());
+        if self.animations {
+            self.run_motion(true, cx);
+        } else {
+            self.finish_close(cx);
+        }
+    }
+
+    fn finish_close(&mut self, cx: &mut Context<Self>) {
+        self.thumbs = None;
+        self.desk_thumbs = None;
+        let target = self.closing_target.take();
+        let prev = self.previous_fg;
+        let preview_only = self.preview_only;
+        super::close_all_windows(cx);
+        if let Some(h) = target {
+            if !preview_only {
+                let _ = vdesk::switch_to_window(h);
+            }
+            std::thread::spawn(move || {
+                let mut ops = rf_win::switcher::activate::Win32Ops;
+                let _ = rf_win::switcher::activate::activate(&mut ops, h);
+            });
+        } else if prev != 0 && !preview_only {
+            std::thread::spawn(move || {
+                let mut ops = rf_win::switcher::activate::Win32Ops;
+                let _ = rf_win::switcher::activate::activate(&mut ops, prev);
+            });
+        }
+    }
+
+    fn close_card_window(&mut self, idx: usize, cx: &mut Context<Self>) {
+        let Some(entry) = self.shown_windows.get(idx).cloned() else { return };
+        if !self.preview_only {
+            close_window(WinRef { hwnd: entry.item.hwnd, pid: entry.item.pid });
+        }
+        self.all_windows.retain(|e| e.item.hwnd != entry.item.hwnd);
+        self.window_desktops.remove(&entry.item.hwnd);
+        self.relayout(cx);
+    }
+
+    fn activate_desktop_slot(&mut self, slot_idx: usize, cx: &mut Context<Self>) {
+        let Some(slot) = self.layout.desktops.get(slot_idx) else { return };
+        match slot.desktop_index {
+            None => {
+                // "New desktop"
+                if self.preview_only {
+                    let next_id = self.desktops.iter().map(|d| d.id).max().unwrap_or(0) + 1;
+                    self.desktops.push(Desktop { id: next_id, name: format!("Desktop {next_id}") });
+                    self.relayout(cx);
+                } else {
+                    let _ = vdesk::new_desktop(None);
+                    self.sync_from_vdesk(cx);
+                }
+            }
+            Some(i) => {
+                let Some(id) = self.desktops.get(i).map(|d| d.id) else { return };
+                if !self.preview_only {
+                    let _ = vdesk::switch_to(id);
+                }
+                self.current_desktop = id;
+                self.preview_desktop = None;
+                self.request_close(None, cx);
+            }
+        }
+    }
+
+    fn close_desktop_id(&mut self, id: u64, cx: &mut Context<Self>) {
+        if self.desktops.len() <= 1 {
+            return;
+        }
+        if self.preview_only {
+            if let Some(pos) = self.desktops.iter().position(|d| d.id == id) {
+                let neighbor = if pos > 0 { self.desktops[pos - 1].id } else { self.desktops[pos + 1].id };
+                for v in self.window_desktops.values_mut() {
+                    if *v == Some(id) {
+                        *v = Some(neighbor);
+                    }
+                }
+                self.desktops.remove(pos);
+                if self.current_desktop == id {
+                    self.current_desktop = neighbor;
+                }
+                self.relayout(cx);
+            }
+        } else {
+            let _ = vdesk::close_desktop(id);
+            self.sync_from_vdesk(cx);
+        }
+    }
+
+    fn commit_rename(&mut self, cx: &mut Context<Self>) {
+        let Some((id, name)) = self.renaming.take() else { return };
+        let trimmed = name.trim();
+        if !trimmed.is_empty() {
+            if self.preview_only {
+                if let Some(d) = self.desktops.iter_mut().find(|d| d.id == id) {
+                    d.name = trimmed.to_string();
+                }
+            } else {
+                let _ = vdesk::rename_desktop(id, trimmed);
+            }
+        }
+        self.sync_from_vdesk(cx);
+    }
+
+    fn move_window_to_desktop(&mut self, hwnd: isize, target: Option<u64>, cx: &mut Context<Self>) {
+        if self.preview_only {
+            self.window_desktops.insert(hwnd, target);
+            self.relayout(cx);
+        } else {
+            let _ = vdesk::move_window(hwnd, target);
+            self.sync_from_vdesk(cx);
+        }
+    }
+
+    fn reorder_desktop_to(&mut self, id: u64, to_index: usize, cx: &mut Context<Self>) {
+        if self.preview_only {
+            if let Some(from) = self.desktops.iter().position(|d| d.id == id) {
+                let to = to_index.min(self.desktops.len().saturating_sub(1));
+                let d = self.desktops.remove(from);
+                self.desktops.insert(to, d);
+            }
+            self.relayout(cx);
+        } else {
+            let _ = vdesk::reorder_desktop(id, to_index);
+            self.sync_from_vdesk(cx);
+        }
+    }
+
+    fn open_window_menu(&mut self, idx: usize, pos: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(entry) = self.shown_windows.get(idx).cloned() else { return };
+        let hwnd = entry.item.hwnd;
+        let pid = entry.item.pid;
+        let work = self.work_rect;
+        let on_all = self.window_desktops.get(&hwnd) == Some(&None);
+        let desks = self.desktops.clone();
+        let preview_only = self.preview_only;
+        let entity = cx.entity().clone();
+
+        let mut items: Vec<Item> = Vec::new();
+        // Snap left / Snap right
+        items.push(Item::action(t!("Sola yasla"), MenuIcon::Lucide(L::PanelLeft), move |_, cx| {
+            if !preview_only {
+                super::snap_window(hwnd, work, true);
+            }
+            let _ = entity.update(cx, |v, cx| v.request_close(Some(hwnd), cx));
+        }));
+        let entity2 = cx.entity().clone();
+        items.push(Item::action(t!("Sağa yasla"), MenuIcon::Lucide(L::PanelRight), move |_, cx| {
+            if !preview_only {
+                super::snap_window(hwnd, work, false);
+            }
+            let _ = entity2.update(cx, |v, cx| v.request_close(Some(hwnd), cx));
+        }));
+        items.push(Item::Separator);
+
+        // Move to -> each desktop + New desktop
+        for d in desks {
+            let did = d.id;
+            let ent = cx.entity().clone();
+            let label = format!("{} {}", t!("Taşı:"), d.name);
+            items.push(Item::action(label, MenuIcon::Lucide(L::Monitor), move |_, cx| {
+                let _ = ent.update(cx, |v, cx| v.move_window_to_desktop(hwnd, Some(did), cx));
+            }));
+        }
+        let ent_new = cx.entity().clone();
+        items.push(Item::action(t!("Yeni masaüstüne taşı"), MenuIcon::Lucide(L::Plus), move |_, cx| {
+            let _ = ent_new.update(cx, |v, cx| {
+                if v.preview_only {
+                    let nid = v.desktops.iter().map(|d| d.id).max().unwrap_or(0) + 1;
+                    v.desktops.push(Desktop { id: nid, name: format!("Desktop {nid}") });
+                    v.move_window_to_desktop(hwnd, Some(nid), cx);
+                } else if let Some(nid) = vdesk::new_desktop(None) {
+                    v.move_window_to_desktop(hwnd, Some(nid), cx);
+                }
+            });
+        }));
+        items.push(Item::Separator);
+
+        // Show this window on all desktops
+        let ent_pin = cx.entity().clone();
+        let pin_label = if on_all {
+            t!("Yalnızca bu masaüstünde göster")
+        } else {
+            t!("Bu pencereyi tüm masaüstlerinde göster")
+        };
+        items.push(Item::action(pin_label, MenuIcon::Lucide(L::Pin), move |_, cx| {
+            let _ = ent_pin.update(cx, |v, cx| {
+                let target = if on_all { Some(v.current_desktop) } else { None };
+                v.move_window_to_desktop(hwnd, target, cx);
+            });
+        }));
+        items.push(Item::Separator);
+
+        let ent_close = cx.entity().clone();
+        items.push(Item::action(t!("Kapat"), MenuIcon::Lucide(L::X), move |_, cx| {
+            if !preview_only {
+                close_window(WinRef { hwnd, pid });
+            }
+            let _ = ent_close.update(cx, |v, cx| {
+                v.all_windows.retain(|e| e.item.hwnd != hwnd);
+                v.window_desktops.remove(&hwnd);
+                v.relayout(cx);
+            });
+        }));
+
+        fluent_menu::show_on_glass(Menu { quick: Vec::new(), items }, pos, window, cx);
+    }
+
+    fn key_down(&mut self, ev: &KeyDownEvent, cx: &mut Context<Self>) {
+        let key = ev.keystroke.key.as_str();
+        let shift = ev.keystroke.modifiers.shift;
+
+        // Inline desktop rename mode.
+        if let Some((_, ref mut buf)) = self.renaming {
+            match key {
+                "escape" => {
+                    self.renaming = None;
+                    cx.notify();
+                }
+                "enter" => self.commit_rename(cx),
+                "backspace" => {
+                    buf.pop();
+                    cx.notify();
+                }
+                _ => {
+                    if let Some(ch) = ev.keystroke.key_char.as_deref() {
+                        if !ch.is_empty() && ch.chars().all(|c| !c.is_control()) {
+                            buf.push_str(ch);
+                            cx.notify();
+                        }
+                    }
+                }
+            }
+            return;
+        }
+
+        match key {
+            "escape" => self.request_close(None, cx),
+            "tab" => {
+                if self.primary {
+                    self.focus_row = match self.focus_row {
+                        FocusRow::Windows => FocusRow::Desktops,
+                        FocusRow::Desktops => FocusRow::Windows,
+                    };
+                    if let FocusRow::Desktops = self.focus_row {
+                        if shift {
+                            self.focus_desk = self.layout.desktops.len().saturating_sub(1);
+                        }
+                    }
+                    cx.notify();
+                }
+            }
+            "left" | "right" | "up" | "down" => match self.focus_row {
+                FocusRow::Windows => {
+                    if !self.shown_windows.is_empty() {
+                        let (dx, dy) = match key {
+                            "left" => (-1, 0),
+                            "right" => (1, 0),
+                            "up" => (0, -1),
+                            _ => (0, 1),
+                        };
+                        self.focus_win = layout::move_in_rows(&self.layout.rows, self.focus_win, dx, dy);
+                        cx.notify();
+                    }
+                }
+                FocusRow::Desktops => {
+                    let max = self.layout.desktops.len().saturating_sub(1);
+                    if key == "left" {
+                        self.focus_desk = self.focus_desk.saturating_sub(1);
+                    } else if key == "right" {
+                        self.focus_desk = (self.focus_desk + 1).min(max);
+                    }
+                    cx.notify();
+                }
+            },
+            "enter" => match self.focus_row {
+                FocusRow::Windows => {
+                    if let Some(e) = self.shown_windows.get(self.focus_win) {
+                        self.request_close(Some(e.item.hwnd), cx);
+                    }
+                }
+                FocusRow::Desktops => self.activate_desktop_slot(self.focus_desk, cx),
+            },
+            "delete" => match self.focus_row {
+                FocusRow::Windows => self.close_card_window(self.focus_win, cx),
+                FocusRow::Desktops => {
+                    if let Some(slot) = self.layout.desktops.get(self.focus_desk)
+                        && let Some(i) = slot.desktop_index
+                        && let Some(d) = self.desktops.get(i)
+                    {
+                        self.close_desktop_id(d.id, cx);
+                    }
+                }
+            },
+            _ => {}
+        }
+    }
+}
+
+impl Render for TaskView {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let scale = self.scale;
+        let lg = move |v: i32| px(v as f32 / scale);
+        let scrim = if self.dark { rgba(0x0B0E14A8) } else { rgba(0xE8EEF6A6) };
+        let card_bg = if self.dark { rgba(0x202020B8) } else { rgba(0xFFFFFFCC) };
+        let header_fg = if self.dark { rgb(0xF3F3F3) } else { rgb(0x1B1B1B) };
+        let muted_fg = if self.dark { rgba(0xFFFFFFAA) } else { rgba(0x1B1B1BAA) };
+        let border_idle = if self.dark { rgba(0xFFFFFF22) } else { rgba(0x00000018) };
+        // Neutral active edge (text colour at 50 %) — no blue accent outlines.
+        let active_edge = if self.dark { rgba(0xF3F3F380) } else { rgba(0x1B1B1B80) };
+        let strip_bg = if self.dark { rgba(0x16161ACC) } else { rgba(0xF3F5F8D8) };
+        let progress = self.motion_progress();
+        let icon_px = (20.0 * scale).round().max(16.0) as u32;
+
+        let mut root = div()
+            .id("task-view")
+            .relative()
+            .size_full()
+            .track_focus(&self.focus)
+            .key_context("TaskView")
+            .font_family("Segoe UI Variable Text")
+            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| this.key_down(ev, cx)))
+            .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                if this.renaming.is_some() {
+                    this.commit_rename(cx);
+                } else {
+                    this.request_close(None, cx);
+                }
+            }));
+
+        // Blurred wallpaper backdrop + tinted scrim.
+        if let Some(wall) = self.blurred_wall.clone() {
+            root = root.child(gpui::img(wall).absolute().top_0().left_0().size_full().object_fit(ObjectFit::Cover));
+        }
+        root = root.child(div().absolute().top_0().left_0().size_full().bg(scrim));
+
+        // Window preview cards.
+        if self.shown_windows.is_empty() {
+            let empty_msg = t!("Bu masaüstünde açık pencere yok");
+            root = root.child(
+                div()
+                    .absolute()
+                    .top(lg(0))
+                    .left(lg(0))
+                    .w(lg(self.layout.width))
+                    .h(lg(self.layout.strip_rect.map(|r| r.top).unwrap_or(self.layout.height)))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_size(px(15.0))
+                    .text_color(muted_fg)
+                    .child(empty_msg),
+            );
+        }
+
+        for c in self.layout.cards.clone() {
+            let Some(entry) = self.shown_windows.get(c.index).cloned() else { continue };
+            let hwnd = entry.item.hwnd;
+            let live = matches!(self.pictures.get(c.index), Some(Picture::Live(_)));
+            let icon = self.icons.get(&entry.item.icon_key(icon_px)).cloned();
+            let is_focused = self.focus_row == FocusRow::Windows && self.focus_win == c.index;
+            let is_hovered = self.hovered_win == Some(c.index);
+            let card_rect = if progress < 0.999 {
+                layout::lerp_rect(self.local_real_rect(&entry), c.card, progress)
+            } else {
+                c.card
+            };
+            let header_h = c.header.height();
+            let card_border = if is_focused || is_hovered { active_edge } else { border_idle };
+
+            root = root.child(
+                div()
+                    .id(("tv-win", c.index))
+                    .absolute()
+                    .left(lg(card_rect.left))
+                    .top(lg(card_rect.top))
+                    .w(lg(card_rect.width()))
+                    .h(lg(card_rect.height()))
+                    .rounded(px(8.0))
+                    .bg(card_bg)
+                    .border_2()
+                    .border_color(card_border)
+                    .overflow_hidden()
+                    .on_hover(cx.listener(move |this, over: &bool, _, cx| {
+                        if *over {
+                            this.hovered_win = Some(c.index);
+                        } else if this.hovered_win == Some(c.index) {
+                            this.hovered_win = None;
+                        }
+                        cx.notify();
+                    }))
+                    .on_mouse_down(MouseButton::Left, cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                        cx.stop_propagation();
+                        this.drag = Some(DragState::Window { hwnd });
+                        let _ = ev;
+                    }))
+                    .on_mouse_up(MouseButton::Left, cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        if matches!(this.drag, Some(DragState::Window { hwnd: d }) if d == hwnd) {
+                            this.drag = None;
+                            this.request_close(Some(hwnd), cx);
+                        }
+                    }))
+                    .on_mouse_down(MouseButton::Right, cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                        cx.stop_propagation();
+                        this.open_window_menu(c.index, ev.position, window, cx);
+                    }))
+                    .child(
+                        div()
+                            .h(lg(header_h))
+                            .px(px(8.0))
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .when_some(icon.clone(), |d, img| d.child(gpui::img(img).size(px(16.0)).rounded(px(3.0))))
+                            .child(div().flex_1().truncate().text_size(px(12.0)).text_color(header_fg).child(entry.item.title.clone()))
+                            .when(is_hovered || is_focused, |d| {
+                                d.child(
+                                    div()
+                                        .id(("tv-win-close", c.index))
+                                        .size(px(20.0))
+                                        .rounded(px(4.0))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .hover(|s| s.bg(rgb(0xC42B1C)).text_color(rgb(0xFFFFFF)))
+                                        .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.close_card_window(c.index, cx);
+                                        }))
+                                        .child(rf_ui::Icon::new(L::X).xsmall()),
+                                )
+                            }),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .h(lg((card_rect.height() - header_h).max(0)))
+                            .bg(if self.dark { rgba(0x11111590) } else { rgba(0x00000010) })
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .when(!live, |d| d.when_some(icon.clone(), |d, img| d.child(gpui::img(img).size(px(48.0))))),
+                    ),
+            );
+        }
+
+        // Bottom desktop strip (primary monitor only).
+        if let Some(strip) = self.layout.strip_rect {
+            root = root.child(
+                div()
+                    .absolute()
+                    .left(lg(strip.left))
+                    .top(lg(strip.top))
+                    .w(lg(strip.width()))
+                    .h(lg(strip.height()))
+                    .bg(strip_bg)
+                    .border_t_1()
+                    .border_color(border_idle),
+            );
+
+            for (slot_idx, slot) in self.layout.desktops.clone().into_iter().enumerate() {
+                let is_focused = self.focus_row == FocusRow::Desktops && self.focus_desk == slot_idx;
+                let is_hovered = self.hovered_desk == Some(slot_idx);
+                let is_drop = self.drop_desk == Some(slot_idx);
+
+                match slot.desktop_index {
+                    Some(di) => {
+                        let Some(desk) = self.desktops.get(di).cloned() else { continue };
+                        let is_current = desk.id == self.current_desktop;
+                        let is_renaming = self.renaming.as_ref().map(|(id, _)| *id) == Some(desk.id);
+                        let label_text = match &self.renaming {
+                            Some((id, buf)) if *id == desk.id => format!("{buf}|"),
+                            _ => desk.name.clone(),
+                        };
+                        let border = if is_drop || is_focused || is_current { active_edge } else { border_idle };
+                        let can_close = self.desktops.len() > 1 && (is_hovered || is_focused);
+                        let did = desk.id;
+
+                        root = root.child(
+                            div()
+                                .id(("tv-desk", slot_idx))
+                                .absolute()
+                                .left(lg(slot.card.left))
+                                .top(lg(slot.card.top))
+                                .w(lg(slot.card.width()))
+                                .h(lg(slot.card.height()))
+                                .on_hover(cx.listener(move |this, over: &bool, _, cx| {
+                                    if *over {
+                                        this.hovered_desk = Some(slot_idx);
+                                        if this.drag.is_some() {
+                                            this.drop_desk = Some(slot_idx);
+                                        } else {
+                                            this.preview_desktop = Some(did);
+                                            this.relayout(cx);
+                                            return;
+                                        }
+                                    } else {
+                                        if this.hovered_desk == Some(slot_idx) {
+                                            this.hovered_desk = None;
+                                        }
+                                        if this.drop_desk == Some(slot_idx) {
+                                            this.drop_desk = None;
+                                        }
+                                        if this.preview_desktop == Some(did) && this.drag.is_none() {
+                                            this.preview_desktop = None;
+                                            this.relayout(cx);
+                                            return;
+                                        }
+                                    }
+                                    cx.notify();
+                                }))
+                                .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.drag = Some(DragState::Desktop { id: did });
+                                }))
+                                .on_mouse_up(MouseButton::Left, cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    let drag = this.drag.take();
+                                    this.drop_desk = None;
+                                    match drag {
+                                        Some(DragState::Window { hwnd }) => {
+                                            this.move_window_to_desktop(hwnd, Some(did), cx);
+                                        }
+                                        Some(DragState::Desktop { id }) if id != did => {
+                                            this.reorder_desktop_to(id, di, cx);
+                                        }
+                                        _ => {
+                                            this.activate_desktop_slot(slot_idx, cx);
+                                        }
+                                    }
+                                }))
+                                .child(
+                                    div()
+                                        .h(lg(slot.label.height()))
+                                        .px(px(4.0))
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .child(
+                                            div()
+                                                .id(("tv-desk-name", slot_idx))
+                                                .flex_1()
+                                                .truncate()
+                                                .text_size(px(12.0))
+                                                .font_weight(if is_current { FontWeight::SEMIBOLD } else { FontWeight::NORMAL })
+                                                .text_color(if is_renaming { active_edge } else { header_fg })
+                                                .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
+                                                    cx.stop_propagation();
+                                                    this.renaming = Some((did, desk.name.clone()));
+                                                    cx.notify();
+                                                }))
+                                                .child(label_text),
+                                        )
+                                        .when(can_close, |d| {
+                                            d.child(
+                                                div()
+                                                    .id(("tv-desk-close", slot_idx))
+                                                    .size(px(18.0))
+                                                    .rounded(px(4.0))
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .hover(|s| s.bg(rgb(0xC42B1C)).text_color(rgb(0xFFFFFF)))
+                                                    .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
+                                                        cx.stop_propagation();
+                                                        this.close_desktop_id(did, cx);
+                                                    }))
+                                                    .child(rf_ui::Icon::new(L::X).xsmall()),
+                                            )
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .h(lg(slot.thumb.height()))
+                                        .rounded(px(6.0))
+                                        .bg(card_bg)
+                                        .border_2()
+                                        .border_color(border),
+                                ),
+                        );
+                    }
+                    None => {
+                        // "New desktop" tile
+                        let border = if is_focused || is_hovered { active_edge } else { border_idle };
+                        root = root.child(
+                            div()
+                                .id("tv-new-desk")
+                                .absolute()
+                                .left(lg(slot.card.left))
+                                .top(lg(slot.card.top))
+                                .w(lg(slot.card.width()))
+                                .h(lg(slot.card.height()))
+                                .on_hover(cx.listener(move |this, over: &bool, _, cx| {
+                                    if *over {
+                                        this.hovered_desk = Some(slot_idx);
+                                    } else if this.hovered_desk == Some(slot_idx) {
+                                        this.hovered_desk = None;
+                                    }
+                                    cx.notify();
+                                }))
+                                .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.activate_desktop_slot(slot_idx, cx);
+                                }))
+                                .child(
+                                    div()
+                                        .h(lg(slot.label.height()))
+                                        .px(px(4.0))
+                                        .flex()
+                                        .items_center()
+                                        .text_size(px(12.0))
+                                        .text_color(header_fg)
+                                        .child(t!("Yeni masaüstü")),
+                                )
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .h(lg(slot.thumb.height()))
+                                        .rounded(px(6.0))
+                                        .bg(card_bg)
+                                        .border_2()
+                                        .border_color(border)
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .text_color(header_fg)
+                                        .child(rf_ui::Icon::new(L::Plus).medium()),
+                                ),
+                        );
+                    }
+                }
+            }
+        }
+
+        root.into_any_element()
+    }
+}
