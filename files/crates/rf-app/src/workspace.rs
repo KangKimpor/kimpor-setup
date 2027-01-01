@@ -7040,9 +7040,8 @@ impl Workspace {
                     // tab actions button on its left, issue 168: "the tabs should have some more space to the top, so the icons ... align")
                     .h(px(tab_h))
                     .w(px(tab_w))
-                    .when(windows_theme, |d| d.relative().pl(px(7.5)).pr(px(4. + end_room)).gap(px(15.)).text_size(px(12.)).font_weight(FontWeight::SEMIBOLD))
-                    .when(!windows_theme, |d| d.pl_3().pr(px(4. + end_room)).text_sm())
-                    .gap_2()
+                    .when(windows_theme, |d| d.relative().pl(px(7.5)).pr(px(4. + end_room)).gap(px(11.2)).text_size(px(12.)).font_weight(FontWeight::SEMIBOLD))
+                    .when(!windows_theme, |d| d.pl_3().pr(px(4. + end_room)).gap_2().text_sm())
                     .items_center()
                     .when(pinned && !named_pin, |d| d.px(px(0.)).justify_center())
                     .when(named_pin, |d| d.px_2())
@@ -9257,7 +9256,7 @@ impl Workspace {
                 .w(px(explorer_search_w))
                 .flex_shrink_0()
                 .h(px(35.))
-                .pl(px(11.))
+                .pl(px(17.5))
                 .pr(px(10.))
                 .gap_1()
                 .items_center()
@@ -9531,7 +9530,7 @@ impl Workspace {
                 .id(id)
                 .role(Role::Button)
                 .aria_label(accessible_name(&crate::i18n::t_tip(tip)))
-                .when(windows_theme && word.is_none(), |d| d.h(px(43.)).w(px(42.)).mr(px(6.)).pt(px(2.5)).justify_center())
+                .when(windows_theme && word.is_none(), |d| d.h(px(43.)).w(px(48.)).pt(px(2.5)).justify_center())
                 .when(!windows_theme || word.is_some(), |d| d.h(px(theme::command_button_px())))
                 .when(!windows_theme && word.is_none(), |d| d.w(command_width).justify_center())
                 .when(word.is_some(), |d| d.px_2().gap_1p5().text_sm())
@@ -9611,10 +9610,10 @@ impl Workspace {
                 .when(windows_theme, |d| {
                     let d = d.h(px(43.)).pt(px(4.)).justify_center().text_size(px(12.));
                     match id {
-                        "cb-new" => d.w(px(88.)).gap_1p5().font_weight(FontWeight::MEDIUM),
-                        "cb-sort" => d.w(px(86.)).pr(px(4.)).gap_1p5(),
-                        "cb-view" => d.w(px(90.)).pr(px(2.)).gap_1p5(),
-                        "cb-more" => d.w(px(48.)).pr(px(12.)),
+                        "cb-new" => d.w(px(96.)).gap_1p5().font_weight(FontWeight::MEDIUM),
+                        "cb-sort" => d.w(px(84.)).pr(px(4.)).gap_1p5(),
+                        "cb-view" => d.w(px(90.)).pr(px(4.)).gap_1p5(),
+                        "cb-more" => d.w(px(44.)).pr(px(4.)),
                         _ => d.px_2().gap_1(),
                     }
                 })
@@ -9638,7 +9637,7 @@ impl Workspace {
                 })
                 .child(canvas(move |b, _, _| reported.set(b), |_, _, _, _| ()).absolute().top_0().left_0().size_full())
         };
-        let sep = || div().w(px(1.)).h(px(20.)).mx_1().bg(p.divider);
+        let sep = || div().w(px(1.)).h(px(20.)).when(windows_theme, |d| d.mx(px(5.))).when(!windows_theme, |d| d.mx_1()).bg(p.divider);
         // which buttons the user wants (Settings > Appearance > Toolbar buttons)
         let (hidden, extras, commands) = {
             let st = cx.global::<crate::settings::Settings>();
@@ -9885,7 +9884,7 @@ impl Workspace {
             .when(windows_theme, |d| d.bg(p.toolbar_bg))
             // the accent wash (Settings › Appearance › Theme), over the Explorer look's bar colour or over nothing
             .when(accent_bar, |d| d.bg(theme::wash(if windows_theme { p.toolbar_bg } else { gpui::transparent_black() }, p.accent, theme::accent_wash_amount(p))))
-            .when(windows_theme, |d| d.px_1().gap_0p5())
+            .when(windows_theme, |d| d.pl(px(4.)).pr(px(4.)).gap_0())
             .when(!windows_theme, |d| d.px_3().gap_1())
             .items_center()
             .when(windows_theme && !bookmarks_above, |d| d.border_t_1().border_color(theme::explorer_cmd_border(p)))
@@ -10093,7 +10092,7 @@ impl Workspace {
             .when(windows_theme, |d| d.bg(p.toolbar_bg))
             // the accent wash (Settings › Appearance › Theme), over the Explorer look's bar colour or over nothing
             .when(accent_bar, |d| d.bg(theme::wash(if windows_theme { p.toolbar_bg } else { gpui::transparent_black() }, p.accent, theme::accent_wash_amount(p))))
-            .when(windows_theme, |d| d.px_1().gap_0p5())
+            .when(windows_theme, |d| d.pl(px(4.)).pr(px(4.)).gap_0())
             .when(!windows_theme, |d| d.px_3().gap_1())
             .items_center()
             .when(windows_theme && !bookmarks_above, |d| d.border_t_1().border_color(theme::explorer_cmd_border(p)))
@@ -10301,9 +10300,9 @@ impl Workspace {
                 .justify_center()
                 .when(finder_bar, |d| d.w(px(18.)).flex_shrink_0().rounded(seg_radius).cursor_pointer())
                 .when(!finder_bar && !windows_theme, |d| d.px_0p5().rounded(theme::RADIUS_SM))
-                .when(!finder_bar && windows_theme, |d| d.px(px(7.)).rounded(theme::explorer_radius()))
+                .when(!finder_bar && windows_theme, |d| d.px(px(4.)).rounded(theme::explorer_radius()))
                 .hover(move |s| s.bg(if in_pair { part_hover } else { p.hover }).text_color(p.text)).active(move |s| s.bg(part_pressed))
-                .child(Icon::new(L::ChevronRight).size(if windows_theme { px(12.) } else { icon::XS }).text_color(if windows_theme { p.text_secondary } else { p.text_tertiary }))
+                .child(Icon::new(L::ChevronRight).size(if windows_theme { px(13.) } else { icon::XS }).text_color(if windows_theme { p.text.opacity(0.88) } else { p.text_tertiary }))
                 .on_hover({
                     let dir = dir.clone();
                     cx.listener(move |this, hovered: &bool, window, cx| {
@@ -10469,7 +10468,7 @@ impl Workspace {
                     }
                 }
             }
-            if !finder_bar {
+            if !finder_bar && !(windows_theme && hidden.is_some() && ((!folded_first && i == 1) || (folded_first && i == 0))) {
                 row = row.child(chevron(("crumb-chev", i), prev_dir.clone(), false, p, cx));
             }
             let target_dir = target.path().map(Path::to_path_buf);
@@ -10494,7 +10493,7 @@ impl Workspace {
                     .h(seg_h)
                     .flex()
                     .items_center()
-                    .px(px(if finder_bar { 7. } else if windows_theme { 10. } else { 6. }))
+                    .px(px(if finder_bar { 7. } else if windows_theme { 6. } else { 6. }))
                     .rounded(seg_radius)
                     .cursor_pointer()
                     .whitespace_nowrap()
@@ -11420,7 +11419,7 @@ impl Workspace {
             .track_scroll(&sidebar_scroll)
             // (the rail keeps no room for the scrollbar: on a strip 56 px wide those 20 px and the 8 on the right put the icons, the
             // drives' letters and the dividers off its middle, as in the Open / Save dialog, which starts on the rail)
-            .when(explorer_look && !rail, |d| d.pl(px(2.)).pr_2().pt(px(6.)).pb_2().scrollbar_width(px(bar_room)))
+            .when(explorer_look && !rail, |d| d.pl(px(2.)).pr_2().pt(px(7.)).pb_2().scrollbar_width(px(bar_room)))
             .when(explorer_look && rail, |d| d.px(px(2.)).py_2())
             .when(!explorer_look, |d| d.px(px(if finder { 10. } else { 8. })).when(finder, |d| d.py_0()).when(!finder, |d| d.py_1()))
             .on_drag_move::<ExternalPaths>(cx.listener(|this, ev: &DragMoveEvent<ExternalPaths>, _, cx| {
