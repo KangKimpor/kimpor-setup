@@ -437,6 +437,23 @@ impl RightIsland {
     /// The width the content needs now (logical px). The primary monitor's: the symbols, the clock and the bell, and the tray strip's
     /// room; a secondary monitor's: the clock and, when there is room, the bell.
     fn wanted_width(&self, cx: &App) -> f32 {
+        if super::skin::win11() {
+            let clock = plan::clock_width(&self.lines).max(68.0);
+            let strip = if self.mon.is_home() { super::skin::SHOW_DESKTOP_W } else { 0.0 };
+            if !self.mon.is_home() {
+                return 8.0 + clock + if self.content.bell { 4.0 + 32.0 } else { 0.0 } + 4.0;
+            }
+            let buttons = self.status_buttons(cx);
+            let has_sys = buttons.iter().any(|b| matches!(b, Status::Network | Status::Volume | Status::Battery));
+            let sys_count = buttons.iter().filter(|b| matches!(b, Status::Network | Status::Volume | Status::Battery)).count();
+            let sys_w = if has_sys { sys_count as f32 * 22.0 + 12.0 } else { 0.0 };
+            let others_w: f32 = buttons
+                .iter()
+                .filter(|b| !matches!(b, Status::Network | Status::Volume | Status::Battery))
+                .map(|_| 32.0)
+                .sum();
+            return self.tray_extra + others_w + sys_w + 4.0 + clock + 32.0 + strip + 4.0;
+        }
         if super::host::vertical(cx) {
             let buttons = self.status_buttons(cx).len();
             let status = plan::status_block(buttons);
@@ -1023,24 +1040,27 @@ fn open_calendar(mon: MonId, cx: &mut App) {
 }
 
 /// What a click on the bell does: our notification panel, or Windows' notification centre (Win+N) as before.
+/// In the Windows 11 look, opens the combined notifications + calendar panel.
 fn open_notifications(mon: MonId, cx: &mut App) {
-    if own_notifications(cx) {
+    if super::skin::win11() && own_calendar(cx) {
+        super::panel::toggle_calendar_on(mon, cx);
+    } else if own_notifications(cx) {
         super::panel::toggle_notifications_on(mon, cx);
     } else {
         rf_win::dock::triggers::notification_center();
     }
 }
 
-/// The setting "Saatte saniyeleri göster".
+/// The setting "Saatte saniyeleri göster". Always off in the Windows 11 look.
 pub fn clock_seconds_on(cx: &App) -> bool {
-    cx.try_global::<crate::settings::Settings>().is_some_and(|s| s.dock_clock_seconds)
+    !super::skin::win11() && cx.try_global::<crate::settings::Settings>().is_some_and(|s| s.dock_clock_seconds)
 }
 
 /// The clock's lines as the island shows them: the time, and the date unless the setting leaves it out (`dock_clock_hide_date`;
 /// an empty date is a clock of one line).
 pub fn clock_lines(seconds: bool, cx: &App) -> ClockLines {
-    let lines = clock::system_lines(seconds);
-    let hide_date = cx.try_global::<crate::settings::Settings>().is_some_and(|s| s.dock_clock_hide_date);
+    let lines = clock::system_lines(seconds && !super::skin::win11());
+    let hide_date = !super::skin::win11() && cx.try_global::<crate::settings::Settings>().is_some_and(|s| s.dock_clock_hide_date);
     without_date(lines, hide_date)
 }
 
@@ -1048,9 +1068,9 @@ fn without_date(lines: ClockLines, hide_date: bool) -> ClockLines {
     if hide_date { ClockLines { date: String::new(), ..lines } } else { lines }
 }
 
-/// The setting "Masaüstünü göster şeridi" (issue 127).
+/// The setting "Masaüstünü göster şeridi" (issue 127). Always on in the Windows 11 look.
 fn show_desktop_on(cx: &App) -> bool {
-    cx.try_global::<crate::settings::Settings>().is_some_and(|s| s.dock_show_desktop)
+    super::skin::win11() || cx.try_global::<crate::settings::Settings>().is_some_and(|s| s.dock_show_desktop)
 }
 
 /// The "Show desktop" strip: a thin bar with a hairline on its left, as at the end of Windows' taskbar. A click minimizes every window
@@ -1328,34 +1348,108 @@ impl Render for RightIsland {
         } else {
             (plan::CLOCK_H, vec![])
         };
+        let win11 = super::skin::win11();
+        let rtl = win11 && super::skin::is_rtl();
+        let dark = pal.mix < 0.5;
+        let plate_r = px(if win11 { super::skin::PLATE_RADIUS } else { 8.0 } * k);
+        let btn_h = px(if win11 { super::skin::PLATE_SIZE } else { plan::CLOCK_H } * k);
         let clock = v_flex()
             .id("dock-clock")
             // (the gap after the separator that follows the buttons; without buttons there is no separator)
-            .when(!vertical, |d| d.ml(px(if buttons.is_empty() { 0.0 } else { plan::RIGHT_SEP_GAP } * k)).w(px(plan::clock_width(&self.lines) * k)))
+            .when(!vertical && !win11, |d| d.ml(px(if buttons.is_empty() { 0.0 } else { plan::RIGHT_SEP_GAP } * k)).w(px(plan::clock_width(&self.lines) * k)))
+            .when(!vertical && win11, |d| d.w(px(plan::clock_width(&self.lines).max(68.0) * k)))
             .when(vertical, |d| d.mt(px(if buttons.is_empty() { 0.0 } else { plan::RIGHT_SEP_GAP } * k)).w_full())
-            .h(px(clock_h * k))
+            .h(if win11 { btn_h } else { px(clock_h * k) })
             .px(px(plan::CLOCK_PAD / 2.0 * k))
             .when(!vertical, |d| d.items_end()).when(vertical, |d| d.items_center())
             .justify_center()
-            .rounded(px(8. * k))
+            .rounded(plate_r)
             .cursor_pointer()
             .hover(move |s| s.bg(hover))
             .active(move |s| s.bg(pressed))
             .children(clock_lines)
             .when(!vertical, |d| {
-                d.child(div().text_size(px(plan::CLOCK_TIME_SIZE * k)).line_height(px(plan::CLOCK_TIME_LINE * k)).child(self.lines.time.clone()))
+                let ts = if win11 { super::skin::CLOCK_TEXT_SIZE } else { plan::CLOCK_TIME_SIZE };
+                let tl = if win11 { super::skin::CLOCK_LINE_H } else { plan::CLOCK_TIME_LINE };
+                let ds = if win11 { super::skin::CLOCK_TEXT_SIZE } else { plan::CLOCK_DATE_SIZE };
+                let dl = if win11 { super::skin::CLOCK_LINE_H } else { plan::CLOCK_DATE_LINE };
+                d.child(div().text_size(px(ts * k)).line_height(px(tl * k)).text_right().child(self.lines.time.clone()))
                     .when(!self.lines.date.is_empty(), |d| {
-                        d.child(div().text_size(px(plan::CLOCK_DATE_SIZE * k)).line_height(px(plan::CLOCK_DATE_LINE * k)).text_color(pal.text_secondary().hsla()).child(self.lines.date.clone()))
+                        d.child(div().text_size(px(ds * k)).line_height(px(dl * k)).text_right().text_color(if win11 { pal.text().hsla() } else { pal.text_secondary().hsla() }).child(self.lines.date.clone()))
                     })
             })
             .on_hover(cx.listener(|me, on: &bool, _, cx| me.own_hover(OwnTip::Clock, *on, cx)))
             .on_mouse_down(MouseButton::Left, |_, _, cx| super::tray_tip::press(cx))
             .on_click(move |_, _, cx| open_calendar(mon, cx));
 
-        // The island's own buttons with a gap between two of them. One that is being dragged is faint, and a thin mark in the accent
-        // colour stands where it would land (as in the tray strip beside them).
+        // The island's own buttons with a gap between two of them. In Windows 11 look, network + volume + battery
+        // are combined into ONE single Quick Settings button.
         let dragged = self.status_press.as_ref().filter(|p| p.press.dragging).map(|p| (p.which, p.target));
         let status_row = (!buttons.is_empty()).then(|| {
+            if win11 {
+                let mut row = h_flex().relative().flex_shrink_0().items_center().when(rtl, |d| d.flex_row_reverse());
+                for (i, which) in buttons.iter().copied().enumerate() {
+                    if matches!(which, Status::Network | Status::Volume | Status::Battery) {
+                        continue;
+                    }
+                    let button = match which {
+                        Status::Eject => icon_button("dock-eject", L::Eject, pal, k).into_any_element(),
+                        Status::Security => icon_button("dock-security", L::ShieldCheck, pal, k).into_any_element(),
+                        Status::Language if self.lang.ime_layout => ime_button(self.lang_icon(), pal, k),
+                        Status::Language => lang_button("dock-language", &self.lang.code, pal, k),
+                        Status::ImeMode if self.ime_off() => icon_button("dock-ime-mode", L::X, pal, k).into_any_element(),
+                        Status::ImeMode => lang_button("dock-ime-mode", &self.lang.ime, pal, k),
+                        _ => continue,
+                    };
+                    row = row.child(
+                        div()
+                            .id(("dock-status", i))
+                            .on_hover(cx.listener(move |me, on: &bool, _, cx| me.own_hover(OwnTip::Status(which), *on, cx)))
+                            .on_mouse_down(MouseButton::Left, cx.listener(move |me, e: &MouseDownEvent, _, cx| {
+                                super::tray_tip::press(cx);
+                                me.status_down(which, e.click_count, cx)
+                            }))
+                            .child(button),
+                    );
+                }
+                let has_net = buttons.contains(&Status::Network);
+                let has_vol = buttons.contains(&Status::Volume);
+                let has_bat = buttons.contains(&Status::Battery);
+                if has_net || has_vol || has_bat {
+                    let sys_hover = super::skin::plate_hover(dark).hsla();
+                    let sys_pressed = super::skin::plate_pressed(dark).hsla();
+                    let bat_icon = if has_bat {
+                        Some(battery_button(cx, pal, k))
+                    } else {
+                        None
+                    };
+                    let combo = h_flex()
+                        .id("dock-win11-system")
+                        .h(px(super::skin::PLATE_SIZE * k))
+                        .px(px(6.0 * k))
+                        .gap(px(6.0 * k))
+                        .items_center()
+                        .justify_center()
+                        .rounded(plate_r)
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(sys_hover))
+                        .active(move |s| s.bg(sys_pressed))
+                        .when(has_net, |d| d.child(Icon::new(network_icon).size(px(16.0 * k)).text_color(pal.text().hsla())))
+                        .when(has_vol, |d| d.child(Icon::new(volume_icon).size(px(16.0 * k)).text_color(pal.text().hsla())))
+                        .children(bat_icon)
+                        .on_hover(cx.listener(|me, on: &bool, _, cx| me.own_hover(OwnTip::Status(Status::Volume), *on, cx)))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| super::tray_tip::press(cx))
+                        .on_click(|_, _, cx| open_controls(cx))
+                        .on_mouse_up(MouseButton::Right, |ev: &MouseUpEvent, _, cx| {
+                            if !ev.modifiers.shift && !volume_right_click_opens_menu(cx) {
+                                open_output_devices(cx);
+                            }
+                        })
+                        .on_scroll(cx.listener(|me, ev: &ScrollEvent, _, cx| me.volume_scrolled(ev, cx)));
+                    row = row.child(combo);
+                }
+                return row;
+            }
             let mut row = h_flex().relative().flex_shrink_0().items_center().when(vertical, |d| d.flex_col());
             for (i, which) in buttons.iter().copied().enumerate() {
                 let button = match which {
@@ -1412,7 +1506,7 @@ impl Render for RightIsland {
         // (keys are listened to, and focus tracked, only while a strip is drawn)
         let focus = tray.is_some().then(|| self.focus.get_or_insert_with(|| cx.focus_handle()).clone());
         // the New Year's snow on the island's glass (seasonal.rs; the box is exactly the glass), none while the merged bar has it
-        let snow = (grown.is_none() && crate::seasonal::on_dock(cx) && !self.glass.borrow().merged() && !super::snow_strip::covers(self.mon, cx))
+        let snow = (!win11 && grown.is_none() && crate::seasonal::on_dock(cx) && !self.glass.borrow().merged() && !super::snow_strip::covers(self.mon, cx))
             .then(|| crate::seasonal::snow_cap(None, rf_win::dock::layout::radius() * k, pal.mix < 0.5));
         super::host::island_box(pal, fallback, k)
             .children(snow)
@@ -1432,12 +1526,15 @@ impl Render for RightIsland {
             .child(
             h_flex()
                 .size_full()
-                .when(!vertical, |d| d.px(px(plan::SIDE_PAD * k))).when(vertical, |d| d.flex_col().py(px(plan::SIDE_PAD * k)))
+                .when(!vertical && !win11, |d| d.px(px(plan::SIDE_PAD * k)))
+                .when(!vertical && win11, |d| d.px(px(4.0 * k)).justify_end())
+                .when(vertical, |d| d.flex_col().py(px(plan::SIDE_PAD * k)))
+                .when(rtl, |d| d.flex_row_reverse())
                 .items_center()
                 .children(tray)
-                // the island's own buttons (`status_row` above), then the separator
+                // the island's own buttons (`status_row` above), then the separator (none in Windows 11)
                 .children(status_row)
-                .when(!buttons.is_empty(), |d| {
+                .when(!win11 && !buttons.is_empty(), |d| {
                     d.child(div().when(!vertical, |d| d.ml(px(plan::RIGHT_SEP_GAP * k)).w(px(rf_win::dock::layout::SEPARATOR_WIDTH * k)).h(px(plan::RIGHT_SEP_HEIGHT * k))).when(vertical, |d| d.mt(px(plan::RIGHT_SEP_GAP * k)).h(px(rf_win::dock::layout::SEPARATOR_WIDTH * k)).w(px(plan::RIGHT_SEP_HEIGHT * k))).bg(pal.separator().hsla()))
                 })
                 .child(clock)
@@ -1445,7 +1542,8 @@ impl Render for RightIsland {
                     d.child(
                         div()
                             .id("dock-bell-tip")
-                            .when(!vertical, |d| d.ml(px(plan::RIGHT_GAP * k))).when(vertical, |d| d.mt(px(plan::RIGHT_GAP * k)))
+                            .when(!vertical && !win11, |d| d.ml(px(plan::RIGHT_GAP * k)))
+                            .when(vertical, |d| d.mt(px(plan::RIGHT_GAP * k)))
                             .on_hover(cx.listener(|me, on: &bool, _, cx| me.own_hover(OwnTip::Bell, *on, cx)))
                             .on_mouse_down(MouseButton::Left, |_, _, cx| super::tray_tip::press(cx))
                             .child(bell_button(pal, badge, k, move |cx| open_notifications(mon, cx))),
@@ -1460,7 +1558,22 @@ impl Render for RightIsland {
                                 super::tray_tip::press(cx);
                                 cx.stop_propagation();
                             })
-                            .child(show_desktop_strip(pal, k, vertical)),
+                            .child(if win11 {
+                                div()
+                                    .id("dock-show-desktop")
+                                    .w(px(super::skin::SHOW_DESKTOP_W * k))
+                                    .mr(px(-4.0 * k))
+                                    .h_full()
+                                    .flex_shrink_0()
+                                    .when(!rtl, |d| d.border_l_1())
+                                    .when(rtl, |d| d.border_r_1())
+                                    .border_color(gpui::hsla(0., 0., 0., 0.))
+                                    .hover(move |s| s.border_color(super::skin::bar_top_line(dark).hsla()).bg(super::skin::plate_hover(dark).hsla()))
+                                    .on_click(|_, _, _| crate::shell::keylayer::toggle_show_desktop())
+                                    .into_any_element()
+                            } else {
+                                show_desktop_strip(pal, k, vertical).into_any_element()
+                            }),
                     )
                 }),
         )

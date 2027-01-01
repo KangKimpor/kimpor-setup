@@ -557,6 +557,39 @@ pub fn logo(frames: [Frame; DIAGONALS], k: f32, scale_factor: f32, light: f32, s
     div().relative().flex_none().size(logical(side as f32)).children(squares).children(caps)
 }
 
+/// The Windows 11 Start logo: four crisp blue squares in a 2 x 2 grid with a 2 px gap and subtle 1 px corners.
+/// Shrinks cleanly on press with no wave or bounce.
+pub fn win11_logo(scale_factor: f32, pressed: bool) -> impl IntoElement {
+    let s = if scale_factor > 0.0 { scale_factor } else { 1.0 };
+    let scale = if pressed { super::skin::PRESS_SCALE } else { 1.0 };
+    let total_dev = (super::skin::ICON_SIZE * scale * s).round().max(12.0);
+    let gap_dev = (2.0 * scale * s).round().max(1.0);
+    let sq_dev = ((total_dev - gap_dev) / 2.0).floor().max(4.0);
+    let box_dev = 2.0 * sq_dev + gap_dev;
+    let logical = move |d: f32| px(d / s);
+    let rad = px((1.0 * scale * s).round().max(1.0) / s);
+    let mut squares = Vec::with_capacity(4);
+    for i in 0..4usize {
+        let (row, col) = (i / 2, i % 2);
+        let x0 = col as f32 * (sq_dev + gap_dev);
+        let y0 = row as f32 * (sq_dev + gap_dev);
+        let t0 = (x0 + y0) / (2.0 * box_dev);
+        let t1 = (x0 + y0 + 2.0 * sq_dev) / (2.0 * box_dev);
+        let from = Tint::mix(Tint::new(super::skin::START_BLUE_FROM, 1.0), Tint::new(super::skin::START_BLUE_TO, 1.0), t0).rgb;
+        let to = Tint::mix(Tint::new(super::skin::START_BLUE_FROM, 1.0), Tint::new(super::skin::START_BLUE_TO, 1.0), t1).rgb;
+        squares.push(
+            div()
+                .absolute()
+                .left(logical(x0))
+                .top(logical(y0))
+                .size(logical(sq_dev))
+                .rounded(rad)
+                .bg(linear_gradient(135., linear_color_stop(rgb(from), STOP_START), linear_color_stop(rgb(to), STOP_END))),
+        );
+    }
+    div().relative().flex_none().size(logical(box_dev)).children(squares)
+}
+
 const MAX_START_ICON_BYTES: u64 = 16 * 1024 * 1024;
 // 120 frames of 256 x 256 RGBA is about 31 MB held at most (240 would be 63 MB for one small icon)
 const MAX_ANIMATED_FRAMES: usize = 120;

@@ -799,7 +799,12 @@ impl Render for MenuView {
         }
         let (pal, _) = host::frame_palette(&self.island, window);
         let dark = pal.mix < 0.5;
-        let fill = glass_watch::dock_panel_fill(dark, self.popup.as_ref().is_none_or(|g| g.fallback()));
+        let win11 = super::skin::win11();
+        let fill = if win11 {
+            super::skin::flyout_fill(dark, rf_win::accent::transparency_enabled()).hsla()
+        } else {
+            glass_watch::dock_panel_fill(dark, self.popup.as_ref().is_none_or(|g| g.fallback()))
+        };
         let frame = match self.anim {
             Some((t, opening)) => geo::frame(t.elapsed().as_millis() as u32, opening, crate::settings::animations()),
             None => geo::Frame { opacity: 1.0, drop_px: 0.0, done: true },
@@ -843,6 +848,12 @@ impl Render for MenuView {
             .relative()
             .size_full()
             .bg(fill)
+            .when(win11, |d| {
+                d.font_family(super::skin::FONT_FAMILY)
+                    .rounded(px(super::skin::FLYOUT_RADIUS))
+                    .border_1()
+                    .border_color(super::skin::flyout_border(dark).hsla())
+            })
             .text_color(pal.text().hsla())
             .text_size(px(13.))
             .track_focus(&self.focus)

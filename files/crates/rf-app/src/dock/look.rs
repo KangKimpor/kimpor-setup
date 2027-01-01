@@ -88,6 +88,11 @@ impl Palette {
     pub fn placeholder_fill(self) -> Tint {
         self.pick(placeholder_fill)
     }
+
+    /// Neutral focus/selection outline: the text colour at 50 % (never the accent colour).
+    pub fn ring(self) -> Hsla {
+        Hsla { a: 0.5, ..self.text().hsla() }
+    }
 }
 
 /// What every island needs to know about the system: read again when `SystemEvent::ThemeChanged` or `LayoutChanged` arrives.
@@ -216,6 +221,9 @@ fn fallback_fill_for(dark: bool, glass_available: bool, plain: bool, opacity: Op
 /// The island's own fill, painted while the glass is not running (starting, failed) or "solid background" is on.
 /// Keeps "solid background" fully opaque unless the user explicitly adjusted the opacity slider.
 pub fn fallback_fill(dark: bool) -> Tint {
+    if super::skin::win11() {
+        return super::skin::bar_fill(dark, rf_win::accent::transparency_enabled());
+    }
     if follows_app_theme() {
         let plain = !crate::settings::glass_available() || plain();
         let p = app_theme(dark);
@@ -227,6 +235,9 @@ pub fn fallback_fill(dark: bool) -> Tint {
 }
 
 pub fn text(dark: bool) -> Tint {
+    if super::skin::win11() {
+        return super::skin::text(dark);
+    }
     chosen_or(text_color(), || {
         if follows_app_theme() {
             return tint_of(app_theme(dark).text);
@@ -236,6 +247,9 @@ pub fn text(dark: bool) -> Tint {
 }
 
 pub fn text_secondary(dark: bool) -> Tint {
+    if super::skin::win11() {
+        return super::skin::text_secondary(dark);
+    }
     chosen_or(text_color(), || {
         if follows_app_theme() {
             return tint_of(app_theme(dark).text_secondary);
@@ -247,6 +261,9 @@ pub fn text_secondary(dark: bool) -> Tint {
 /// The search field: white at 10 % on the dark glass, a dark veil of the same weight on the light one (white on light glass would
 /// not show).
 pub fn field_fill(dark: bool) -> Tint {
+    if super::skin::win11() {
+        return if dark { Tint::new(0xFFFFFF, 0.08) } else { Tint::new(0xFFFFFF, 0.70) };
+    }
     if follows_app_theme() {
         let t = tint_of(app_theme(dark).tile_bg);
         if t.alpha > 0.01 {
@@ -258,6 +275,9 @@ pub fn field_fill(dark: bool) -> Tint {
 
 /// A button under the pointer.
 pub fn hover_fill(dark: bool) -> Tint {
+    if super::skin::win11() {
+        return super::skin::plate_hover(dark);
+    }
     if follows_app_theme() {
         return tint_of(app_theme(dark).hover);
     }
@@ -266,6 +286,9 @@ pub fn hover_fill(dark: bool) -> Tint {
 
 /// A button being pressed.
 pub fn pressed_fill(dark: bool) -> Tint {
+    if super::skin::win11() {
+        return super::skin::plate_active(dark);
+    }
     if follows_app_theme() {
         return tint_of(app_theme(dark).pressed);
     }
@@ -276,6 +299,9 @@ pub fn pressed_fill(dark: bool) -> Tint {
 /// click can be seen on the island's buttons, the clock, the search field and the tray strip (the Start logo and the dock's icons have
 /// presses of their own).
 pub fn press_plate(dark: bool) -> Tint {
+    if super::skin::win11() {
+        return super::skin::plate_pressed(dark);
+    }
     if dark { Tint::new(0xFFFFFF, 0.24) } else { Tint::new(0x000000, 0.19) }
 }
 
@@ -286,6 +312,9 @@ pub fn separator(dark: bool) -> Tint {
 
 /// The mark under a running app: quiet for a running app, full for the one in front.
 pub fn running_dot(dark: bool, in_front: bool) -> Tint {
+    if super::skin::win11() {
+        return super::skin::running_indicator_color(dark, in_front, rf_win::accent::color());
+    }
     match (dark, in_front) {
         (true, false) => Tint::new(0xFFFFFF, 0.60),
         (true, true) => Tint::new(0xFFFFFF, 0.95),
@@ -306,6 +335,9 @@ pub fn attention_dot() -> Tint {
 
 /// The running mark's size (logical px): a dot, and a wider one for the app in front.
 pub fn running_dot_size(in_front: bool) -> (f32, f32) {
+    if super::skin::win11() {
+        return super::skin::running_indicator_size(in_front);
+    }
     if in_front { (14.0, 4.0) } else { (4.0, 4.0) }
 }
 

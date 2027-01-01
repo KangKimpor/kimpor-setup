@@ -1397,7 +1397,7 @@ impl CcView {
     fn round_button(&self, id: impl Into<ElementId>, icon: L, size: f32, lit: bool, look: &Look, (focus, tip): (Option<&FocusHandle>, Option<&'static str>)) -> Stateful<Div> {
         let (hover, pressed) = (look.pal.hover_fill().hsla(), look.pal.pressed_fill().hsla());
         let glyph = if lit { look.on_accent } else { look.pal.text().hsla() };
-        let ring = if lit { look.on_accent } else { look.accent };
+        let ring = if lit { look.on_accent } else { look.pal.ring() };
         div()
             .id(id)
             .size(px(size))
@@ -1431,10 +1431,61 @@ impl CcView {
     #[allow(clippy::too_many_arguments)]
     fn tile(&self, id: &'static str, icon: L, text: cc_model::TileText, tag: Option<String>, look: &Look, act: TileAct, radio: Option<Switch>, cx: &mut Context<Self>) -> AnyElement {
         let pressed = look.pal.pressed_fill().hsla();
-        let ring = look.accent;
+        let ring = look.pal.ring();
         let secondary = look.pal.text_secondary().hsla();
         let focus = self.stop(id, 0, cx);
         let open = matches!(act, TileAct::Detail(d) if self.is_open(d));
+        let win11 = super::skin::win11();
+        if win11 {
+            let dark = look.pal.mix < 0.5;
+            let active_bg = look.accent;
+            let idle_bg = if dark { gpui::hsla(0., 0., 1., 0.06) } else { gpui::hsla(0., 0., 0., 0.04) };
+            let hover_bg = if dark { gpui::hsla(0., 0., 1., 0.10) } else { gpui::hsla(0., 0., 0., 0.07) };
+            let border = super::skin::plate_border(dark).hsla();
+            let fg = if text.active { look.on_accent } else { look.pal.text().hsla() };
+            let label_fg = look.pal.text().hsla();
+            return v_flex()
+                .id(id)
+                .flex_1()
+                .min_w_0()
+                .gap(px(5.))
+                .items_center()
+                .cursor_pointer()
+                .track_focus(&focus)
+                .focus_visible(move |s| s.border_color(ring))
+                .child(
+                    div()
+                        .w_full()
+                        .h(px(48.))
+                        .rounded(px(6.))
+                        .bg(if text.active { active_bg } else if open { hover_bg } else { idle_bg })
+                        .border_1()
+                        .border_color(border)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .when(!text.active, |d| d.hover(move |s| s.bg(hover_bg)))
+                        .child(Icon::new(icon).size(icon::SM).text_color(fg)),
+                )
+                .child(
+                    div()
+                        .w_full()
+                        .text_xs()
+                        .text_center()
+                        .truncate()
+                        .text_color(label_fg)
+                        .child(text.title),
+                )
+                .on_click(cx.listener(move |this, _, _, cx| match radio {
+                    Some(Switch::Radio(kind)) => this.press_radio(kind, cx),
+                    Some(Switch::Wired) => this.press_wired(cx),
+                    None => match act {
+                        TileAct::Detail(d) => this.toggle_detail(d, cx),
+                        TileAct::Page(uri) => this.open_settings(uri, cx),
+                    },
+                }))
+                .into_any_element();
+        }
         let button = match radio {
             Some(kind) => {
                 let stop = self.stop(id, 1, cx);
@@ -1460,8 +1511,8 @@ impl CcView {
             .items_center()
             .rounded(px(CARD_R))
             .border_2()
-            .border_color(if open { ring } else { transparent_black() })
-            .bg(look.pal.field_fill().hsla())
+            .border_color(transparent_black())
+            .bg(if open { pressed } else { look.pal.field_fill().hsla() })
             .cursor_pointer()
             .track_focus(&focus)
             .focus_visible(move |s| s.border_color(ring))
@@ -1524,11 +1575,18 @@ impl CcView {
                 }
             });
         }
-        // two to a row; a last one alone takes the row
+        // 3 per row in Windows 11 Quick Settings; 2 per row otherwise.
+        let per_row = if super::skin::win11() { 3 } else { 2 };
         let mut rows = Vec::new();
         let mut it = items.into_iter();
         while let Some(first) = it.next() {
-            rows.push(h_flex().flex_shrink_0().gap(px(cc_model::GAP)).child(first).children(it.next()).into_any_element());
+            let mut row = h_flex().flex_shrink_0().gap(px(cc_model::GAP)).child(first);
+            for _ in 1..per_row {
+                if let Some(next) = it.next() {
+                    row = row.child(next);
+                }
+            }
+            rows.push(row.into_any_element());
         }
         rows
     }
@@ -1542,7 +1600,7 @@ impl CcView {
         // more than one program plays: the first line says which this is, and a click on it turns to the next
         let several = media.sources > 1;
         let source = div().id("cc-source").truncate().text_xs().text_color(secondary).child(cc_model::media_source_line(&app, media.source, media.sources)).when(several, |d| {
-            let (stop, ring, hover) = (self.stop("cc-source", 0, cx), look.accent, look.pal.text().hsla());
+            let (stop, ring, hover) = (self.stop("cc-source", 0, cx), look.pal.ring(), look.pal.text().hsla());
             d.cursor_pointer()
                 .track_focus(&stop)
                 .rounded(px(4.))
@@ -1581,7 +1639,7 @@ impl CcView {
         let button = |id: &'static str, icon: L, on: bool, t: Transport, tip: &'static str, cx: &mut Context<Self>| {
             let (hover, pressed) = (look.pal.hover_fill().hsla(), look.pal.pressed_fill().hsla());
             let c = if on { look.pal.text().hsla() } else { secondary.opacity(0.45) };
-            let ring = look.accent;
+            let ring = look.pal.ring();
             let focus = self.stop(id, 0, cx);
             div()
                 .id(id)
@@ -1668,7 +1726,7 @@ impl CcView {
         let (b_down, b_drag) = (bounds.clone(), bounds);
         let (track, lane) = crate::liquid::slider_parts(which + 40, group.clone(), &look.theme, width - 2.0 * crate::liquid::SL_BORDER, frac, dragging);
         let focus = self.stop("cc-slider", which, cx);
-        let ring = look.accent;
+        let ring = look.pal.ring();
         div()
             .id(("cc-slider", which))
             .group(group)
@@ -1880,7 +1938,7 @@ impl CcView {
     fn detail_row_body(&self, id: (&'static str, usize), icon: Option<L>, body: impl IntoElement, note: Option<String>, mark: Option<L>, look: &Look, click: Option<RowClick>, cx: &mut Context<Self>) -> AnyElement {
         let (hover, pressed) = (look.pal.hover_fill().hsla(), look.pal.pressed_fill().hsla());
         let secondary = look.pal.text_secondary().hsla();
-        let ring = look.accent;
+        let ring = look.pal.ring();
         let row = h_flex()
             .id(id)
             .h(px(cc_model::DETAIL_ROW_H))
@@ -2336,7 +2394,7 @@ impl CcView {
             // its head: the sun for a lone display; with several, each display's number (the primary one is 1), lit on the one that
             // has the slider, and a press on another's gives it the slider
             let head = if several {
-                let (stop, ring) = (self.stop("cc-screen", i, cx), look.accent);
+                let (stop, ring) = (self.stop("cc-screen", i, cx), look.pal.ring());
                 let (hover, pressed) = (look.pal.hover_fill().hsla(), look.pal.pressed_fill().hsla());
                 div()
                     .id(("cc-screen", i))
@@ -2461,7 +2519,12 @@ impl Render for CcView {
         // seen (the glass's shape, the content's opacity) and the panel's own 120 ms easing stays out of it (`grow_host.rs`).
         let grown = super::grow_host::view_frame(PanelId::CONTROL_CENTRE, cx);
         let panel_width = grown.map_or(f32::from(window.viewport_size().width), |frame| frame.area[2]).max(0.0);
-        let fill = glass_watch::dock_panel_fill(dark, grown.map_or_else(|| self.popup.as_ref().is_none_or(|g| g.fallback()), |g| g.plain));
+        let win11 = super::skin::win11();
+        let fill = if win11 {
+            super::skin::flyout_fill(dark, rf_win::accent::transparency_enabled()).hsla()
+        } else {
+            glass_watch::dock_panel_fill(dark, grown.map_or_else(|| self.popup.as_ref().is_none_or(|g| g.fallback()), |g| g.plain))
+        };
         let frame = match (self.anim, grown) {
             (_, Some(_)) | (None, None) => geo::Frame { opacity: 1.0, drop_px: 0.0, done: true },
             (Some((t, opening)), None) => geo::frame(t.elapsed().as_millis() as u32, opening, crate::settings::animations()),
@@ -2497,6 +2560,12 @@ impl Render for CcView {
             .size_full()
             // (an ordinary panel paints its fill over its whole window; a growing one over the glass's rectangle of the moment)
             .when(grown.is_none(), |d| d.bg(fill))
+            .when(win11, |d| {
+                d.font_family(super::skin::FONT_FAMILY)
+                    .rounded(px(super::skin::FLYOUT_RADIUS))
+                    .border_1()
+                    .border_color(super::skin::flyout_border(dark).hsla())
+            })
             .children(grown.map(|g| super::grow_view::wash(&g, fill)))
             .children(grown.and_then(|g| super::grow_view::hairline(&g, look.pal)))
             .text_color(look.pal.text().hsla())

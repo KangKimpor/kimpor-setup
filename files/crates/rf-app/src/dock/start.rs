@@ -167,6 +167,10 @@ impl AppMenu {
 /// The Start panel's measures at the size chosen in Settings (100 % where there are no settings: a test), a little narrower where the
 /// next island stands close (`grow_host::start_room`).
 pub(super) fn dims(cx: &App) -> page::Dims {
+    if super::skin::win11() {
+        let cell = (super::skin::START_W - 2.0 * page::SIDE_PAD) / page::COLS as f32;
+        return page::Dims { cols: page::COLS, cell, w: super::skin::START_W, max_h: page::PANEL_MAX_H, extra_rows: 0 };
+    }
     let d = cx.try_global::<Settings>().map_or(page::DIMS, |s| page::dims(s.dock_start_size));
     super::grow_host::start_room(cx).map_or(d, |room| page::narrowed(d, room))
 }
@@ -1905,11 +1909,24 @@ impl Render for StartView {
         let ghost = self.render_ghost(pal, cx);
         let drag_listeners = self.drag_listeners(cx);
 
+        let win11 = super::skin::win11();
+        let dark = pal.mix < 0.5;
+        let fill = if win11 {
+            super::skin::flyout_fill(dark, rf_win::accent::transparency_enabled()).hsla()
+        } else {
+            fill
+        };
         div()
             .id("start-panel")
             .relative()
             .size_full()
             .when(grown.is_none(), |d| d.bg(fill))
+            .when(win11, |d| {
+                d.font_family(super::skin::FONT_FAMILY)
+                    .rounded(px(super::skin::FLYOUT_RADIUS))
+                    .border_1()
+                    .border_color(super::skin::flyout_border(dark).hsla())
+            })
             .text_color(pal.text().hsla())
             .text_size(px(13.))
             .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| this.on_key(ev, window, cx)))

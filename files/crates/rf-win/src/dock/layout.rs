@@ -58,10 +58,29 @@ pub fn edge_axes(rect: Rect, edge: DockEdge) -> Rect {
 /// (`RESERVED_HEIGHT`), so this is both gaps a maximized window's user sees: under the dock and between the dock and the window.
 /// (10, then 6, until a user asked twice for less room above and below the dock.)
 pub const MARGIN_BOTTOM: f32 = 4.0;
+/// Windows 11 taskbar height in logical px (flush with bottom edge, no margin, no radius).
+pub const WIN11_HEIGHT: f32 = 48.0;
+/// Gap between buttons in the Windows 11 taskbar's centred group, logical px.
+pub const WIN11_CELL_GAP: f32 = 4.0;
+static WIN11: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static RTL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether the Dock uses the Windows 11 taskbar geometry (48 px flat full-width bar flush to the edge).
+pub fn win11() -> bool { WIN11.load(std::sync::atomic::Ordering::Relaxed) }
+/// Switches the layout between the floating islands and the Windows 11 taskbar geometry.
+pub fn set_win11(on: bool) { WIN11.store(on, std::sync::atomic::Ordering::Relaxed); }
+/// Whether the Windows 11 taskbar layout is mirrored right-to-left.
+pub fn rtl() -> bool { RTL.load(std::sync::atomic::Ordering::Relaxed) }
+/// Sets right-to-left mirroring for the Windows 11 taskbar layout.
+pub fn set_rtl(on: bool) { RTL.store(on, std::sync::atomic::Ordering::Relaxed); }
+
 static EDGE_GAP_BITS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0x4080_0000); // 4.0
 /// The chosen distance of the islands from the edge the dock stands at, logical px (issue 4359): `MARGIN_BOTTOM` unless chosen.
 /// At 0 the glass stands flush with the screen edge, so a pointer thrown to the very edge lands on the dock.
-pub fn margin_bottom() -> f32 { f32::from_bits(EDGE_GAP_BITS.load(std::sync::atomic::Ordering::Relaxed)) }
+pub fn margin_bottom() -> f32 {
+    if win11() { return 0.0; }
+    f32::from_bits(EDGE_GAP_BITS.load(std::sync::atomic::Ordering::Relaxed))
+}
 /// Sets that distance (logical px, 0 to 16).
 pub fn set_edge_gap(g: f32) { EDGE_GAP_BITS.store(g.clamp(0.0, 16.0).to_bits(), std::sync::atomic::Ordering::Relaxed); }
 /// Distance of the left and the right island from the work area's left and right edge, logical px.
@@ -80,6 +99,7 @@ static RADIUS_BITS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32:
 
 /// The islands' corner radius in logical px: Settings > Dock > Corner roundness (issue 463), 24 unless chosen.
 pub fn radius() -> f32 {
+    if win11() { return 0.0; }
     f32::from_bits(RADIUS_BITS.load(std::sync::atomic::Ordering::Relaxed))
 }
 
@@ -93,9 +113,15 @@ pub const DOCK_PADDING: f32 = 12.0;
 pub const ICON_GAP: f32 = 10.0;
 /// Width of the thin separator in the middle island.
 pub const SEPARATOR_WIDTH: f32 = 1.0;
+/// Height of the middle island for the active look (48 px for Windows 11, [`MIDDLE_HEIGHT`] otherwise).
+pub fn middle_height() -> f32 { if win11() { WIN11_HEIGHT } else { MIDDLE_HEIGHT } }
+/// Default height of the side islands for the active look (48 px for Windows 11, [`SIDE_HEIGHT`] otherwise).
+pub fn side_height_default() -> f32 { if win11() { WIN11_HEIGHT } else { SIDE_HEIGHT } }
 /// What the application desktop toolbar reserves above the bottom of the work area: the middle island's height and a margin above
 /// it as big as the one below it, so a maximised window does not touch the dock. Logical px.
-pub fn reserved_height() -> f32 { MIDDLE_HEIGHT + 2.0 * margin_bottom() }
+pub fn reserved_height() -> f32 {
+    if win11() { WIN11_HEIGHT } else { MIDDLE_HEIGHT + 2.0 * margin_bottom() }
+}
 
 /// Room kept around every island's glass inside its window, logical px: the glass's anti aliased edge and the pixel the window region
 /// keeps beyond it must lie inside the window, and nothing more. This is all a window has by default, because of what the region does
@@ -195,6 +221,9 @@ pub fn islands_with(work: Rect, scale: f32, widths: Widths, side_height: f32) ->
 }
 
 fn islands_sized_cross(work: Rect, scale: f32, side_scale: f32, widths: Widths, side_tall: bool, side_base: f32, apps_left: bool, left_centred: Option<f32>) -> Islands {
+    if win11() {
+        return islands_win11(work, scale, widths, rtl());
+    }
     let bottom = work.bottom - px(margin_bottom(), scale);
     let (lw, mw, rw) = (px(widths.left, side_scale).max(0), px(widths.middle, scale).max(0), px(widths.right, side_scale).max(0));
     let mh = px(MIDDLE_HEIGHT, scale);
@@ -229,6 +258,37 @@ fn islands_sized_cross(work: Rect, scale: f32, side_scale: f32, widths: Widths, 
         (left, x)
     };
     let middle = Rect::from_xywh(x, bottom - mh, w, mh);
+    Islands { left, middle, right }
+}
+
+/// Windows 11 taskbar geometry: one 48 px row flush with the bottom edge.
+/// Start + Search (`left`) sit directly before Task View + apps (`middle`), centred together as one group;
+/// system tray + clock + bell + show desktop (`right`) sit flush with the trailing edge (left edge in RTL).
+pub fn islands_win11(work: Rect, scale: f32, widths: Widths, mirrored: bool) -> Islands {
+    let h = px(WIN11_HEIGHT, scale);
+    let bottom = work.bottom;
+    let top = bottom - h;
+    let (lw, mw, rw) = (px(widths.left, scale).max(0), px(widths.middle, scale).max(0), px(widths.right, scale).max(0));
+    let gap = if lw > 0 && mw > 0 { px(WIN11_CELL_GAP, scale) } else { 0 };
+    if mirrored {
+        let right = Rect::from_xywh(work.left, top, rw, h);
+        let avail = (work.right - right.right).max(0);
+        let max_mw = (avail - lw - gap).max(0);
+        let w = mw.min(max_mw);
+        let group = lw + gap + w;
+        let group_right = (work.left + (work.width() + group) / 2).clamp(right.right + group, work.right.max(right.right + group));
+        let left = Rect::from_xywh((group_right - lw).max(right.right), top, lw, h);
+        let middle = Rect::from_xywh((left.left - gap - w).max(right.right), top, w, h);
+        return Islands { left, middle, right };
+    }
+    let right = Rect::from_xywh(work.right - rw, top, rw, h);
+    let avail = (right.left - work.left).max(0);
+    let max_mw = (avail - lw - gap).max(0);
+    let w = mw.min(max_mw);
+    let group = lw + gap + w;
+    let group_left = (work.left + (work.width() - group) / 2).clamp(work.left, (right.left - group).max(work.left));
+    let left = Rect::from_xywh(group_left, top, lw, h);
+    let middle = Rect::from_xywh(left.right + gap, top, w, h);
     Islands { left, middle, right }
 }
 
@@ -319,6 +379,10 @@ fn inflate_within(glass: Rect, left: i32, right: i32, top: i32, bottom: i32, mon
 /// right. The glass stays exactly where `islands` put it, so the gaps, the bottom margin and the band the toolbar reserves are
 /// untouched: only the windows are bigger.
 pub fn placements(islands: &Islands, monitor: Rect, scale: f32, shadow: bool) -> Placements {
+    if win11() {
+        let exact = |glass: Rect| Placement { window: glass, glass };
+        return Placements { left: exact(islands.left), middle: exact(islands.middle), right: exact(islands.right) };
+    }
     let edge = px(if shadow { SHADOW_MARGIN } else { EDGE_MARGIN }, scale);
     let (head, reserve) = (px(window_headroom(shadow), scale), px(MIDDLE_RESERVE, scale));
     let make = |glass: Rect, side: i32, top: i32| Placement { window: inflate_within(glass, side, side, top, edge, monitor), glass };
@@ -463,6 +527,39 @@ mod tests {
         let closest = place(0.0);
         assert_eq!(closest.middle.left - closest.left.right, px(MIN_GAP, 1.25));
         assert_eq!(growth_room(&closest, 1.25), 0);
+    }
+
+    #[test]
+    fn windows_11_layout_is_one_flush_48px_bar_with_centred_group_and_rtl() {
+        let w = Widths { left: 92.0, middle: 236.0, right: 240.0 };
+        for scale in [1.0_f32, 1.25, 1.5, 1.75, 2.0] {
+            let work = Rect::from_xywh(-1920, 0, 1920, 1080);
+            let i = islands_win11(work, scale, w, false);
+            let h = px(WIN11_HEIGHT, scale);
+            assert_eq!(i.left.bottom, work.bottom);
+            assert_eq!(i.middle.bottom, work.bottom);
+            assert_eq!(i.right.bottom, work.bottom);
+            assert_eq!(i.left.height(), h);
+            assert_eq!(i.middle.height(), h);
+            assert_eq!(i.right.height(), h);
+            assert_eq!(i.right.right, work.right, "right side sits flush with trailing edge");
+            assert_eq!(i.middle.left - i.left.right, px(WIN11_CELL_GAP, scale), "exact 4 px gap between Search and Task View/apps");
+            let group_mid = i.left.left + i.middle.right;
+            assert!((group_mid - (work.left + work.right)).abs() <= 1, "group centred at scale {scale}");
+            // Mirrored RTL
+            let r = islands_win11(work, scale, w, true);
+            assert_eq!(r.right.left, work.left, "RTL right side sits flush at screen left");
+            assert_eq!(r.left.left - r.middle.right, px(WIN11_CELL_GAP, scale), "RTL keeps exact 4 px gap");
+            assert!(r.left.left > r.middle.left, "RTL places Start/Search to the right of apps");
+            let r_mid = r.middle.left + r.left.right;
+            assert!((r_mid - (work.left + work.right)).abs() <= 1, "RTL group centred at scale {scale}");
+        }
+        // Narrow screen clamps cleanly without overlap
+        let narrow = Rect::from_xywh(0, 0, 480, 800);
+        let ni = islands_win11(narrow, 1.0, w, false);
+        assert!(ni.left.left >= narrow.left);
+        assert!(ni.middle.right <= ni.right.left);
+        assert_eq!(ni.right.right, narrow.right);
     }
 
     #[test]

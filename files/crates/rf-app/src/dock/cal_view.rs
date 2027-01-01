@@ -136,11 +136,12 @@ fn dot(colour: Hsla) -> Div {
 pub fn height() -> f32 {
     let others = clock::other_clocks().len() as f32;
     let agenda = if super::cal_feed::has_feed() { AGENDA_H + GAP } else { 0.0 };
-    2.0 * PAD + DATE_H + NAV_H + HEAD_H + 6.0 * CELL_H + TIME_H + LINK_H + 4.0 * GAP + others * OTHER_H + agenda
+    let notif = if super::skin::win11() { 68.0 } else { 0.0 };
+    2.0 * PAD + DATE_H + NAV_H + HEAD_H + 6.0 * CELL_H + TIME_H + LINK_H + 4.0 * GAP + others * OTHER_H + agenda + notif
 }
 
 pub fn size() -> (f32, f32) {
-    (WIDTH, height())
+    (if super::skin::win11() { super::skin::CALENDAR_W } else { WIDTH }, height())
 }
 
 /// The language of the names.
@@ -394,7 +395,7 @@ impl CalView {
     fn render_nav(&self, look: &Look, labels: &calendar::LocalizedLabels, cx: &mut Context<Self>) -> AnyElement {
         let (prev_ok, next_ok) = (self.model.can_step(-1), self.model.can_step(1));
         let (prev_focus, title_focus, next_focus) = (self.stop("cal-prev", 0, cx), self.stop("cal-title", 0, cx), self.stop("cal-next", 0, cx));
-        let (hover, pressed, ring) = (look.pal.hover_fill().hsla(), look.pal.pressed_fill().hsla(), look.accent);
+        let (hover, pressed, ring) = (look.pal.hover_fill().hsla(), look.pal.pressed_fill().hsla(), look.pal.ring());
         let title = div()
             .id("cal-title")
             .flex_1()
@@ -480,7 +481,7 @@ impl CalView {
                 } else {
                     (secondary.opacity(0.55), None)
                 };
-                let ring = look.accent;
+                let ring = look.pal.ring();
                 let idx = r * 7 + c;
                 let is_hot = self.hot_day == Some(idx);
                 line = line.child(
@@ -594,7 +595,7 @@ impl CalView {
 
     fn render_link(&self, look: &Look, cx: &mut Context<Self>) -> AnyElement {
         let focus = self.stop("cal-settings", 0, cx);
-        let (hover, pressed, ring) = (look.pal.hover_fill().hsla(), look.pal.pressed_fill().hsla(), look.accent);
+        let (hover, pressed, ring) = (look.pal.hover_fill().hsla(), look.pal.pressed_fill().hsla(), look.pal.ring());
         let secondary = look.pal.text_secondary().hsla();
         h_flex()
             .id("cal-settings")
@@ -633,7 +634,12 @@ impl Render for CalView {
         let labels = &self.labels;
         // The island's glass is growing into this panel (`grow_host.rs`): the motion decides what is seen, the 120 ms easing stays out of it.
         let grown = super::grow_host::view_frame(super::panel::CALENDAR, cx);
-        let fill = glass_watch::dock_panel_fill(look.dark, grown.map_or_else(|| self.popup.as_ref().is_none_or(|g| g.fallback()), |g| g.plain));
+        let win11 = super::skin::win11();
+        let fill = if win11 {
+            super::skin::flyout_fill(look.dark, rf_win::accent::transparency_enabled()).hsla()
+        } else {
+            glass_watch::dock_panel_fill(look.dark, grown.map_or_else(|| self.popup.as_ref().is_none_or(|g| g.fallback()), |g| g.plain))
+        };
         let frame = match (self.anim, grown) {
             (_, Some(_)) | (None, None) => geo::Frame { opacity: 1.0, drop_px: 0.0, done: true },
             (Some((t, opening)), None) => geo::frame(t.elapsed().as_millis() as u32, opening, crate::settings::animations()),
@@ -641,6 +647,42 @@ impl Render for CalView {
         if !frame.done || grown.is_some_and(|g| g.moving) {
             window.request_animation_frame();
         }
+        let notif_header = win11.then(|| {
+            let count = super::notif_state::badge(cx);
+            let border = super::skin::flyout_border(look.dark).hsla();
+            let secondary = look.pal.text_secondary().hsla();
+            let summary = match count {
+                Some(n) if n > 0 => format!("{} ({n})", t!("Bildirimler")),
+                _ => t!("Bildirim yok").to_string(),
+            };
+            v_flex()
+                .flex_shrink_0()
+                .pb(px(10.))
+                .mb(px(6.))
+                .border_b_1()
+                .border_color(border)
+                .gap(px(6.))
+                .child(
+                    h_flex()
+                        .items_center()
+                        .justify_between()
+                        .child(div().text_size(px(14.)).font_weight(FontWeight::SEMIBOLD).child(t!("Bildirimler")))
+                        .child(
+                            div()
+                                .id("cal-open-notifs")
+                                .px(px(8.))
+                                .py(px(3.))
+                                .rounded(px(4.))
+                                .cursor_pointer()
+                                .text_xs()
+                                .text_color(secondary)
+                                .hover(|s| s.bg(look.pal.hover_fill().hsla()))
+                                .child(t!("Tümü"))
+                                .on_click(|_, _, cx| super::panel::toggle_notifications_on(super::host::MonId::HOME, cx)),
+                        ),
+                )
+                .child(div().text_xs().text_color(secondary).child(summary))
+        });
 
         let body = v_flex()
             .size_full()
@@ -648,6 +690,7 @@ impl Render for CalView {
             .gap(px(GAP))
             .opacity(frame.opacity)
             .mt(px(frame.drop_px))
+            .children(notif_header)
             .child(div().h(px(DATE_H)).flex_shrink_0().flex().items_center().text_size(px(15.)).font_weight(FontWeight::SEMIBOLD).child(labels.long_date().to_owned()))
             .child(self.render_nav(&look, labels, cx))
             .child(self.render_grid(&look, labels, cx))
@@ -671,6 +714,12 @@ impl Render for CalView {
             .relative()
             .size_full()
             .when(grown.is_none(), |d| d.bg(fill))
+            .when(win11, |d| {
+                d.font_family(super::skin::FONT_FAMILY)
+                    .rounded(px(super::skin::FLYOUT_RADIUS))
+                    .border_1()
+                    .border_color(super::skin::flyout_border(look.dark).hsla())
+            })
             .children(grown.map(|g| super::grow_view::wash(&g, fill)))
             .children(grown.and_then(|g| super::grow_view::hairline(&g, look.pal)))
             .text_color(look.pal.text().hsla())

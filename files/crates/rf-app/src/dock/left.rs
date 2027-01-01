@@ -142,6 +142,11 @@ impl LeftIsland {
     }
 
     pub fn width(&self) -> f32 {
+        if super::skin::win11() {
+            let shown = plan::shown_search(self.search);
+            let show_logo = self.mon.is_home() || plan::secondary_logo(shown);
+            return super::skin::left_group_width(show_logo, shown);
+        }
         island_width(self.base_width(), self.pins_n)
     }
 
@@ -666,10 +671,16 @@ impl Render for LeftIsland {
         let mon = self.mon;
         let logo_glass = self.glass.clone();
         let vertical = super::host::vertical(cx);
+        let win11 = super::skin::win11();
+        let rtl = win11 && super::skin::is_rtl();
         let start_icon_path = cx.try_global::<crate::settings::Settings>().map(|s| s.dock_start_icon.clone()).unwrap_or_default();
         let icon_px = ((plan::LOGO * k * scale_factor * start_button::OVERSHOOT).ceil() as u32).clamp(24, 256);
-        self.sync_custom_icon(&start_icon_path, icon_px, cx);
-        let logo_el = if let Some(media) = self.custom_icon.as_ref() {
+        if !win11 {
+            self.sync_custom_icon(&start_icon_path, icon_px, cx);
+        }
+        let logo_el = if win11 {
+            start_button::win11_logo(scale_factor, self.button.is_pressed()).into_any_element()
+        } else if let Some(media) = self.custom_icon.as_ref() {
             let (img, next_ms) = if crate::settings::animations() {
                 media.frame_at(now)
             } else {
@@ -692,15 +703,36 @@ impl Render for LeftIsland {
         } else {
             start_button::logo(frames, k, scale_factor, pal.mix, crate::seasonal::on_dock(cx), cx.try_global::<crate::settings::Settings>().is_some_and(|s| s.dock_start_logo_round)).into_any_element()
         };
+        let win11_hover = super::skin::plate_hover(pal.mix < 0.5).hsla();
+        let win11_pressed = super::skin::plate_pressed(pal.mix < 0.5).hsla();
+        let win11_open = super::skin::plate_active(pal.mix < 0.5).hsla();
+        let win11_border = super::skin::plate_border(pal.mix < 0.5).hsla();
+        let start_open = win11 && super::panel::is_start_open(cx);
+        let logo_child: AnyElement = if win11 {
+            div()
+                .id("dock-logo-plate")
+                .size(px(super::skin::PLATE_SIZE * k))
+                .rounded(px(super::skin::PLATE_RADIUS * k))
+                .flex()
+                .items_center()
+                .justify_center()
+                .when(start_open, |p| p.bg(win11_open).border_1().border_color(win11_border))
+                .hover(move |s| s.bg(win11_hover))
+                .active(move |s| s.bg(win11_pressed))
+                .child(logo_el)
+                .into_any_element()
+        } else {
+            logo_el
+        };
         let logo = div()
             .id("dock-logo")
             .relative()
-            .size(px(plan::LOGO * k))
+            .size(px(if win11 { super::skin::CELL_SIZE } else { plan::LOGO } * k))
             .flex()
             .items_center()
             .justify_center()
             .cursor_pointer()
-            .child(logo_el)
+            .child(logo_child)
             .child(canvas(|_, _, _| (), move |bounds, _, window, _| pointer_probe(me, bounds, window)).absolute().size_full())
             .on_mouse_down(MouseButton::Left, cx.listener(|me, _, _, cx| me.logo_press(cx)))
             // A right click opens the Start button's own menu of system tools in a standalone pop-up window (issue 156).
@@ -728,23 +760,63 @@ impl Render for LeftIsland {
         // (issue 907: "Start only on the main screen" leaves the button off the other screens' docks, the vertical dock aside)
         let show_logo = vertical || self.mon.is_home() || plan::secondary_logo(shown);
         let button = vertical || shown == Some(Search::Button);
-        let search = shown.is_some().then(|| h_flex()
+        let search = shown.is_some().then(|| {
+            let sw = if win11 {
+                if button { super::skin::CELL_SIZE } else { super::skin::SEARCH_FIELD_W }
+            } else if button {
+                plan::SEARCH_BUTTON
+            } else {
+                plan::SEARCH_W
+            };
+            let sh = if win11 {
+                if button { super::skin::CELL_SIZE } else { super::skin::SEARCH_FIELD_H }
+            } else if button {
+                plan::SEARCH_BUTTON
+            } else {
+                plan::SEARCH_H
+            };
+            let gap_before = if win11 { super::skin::CELL_GAP } else { plan::LOGO_GAP };
+            let plate_hover = super::skin::plate_hover(pal.mix < 0.5).hsla();
+            let plate_press = super::skin::plate_pressed(pal.mix < 0.5).hsla();
+            let pill_border = super::skin::plate_border(pal.mix < 0.5).hsla();
+            h_flex()
             .id("dock-search")
-            .when(!vertical && show_logo, |d| d.ml(px(plan::LOGO_GAP * k)))
+            .when(!vertical && show_logo && !rtl, |d| d.ml(px(gap_before * k)))
+            .when(!vertical && show_logo && rtl, |d| d.mr(px(gap_before * k)))
             .when(vertical, |d| d.mt(px(plan::LOGO_GAP * k)))
-            .w(px(if button { plan::SEARCH_BUTTON } else { plan::SEARCH_W } * k))
-            .h(px(if button { plan::SEARCH_BUTTON } else { plan::SEARCH_H } * k))
+            .w(px(sw * k))
+            .h(px(sh * k))
             .when(!button, |d| d.px(px(plan::FIELD_PAD_X * k)).gap(px(plan::FIELD_GAP * k)))
             .items_center()
             .when(button, |d| d.justify_center())
-            .rounded_full()
-            .bg(pal.field_fill().hsla())
-            .relative()
-            // the New Year's frost (seasonal.rs)
-            .when(crate::seasonal::on_dock(cx), |d| d.child(crate::seasonal::frost(if button { plan::SEARCH_BUTTON } else { plan::SEARCH_H } * k / 2.0, pal.mix < 0.5)))
-            // (away: the panel's field stands in its place, same size, same look, with the keyboard; this one keeps its room, so the
-            // weather does not move, and takes the press for the panel's field, which lies under this window: the text cursor over it,
-            // and a press gives the keyboard to the panel's field and does not close the panel)
+            .when(win11 && button, |d| {
+                d.child(
+                    div()
+                        .id("dock-search-plate")
+                        .size(px(super::skin::PLATE_SIZE * k))
+                        .rounded(px(super::skin::PLATE_RADIUS * k))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .hover(move |s| s.bg(plate_hover))
+                        .active(move |s| s.bg(plate_press))
+                        .child(Icon::new(L::Search).size(px(18.0 * k)).text_color(pal.text().hsla())),
+                )
+            })
+            .when(!(win11 && button), |d| {
+                d.rounded_full()
+                    .bg(pal.field_fill().hsla())
+                    .when(win11, |d| d.border_1().border_color(pill_border))
+                    .relative()
+                    .when(!win11 && crate::seasonal::on_dock(cx), |d| d.child(crate::seasonal::frost(if button { plan::SEARCH_BUTTON } else { plan::SEARCH_H } * k / 2.0, pal.mix < 0.5)))
+                    .child(Icon::new(L::Search).size(px(plan::FIELD_ICON * k)).text_color(secondary))
+                    .when(!button, |d| {
+                        d.child(match typed {
+                            Some(text) => text_14(div().flex_1().min_w_0().truncate(), k).child(text),
+                            None => text_14(div(), k).text_color(secondary).child(t!("Ara")),
+                        })
+                    })
+            })
             .when(field_hidden, |d| {
                 d.opacity(0.0)
                     .cursor_text()
@@ -755,35 +827,25 @@ impl Render for LeftIsland {
                         cx.defer(move |cx| super::panel::start_field_context_menu(pos, cx));
                     })
             })
-            .when(!field_hidden, |d| d.cursor_pointer().hover(move |s| s.bg(pressed)).active(move |s| s.bg(plate)))
-            .child(Icon::new(L::Search).size(px(plan::FIELD_ICON * k)).text_color(secondary))
-            // what is being typed in the panel above is shown here too; the panel's own field takes the keys (this window is never
-            // activated, so it cannot)
-            .when(!button, |d| {
-                d.child(match typed {
-                    Some(text) => text_14(div().flex_1().min_w_0().truncate(), k).child(text),
-                    None => text_14(div(), k).text_color(secondary).child(t!("Ara")),
-                })
-            })
+            .when(!field_hidden && !(win11 && button), |d| d.cursor_pointer().hover(move |s| s.bg(pressed)).active(move |s| s.bg(plate)))
+            .when(!field_hidden && win11 && button, |d| d.cursor_pointer())
             .when(!field_hidden, |d| {
                 d.on_click(move |ev, _, cx| {
                     if !is_left_click(ev) {
                         return;
                     }
-                    // (HyperSearch when the setting says so: issue 41)
                     if own_start(cx) && !cx.global::<crate::settings::Settings>().dock_search_hypersearch {
                         super::panel::toggle_start_on(mon, cx);
                     } else {
                         super::actions::open_quick_search();
                     }
                 })
-                // The search pill is a button (not a text input while Start is closed), so right-clicking it offers an easy
-                // target for the dock's context menu without needing to aim at the narrow edge padding.
                 .on_mouse_up(MouseButton::Right, cx.listener(|me, _, _, cx| {
                     cx.stop_propagation();
                     me.open_glass_menu(cx);
                 }))
-            }));
+            })
+        });
 
         // the picture at the left of the temperature and, when the display has room, the condition in words under it
         let words = if vertical { None } else { self.condition_text() };
@@ -901,10 +963,12 @@ impl Render for LeftIsland {
             });
 
         // the New Year's snow on the island's glass (seasonal.rs; the box is exactly the glass), none while the merged bar has it
-        let snow = (grown.is_none() && crate::seasonal::on_dock(cx) && !self.glass.borrow().merged() && !super::snow_strip::covers(self.mon, cx))
+        let snow = (!win11 && grown.is_none() && crate::seasonal::on_dock(cx) && !self.glass.borrow().merged() && !super::snow_strip::covers(self.mon, cx))
             .then(|| crate::seasonal::snow_cap(None, rf_win::dock::layout::radius() * k, pal.mix < 0.5));
         // where an icon in the hand can go (`drop_hint.rs`: nothing at rest). The box is exactly the glass.
-        let hint = super::drop_hint::overlay(super::drop_hint::left(cx), pal, None, px(rf_win::dock::layout::radius() * k), true);
+        let hint = (!win11).then(|| super::drop_hint::overlay(super::drop_hint::left(cx), pal, None, px(rf_win::dock::layout::radius() * k), true)).flatten();
+        let weather = if win11 { None } else { weather };
+        let launchers = if win11 { None } else { launchers };
         super::host::island_box(pal, fallback, k)
             .children(snow)
             .children(hint)
@@ -916,9 +980,20 @@ impl Render for LeftIsland {
             .on_mouse_down(MouseButton::Left, cx.listener(|me, ev: &MouseDownEvent, _, cx| me.left_down(ev.position, ev.click_count, cx)))
             // A shortcut, a program or a folder dropped anywhere on the island becomes one of its own launchers (from a file list,
             // the desktop, or the Start panel, whose classic apps are dragged as their shortcut files). The island lights up under it.
-            .drag_over::<ExternalPaths>(move |s, _, _, _| s.bg(drop_fill).rounded(px(rf_win::dock::layout::radius() * k)))
+            .when(!win11, |d| d.drag_over::<ExternalPaths>(move |s, _, _, _| s.bg(drop_fill).rounded(px(rf_win::dock::layout::radius() * k))))
             .on_drop(cx.listener(|_, paths: &ExternalPaths, _, cx| super::own_pins::pin_left_paths(paths.paths().to_vec(), cx)))
-            .child(h_flex().size_full().when(!vertical, |d| d.px(px(plan::SIDE_PAD * k))).when(vertical, |d| d.flex_col().py(px(plan::SIDE_PAD * k))).items_center().when(show_logo, |d| d.child(logo)).children(search).children(weather).children(launchers))
+            .child(
+                h_flex()
+                    .size_full()
+                    .when(!vertical && !win11, |d| d.px(px(plan::SIDE_PAD * k)))
+                    .when(vertical, |d| d.flex_col().py(px(plan::SIDE_PAD * k)))
+                    .when(rtl, |d| d.flex_row_reverse())
+                    .items_center()
+                    .when(show_logo, |d| d.child(logo))
+                    .children(search)
+                    .children(weather)
+                    .children(launchers),
+            )
     }
 }
 

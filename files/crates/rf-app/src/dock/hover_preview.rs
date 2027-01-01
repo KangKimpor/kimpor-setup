@@ -723,7 +723,12 @@ impl Render for PreviewView {
         }
         let (pal, _) = host::frame_palette(&self.island, window);
         let dark = pal.mix < 0.5;
-        let fill = glass_watch::dock_panel_fill(dark, self.popup.as_ref().is_none_or(|g| g.fallback()));
+        let win11 = super::skin::win11();
+        let fill = if win11 {
+            super::skin::flyout_fill(dark, rf_win::accent::transparency_enabled()).hsla()
+        } else {
+            glass_watch::dock_panel_fill(dark, self.popup.as_ref().is_none_or(|g| g.fallback()))
+        };
         // ONE BACKGROUND: the window's glass. A card has no fill and no outline of its own while it rests (it had both, and one window's
         // preview read as a panel inside a panel); only the card under the pointer is
         // marked, as in Windows' own previews.
@@ -735,6 +740,12 @@ impl Render for PreviewView {
             .relative()
             .size_full()
             .bg(fill)
+            .when(win11, |d| {
+                d.font_family(super::skin::FONT_FAMILY)
+                    .rounded(px(super::skin::FLYOUT_RADIUS))
+                    .border_1()
+                    .border_color(super::skin::flyout_border(dark).hsla())
+            })
             .text_color(text)
             .text_size(px(12.))
             .on_hover(cx.listener(|_, on: &bool, _, cx| preview_hover(*on, cx)));

@@ -303,7 +303,7 @@ pub(super) fn start(cx: &mut App) {
 
 /// Starts, refreshes, or tears down the backdrop tasks when `dock_maximized_backdrop` or related dock settings change (issue 1065).
 pub(super) fn on_settings(cx: &mut App) {
-    let want_on = cx.try_global::<crate::settings::Settings>().is_some_and(|s| s.dock_maximized_backdrop.is_on());
+    let want_on = super::skin::win11() || cx.try_global::<crate::settings::Settings>().is_some_and(|s| s.dock_maximized_backdrop.is_on());
     match lifecycle_action(want_on, cx.has_global::<BackdropHost>()) {
         LifecycleAction::Start => start_running(cx),
         LifecycleAction::Refresh => {
@@ -449,6 +449,19 @@ pub(super) fn refresh(cx: &mut App) {
                     } else {
                         0.0
                     };
+                    if super::skin::win11() {
+                        entry.style = inp.style;
+                        entry.pending_style = None;
+                        entry.progress = want;
+                        entry.from = want;
+                        entry.target = want;
+                        entry.dur_ms = 0;
+                        entry.arming_since = None;
+                        entry.disarming = None;
+                        entry.fullscreen_hidden = false;
+                        entry.last = inp;
+                        continue;
+                    }
                     if should_hide_immediately(
                         inp.fullscreen,
                         want,
@@ -480,10 +493,32 @@ pub(super) fn refresh(cx: &mut App) {
             need_anim |= m.is_animating();
             let inp = m.last;
             let visible = m.is_active() && inp.behind_hwnd != 0;
-            if visible && m.progress >= 0.999 && !m.is_animating() {
+            if visible && !super::skin::win11() && m.progress >= 0.999 && !m.is_animating() {
                 snow.push(super::snow_strip::Want { mon: m.mon, band: inp.band, dark: inp.dark, behind: inp.behind_hwnd });
             }
             if !visible {
+                effects.push((m.mon, GlassEffects::default(), GlassEffects::default(), GlassEffects::default(), [None; 3]));
+                handovers.push((m.mon, false, false, false));
+                continue;
+            }
+            if super::skin::win11() {
+                let win_rect = inp.band;
+                let shape = [0.0, 0.0, win_rect.width().max(0) as f32, win_rect.height().max(0) as f32];
+                let rim_edges = if inp.use_glass { [0.0, 1.0, 0.0, 0.0] } else { [0.0; 4] };
+                specs.push(Spec {
+                    mon: m.mon.0,
+                    rect: win_rect,
+                    edge: DockEdge::Bottom,
+                    style: inp.style,
+                    dark: inp.dark,
+                    use_glass: inp.use_glass,
+                    shape,
+                    radius_px: 0.0,
+                    rim_edges,
+                    alpha: 1.0,
+                    solid_theme: inp.solid_theme,
+                    behind_hwnd: inp.behind_hwnd,
+                });
                 effects.push((m.mon, GlassEffects::default(), GlassEffects::default(), GlassEffects::default(), [None; 3]));
                 handovers.push((m.mon, false, false, false));
                 continue;

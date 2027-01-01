@@ -666,8 +666,9 @@ pub fn strip_element(pal: Palette, cx: &App) -> Option<AnyElement> {
     report_rects(cx);
     // every length below is a dock unit (the default size's logical px) times the side islands' size factor
     let k = host::side_size_on(host::MonId::HOME, cx);
-    let ring = accent(cx);
-    let (hover_bg, drop_bg) = (pal.hover_fill().hsla(), with_alpha(ring, 0.35));
+    let ring = pal.ring();
+    let insert_accent = accent(cx);
+    let (hover_bg, drop_bg) = (pal.hover_fill().hsla(), with_alpha(insert_accent, 0.35));
     // the cell a button is held on (until it turns into a drag, which has its own look): the press plate
     let press_bg = pal.press_plate().hsla();
     let pressed = st.press.as_ref().filter(|p| !p.press.dragging).map(|p| p.source);
@@ -712,7 +713,7 @@ pub fn strip_element(pal: Palette, cx: &App) -> Option<AnyElement> {
         // (at the cell it goes before; after the last cell, at that cell's right edge)
         let [bx, by, bw, bh] = if drop_at < n { ts::cell_box(drop_at) } else { n.checked_sub(1).map(ts::cell_box).map_or([0.0, 0.0, 0.0, ts::CELL], |b| [b[0] + b[2], b[1], 0.0, b[3]]) };
         let _ = bw;
-        row = row.child(div().absolute().when(!vertical, |d| d.left(px(bx * k - 1.0)).top(px((by + 2.) * k)).w(px(2.)).h(px((bh - 4.) * k))).when(vertical, |d| d.top(px(bx * k - 1.0)).left(px((by + 2.) * k)).h(px(2.)).w(px((bh - 4.) * k))).rounded_full().bg(ring));
+        row = row.child(div().absolute().when(!vertical, |d| d.left(px(bx * k - 1.0)).top(px((by + 2.) * k)).w(px(2.)).h(px((bh - 4.) * k))).when(vertical, |d| d.top(px(bx * k - 1.0)).left(px((by + 2.) * k)).h(px(2.)).w(px((bh - 4.) * k))).rounded_full().bg(insert_accent));
     }
     // (the chevron stands only while the overflow panel holds something: with every icon on the strip there is nothing behind it)
     if st.lay.chevron {
@@ -742,7 +743,9 @@ pub fn strip_element(pal: Palette, cx: &App) -> Option<AnyElement> {
             .items_center()
             .flex_shrink_0()
             .child(row)
-            .child(div().when(!vertical, |d| d.mx(px(ts::SEP_GAP * k)).w(px(ts::SEP_W * k)).h(px(super::plan::RIGHT_SEP_HEIGHT * k))).when(vertical, |d| d.my(px(ts::SEP_GAP * k)).h(px(ts::SEP_W * k)).w(px(super::plan::RIGHT_SEP_HEIGHT * k))).bg(pal.separator().hsla()))
+            .when(!super::skin::win11(), |d| {
+                d.child(div().when(!vertical, |d| d.mx(px(ts::SEP_GAP * k)).w(px(ts::SEP_W * k)).h(px(super::plan::RIGHT_SEP_HEIGHT * k))).when(vertical, |d| d.my(px(ts::SEP_GAP * k)).h(px(ts::SEP_W * k)).w(px(super::plan::RIGHT_SEP_HEIGHT * k))).bg(pal.separator().hsla()))
+            })
             .into_any_element(),
     )
 }

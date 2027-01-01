@@ -160,6 +160,13 @@ pub fn follows_app_theme(s: &Settings) -> bool {
 
 impl Prefs {
     pub fn of(s: &Settings) -> Prefs {
+        let eff_owned;
+        let s = if s.kimpor_dock_look == crate::settings::DockLook::Windows11 {
+            eff_owned = super::skin::effective_settings(s);
+            &eff_owned
+        } else {
+            s
+        };
         let app_theme = follows_app_theme(s);
         // (the pop-ups above the icons leave room for the icon's growth: only as much as this setting lets it grow)
         rf_win::dock::preview::set_magnify_peak(s.dock_hover().strength().peak());
@@ -609,6 +616,7 @@ pub(crate) fn secondary_dock_monitors(cx: &App) -> Vec<String> {
 
 /// Start and search stand in the middle with the apps ("Start and search in the middle"): on a bottom dock, apps not on the left.
 pub fn start_in_middle(cx: &App) -> bool {
+    if super::skin::win11() { return true; }
     cx.try_global::<Host>().is_some_and(|h| h.prefs.left_centre.is_some() && !h.prefs.apps_left && h.prefs.position == DockEdge::Bottom)
 }
 
@@ -917,16 +925,22 @@ pub(super) fn force_active(mon: MonId, cx: &mut App) {
 /// rounded translucent fill, so the dock is never invisible. The colours are the island's palette at this moment (see `tone.rs`);
 /// `size` is the dock's size factor (the lengths here are dock units).
 pub fn island_box(pal: Palette, fallback: bool, size: f32) -> Div {
+    let win11 = super::skin::win11();
     div()
         .size_full()
         .text_size(px(13. * size))
         .text_color(pal.text().hsla())
-        .when(fallback, |d| d.bg(pal.fallback_fill().hsla()).rounded(px(radius() * size)))
+        .when(win11, |d| d.font_family(super::skin::FONT_FAMILY))
+        .when(fallback && !win11, |d| d.bg(pal.fallback_fill().hsla()).rounded(px(radius() * size)))
 }
 
 /// What a view needs of its island's glass for one frame: the palette now, and a request for another frame while the foreground is
 /// still turning from one look to the other.
 pub fn frame_palette(glass: &RefCell<IslandGlass>, window: &mut Window) -> (Palette, bool) {
+    if super::skin::win11() {
+        let dark = rf_win::accent::system_is_dark();
+        return (Palette::of(dark), false);
+    }
     let now = backdrop::now_ms();
     let (pal, settled, fallback) = {
         let g = glass.borrow();
@@ -1263,6 +1277,54 @@ fn apply_visibility(mon: MonId, cx: &mut App) {
 /// Returns `None` when the host is missing or the backdrop setting is `Off` so `refresh` can retract cleanly (issue 1065).
 pub(super) fn backdrop_inputs(cx: &App) -> Option<Vec<super::band_backdrop::MonInput>> {
     let host = cx.try_global::<Host>()?;
+    if super::skin::win11() {
+        let dark = cx.try_global::<Env>().is_none_or(|e| e.dark);
+        let transparent = rf_win::accent::transparency_enabled() && crate::settings::glass_available();
+        let style = if transparent { rf_win::dock::band_backdrop::Style::Blur } else { rf_win::dock::band_backdrop::Style::Solid };
+        let solid_theme = Some((
+            if dark { super::skin::BAR_DARK_RGB } else { super::skin::BAR_LIGHT_RGB },
+            super::skin::bar_top_line_rgb(dark),
+        ));
+        let mons = host
+            .docks
+            .iter()
+            .filter_map(|d| {
+                let hwnds: Vec<isize> = d.placed.iter().map(|p| p.hwnd).collect();
+                let behind_hwnd = rf_win::dock::band_backdrop::lowest_island(&hwnds);
+                let middle_hwnd = d.placed_of(Kind::Middle).map_or(0, |p| p.hwnd);
+                let (mon, area) = host.area_of(d).unwrap_or((d.monitor, d.monitor.rect));
+                let (scale, size) = host.scale_size_of(d)?;
+                let unit = rf_win::dock::size::unit(scale, size);
+                let h = rf_win::dock::layout::reserved_thickness(unit);
+                let band = Rect::new(area.left, area.bottom - h, area.right, area.bottom);
+                let wanted = !d.fullscreen && !d.tucked;
+                Some(super::band_backdrop::MonInput {
+                    mon: d.id,
+                    wanted,
+                    fullscreen: d.fullscreen,
+                    tucked: d.tucked,
+                    monitor_rect: mon.rect,
+                    read_pending: false,
+                    style,
+                    dark,
+                    use_glass: transparent,
+                    edge: DockEdge::Bottom,
+                    band,
+                    left_glass: Some(band),
+                    middle_glass: Some(band),
+                    right_glass: Some(band),
+                    left_win: Some(band),
+                    middle_win: Some(band),
+                    right_win: Some(band),
+                    radius_px: 0.0,
+                    solid_theme,
+                    behind_hwnd,
+                    middle_hwnd,
+                })
+            })
+            .collect();
+        return Some(mons);
+    }
     let plain = host.prefs.effective_plain();
     let style = match host.prefs.maximized_backdrop {
         crate::settings::DockMaximizedBackdrop::Off => return None,
@@ -1594,6 +1656,9 @@ fn publish_env(scale: f32, cx: &mut App) {
 /// Reserved screen band thickness (device px): at least tall enough for the middle island's band, and also tall enough for independently
 /// enlarged side islands so maximized windows never overlap them.
 pub fn band_thickness_for(unit: f32, side_unit: f32, vertical: bool, thin: bool) -> i32 {
+    if super::skin::win11() {
+        return rf_win::dock::layout::reserved_thickness(unit);
+    }
     super::size_pref::band_thickness_for(unit, side_unit, vertical, thin)
 }
 
@@ -2028,6 +2093,7 @@ fn setup_jobs(dock: &Dock, geo: &Geo) -> Vec<Setup> {
 
 /// Styles, places and gives a region to the windows, then starts their glass. Called from the message loop.
 fn start_windows(setup: Vec<Setup>, dark: bool) {
+    let win11 = super::skin::win11();
     for s in &setup {
         if let Err(e) = island::make_island(s.job.hwnd) {
             log::warn!("dock: island style: {e:#}");
@@ -2036,6 +2102,9 @@ fn start_windows(setup: Vec<Setup>, dark: bool) {
         if let Some(parts) = &s.job.parts {
             hit::set_region(s.job.hwnd, parts);
         }
+    }
+    if win11 {
+        return;
     }
     for s in &setup {
         s.glass.borrow_mut().start(s.job.hwnd, dark, s.unit, 0);
@@ -3417,6 +3486,8 @@ pub fn run(messages: Option<UnboundedReceiver<String>>, cx: &mut App) {
                     Command::Reload => cx.update(reload),
                     Command::ToggleNotifications => cx.update(|cx| super::panel::toggle_notifications_on(MonId::HOME, cx)),
                     Command::ToggleCalendar => cx.update(|cx| super::panel::toggle_calendar_on(MonId::HOME, cx)),
+                    Command::ToggleStart => cx.update(|cx| super::panel::toggle_start_on(MonId::HOME, cx)),
+                    Command::ToggleControls => cx.update(|cx| super::panel::toggle_control_centre_on(MonId::HOME, cx)),
                     Command::Size(m) => cx.update(|cx| on_size_message(m, cx)),
                     Command::Nothing => {}
                 }
