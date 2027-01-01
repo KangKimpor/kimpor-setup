@@ -187,6 +187,17 @@ impl MsgSender for Win32Sender {
         }
     }
 
+    fn is_from(&self, target: isize, raw: Raw) -> bool {
+        // `raw.wparam` is the sender window handle for `WM_COPYDATA`; if it lives on the same thread as `target`,
+        // sending synchronously back to `target` deadlocks both threads until timeout (issue 2195).
+        if raw.msg != WM_COPYDATA || raw.wparam == 0 {
+            return false;
+        }
+        let sender_tid = unsafe { GetWindowThreadProcessId(hwnd_of(raw.wparam as isize), None) };
+        let target_tid = unsafe { GetWindowThreadProcessId(hwnd_of(target), None) };
+        sender_tid != 0 && sender_tid == target_tid
+    }
+
     fn post(&self, target: isize, raw: Raw) -> bool {
         unsafe { PostMessageW(Some(hwnd_of(target)), raw.msg, WPARAM(raw.wparam), LPARAM(raw.lparam)) }.is_ok()
     }
@@ -1010,7 +1021,13 @@ fn host_thread(cfg: &TrayHostConfig, shared: Arc<Shared>, hs: &Handshake, ready:
     }
     let me = life.window().hwnd().unwrap_or(0);
     core.set_self(me);
+    let announce = life.take_start_announce();
     LIFE.with(|l| *l.borrow_mut() = Some(life));
+    // Announce only after LIFE holds `life` with no borrow held: a program answering TaskbarCreated with an immediate
+    // delete+add makes Explorer raise its window, and the window procedure needs LIFE to put ours back in front (issue 7848).
+    if announce {
+        Win32Broadcast { taskbar_created: tc }.taskbar_created();
+    }
     let closed_meanwhile = hs.published(me);
     log::info!(
         "tray host: window made{}; Explorer's tray window {}",

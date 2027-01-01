@@ -97,15 +97,16 @@ pub struct Lifecycle<W: TrayWindow, B: Broadcast> {
     started: bool,
     ticks: u32,
     broadcast_on_start: bool,
+    announce_pending: bool,
 }
 
 impl<W: TrayWindow, B: Broadcast> Lifecycle<W, B> {
     pub fn new(window: W, broadcast: B, broadcast_on_start: bool) -> Lifecycle<W, B> {
-        Lifecycle { window, broadcast, started: false, ticks: 0, broadcast_on_start }
+        Lifecycle { window, broadcast, started: false, ticks: 0, broadcast_on_start, announce_pending: false }
     }
 
-    /// Makes the window, then (unless configured off) asks every program to add its icons again. If the window cannot be made
-    /// nothing is broadcast.
+    /// Makes the window and mirrors Explorer's. Call [`Self::announce_start`] AFTER putting this lifecycle where the window procedure
+    /// can borrow it, so programs that answer `TaskbarCreated` immediately do not race ahead of `keep_first()` (issue 7848).
     pub fn start(&mut self, explorer_tray: Option<isize>) -> Result<(), String> {
         if self.started {
             return Ok(());
@@ -113,10 +114,21 @@ impl<W: TrayWindow, B: Broadcast> Lifecycle<W, B> {
         self.window.create()?;
         self.started = true;
         self.window.mirror(explorer_tray);
-        if self.broadcast_on_start {
+        self.announce_pending = self.broadcast_on_start;
+        Ok(())
+    }
+
+    /// Returns true once if `start()` deferred broadcasting `TaskbarCreated`, letting the caller release any borrow on `Lifecycle`
+    /// before announcing (issue 7848).
+    pub fn take_start_announce(&mut self) -> bool {
+        std::mem::take(&mut self.announce_pending)
+    }
+
+    /// Broadcasts the deferred `TaskbarCreated` once, if `start()` asked for one.
+    pub fn announce_start(&mut self) {
+        if self.take_start_announce() {
             self.broadcast.taskbar_created();
         }
-        Ok(())
     }
 
     /// Destroys the window first, then broadcasts. Safe to call twice and when `start` failed: then nothing happens at all.
@@ -250,6 +262,8 @@ mod tests {
         let log = new_log();
         let (mut l, _w) = make(&log, true);
         l.start(Some(5)).unwrap();
+        assert_eq!(*log.lock(), vec!["window created", "window mirrored Some(5)"], "broadcast is deferred until caller releases LIFE");
+        l.announce_start();
         assert_eq!(*log.lock(), vec!["window created", "window mirrored Some(5)", "broadcast TaskbarCreated"]);
         assert!(l.is_started());
     }
@@ -308,6 +322,8 @@ mod tests {
         let (mut l, _w) = make(&log, true);
         l.start(None).unwrap();
         l.start(None).unwrap();
+        l.announce_start();
+        l.announce_start();
         assert_eq!(log.lock().iter().filter(|e| e.as_str() == "window created").count(), 1);
         assert_eq!(log.lock().iter().filter(|e| e.starts_with("broadcast")).count(), 1);
     }
