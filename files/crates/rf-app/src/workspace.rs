@@ -2710,7 +2710,14 @@ pub fn route_ipc_shown(msg: String, cx: &mut App) -> bool {
             continue;
         }
         let on_current = handle
-            .update(cx, |_, window, _| rf_win::switcher::source::is_on_current_virtual_desktop(crate::look::window::hwnd_of(window)))
+            .update(cx, |_, window, _| {
+                let hwnd = crate::look::window::hwnd_of(window);
+                if rf_win::vdesk::is_active() {
+                    rf_win::vdesk::is_on_current_desktop(hwnd)
+                } else {
+                    rf_win::switcher::source::launch_may_use(hwnd)
+                }
+            })
             .unwrap_or(false);
         if !on_current {
             continue;

@@ -371,7 +371,15 @@ fn apply_desktop_virtual(kind: rf_core::desktop::virtuals::VirtualKind, name: St
                 .unwrap_or_else(|| parsing.clone());
             LaunchRec::Exe { path: exe, args }
         }
-        VirtualKind::Network | VirtualKind::ThisPc | VirtualKind::RecycleBin => {
+        VirtualKind::Network => {
+            if rf_win::shell_switch::explorer_is_shell() {
+                LaunchRec::Exe { path: windows_root().join("explorer.exe"), args: parsing.clone() }
+            } else {
+                let exe = std::env::current_exe().map_err(|e| ownpins::ChangeError::Disk(e.to_string()))?;
+                LaunchRec::Exe { path: exe, args: parsing.clone() }
+            }
+        }
+        VirtualKind::ThisPc | VirtualKind::RecycleBin => {
             let exe = std::env::current_exe().map_err(|e| ownpins::ChangeError::Disk(e.to_string()))?;
             LaunchRec::Exe { path: exe, args: parsing.clone() }
         }

@@ -84,13 +84,23 @@ pub(crate) fn should_activate_main_services_at_start(is_pick: bool, quick_search
     !is_pick && !quick_search
 }
 
-/// Kimpor's Files is an on-demand Dock companion and never closes or intercepts Windows Explorer windows.
+/// Catch `explorer.exe <folder>` / `/select,` windows opened by other programs ONLY when Explorer is not the shell.
+/// While Explorer IS the shell, interception stays off.
 pub fn sync_explorer_catch(_on: bool) {
     let is_pick = std::env::args().nth(1).as_deref() == Some("--pick");
     if !explorer_catch_allowed(side_process() || one_shot(), is_pick, MAIN_SERVICES_ACTIVE.load(Ordering::Relaxed)) {
         return;
     }
-    rf_win::explorer_catch::set(false, |_| {});
+    if rf_win::engine_guard::shell_present() {
+        rf_win::explorer_catch::set(false, |_| {});
+        return;
+    }
+    rf_win::explorer_catch::set(true, |caught| {
+        let args = rf_win::explorer_catch::args_for(&caught);
+        if let Ok(exe) = std::env::current_exe() {
+            let _ = std::process::Command::new(exe).args(args).spawn();
+        }
+    });
 }
 
 /// Pure decision: whether the main app should show its notification-area (tray) icon (issue 2504).
@@ -185,7 +195,7 @@ pub fn quit_all(cx: &mut App) {
     #[cfg(windows)]
     if crate::hyperdrive::mount::defer(crate::hyperdrive::mount::End::Quit, cx) { return; }
     QUITTING.store(true, Ordering::Relaxed);
-    if rf_win::shell_switch::explorer_is_shell() {
+    if rf_win::engine_guard::shell_present() {
         crate::dock::control::stop_now();
     }
     // (sent here and now, not from a thread of its own: this process is about to end). Not when DirectLook has work of its own, the
