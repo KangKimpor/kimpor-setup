@@ -590,7 +590,7 @@ impl Launcher for ShellLauncher {
     fn already_running(&mut self, entry: &StartupEntry) -> bool {
         // a fresh look: the list was read some time ago
         let now = RunningSet::new(&SystemProcesses.snapshot());
-        matches!(now.state_of(&entry.program, entry.presence == Presence::Found), super::model::Running::Yes | super::model::Running::Maybe)
+        matches!(now.state_of(&entry.program, &entry.args, entry.presence == Presence::Found), super::model::Running::Yes | super::model::Running::Maybe)
     }
 
     fn launch(&mut self, req: &LaunchRequest) -> Result<LaunchOutcome, LaunchError> {
@@ -671,25 +671,108 @@ impl RunOnceStore for RegistryRunOnce {
             if deleted == ERROR_SUCCESS { Ok(()) } else { Err(format!("deleting the value failed ({})", deleted.0)) }
         }
     }
+
+    fn delete_if_matches(&mut self, source: Source, name: &str, expected_command: &str) -> Result<bool, String> {
+        if source.kind() != SourceKind::RunOnce {
+            return Err("not a RunOnce source".into());
+        }
+        if name.is_empty() || name.contains('\0') {
+            return Err("no valid value name".into());
+        }
+        let Some((hive, view, key)) = source.registry_key() else { return Err("no registry key".into()) };
+        let (sub, value) = (wide(key), wide(name));
+        let mut h = HKEY::default();
+        unsafe {
+            let opened = RegOpenKeyExW(
+                root_of(hive),
+                PCWSTR(sub.as_ptr()),
+                None,
+                KEY_QUERY_VALUE | KEY_SET_VALUE | view_flag(view),
+                &mut h,
+            );
+            if opened != ERROR_SUCCESS {
+                return Err(format!("opening the RunOnce key failed ({})", opened.0));
+            }
+            let mut ty = windows::Win32::System::Registry::REG_VALUE_TYPE::default();
+            let mut size = 0u32;
+            let rc = windows::Win32::System::Registry::RegQueryValueExW(h, PCWSTR(value.as_ptr()), None, Some(&mut ty), None, Some(&mut size));
+            if rc != ERROR_SUCCESS || size == 0 || size > MAX_VALUE_BYTES {
+                let _ = RegCloseKey(h);
+                return Ok(false);
+            }
+            let mut buf = vec![0u8; size as usize];
+            let rc2 = windows::Win32::System::Registry::RegQueryValueExW(
+                h,
+                PCWSTR(value.as_ptr()),
+                None,
+                Some(&mut ty),
+                Some(buf.as_mut_ptr()),
+                Some(&mut size),
+            );
+            if rc2 != ERROR_SUCCESS {
+                let _ = RegCloseKey(h);
+                return Ok(false);
+            }
+            let current = match decode_value(ty.0, &buf[..size as usize]) {
+                RegData::Sz(s) | RegData::ExpandSz(s) => s,
+                _ => {
+                    let _ = RegCloseKey(h);
+                    return Ok(false);
+                }
+            };
+            if current != expected_command {
+                let _ = RegCloseKey(h);
+                return Ok(false);
+            }
+            let deleted = RegDeleteValueW(h, PCWSTR(value.as_ptr()));
+            let _ = RegCloseKey(h);
+            if deleted == ERROR_SUCCESS { Ok(true) } else { Err(format!("deleting the value failed ({})", deleted.0)) }
+        }
+    }
 }
 
-/// An identifier of this sign-in: the logon session's LUID from the process token. A new sign-in is a new logon session, so the
-/// identifier is the same for a host the guard restarts and different at the next sign-in. Read-only.
+/// An identifier of this sign-in: the logon session's LUID plus its sign-in time (LUIDs can repeat after a reboot). Read-only.
 pub fn logon_session_key() -> Option<String> {
     logon_session_keys().into_iter().min()
 }
 
-/// The LUIDs of this sign-in's logon sessions: the process token's, and its linked token's when there is one. With UAC on, one sign-in
-/// of an administrator is two logon sessions (the limited token and the elevated one), and a host started from the other side of that
-/// pair (after an update, from an elevated helper) read another key and started the whole start-up list again (Discord, 1.3.4).
+/// The kernel's exact boot time (FILETIME, 100 ns intervals since 1601) via `SystemTimeOfDayInformation`.
+fn boot_time_filetime() -> Option<i64> {
+    #[link(name = "ntdll")]
+    unsafe extern "system" {
+        fn NtQuerySystemInformation(class: u32, info: *mut std::ffi::c_void, len: u32, returned: *mut u32) -> i32;
+    }
+    const SYSTEM_TIME_OF_DAY_INFORMATION: u32 = 3;
+    let mut buf = [0u64; 6];
+    let mut returned = 0u32;
+    let status = unsafe { NtQuerySystemInformation(SYSTEM_TIME_OF_DAY_INFORMATION, buf.as_mut_ptr().cast(), std::mem::size_of_val(&buf) as u32, &mut returned) };
+    (status >= 0 && returned >= 8).then_some(buf[0] as i64)
+}
+
+/// The LUIDs (paired with logon time, or boot time as fallback) of this sign-in's logon sessions: the process token's, and its
+/// linked token's when there is one. With UAC on, one sign-in of an administrator is two logon sessions. A key without any time
+/// is never used (LUIDs repeat after a reboot).
 pub fn logon_session_keys() -> Vec<String> {
+    use windows::Win32::Security::Authentication::Identity::{LsaFreeReturnBuffer, LsaGetLogonSessionData};
     use windows::Win32::Security::{TOKEN_LINKED_TOKEN, TokenLinkedToken};
     fn luid_of(token: HANDLE) -> Option<String> {
         let mut stats = TOKEN_STATISTICS::default();
         let mut returned = 0u32;
         // SAFETY: the out-pointer is valid for the size given.
         unsafe { GetTokenInformation(token, TokenStatistics, Some(&mut stats as *mut _ as *mut _), std::mem::size_of::<TOKEN_STATISTICS>() as u32, &mut returned) }.ok()?;
-        Some(format!("{:x}-{:x}", stats.AuthenticationId.HighPart, stats.AuthenticationId.LowPart))
+        let luid = stats.AuthenticationId;
+        let mut data = std::ptr::null_mut();
+        let time = unsafe {
+            if LsaGetLogonSessionData(&luid, &mut data).is_ok() && !data.is_null() {
+                let t = (*data).LogonTime;
+                let _ = LsaFreeReturnBuffer(data.cast());
+                Some(t)
+            } else {
+                None
+            }
+        }
+        .or_else(boot_time_filetime)?;
+        Some(format!("{:x}-{:x}@{time}", luid.HighPart, luid.LowPart))
     }
     let mut token = HANDLE::default();
     let mut keys = Vec::new();
@@ -713,22 +796,67 @@ pub fn logon_session_keys() -> Vec<String> {
     keys
 }
 
-/// Remembers, in a small file, which sign-in ran the start-up list: the file holds the sign-in's key. The file lives with the host's
-/// other data; the guard restarting the host does not erase it, and a new sign-in has another key.
-///
-/// COMPILED, NEVER RUN against a real data folder (the tests use a temp folder and made-up keys).
+fn hex_encode(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
+fn hex_decode(s: &str) -> Option<String> {
+    if !s.len().is_multiple_of(2) {
+        return None;
+    }
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len() / 2);
+    for pair in b.chunks_exact(2) {
+        let hi = (pair[0] as char).to_digit(16)?;
+        let lo = (pair[1] as char).to_digit(16)?;
+        out.push(((hi << 4) | lo) as u8);
+    }
+    String::from_utf8(out).ok()
+}
+
+fn source_code(s: Source) -> u8 {
+    Source::ALL.iter().position(|&x| x == s).unwrap_or(0) as u8
+}
+
+fn source_from_code(c: u8) -> Option<Source> {
+    Source::ALL.get(c as usize).copied()
+}
+
+/// Remembers, in a small file, which sign-in ran the start-up list and each entry's state (`AboutToStart`, `Started`,
+/// `EndedPendingDelete`). If the file cannot be written, it logs once and keeps state in memory so start-up is never halted.
 pub struct FileSessionMarker {
     path: PathBuf,
     key: String,
     /// The other keys of this same sign-in (the linked token's): a file that holds one of them was written by this sign-in too.
     also: Vec<String>,
+    /// Per-entry progress during an in-progress run of this sign-in session.
+    states: std::collections::HashMap<String, rf_startup::run::EntryState>,
+    /// True once the entire start-up run finished without stopping early.
+    done: bool,
+    /// Ensures a write failure is logged only once.
+    write_warned: bool,
 }
 
 impl FileSessionMarker {
     pub const FILE_NAME: &'static str = "shell-startup-session.txt";
 
     pub fn new(dir: &Path, key: &str) -> FileSessionMarker {
-        FileSessionMarker { path: dir.join(Self::FILE_NAME), key: key.trim().to_string(), also: Vec::new() }
+        let mut m = FileSessionMarker {
+            path: dir.join(Self::FILE_NAME),
+            key: key.trim().to_string(),
+            also: Vec::new(),
+            states: std::collections::HashMap::new(),
+            done: false,
+            write_warned: false,
+        };
+        m.load();
+        m
     }
 
     /// The marker with every key of one sign-in: it writes the first (the smallest, the same from either side of the UAC pair) and
@@ -738,7 +866,129 @@ impl FileSessionMarker {
         keys.sort();
         keys.dedup();
         let key = keys.first().cloned().unwrap_or_default();
-        FileSessionMarker { path: dir.join(Self::FILE_NAME), key, also: keys }
+        let mut m = FileSessionMarker {
+            path: dir.join(Self::FILE_NAME),
+            key,
+            also: keys,
+            states: std::collections::HashMap::new(),
+            done: false,
+            write_warned: false,
+        };
+        m.load();
+        m
+    }
+
+    fn key_matches(&self, first_line: &str) -> bool {
+        !self.key.is_empty() && (first_line == self.key || self.also.iter().any(|k| k == first_line))
+    }
+
+    fn load(&mut self) {
+        self.states.clear();
+        self.done = false;
+        let Ok(text) = std::fs::read_to_string(&self.path) else { return };
+        let mut lines = text.lines();
+        let Some(first) = lines.next().map(str::trim) else { return };
+        if !self.key_matches(first) {
+            return;
+        }
+        let rest: Vec<&str> = lines.map(str::trim).filter(|l| !l.is_empty()).collect();
+        if rest.is_empty() {
+            // Legacy single-line marker written by an older version means the whole sign-in already ran.
+            self.done = true;
+            return;
+        }
+        for line in rest {
+            if line == "DONE" {
+                self.done = true;
+            } else if let Some(entry) = line.strip_prefix("STARTED ") {
+                self.states.insert(entry.to_string(), rf_startup::run::EntryState::Started);
+            } else if let Some(entry) = line.strip_prefix("ENTRY ") {
+                // Legacy format written before two-state tracking.
+                self.states.insert(entry.to_string(), rf_startup::run::EntryState::Started);
+            } else if let Some(payload) = line.strip_prefix("ABOUT ") {
+                let mut parts = payload.split_whitespace();
+                let Some(k) = parts.next() else { continue };
+                let Some(second) = parts.next() else { continue };
+                // New format: ABOUT <key> <del:0|1> <found:0|1> <src> <name> <cmd> <prog> <args>
+                // Old format: ABOUT <key> <src> <name> <cmd> <prog> <args> (treated as deleted_before_launch: false, found: true)
+                let (deleted_before_launch, found, src_tok) = if let Some(flag_found) = parts.clone().next().filter(|s| (*s == "0" || *s == "1") && (second == "0" || second == "1")) {
+                    let _ = parts.next();
+                    (second == "1", flag_found == "1", parts.next())
+                } else {
+                    (false, true, Some(second))
+                };
+                let src = src_tok.and_then(|s| s.parse::<u8>().ok()).and_then(source_from_code);
+                let name = parts.next().filter(|s| *s != "-").and_then(hex_decode);
+                let cmd = parts.next().filter(|s| *s != "-").and_then(hex_decode);
+                let prog = parts.next().filter(|s| *s != "-").and_then(hex_decode);
+                let args = parts.next().filter(|s| *s != "-").and_then(hex_decode);
+                self.states.insert(
+                    k.to_string(),
+                    rf_startup::run::EntryState::AboutToStart {
+                        deleted_before_launch,
+                        command: cmd,
+                        source: src,
+                        name,
+                        program: prog,
+                        args,
+                        found,
+                    },
+                );
+            } else if let Some(payload) = line.strip_prefix("ENDED ") {
+                if let Some((k, cmd_hex)) = payload.split_once(' ')
+                    && let Some(command) = hex_decode(cmd_hex)
+                {
+                    self.states.insert(k.to_string(), rf_startup::run::EntryState::EndedPendingDelete { command });
+                }
+            }
+        }
+    }
+
+    fn save(&mut self) {
+        if self.key.is_empty() {
+            return;
+        }
+        let mut buf = format!("{}\n{}\n", self.key, if self.done { "DONE" } else { "PARTIAL" });
+        let mut keys: Vec<&String> = self.states.keys().collect();
+        keys.sort();
+        for k in keys {
+            match &self.states[k] {
+                rf_startup::run::EntryState::Started => {
+                    buf.push_str("STARTED ");
+                    buf.push_str(k);
+                    buf.push('\n');
+                }
+                rf_startup::run::EntryState::AboutToStart { deleted_before_launch, command, source, name, program, args, found } => {
+                    let del = if *deleted_before_launch { '1' } else { '0' };
+                    let f = if *found { '1' } else { '0' };
+                    let src = source.map(|s| source_code(s).to_string()).unwrap_or_else(|| "-".into());
+                    let n = name.as_deref().map(|s| hex_encode(s.as_bytes())).unwrap_or_else(|| "-".into());
+                    let c = command.as_deref().map(|s| hex_encode(s.as_bytes())).unwrap_or_else(|| "-".into());
+                    let p = program.as_deref().map(|s| hex_encode(s.as_bytes())).unwrap_or_else(|| "-".into());
+                    let a = args.as_deref().map(|s| hex_encode(s.as_bytes())).unwrap_or_else(|| "-".into());
+                    buf.push_str(&format!("ABOUT {k} {del} {f} {src} {n} {c} {p} {a}\n"));
+                }
+                rf_startup::run::EntryState::EndedPendingDelete { command } => {
+                    buf.push_str(&format!("ENDED {k} {}\n", hex_encode(command.as_bytes())));
+                }
+            }
+        }
+        let write_result = (|| -> std::io::Result<()> {
+            if let Some(dir) = self.path.parent() {
+                std::fs::create_dir_all(dir)?;
+            }
+            let tmp = self.path.with_extension("tmp");
+            std::fs::write(&tmp, buf.as_bytes())?;
+            if let Err(e) = std::fs::rename(&tmp, &self.path) {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(e);
+            }
+            Ok(())
+        })();
+        if let Err(e) = write_result && !self.write_warned {
+            self.write_warned = true;
+            log::warn!("shell: start-up session file {} could not be written ({e}); continuing in memory", self.path.display());
+        }
     }
 
     /// For this sign-in; `None` when the logon session cannot be read (the caller then decides what to do without a memory).
@@ -746,27 +996,123 @@ impl FileSessionMarker {
         let keys = logon_session_keys();
         (!keys.is_empty()).then(|| FileSessionMarker::with_keys(dir, &keys))
     }
+
+    /// True when the session file for this sign-in holds an in-progress (not finished) run.
+    pub fn has_partial_session(&self) -> bool {
+        !self.key.is_empty() && !self.states.is_empty() && (!self.done || self.states.values().any(|s| matches!(s, rf_startup::run::EntryState::EndedPendingDelete { .. })))
+    }
 }
 
 impl SessionMarker for FileSessionMarker {
     fn already_ran(&self) -> bool {
-        !self.key.is_empty()
-            && std::fs::read_to_string(&self.path).is_ok_and(|t| t.trim() == self.key || self.also.iter().any(|k| k == t.trim()))
+        if self.key.is_empty() {
+            return false;
+        }
+        if self.states.values().any(|s| matches!(s, rf_startup::run::EntryState::EndedPendingDelete { .. })) {
+            return false;
+        }
+        if self.write_warned && self.done {
+            return true;
+        }
+        let Ok(text) = std::fs::read_to_string(&self.path) else {
+            return self.write_warned && self.done;
+        };
+        let mut lines = text.lines();
+        let Some(first) = lines.next().map(str::trim) else {
+            return false;
+        };
+        if !self.key_matches(first) {
+            return false;
+        }
+        let rest: Vec<&str> = lines.map(str::trim).filter(|l| !l.is_empty()).collect();
+        if rest.iter().any(|l| l.starts_with("ENDED ")) {
+            return false;
+        }
+        rest.is_empty() || rest.iter().any(|l| *l == "DONE")
     }
 
     fn mark_ran(&mut self) {
-        if self.key.is_empty() {
-            return;
+        self.done = true;
+        self.save();
+    }
+
+    fn entry_state(&self, key: &str) -> Option<rf_startup::run::EntryState> {
+        self.states.get(key).cloned()
+    }
+
+    fn set_entry_state(&mut self, key: &str, state: rf_startup::run::EntryState) {
+        self.states.insert(key.to_string(), state);
+        self.save();
+    }
+
+    fn pending_deleted_runonce(&self) -> Vec<(String, rf_startup::run::EntryState)> {
+        self.states
+            .iter()
+            .filter(|(_, s)| {
+                matches!(
+                    s,
+                    rf_startup::run::EntryState::AboutToStart { deleted_before_launch: true, command: Some(_), source: Some(_), name: Some(_), .. }
+                )
+            })
+            .map(|(k, s)| (k.clone(), s.clone()))
+            .collect()
+    }
+
+    fn has_pending_delete(&self) -> bool {
+        self.states.values().any(|s| matches!(s, rf_startup::run::EntryState::EndedPendingDelete { .. }))
+    }
+}
+
+/// Subkey names under `RunOnceEx` that are metadata rather than runnable sections.
+pub fn runonceex_has_work(subkeys: &[String]) -> bool {
+    subkeys.iter().any(|k| {
+        let t = k.trim();
+        !t.is_empty() && !t.eq_ignore_ascii_case("Flags") && !t.eq_ignore_ascii_case("Title")
+    })
+}
+
+/// Windows' own processor for `HKLM\...\RunOnceEx` entries (requires elevation, same as `HKLM RunOnce`).
+pub fn runonceex_command(windows_dir: &str) -> (String, String) {
+    let exe = format!("{}\\System32\\rundll32.exe", windows_dir.trim_end_matches(['\\', '/']));
+    (exe, "iernonce.dll,RunOnceExProcess".to_string())
+}
+
+/// Read-only check for pending `RunOnceEx` subkeys in HKLM (native and 32-bit views).
+pub fn pending_runonceex() -> Vec<String> {
+    let sub = wide(r"SOFTWARE\Microsoft\Windows\CurrentVersion\RunOnceEx");
+    let mut out = Vec::new();
+    for view in [View::Native, View::Wow32] {
+        let mut key = HKEY::default();
+        let opened = unsafe {
+            RegOpenKeyExW(
+                root_of(Hive::LocalMachine),
+                PCWSTR(sub.as_ptr()),
+                None,
+                windows::Win32::System::Registry::KEY_READ | view_flag(view),
+                &mut key,
+            )
+        };
+        if opened != ERROR_SUCCESS {
+            continue;
         }
-        if let Some(dir) = self.path.parent() {
-            let _ = std::fs::create_dir_all(dir);
+        let mut idx = 0u32;
+        loop {
+            let mut buf = [0u16; 256];
+            let mut len = buf.len() as u32;
+            let rc = unsafe {
+                windows::Win32::System::Registry::RegEnumKeyExW(key, idx, Some(PWSTR(buf.as_mut_ptr())), &mut len, None, None, None, None)
+            };
+            if rc != ERROR_SUCCESS {
+                break;
+            }
+            out.push(String::from_utf16_lossy(&buf[..len as usize]));
+            idx += 1;
         }
-        // written beside and renamed over, so that a crash in the middle leaves the old key, not half of a new one
-        let tmp = self.path.with_extension("tmp");
-        if std::fs::write(&tmp, &self.key).is_ok() && std::fs::rename(&tmp, &self.path).is_err() {
-            let _ = std::fs::remove_file(&tmp);
+        unsafe {
+            let _ = RegCloseKey(key);
         }
     }
+    out
 }
 
 /// Waits with the thread: a plain sleep, or, when a stop channel is given, a wait that ends as soon as the host says stop.
@@ -1014,7 +1360,84 @@ mod tests {
         let mut none = FileSessionMarker::new(&dir.join("other"), "  ");
         none.mark_ran();
         assert!(!none.already_ran() && !dir.join("other").exists());
+        // per-entry partial progress survives a simulated host restart in the same sign-in, and finishes cleanly
+        let partial_dir = dir.join("partial");
+        let mut p1 = FileSessionMarker::new(&partial_dir, "9a-8b@12345");
+        p1.set_entry_state("k1", rf_startup::run::EntryState::Started);
+        p1.set_entry_state(
+            "k2",
+            rf_startup::run::EntryState::AboutToStart {
+                deleted_before_launch: true,
+                command: Some(r#""C:\a b\tool.exe" --flag"#.into()),
+                source: Some(Source::RunOnceUser),
+                name: Some("job".into()),
+                program: Some(r"C:\a b\tool.exe".into()),
+                args: Some("--flag".into()),
+                found: true,
+            },
+        );
+        p1.set_entry_state("k3", rf_startup::run::EntryState::EndedPendingDelete { command: r"C:\bang.exe".into() });
+        assert!(!p1.already_ran());
+        let mut p2 = FileSessionMarker::new(&partial_dir, "9a-8b@12345");
+        assert!(!p2.already_ran(), "partial run must continue remaining entries after restart");
+        assert_eq!(p2.entry_state("k1"), Some(rf_startup::run::EntryState::Started));
+        assert_eq!(
+            p2.entry_state("k2"),
+            Some(rf_startup::run::EntryState::AboutToStart {
+                deleted_before_launch: true,
+                command: Some(r#""C:\a b\tool.exe" --flag"#.into()),
+                source: Some(Source::RunOnceUser),
+                name: Some("job".into()),
+                program: Some(r"C:\a b\tool.exe".into()),
+                args: Some("--flag".into()),
+                found: true,
+            })
+        );
+        assert_eq!(p2.entry_state("k3"), Some(rf_startup::run::EntryState::EndedPendingDelete { command: r"C:\bang.exe".into() }));
+        assert!(p2.has_pending_delete());
+        p2.set_entry_state("k2", rf_startup::run::EntryState::Started);
+        p2.set_entry_state("k3", rf_startup::run::EntryState::Started);
+        p2.mark_ran();
+        let p3 = FileSessionMarker::new(&partial_dir, "9a-8b@12345");
+        assert!(p3.already_ran());
+        assert_eq!(p3.entry_state("k1"), Some(rf_startup::run::EntryState::Started));
+        assert_eq!(p3.entry_state("k2"), Some(rf_startup::run::EntryState::Started));
+        // Unwritable path keeps state in memory without panicking or stopping, and answers from memory only after a write failure.
+        let bad_dir = dir.join("not-a-dir");
+        std::fs::write(&bad_dir, b"blocker").unwrap();
+        let mut mem = FileSessionMarker::new(&bad_dir, "1-2@99");
+        mem.set_entry_state("x", rf_startup::run::EntryState::Started);
+        assert_eq!(mem.entry_state("x"), Some(rf_startup::run::EntryState::Started));
+        assert!(mem.write_warned);
+        mem.mark_ran();
+        assert!(mem.already_ran(), "in-memory done is returned after write failure");
+        // Empty key always returns false even if mark_ran was called.
+        let mut empty_k = FileSessionMarker::new(&partial_dir, "");
+        empty_k.mark_ran();
+        assert!(!empty_k.already_ran());
+        // A DONE file that still has an ENDED pending delete is not finished yet.
+        let pending_dir = dir.join("pending");
+        std::fs::create_dir_all(&pending_dir).unwrap();
+        std::fs::write(pending_dir.join(FileSessionMarker::FILE_NAME), "5a-6b@10\nDONE\nENDED k1 41\n").unwrap();
+        assert!(!FileSessionMarker::new(&pending_dir, "5a-6b@10").already_ran());
+        // legacy single-line format still counts as done for the same sign-in
+        let legacy_dir = dir.join("legacy");
+        std::fs::create_dir_all(&legacy_dir).unwrap();
+        std::fs::write(legacy_dir.join(FileSessionMarker::FILE_NAME), "7c-6d\n").unwrap();
+        assert!(FileSessionMarker::new(&legacy_dir, "7c-6d").already_ran());
+        assert!(!FileSessionMarker::new(&legacy_dir, "7c-6e").already_ran());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn runonceex_filters_metadata_and_builds_rundll32_command() {
+        assert!(!runonceex_has_work(&[]));
+        assert!(!runonceex_has_work(&["Flags".into(), "title".into(), "  ".into()]));
+        assert!(runonceex_has_work(&["Flags".into(), "001".into()]));
+        assert_eq!(
+            runonceex_command(r"C:\Windows\"),
+            (r"C:\Windows\System32\rundll32.exe".into(), "iernonce.dll,RunOnceExProcess".into())
+        );
     }
 
     #[test]

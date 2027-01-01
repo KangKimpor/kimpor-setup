@@ -45,6 +45,11 @@ impl TrayView {
         self.shared.heartbeat()
     }
 
+    /// Time since the tray host thread last ticked (`None` before its first tick).
+    pub fn beat_age(&self) -> Option<std::time::Duration> {
+        self.shared.beat_age()
+    }
+
     pub fn counts(&self) -> Counts {
         self.shared.counters.snapshot()
     }

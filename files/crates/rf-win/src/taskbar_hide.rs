@@ -61,7 +61,7 @@ fn next_guard_seq() -> u32 {
 
 /// The names of the two events of one guard: in the session's own namespace, with the host's process id and the guard's number.
 fn event_names(host_pid: u32, seq: u32) -> (String, String) {
-    (format!("Local\\rustyfiles-beside-ready-{host_pid}-{seq}"), format!("Local\\rustyfiles-beside-done-{host_pid}-{seq}"))
+    (format!("Local\\kimpors-beside-ready-{host_pid}-{seq}"), format!("Local\\kimpors-beside-done-{host_pid}-{seq}"))
 }
 
 /// Creates a manual-reset, unsignalled event with this name, and REFUSES one that exists already: `CreateEventW` hands out the
@@ -637,7 +637,7 @@ fn run_thread(ctx: Box<Ctx>, tx: Sender<Result<isize, String>>) {
                 return;
             }
         };
-        let class = w!("RustyfilesTaskbarHideWatch");
+        let class = w!("KimporsTaskbarHideWatch");
         let wc = WNDCLASSEXW { cbSize: size_of::<WNDCLASSEXW>() as u32, lpfnWndProc: Some(wndproc), hInstance: hinst.into(), lpszClassName: class, ..Default::default() };
         RegisterClassExW(&wc);
         let raw = Box::into_raw(ctx);

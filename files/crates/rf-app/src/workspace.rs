@@ -2711,6 +2711,14 @@ pub fn route_ipc_shown(msg: String, cx: &mut App) -> bool {
         if ws.read(cx).picker.is_some() {
             continue;
         }
+        #[cfg(windows)]
+        let on_current = handle
+            .update(cx, |_, window, _| {
+                let hwnd = crate::look::window::hwnd_of(window);
+                rf_win::switcher::source::launch_may_use(hwnd)
+            })
+            .unwrap_or(false);
+        #[cfg(not(windows))]
         let on_current = handle
             .update(cx, |_, window, _| rf_win::switcher::source::is_on_current_virtual_desktop(crate::look::window::hwnd_of(window)))
             .unwrap_or(false);
@@ -5145,14 +5153,13 @@ impl Workspace {
             items.insert(5, Item::action(t!("Terminalde aç"), MenuIcon::Lucide(L::SquareTerminal), open));
             // the tab's folder in Windows' own File Explorer, for what only Explorer's menus carry, such as an encryption
             // program's right-click entries (issue 2845). Explorer's own "open in new window" verb, so it is not handed back to us
-            // when rustyfiles is the default; its window is left alone by the catch of Explorer windows
+            // when rustyfiles is the default
             #[cfg(windows)]
             items.insert(
                 6,
                 Item::action(t!("Dosya Gezgini'nde aç"), MenuIcon::Lucide(L::FolderOpen), move |_, cx| {
                     let dir = in_explorer.clone();
                     cx.background_spawn(async move {
-                        rf_win::explorer_catch::quiet_for(std::time::Duration::from_secs(5));
                         rf_win::default_fm::open_place_in_explorer(&dir.to_string_lossy());
                     })
                     .detach();

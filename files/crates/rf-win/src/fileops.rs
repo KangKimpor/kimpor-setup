@@ -1284,7 +1284,7 @@ mod tests {
     /// stays held is still asked about.
     #[test]
     fn a_short_hold_is_waited_out_before_the_in_use_window() {
-        let file = std::env::temp_dir().join(format!("rf-held-{}", std::process::id()));
+        let file = std::env::temp_dir().join(format!("rf-short-hold-{}", std::process::id()));
         std::fs::write(&file, b"x").unwrap();
         let run_with = |held_for: u32| {
             let asked = Arc::new(std::sync::atomic::AtomicU32::new(0));
@@ -1833,5 +1833,30 @@ mod tests {
         assert_eq!(r, Ok(true));
         assert!(renamed);
         assert!(!super::probe::opened(&seen, "OperationStatusWindow"), "the engine showed its progress window: {seen:?}");
+    }
+
+    #[test]
+    fn recycle_never_silently_deletes_without_explorer() {
+        let d = std::env::temp_dir().join(format!("rf-recycle-noshell-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let a = d.join("normal.txt");
+        let b = d.join("other.txt");
+        std::fs::write(&a, b"keep-a").unwrap();
+        std::fs::write(&b, b"keep-b").unwrap();
+
+        let t = Arc::new(Tracker::new(Box::new(|_, _, _| {}), Arc::new(AtomicBool::new(false))));
+        let mixed = vec![a.clone(), b.clone(), PathBuf::from(r"Z:\nonexistent-drive\file.txt")];
+        let r = guard::with_no_shell(|| delete_tracked(&mixed, false, t));
+        let err = r.expect_err("recycle without Explorer must refuse instead of permanently deleting");
+        assert!(err.downcast_ref::<NoShellEngine>().is_some_and(|e| e.op == Op::RecycleDelete), "unexpected error: {err:#}");
+        assert!(a.exists() && b.exists(), "no file may be deleted when recycle is refused");
+
+        // Undo (restore from bin) and deleting inside the bin are refused the same way without Explorer.
+        assert_eq!(guard::plan(Op::RestoreFromBin, false), Plan::Refuse);
+        assert_eq!(guard::plan(Op::DeleteFromBin, false), Plan::Refuse);
+        assert_eq!(guard::plan(Op::RecycleDelete, false), Plan::Refuse);
+
+        let _ = std::fs::remove_dir_all(&d);
     }
 }

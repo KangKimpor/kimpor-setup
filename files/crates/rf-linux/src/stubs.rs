@@ -617,21 +617,6 @@ pub mod grant_access {
     pub fn grant_read(_dir: &Path) -> Outcome { Outcome::Failed }
 }
 
-pub mod explorer_catch {
-    use std::path::PathBuf;
-    use std::time::Duration;
-
-    #[derive(Clone, Debug, PartialEq, Eq)]
-    pub struct Caught {
-        pub folder: PathBuf,
-        pub selected: Option<PathBuf>,
-    }
-
-    pub fn set(_on: bool, _cb: impl Fn(Caught) + Send + 'static) {}
-    pub fn quiet_for(_d: Duration) {}
-    pub fn args_for(_c: &Caught) -> Vec<String> { Vec::new() }
-}
-
 pub mod extpin {}
 
 pub mod folder_custom {

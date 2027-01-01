@@ -58,9 +58,33 @@ fn brief(text: &str) -> String {
     if one_line.chars().count() > 90 { format!("{}…", one_line.chars().take(89).collect::<String>()) } else { one_line }
 }
 
+/// Some items were already moved into the Recycle Bin before the rest was refused because no Explorer shell is running.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PartlyRecycled {
+    pub moved: usize,
+    pub left: usize,
+}
+
+impl std::fmt::Display for PartlyRecycled {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{} item(s) were moved to the Recycle Bin; {} could not be moved because Windows Explorer is not running. Undo still restores the moved items.",
+            self.moved, self.left
+        )
+    }
+}
+
+impl std::error::Error for PartlyRecycled {}
+
 /// What the Status Center shows for a failed file operation: a true sentence for the failures the shell's absence causes, the error's
 /// own text for everything else.
 pub fn op_failure_text(err: &anyhow::Error) -> String {
+    if let Some(p) = err.downcast_ref::<PartlyRecycled>() {
+        return crate::t!("{moved} öğe Geri Dönüşüm Kutusu'na taşındı; {left} öğe Windows kabuğu (Explorer) çalışmadığı için taşınamadı. Taşınanlar geri alınabilir.")
+            .replace("{moved}", &p.moved.to_string())
+            .replace("{left}", &p.left.to_string());
+    }
     if let Some(n) = err.downcast_ref::<NoShellEngine>() {
         return match n.op {
             Op::RecycleDelete => crate::t!("Geri Dönüşüm Kutusu'na taşıma Windows kabuğunu (Explorer) gerektiriyor ve kabuk çalışmıyor. Hiçbir şey silinmedi; kalıcı silme kullanılabilir.").to_string(),
@@ -171,6 +195,10 @@ mod tests {
         assert!(!text.contains("Hiçbir şey değiştirilmedi"), "{text}");
         let d: anyhow::Error = PartlyDone { op: Op::PermanentDelete, left: None }.into();
         assert!(op_failure_text(&d).contains("geri kalanı silindi"));
+        let pr: anyhow::Error = PartlyRecycled { moved: 2, left: 1 }.into();
+        let pr_text = op_failure_text(&pr);
+        assert!(pr_text.contains('2') && pr_text.contains('1') && !pr_text.contains("{moved}") && !pr_text.contains("{left}"), "{pr_text}");
+        assert!(!pr_text.contains("Hiçbir şey silinmedi"), "{pr_text}");
         // issue 5494: Windows' own words for it were "cannot find the file specified"
         let b: anyhow::Error = rf_win::protected::Blocked.into();
         assert_ne!(op_failure_text(&b), format!("{b:#}"));

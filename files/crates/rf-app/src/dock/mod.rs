@@ -127,8 +127,30 @@ pub fn restart_requested() -> bool {
 }
 
 /// Takes the dock's single-instance place. `None`: a dock is already running (it has been greeted) and this process should end.
+/// When started as the Windows shell (`rf_win::shellhost::ready::VAR` is set), asks an existing holder to quit, waits up to 5 s,
+/// and takes over before returning `None`.
 /// The guard must be kept for the life of the process; the receiver carries the messages other processes send (`stop`, `reload`).
 pub fn acquire() -> Option<(rf_win::single_instance::InstanceGuard, UnboundedReceiver<String>)> {
+    let as_shell = std::env::var_os(rf_win::shellhost::ready::VAR).is_some_and(|v| !v.is_empty());
+    if let Some(got) = try_acquire_once() {
+        return Some(got);
+    }
+    if !as_shell {
+        return None;
+    }
+    log::info!("dock: shell host found another holder of {}; asking it to quit and waiting up to 5 s", control::APP);
+    let _ = rf_win::single_instance::send_to(control::APP, "stop");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while std::time::Instant::now() < deadline {
+        if !rf_win::single_instance::is_announced(control::APP) && !rf_win::single_instance::is_running(control::APP) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    try_acquire_once()
+}
+
+fn try_acquire_once() -> Option<(rf_win::single_instance::InstanceGuard, UnboundedReceiver<String>)> {
     match rf_win::single_instance::acquire_app(control::APP, "hello") {
         rf_win::single_instance::Role::Forwarded => None,
         rf_win::single_instance::Role::Primary(guard) => {

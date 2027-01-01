@@ -168,6 +168,21 @@ pub fn view(cx: &App) -> Option<TrayView> {
     cx.try_global::<TrayGlobal>().map(|g| g.view.clone())
 }
 
+/// The tray view and event channel for the managed Dock pipe.
+pub fn view_and_events(cx: &App) -> Option<(TrayView, crossbeam_channel::Receiver<rf_win::trayhost::TrayEvent>)> {
+    cx.try_global::<TrayGlobal>().map(|g| (g.view.clone(), g.host.events().clone()))
+}
+
+/// Time since the tray host thread last ticked (`None` when not running or before first tick).
+pub fn beat_age(cx: &App) -> Option<Duration> {
+    cx.try_global::<TrayGlobal>().and_then(|g| g.view.beat_age())
+}
+
+/// Whether the tray host window is currently up and answering.
+pub fn is_running(cx: &App) -> bool {
+    cx.has_global::<TrayGlobal>()
+}
+
 fn start(cx: &mut App) {
     let cfg = config_from(
         std::env::var(ENV_LOG_ONLY).ok().as_deref(),

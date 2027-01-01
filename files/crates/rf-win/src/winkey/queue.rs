@@ -141,6 +141,23 @@ const CODE_COMBO_NEW_DESKTOP: u32 = 27;
 const CODE_COMBO_CLOSE_DESKTOP: u32 = 28;
 const CODE_COMBO_PREV_DESKTOP: u32 = 29;
 const CODE_COMBO_NEXT_DESKTOP: u32 = 30;
+/// Additional shell-only chords (placed in the free 0x70..=0x7F range, clear of chords/clip/emoji).
+const CODE_COMBO_SNAP_LEFT: u32 = 0x70;
+const CODE_COMBO_SNAP_RIGHT: u32 = 0x71;
+const CODE_COMBO_SNAP_UP: u32 = 0x72;
+const CODE_COMBO_SNAP_DOWN: u32 = 0x73;
+const CODE_COMBO_MOVE_MON_LEFT: u32 = 0x74;
+const CODE_COMBO_MOVE_MON_RIGHT: u32 = 0x75;
+const CODE_COMBO_STRETCH_VERT: u32 = 0x76;
+const CODE_COMBO_RESTORE_OR_MIN: u32 = 0x77;
+const CODE_COMBO_MINIMIZE_ALL: u32 = 0x78;
+const CODE_COMBO_UNDO_MINIMIZE_ALL: u32 = 0x79;
+const CODE_COMBO_CYCLE_APPS: u32 = 0x7A;
+const CODE_COMBO_FOCUS_TRAY: u32 = 0x7B;
+const CODE_COMBO_MINIMIZE_OTHERS: u32 = 0x7C;
+const CODE_COMBO_PROJECT: u32 = 0x7D;
+const CODE_COMBO_CAST: u32 = 0x7E;
+const CODE_COMBO_DICTATION: u32 = 0x7F;
 
 fn effect_code(e: Effect) -> u32 {
     match e {
@@ -182,6 +199,7 @@ impl Posted {
             Posted::WinCombo(Combo::Run) => CODE_COMBO_RUN,
             Posted::WinCombo(Combo::Snip) => CODE_COMBO_SNIP,
             Posted::WinCombo(Combo::InputPanel(View::Emoji)) => CODE_COMBO_EMOJI,
+            Posted::WinCombo(Combo::InputPanel(View::Dictation)) => CODE_COMBO_DICTATION,
             Posted::WinCombo(Combo::InputPanel(View::Clipboard)) => CODE_COMBO_CLIPBOARD,
             Posted::WinCombo(Combo::App(n)) if n >= 9 => CODE_COMBO_APP_TEN,
             Posted::WinCombo(Combo::App(n)) => CODE_COMBO_APP + u32::from(n),
@@ -196,6 +214,21 @@ impl Posted {
             Posted::WinCombo(Combo::CloseDesktop) => CODE_COMBO_CLOSE_DESKTOP,
             Posted::WinCombo(Combo::PrevDesktop) => CODE_COMBO_PREV_DESKTOP,
             Posted::WinCombo(Combo::NextDesktop) => CODE_COMBO_NEXT_DESKTOP,
+            Posted::WinCombo(Combo::SnapLeft) => CODE_COMBO_SNAP_LEFT,
+            Posted::WinCombo(Combo::SnapRight) => CODE_COMBO_SNAP_RIGHT,
+            Posted::WinCombo(Combo::SnapUp) => CODE_COMBO_SNAP_UP,
+            Posted::WinCombo(Combo::SnapDown) => CODE_COMBO_SNAP_DOWN,
+            Posted::WinCombo(Combo::MoveMonitorLeft) => CODE_COMBO_MOVE_MON_LEFT,
+            Posted::WinCombo(Combo::MoveMonitorRight) => CODE_COMBO_MOVE_MON_RIGHT,
+            Posted::WinCombo(Combo::StretchVertical) => CODE_COMBO_STRETCH_VERT,
+            Posted::WinCombo(Combo::RestoreOrMinimize) => CODE_COMBO_RESTORE_OR_MIN,
+            Posted::WinCombo(Combo::MinimizeAll) => CODE_COMBO_MINIMIZE_ALL,
+            Posted::WinCombo(Combo::UndoMinimizeAll) => CODE_COMBO_UNDO_MINIMIZE_ALL,
+            Posted::WinCombo(Combo::CycleApps) => CODE_COMBO_CYCLE_APPS,
+            Posted::WinCombo(Combo::FocusTray) => CODE_COMBO_FOCUS_TRAY,
+            Posted::WinCombo(Combo::MinimizeOthers) => CODE_COMBO_MINIMIZE_OTHERS,
+            Posted::WinCombo(Combo::Project) => CODE_COMBO_PROJECT,
+            Posted::WinCombo(Combo::Cast) => CODE_COMBO_CAST,
             Posted::ClipKey(k) => CODE_CLIP + k.index() as u32,
             Posted::EmojiKey { key, session } => {
                 let tag = u64::from(session) << 16;
@@ -240,6 +273,22 @@ impl Posted {
             CODE_COMBO_CLOSE_DESKTOP => Some(Posted::WinCombo(Combo::CloseDesktop)),
             CODE_COMBO_PREV_DESKTOP => Some(Posted::WinCombo(Combo::PrevDesktop)),
             CODE_COMBO_NEXT_DESKTOP => Some(Posted::WinCombo(Combo::NextDesktop)),
+            CODE_COMBO_SNAP_LEFT => Some(Posted::WinCombo(Combo::SnapLeft)),
+            CODE_COMBO_SNAP_RIGHT => Some(Posted::WinCombo(Combo::SnapRight)),
+            CODE_COMBO_SNAP_UP => Some(Posted::WinCombo(Combo::SnapUp)),
+            CODE_COMBO_SNAP_DOWN => Some(Posted::WinCombo(Combo::SnapDown)),
+            CODE_COMBO_MOVE_MON_LEFT => Some(Posted::WinCombo(Combo::MoveMonitorLeft)),
+            CODE_COMBO_MOVE_MON_RIGHT => Some(Posted::WinCombo(Combo::MoveMonitorRight)),
+            CODE_COMBO_STRETCH_VERT => Some(Posted::WinCombo(Combo::StretchVertical)),
+            CODE_COMBO_RESTORE_OR_MIN => Some(Posted::WinCombo(Combo::RestoreOrMinimize)),
+            CODE_COMBO_MINIMIZE_ALL => Some(Posted::WinCombo(Combo::MinimizeAll)),
+            CODE_COMBO_UNDO_MINIMIZE_ALL => Some(Posted::WinCombo(Combo::UndoMinimizeAll)),
+            CODE_COMBO_CYCLE_APPS => Some(Posted::WinCombo(Combo::CycleApps)),
+            CODE_COMBO_FOCUS_TRAY => Some(Posted::WinCombo(Combo::FocusTray)),
+            CODE_COMBO_MINIMIZE_OTHERS => Some(Posted::WinCombo(Combo::MinimizeOthers)),
+            CODE_COMBO_PROJECT => Some(Posted::WinCombo(Combo::Project)),
+            CODE_COMBO_CAST => Some(Posted::WinCombo(Combo::Cast)),
+            CODE_COMBO_DICTATION => Some(Posted::WinCombo(Combo::InputPanel(View::Dictation))),
             CODE_TASK_MANAGER => Some(Posted::TaskManager),
             c @ CODE_COMBO_APP..=14 => Some(Posted::WinCombo(Combo::App((c - CODE_COMBO_APP) as u8))),
             c @ CODE_EMOJI_KEY..=0x5B => emoji(EmojiKey::Nav(ClipKey::ALL[(c - CODE_EMOJI_KEY) as usize])),
@@ -395,9 +444,29 @@ mod tests {
         assert!(Posted::WinCombo(Combo::NextLayout).encode() < u64::from(CODE_CHORD), "the layout key stays below the chords' codes");
         assert_eq!(Posted::decode(Posted::WinCombo(Combo::Settings).encode()), Some(Posted::WinCombo(Combo::Settings)));
         assert!(Posted::WinCombo(Combo::Settings).encode() < u64::from(CODE_CHORD), "Win+I stays below the chords' codes");
-        for view in [View::Emoji, View::Clipboard] {
+        for view in [View::Emoji, View::Dictation, View::Clipboard] {
             let p = Posted::WinCombo(Combo::InputPanel(view));
             assert_eq!(Posted::decode(p.encode()), Some(p));
+        }
+        for combo in [
+            Combo::SnapLeft,
+            Combo::SnapRight,
+            Combo::SnapUp,
+            Combo::SnapDown,
+            Combo::MoveMonitorLeft,
+            Combo::MoveMonitorRight,
+            Combo::StretchVertical,
+            Combo::RestoreOrMinimize,
+            Combo::MinimizeAll,
+            Combo::UndoMinimizeAll,
+            Combo::CycleApps,
+            Combo::FocusTray,
+            Combo::MinimizeOthers,
+            Combo::Project,
+            Combo::Cast,
+        ] {
+            let p = Posted::WinCombo(combo);
+            assert_eq!(Posted::decode(p.encode()), Some(p), "{combo:?}");
         }
         for effect in every_effect() {
             for seq in [0u16, 1, 2, 40_000, u16::MAX] {

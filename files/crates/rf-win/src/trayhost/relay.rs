@@ -57,6 +57,16 @@ pub trait MsgSender: Send + Sync {
     /// [`Outcome::TargetGone`]. For a message that arrives while this thread already waits for Explorer: a second wait would
     /// stack, and the thread the first one waits for can be the sender of this one (issue 2195).
     fn send_without_waiting(&self, target: isize, raw: Raw) -> Outcome;
+    /// Whether `raw` is an icon request of the very thread `target` belongs to. That thread sits in its own send to us (shell32
+    /// waits with `SMTO_BLOCK`, so nothing reaches it meanwhile): a send back to it is answered by nobody, and both wait out the
+    /// time limit while the taskbar stands still (issue 2195).
+    fn is_from(&self, target: isize, raw: Raw) -> bool;
+    /// True when an earlier message from this sender is already waiting to be sent later, so this one must wait behind it.
+    fn has_waiting_for(&self, _raw: Raw) -> bool {
+        false
+    }
+    /// Throws away queued deferred messages (called when the host stops or Explorer changes).
+    fn discard_waiting(&self) {}
     /// Posts. False when the window is gone.
     fn post(&self, target: isize, raw: Raw) -> bool;
 }
@@ -82,7 +92,15 @@ impl<F: TrayFinder, S: MsgSender> RelayCore<F, S> {
     fn look_up(&self) -> Option<isize> {
         let me = self.state.lock().me.clone();
         let found = pick_real_tray(&self.finder.tray_windows(), &me, self.policy);
-        self.state.lock().target = found;
+        let changed = {
+            let mut st = self.state.lock();
+            let prev = st.target;
+            st.target = found;
+            prev != found
+        };
+        if changed {
+            self.sender.discard_waiting();
+        }
         found
     }
 }
@@ -95,9 +113,10 @@ impl<F: TrayFinder, S: MsgSender> Relay for RelayCore<F, S> {
             // (`Local` never reaches a relay: the window procedure keeps those)
             Method::Send | Method::Local => {
                 let wait = WaitScope::enter();
-                if wait.nested {
-                    // A message that arrived while this thread waits for Explorer (see WAITING): pass it on, but do
-                    // not wait again. Explorer still gets it in order, after the message it holds now.
+                if wait.nested || self.sender.is_from(target, raw) || self.sender.has_waiting_for(raw) {
+                    // A message that arrived while this thread waits for Explorer (see WAITING), one whose sender is the
+                    // thread that would have to take it, or one from a sender that already has a message waiting: pass it on
+                    // later in order.
                     return Relayed::Done(self.sender.send_without_waiting(target, raw));
                 }
                 let outcome = self.sender.send(target, raw);
@@ -126,6 +145,7 @@ impl<F: TrayFinder, S: MsgSender> Relay for RelayCore<F, S> {
 
     fn invalidate(&self) {
         self.state.lock().target = None;
+        self.sender.discard_waiting();
     }
 
     fn set_self(&self, hwnd: isize) {
@@ -170,13 +190,15 @@ mod tests {
         /// Targets that are gone: sending to them fails with `TargetGone`.
         gone: Arc<PMutex<Vec<isize>>>,
         answer: Arc<PMutex<Outcome>>,
+        /// What `is_from` says: the target's own thread sent the message.
+        from_target: Arc<PMutex<bool>>,
         /// Runs inside `send`, with no lock held: how a test makes another message arrive while this one waits.
         hook: Arc<PMutex<Option<Arc<dyn Fn() + Send + Sync>>>>,
     }
 
     impl FakeSender {
         fn new() -> FakeSender {
-            FakeSender { sent: Default::default(), nowaited: Default::default(), posted: Default::default(), gone: Default::default(), answer: Arc::new(PMutex::new(Outcome::Delivered(1))), hook: Default::default() }
+            FakeSender { sent: Default::default(), nowaited: Default::default(), posted: Default::default(), gone: Default::default(), answer: Arc::new(PMutex::new(Outcome::Delivered(1))), from_target: Default::default(), hook: Default::default() }
         }
 
         fn set_hook(&self, f: Arc<dyn Fn() + Send + Sync>) {
@@ -204,6 +226,9 @@ mod tests {
             } else {
                 Outcome::Posted
             }
+        }
+        fn is_from(&self, _target: isize, _raw: Raw) -> bool {
+            *self.from_target.lock()
         }
         fn post(&self, target: isize, raw: Raw) -> bool {
             self.posted.lock().push((target, raw));
@@ -323,6 +348,17 @@ mod tests {
     }
 
     #[test]
+    fn a_message_of_explorers_tray_thread_itself_is_passed_on_without_waiting() {
+        let (r, _f, s) = setup(vec![win(200, 1234, Some("explorer.exe"))]);
+        *s.from_target.lock() = true;
+        assert_eq!(r.relay(raw(), Method::Send), Relayed::Done(Outcome::Posted));
+        assert!(s.sent.lock().is_empty(), "nothing waited");
+        assert_eq!(s.nowaited.lock().as_slice(), &[(200, raw())]);
+        *s.from_target.lock() = false;
+        assert_eq!(r.relay(raw2(), Method::Send), Relayed::Done(Outcome::Delivered(1)));
+    }
+
+    #[test]
     fn posting_uses_post() {
         let (r, _f, s) = setup(vec![win(200, 1234, Some("explorer.exe"))]);
         assert_eq!(r.relay(raw(), Method::Post), Relayed::Done(Outcome::Posted));
@@ -350,5 +386,60 @@ mod tests {
         r.invalidate();
         r.relay(raw(), Method::Send);
         assert_eq!(f.lookups.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn once_one_message_of_a_sender_waits_add_modify_delete_stay_in_order() {
+        use std::collections::HashSet;
+        struct OrderSender {
+            waiting: Mutex<HashSet<usize>>,
+            log: Mutex<Vec<(bool, usize)>>,
+            discarded: Mutex<usize>,
+        }
+        struct SharedSender(std::sync::Arc<OrderSender>);
+        impl MsgSender for SharedSender {
+            fn send(&self, _target: isize, raw: Raw) -> Outcome {
+                self.0.log.lock().push((false, raw.lparam as usize));
+                Outcome::Delivered(1)
+            }
+            fn send_without_waiting(&self, _target: isize, raw: Raw) -> Outcome {
+                self.0.waiting.lock().insert(raw.wparam);
+                self.0.log.lock().push((true, raw.lparam as usize));
+                Outcome::Posted
+            }
+            fn is_from(&self, _target: isize, _raw: Raw) -> bool {
+                false
+            }
+            fn has_waiting_for(&self, raw: Raw) -> bool {
+                self.0.waiting.lock().contains(&raw.wparam)
+            }
+            fn discard_waiting(&self) {
+                self.0.waiting.lock().clear();
+                *self.0.discarded.lock() += 1;
+            }
+            fn post(&self, _target: isize, _raw: Raw) -> bool {
+                true
+            }
+        }
+        let sender = std::sync::Arc::new(OrderSender { waiting: Mutex::new(HashSet::new()), log: Mutex::new(Vec::new()), discarded: Mutex::new(0) });
+        let finder = FakeFinder { windows: Arc::new(PMutex::new(vec![win(200, 1234, Some("explorer.exe"))])), lookups: Arc::new(AtomicUsize::new(0)) };
+        let r = RelayCore::new(finder, SharedSender(sender.clone()), me());
+        // Resolve the initial target once so the discard check below measures `invalidate()` alone.
+        assert_eq!(r.target(), Some(200));
+        *sender.discarded.lock() = 0;
+        // First message (Add) arrives while a WaitScope is active -> waits.
+        {
+            let _nested = WaitScope::enter();
+            let _first = WaitScope::enter();
+            assert_eq!(r.relay(Raw { msg: 0x4A, wparam: 99, lparam: 1 }, Method::Send), Relayed::Done(Outcome::Posted));
+        }
+        // After the WaitScope ends, Modify (2) and Delete (3) from the SAME sender (99) must also wait in order,
+        // while a different sender (77) still goes synchronously.
+        assert_eq!(r.relay(Raw { msg: 0x4A, wparam: 99, lparam: 2 }, Method::Send), Relayed::Done(Outcome::Posted));
+        assert_eq!(r.relay(Raw { msg: 0x4A, wparam: 99, lparam: 3 }, Method::Send), Relayed::Done(Outcome::Posted));
+        assert_eq!(r.relay(Raw { msg: 0x4A, wparam: 77, lparam: 4 }, Method::Send), Relayed::Done(Outcome::Delivered(1)));
+        assert_eq!(*sender.log.lock(), vec![(true, 1), (true, 2), (true, 3), (false, 4)]);
+        r.invalidate();
+        assert_eq!(*sender.discarded.lock(), 1);
     }
 }

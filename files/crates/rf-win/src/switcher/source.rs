@@ -16,7 +16,7 @@ use std::time::Duration;
 use windows::Win32::Foundation::{HWND, LPARAM, RECT};
 use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumChildWindows, EnumWindows, GA_ROOTOWNER, GWL_EXSTYLE, GetAncestor, GetClassNameW, GetLastActivePopup, GetPropW, GetWindowLongPtrW, GetWindowRect,
+    EnumChildWindows, EnumWindows, FindWindowExW, GA_ROOTOWNER, GWL_EXSTYLE, GetAncestor, GetClassNameW, GetLastActivePopup, GetPropW, GetWindowLongPtrW, GetWindowRect,
     GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible, RemovePropW, SetPropW,
 };
 use windows::core::{BOOL, w};
@@ -139,6 +139,20 @@ pub fn gather() -> Vec<WindowFacts> {
     unsafe {
         let _ = EnumWindows(Some(each), LPARAM(&mut out as *mut Vec<WindowFacts> as isize));
     }
+    // Full-screen Microsoft Store (UWP) apps live in higher Z-order bands (`ZBID_IMMERSIVE_*`), which `EnumWindows`
+    // omits for a desktop-band process. `FindWindowExW` still finds their `ApplicationFrameWindow` frames.
+    let mut cur: Option<HWND> = None;
+    for _ in 0..4096 {
+        let Ok(next) = (unsafe { FindWindowExW(None, cur, w!("ApplicationFrameWindow"), None) }) else { break };
+        if next.0.is_null() {
+            break;
+        }
+        let raw = next.0 as isize;
+        if !out.iter().any(|w| w.hwnd == raw) {
+            out.push(facts_of(next));
+        }
+        cur = Some(next);
+    }
     out
 }
 
@@ -259,18 +273,36 @@ pub fn exe_of(pid: u32) -> Option<PathBuf> {
     crate::tasklist::exe_of(pid)
 }
 
-/// Whether `h` is on the current Windows virtual desktop (`false` if unknown, so launches do not jump to another desktop).
+/// Whether `h` is on the current Windows virtual desktop (`false` if unknown).
 pub fn is_on_current_virtual_desktop(h: isize) -> bool {
+    ask_desktop(h) == Ok(true)
+}
+
+/// Whether a folder opened from outside may go into the window `h`: it is on the desktop in front, so the launch does not jump to
+/// another one. When Windows' desktop service is missing (`REGDB_E_CLASSNOTREG`), only a visible window may be reused (a hidden
+/// window may belong to another desktop managed by the shell host, issue 6943).
+pub fn launch_may_use(h: isize) -> bool {
+    let visible = h != 0 && unsafe { windows::Win32::UI::WindowsAndMessaging::IsWindowVisible(hwnd(h)).as_bool() };
+    may_use(ask_desktop(h), visible)
+}
+
+/// Any other error is a window whose desktop is unknown, and that one is left alone. Pure.
+fn may_use(answer: Result<bool, windows::core::HRESULT>, visible: bool) -> bool {
+    answer.unwrap_or_else(|code| code == windows::Win32::Foundation::REGDB_E_CLASSNOTREG && visible)
+}
+
+fn ask_desktop(h: isize) -> Result<bool, windows::core::HRESULT> {
     use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance};
     use windows::Win32::UI::Shell::{IVirtualDesktopManager, VirtualDesktopManager};
     if h == 0 {
-        return false;
+        return Ok(false);
     }
     crate::shell::ensure_com();
-    let Ok(mgr) = (unsafe { CoCreateInstance::<_, IVirtualDesktopManager>(&VirtualDesktopManager, None, CLSCTX_ALL) }) else {
-        return false;
+    let ask = || unsafe {
+        let mgr: IVirtualDesktopManager = CoCreateInstance(&VirtualDesktopManager, None, CLSCTX_ALL)?;
+        mgr.IsWindowOnCurrentVirtualDesktop(hwnd(h))
     };
-    matches!(unsafe { mgr.IsWindowOnCurrentVirtualDesktop(hwnd(h)) }, Ok(b) if b.as_bool())
+    ask().map(|b| b.as_bool()).map_err(|e| e.code())
 }
 
 #[cfg(test)]
@@ -317,5 +349,15 @@ mod tests {
     #[test]
     fn zero_handle_is_not_on_current_virtual_desktop() {
         assert!(!is_on_current_virtual_desktop(0));
+        assert!(!launch_may_use(0));
+    }
+
+    #[test]
+    fn a_launch_uses_an_open_window_when_there_is_no_explorer_to_ask() {
+        use windows::Win32::Foundation::{E_FAIL, REGDB_E_CLASSNOTREG};
+        assert!(may_use(Err(REGDB_E_CLASSNOTREG), true));
+        assert!(!may_use(Err(REGDB_E_CLASSNOTREG), false), "a hidden window is never reused when desktop service is missing");
+        assert!(!may_use(Err(E_FAIL), true), "unknown stays unknown");
+        assert!(may_use(Ok(true), false) && !may_use(Ok(false), true));
     }
 }

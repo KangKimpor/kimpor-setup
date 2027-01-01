@@ -692,7 +692,7 @@ fn is_test_profile_for(
     norm(std::path::Path::new(rf_dir)) != norm(&default_dir)
 }
 
-fn is_test_profile() -> bool {
+pub(crate) fn is_test_profile() -> bool {
     let local = std::env::var_os("LOCALAPPDATA").or_else(|| dirs::data_local_dir().map(|d| d.into_os_string()));
     is_test_profile_for(
         std::env::var_os("KIMPORS_FILES_CONFIG_DIR").as_deref(),
@@ -1969,8 +1969,7 @@ pub(crate) fn activate_main_services(cx: &mut App) {
         return;
     }
     let s = cx.global::<settings::Settings>().clone();
-    log::info!("main services activated (catch_explorer_windows={})", s.catch_explorer_windows);
-    background::sync_explorer_catch(s.catch_explorer_windows);
+    log::info!("main services activated");
     if std::env::var_os("RUSTYFILES_CONFIG_DIR").is_none() || std::env::var_os("RUSTYFILES_STATE_API").is_some() {
         state_api::apply(s.state_api, cx);
     }
@@ -2389,6 +2388,25 @@ fn decode_file_uri_arg(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+/// Strips Explorer's `/e` / `/e,` switch so `/e,<folder>`, `/e, <folder>`, and `/e,/select,<file>` open in Files.
+fn explorer_e_arg(args: &[String]) -> Option<Vec<String>> {
+    let first = args.first()?;
+    let lower = first.to_ascii_lowercase();
+    if lower == "/e" || lower == "/e," || lower == "-e" || lower == "-e," {
+        return Some(args[1..].to_vec());
+    }
+    if lower.starts_with("/e,") || lower.starts_with("-e,") {
+        let rest = first[3..].trim().trim_matches('"').to_string();
+        let mut out = Vec::with_capacity(args.len());
+        if !rest.is_empty() {
+            out.push(rest);
+        }
+        out.extend(args[1..].iter().cloned());
+        return Some(out);
+    }
+    None
+}
+
 fn select_arg(args: &[String]) -> Option<String> {
     let clean = |s: &str| Some(decode_file_uri_arg(s.trim().trim_matches('"'))).filter(|s| !s.is_empty());
     let first = args.first()?;
@@ -2435,7 +2453,9 @@ mod fork_tests {
 #[cfg(test)]
 mod select_arg_tests {
     fn sel(args: &[&str]) -> Option<String> {
-        super::select_arg(&args.iter().map(|a| a.to_string()).collect::<Vec<_>>())
+        let raw: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+        let norm = super::explorer_e_arg(&raw).unwrap_or(raw);
+        super::select_arg(&norm)
     }
 
     #[test]
@@ -2451,6 +2471,19 @@ mod select_arg_tests {
         assert_eq!(sel(&["--select"]), None, "no path");
         assert_eq!(sel(&[r"C:\work"]), None, "a folder alone is not a selection");
         assert_eq!(sel(&[]), None);
+        // Normalized once via explorer_e_arg before calling select_arg.
+        assert_eq!(sel(&[r"/e,/select,C:\work\a b.txt"]), want);
+        assert_eq!(sel(&["/e,", r"/select,C:\work\a b.txt"]), want);
+        // select_arg itself does not strip /e a second time.
+        assert_eq!(super::select_arg(&["/e,".to_string(), r"/select,C:\work\a b.txt".to_string()]), None);
+        assert_eq!(
+            super::explorer_e_arg(&[r"/e,C:\work".to_string()]),
+            Some(vec![r"C:\work".to_string()])
+        );
+        assert_eq!(
+            super::explorer_e_arg(&["/e,".to_string(), r"C:\work".to_string()]),
+            Some(vec![r"C:\work".to_string()])
+        );
     }
 }
 
@@ -2692,6 +2725,12 @@ pub fn main() {
         update_splash::run();
         return;
     }
+    // started by the shell guard on fallback to finish a half-done start-up list: no window, no Dock, no tray
+    #[cfg(windows)]
+    if std::env::args().nth(1).as_deref() == Some(shell::startup::FINISH_ARG) {
+        shell::startup::finish_startup_only();
+        return;
+    }
     // The start at sign-in: the dock first, before anything of the app's own is prepared (see `dock::control::start_early`). One
     // line in the log says how long after Explorer this process came, so that a slow sign-in can be read from the log afterwards.
     // Not for a test copy that runs beside the real app.
@@ -2758,8 +2797,12 @@ pub fn main() {
         // which mode it runs in: found by looking at the shell window (read-only); only logged for now
         shell::note_host_start(&std::env::args().skip(1).collect::<Vec<_>>());
     }
-    let arg = std::env::args()
-        .nth(1)
+    // Normalize Explorer's `/e` / `/e,` switch ONCE up front so every consumer (arg, first_taken, select_arg, more_folders)
+    // sees the same argument list and `/e, C:\Work` never opens twice with tab reuse off.
+    let raw_args = std::env::args().skip(1).collect::<Vec<_>>();
+    let effective_args = explorer_e_arg(&raw_args).unwrap_or(raw_args);
+    let arg = effective_args
+        .first()
         .map(|a| decode_file_uri_arg(a.trim().trim_matches('"')))
         .filter(|a| !a.is_empty());
     let arg = arg.filter(|_| !open_look_settings && pick.is_none() && !bar_preview && !quick_search && !dock && !no_window && !background_start && !snip_only);
@@ -2774,13 +2817,14 @@ pub fn main() {
     // Win+E starting a fresh process opens where File Explorer is set to open (This PC or Home).
     let arg = if win_e { Some(workspace::win_e_place().to_string()) } else { arg };
     // several folders on the command line (issue 125): a first one that is gone (moved, renamed) is passed over, not handed to Explorer
-    // with its error, and the first one that is there opens instead; `first_taken` is how many arguments that used up
-    let mut first_taken = 1;
+    // with its error, and the first one that is there opens instead; `first_taken` is how many arguments that used up (0-based into effective_args)
+    let mut first_taken = 0usize;
     let arg = match arg {
-        Some(a) if std::env::args().nth(2).is_some() && !a.starts_with("::") && !a.to_ascii_lowercase().starts_with("shell:") && !a.starts_with("/") && !a.starts_with('-') && !std::path::Path::new(&a).exists() => {
-            let later = std::env::args()
+        Some(a) if effective_args.len() > 1 && !a.starts_with("::") && !a.to_ascii_lowercase().starts_with("shell:") && !a.starts_with("/") && !a.starts_with('-') && !std::path::Path::new(&a).exists() => {
+            let later = effective_args
+                .iter()
                 .enumerate()
-                .skip(2)
+                .skip(1)
                 .map(|(i, x)| (i, decode_file_uri_arg(x.trim().trim_matches('"'))))
                 .find(|(_, x)| !x.is_empty() && !x.starts_with("--") && is_dir_bounded(PathBuf::from(x), std::time::Duration::from_secs(2)) == Some(true));
             match later {
@@ -2797,10 +2841,9 @@ pub fn main() {
     // Explorer's `/select,<file>`: its folder, with the file selected
     // (callers also write `/select, <file>`: the path then comes as the next argument)
     // (and `--select <file>`, issue 848: the same for scripts and agents that do not know Explorer's form)
-    let all_args = std::env::args().skip(1).collect::<Vec<_>>();
-    let dashed_select = all_args.first().is_some_and(|a| a.eq_ignore_ascii_case("--select") || a.to_ascii_lowercase().starts_with("--select="));
+    let dashed_select = effective_args.first().is_some_and(|a| a.eq_ignore_ascii_case("--select") || a.to_ascii_lowercase().starts_with("--select="));
     let mut select = {
-        select_arg(&all_args)
+        select_arg(&effective_args)
             // bounded like the folder check below: an offline share must not hold the window
             .filter(|file| {
                 PathBuf::from(file)
@@ -2810,7 +2853,7 @@ pub fn main() {
     };
     if dashed_select && select.is_none() {
         // (not handed to Explorer, which knows no `--select`: the caller is told by the exit code)
-        log::warn!("--select: no such folder: {:?}", all_args.get(1..));
+        log::warn!("--select: no such folder: {:?}", effective_args.get(1..));
         std::process::exit(2);
     }
     if let Some(file) = &select {
@@ -2861,14 +2904,13 @@ pub fn main() {
             let archive = !cloud && !shell_namespace && archive_view::is_browsable(std::path::Path::new(&arg));
             if is_dir == Some(false) && !archive {
                 #[cfg(windows)]
-                {
+                if rf_win::shell_switch::explorer_is_shell() {
                     // Explorer opens folders through the verb we took over: what we just handed it may
                     // come straight back. Never ping-pong; a path is then shown here (with its error).
                     rf_win::handover::trace("main: not a folder for us (or a namespace we do not list): to Explorer unless it just came from there");
                     // A place of the shell (Control Panel, Fonts) goes through Explorer's own verb, which never comes back here
                     // (issue 2273: handed over as `explorer.exe ::{CLSID}`, it came back through our verb and the guard dropped it)
                     if rf_win::default_fm::is_shell_place(&arg) {
-                        rf_win::explorer_catch::quiet_for(std::time::Duration::from_secs(5));
                         if rf_win::default_fm::open_place_in_explorer(&arg) {
                             rf_win::handover::trace("main: a place of the shell, opened by Explorer's own verb; this process ends");
                             return;
@@ -2877,10 +2919,11 @@ pub fn main() {
                     if !rf_win::default_fm::forwarded_recently(&arg) {
                         rf_win::default_fm::note_forward(&arg);
                         rf_win::handover::trace("main: handed to Explorer, this process ends");
-                        rf_win::explorer_catch::quiet_for(std::time::Duration::from_secs(5));
                         let _ = std::process::Command::new("explorer.exe").arg(&arg).spawn();
                         return;
                     }
+                } else {
+                    log::info!("main: Explorer is not the shell; keeping {arg} in Kimpor's Files");
                 }
                 if shell_namespace {
                     return;
@@ -2980,7 +3023,8 @@ pub fn main() {
     // first (issue 125). Only plain folders that are there (one that is gone is passed over without a word), after a first argument that
     // was one too.
     let more_folders: Vec<String> = if matches!(start, Some(Location::Path(_))) && select.is_none() {
-        std::env::args()
+        effective_args
+            .iter()
             .skip(first_taken + 1)
             .map(|a| a.trim().trim_matches('"').to_string())
             .filter(|a| !a.is_empty() && !a.starts_with("--"))
