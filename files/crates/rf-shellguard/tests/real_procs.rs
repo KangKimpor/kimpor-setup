@@ -15,7 +15,7 @@ fn system32(name: &str) -> PathBuf {
 }
 
 fn launch(exe: PathBuf, args: &[&str], tag: &str) -> HostLaunch {
-    HostLaunch { exe, args: args.iter().map(|s| s.to_string()).collect(), ready_event: format!("Local\\rf-shellguard-test-ready-{}-{tag}", std::process::id()) }
+    HostLaunch { exe, args: args.iter().map(|s| s.to_string()).collect(), ready_event: format!("Local\\rf-shellguard-test-ready-{}-{tag}", std::process::id()), state_dir: None }
 }
 
 fn procs() -> RealProcesses {
@@ -25,7 +25,7 @@ fn procs() -> RealProcesses {
 #[test]
 fn the_exit_code_of_a_host_comes_back_with_its_pid() {
     let mut p = procs();
-    let pid = p.spawn_host(&launch(system32("cmd.exe"), &["/c", "exit 3"], "exit")).unwrap();
+    let pid = p.spawn_host(&launch(system32("cmd.exe"), &["/c", "exit 3"], "exit")).unwrap().pid;
     assert_eq!(p.wait(0, Some(15_000)), Wait::HostExited { pid, code: 3 });
     // The host is gone: waiting again only times out.
     assert_eq!(p.wait(0, Some(50)), Wait::Timeout);
@@ -34,7 +34,7 @@ fn the_exit_code_of_a_host_comes_back_with_its_pid() {
 #[test]
 fn a_running_host_times_out_is_not_hung_and_can_be_killed() {
     let mut p = procs();
-    let pid = p.spawn_host(&launch(system32("PING.EXE"), &["-n", "20", "127.0.0.1"], "kill")).unwrap();
+    let pid = p.spawn_host(&launch(system32("PING.EXE"), &["-n", "20", "127.0.0.1"], "kill")).unwrap().pid;
     assert_eq!(p.wait(0, Some(200)), Wait::Timeout);
     assert!(!p.host_hung(), "a console program has no window to hang");
     assert_eq!(p.wait_pid(pid, 0, Some(100)), PidWait::Timeout, "alive");
@@ -128,7 +128,7 @@ fn an_adopted_host_with_the_right_image_is_ended() {
     // Without adoption, kill_host does not reach a process this one did not start.
     p.kill_host();
     assert!(orphan.try_wait().unwrap().is_none(), "not adopted: untouched");
-    p.adopt_host(orphan.id(), &system32("PING.EXE"));
+    p.adopt_host(orphan.id(), rf_shellguard::win::tbwin::process_start_time(orphan.id()), &system32("PING.EXE"));
     p.kill_host();
     assert!(orphan.try_wait().unwrap().is_some(), "adopted and ended");
 }
@@ -138,7 +138,7 @@ fn an_adopted_process_running_some_other_program_is_left_alone() {
     // A process id can be reused: the id from the state file now belongs to another program.
     let mut other = spawn_ping();
     let mut p = procs();
-    p.adopt_host(other.id(), &system32("cmd.exe"));
+    p.adopt_host(other.id(), rf_shellguard::win::tbwin::process_start_time(other.id()), &system32("cmd.exe"));
     p.kill_host();
     assert!(other.try_wait().unwrap().is_none(), "wrong image: not ended");
     let _ = other.kill();
@@ -148,11 +148,11 @@ fn an_adopted_process_running_some_other_program_is_left_alone() {
 #[test]
 fn adopting_this_process_or_a_dead_id_ends_nothing() {
     let mut p = procs();
-    p.adopt_host(std::process::id(), &std::env::current_exe().unwrap());
+    p.adopt_host(std::process::id(), rf_shellguard::win::tbwin::process_start_time(std::process::id()), &std::env::current_exe().unwrap());
     p.kill_host(); // would end the test run if it were honoured
-    p.adopt_host(0xFFFF_FF00, &system32("PING.EXE"));
+    p.adopt_host(0xFFFF_FF00, Some(1), &system32("PING.EXE"));
     p.kill_host();
-    p.adopt_host(0, &system32("PING.EXE"));
+    p.adopt_host(0, Some(1), &system32("PING.EXE"));
     p.kill_host();
 }
 

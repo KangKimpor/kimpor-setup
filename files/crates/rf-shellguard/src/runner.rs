@@ -11,9 +11,6 @@ pub struct RunConfig {
     pub launch: HostLaunch,
     /// `--panic` on the command line.
     pub panic: bool,
-    /// Where the host keeps the list of the windows its virtual desktops have hidden (`None`: there are no such windows to look for).
-    /// A host that is gone cannot show them again, so the guard does, before it starts another host and before it falls back to Explorer.
-    pub hidden_windows_in: Option<std::path::PathBuf>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -70,6 +67,11 @@ struct Runner<'s, 'a> {
     cfg: &'s RunConfig,
     /// The state file was unreadable when the guard started, so a restore is assumed pending until one has run.
     start_corrupt: bool,
+    /// A host is not known to have ended: one from before this guard that nobody looked at yet, or one that would not go. The windows it
+    /// has hidden are its own business while this is true.
+    host_still_alive: bool,
+    /// Explorer's start was prepared (`Processes::hand_over_startup`): the guard may try that start twice.
+    startup_handed_over: bool,
     exit_code: i32,
     log: &'s mut dyn FnMut(&str),
 }
@@ -95,16 +97,45 @@ impl Runner<'_, '_> {
     /// The host is gone (or was ended): its process id must not stay in the file for a later `--panic` to act on.
     fn forget_host(&mut self) {
         self.update(|f| {
-            let had = f.host_pid().is_some();
+            let had = f.host_pid().is_some() || f.host_start().is_some();
             f.set_host_pid(None);
+            f.set_host_start(None);
             had
         });
     }
 
-    /// Shows the windows again that a host which is gone had hidden for its virtual desktops. Nothing to do (and no time) without a list.
-    fn show_hidden_windows(&mut self) {
-        if let Some(dir) = &self.cfg.hidden_windows_in {
-            crate::vdesk_journal::recover(dir, self.log);
+    /// H1: confirm any recorded previous host is dead before starting another host.
+    fn ensure_old_host_ended(&mut self) -> bool {
+        let f = self.sys.store.load();
+        let Some(pid) = f.host_pid() else {
+            self.host_still_alive = false;
+            return true;
+        };
+        let start = f.host_start();
+        match self.sys.procs.confirm_host_ended(pid, start, &self.cfg.launch.exe) {
+            crate::sys::HostEnd::NotRunning | crate::sys::HostEnd::Ended => {
+                self.host_still_alive = false;
+                self.forget_host();
+                true
+            }
+            crate::sys::HostEnd::StillAlive => {
+                self.host_still_alive = true;
+                (self.log)(&format!("vdesk: recorded host pid {pid} may still be alive"));
+                false
+            }
+        }
+    }
+
+    /// Asks for every window a dead host left hidden, without waiting, so that `StartExplorer` is never delayed.
+    fn queue_hidden_windows(&mut self) {
+        if !self.host_still_alive {
+            self.sys.hidden.queue(self.log);
+        }
+    }
+
+    fn finish_hidden_windows(&mut self) {
+        if !self.host_still_alive {
+            self.sys.hidden.finish(self.log);
         }
     }
 
@@ -115,12 +146,19 @@ impl Runner<'_, '_> {
         let ok = match action {
             Action::ClaimIdentity => self.sys.session.create_shell_ready_event().map_err(|e| (self.log)(&format!("ShellReadyEvent: {e}"))).is_ok(),
             Action::StartHost => {
-                self.show_hidden_windows();
+                // H1: never start a second host while the first may still live!
+                if !self.ensure_old_host_ended() {
+                    return Some(Event::HostSpawnFailed);
+                }
+                self.queue_hidden_windows();
+                self.finish_hidden_windows();
                 return Some(match self.sys.procs.spawn_host(&self.cfg.launch) {
-                    Ok(pid) => {
-                        // So that `--panic` can end this host even if this guard is gone by then.
+                    Ok(crate::sys::Spawned { pid, start }) => {
+                        self.host_still_alive = false;
+                        // So that `--panic` (and Rule 7) can identify and end this exact host later.
                         self.update(|f| {
                             f.set_host_pid(Some(pid));
+                            f.set_host_start(start);
                             true
                         });
                         Event::HostStarted { pid }
@@ -147,13 +185,18 @@ impl Runner<'_, '_> {
                 }
             },
             Action::KillHost => {
-                self.sys.procs.kill_host();
-                self.forget_host();
+                let ended = self.sys.procs.kill_host();
+                if !ended && self.sys.store.load().host_pid().is_none() {
+                    self.host_still_alive = true;
+                    (self.log)("the host could not be confirmed ended");
+                } else {
+                    let _ = self.ensure_old_host_ended();
+                }
                 true
             }
             Action::RestoreWorkAreas => {
-                // (every way back to Explorer comes through here, after the host has ended)
-                self.show_hidden_windows();
+                // Rule 8: queue all shows now (without waiting), so StartExplorer is never held up.
+                self.queue_hidden_windows();
                 // Read fresh: the rectangles are the host's, written after this guard started.
                 let saved = self.sys.store.load().original_work_areas();
                 let r = self.sys.workarea.restore(&saved);
@@ -180,25 +223,25 @@ impl Runner<'_, '_> {
             },
             Action::ProbeExplorer => self.sys.procs.explorer_shell_up(0),
             Action::StartExplorer => {
-                // Keep markers set on a half-done list (spawning --finish-startup without waiting); clear only created markers if nothing started.
-                if let Some(dir) = &self.cfg.hidden_windows_in {
-                    match crate::win::procs::handle_startup_on_explorer_fallback(dir, &self.cfg.launch.exe) {
-                        crate::win::procs::FallbackStartupAction::ClearCreatedMarkers => {
-                            (self.log)("action: cleared created start-up markers so Explorer runs the start-up list");
-                        }
-                        crate::win::procs::FallbackStartupAction::FinishWithHost => {
-                            (self.log)("action: kept start-up markers and started --finish-startup to complete the list");
-                        }
-                        crate::win::procs::FallbackStartupAction::Nothing => {}
+                if !std::mem::replace(&mut self.startup_handed_over, true) {
+                    match self.sys.procs.hand_over_startup(&self.cfg.launch) {
+                        Ok(Some(line)) => (self.log)(&format!("action: {line}")),
+                        Ok(None) => {}
+                        Err(e) => (self.log)(&format!("the rest of the start-up programs could not be started: {e}")),
                     }
                 }
-                match self.sys.procs.start_explorer() {
+                let started = match self.sys.procs.start_explorer() {
                     Ok(()) => true,
                     Err(e) => {
                         (self.log)(&format!("explorer.exe did not start: {e}"));
                         false
                     }
+                };
+                // The windows are already asked for; waiting for them comes after Explorer, and never before its second try.
+                if started {
+                    self.finish_hidden_windows();
                 }
+                started
             }
             Action::WaitExplorerUp { ms } => self.sys.procs.explorer_shell_up(*ms),
             Action::SelfTest => self.sys.procs.host_self_test(&self.cfg.launch),
@@ -230,11 +273,19 @@ pub fn run_guard(sys: &mut Sys, cfg: &RunConfig, log: &mut dyn FnMut(&str)) -> R
         (log)(&format!("the escape chord could not be armed: {e}"));
     }
 
-    // --panic that found no guard to hand the job to: a host that outlived its guard is ended by the id the guard left.
-    if cfg.panic && !facts.panic_delegated && let Some(pid) = file.host_pid() {
-        sys.procs.adopt_host(pid, &cfg.launch.exe);
+    // --panic that found no guard to hand the job to: a host that outlived its guard is ended by pid AND start time (H2).
+    if cfg.panic && !facts.panic_delegated && let (Some(pid), Some(start)) = (file.host_pid(), file.host_start()) {
+        sys.procs.adopt_host(pid, Some(start), &cfg.launch.exe);
     }
-    let mut r = Runner { sys, cfg, start_corrupt: file.is_corrupt(), exit_code: 0, log };
+    let mut r = Runner {
+        sys,
+        cfg,
+        start_corrupt: file.is_corrupt(),
+        host_still_alive: file.host_pid().is_some(),
+        startup_handed_over: false,
+        exit_code: 0,
+        log,
+    };
     let mut state = State::new();
     let mut queue: VecDeque<Event> = VecDeque::from([Event::Boot(facts)]);
     loop {
@@ -249,6 +300,12 @@ pub fn run_guard(sys: &mut Sys, cfg: &RunConfig, log: &mut dyn FnMut(&str)) -> R
                 }
             }
             if state.is_done() {
+                // (a host that took longer to end than it was waited for: its windows are nobody's now)
+                // Only after a fall-back: every other end leaves what is running as it is (a second guard, above all).
+                if matches!(state.outcome(), Some(Outcome::FellBack(_))) && r.host_still_alive && r.sys.store.load().host_pid().is_some() && r.ensure_old_host_ended() {
+                    r.queue_hidden_windows();
+                }
+                r.finish_hidden_windows();
                 return RunReport { outcome: state.outcome(), exit_code: r.exit_code };
             }
         }

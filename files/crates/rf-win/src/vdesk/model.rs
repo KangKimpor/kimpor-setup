@@ -58,6 +58,8 @@ pub struct ClosePlan {
     pub closed: u64,
     pub moved_to: u64,
     pub moved_windows: Vec<isize>,
+    /// Windows moved onto the CURRENT desktop that are currently hidden and must be shown (owners before dialogs).
+    pub to_show: Vec<isize>,
     pub switch: Option<SwitchPlan>,
 }
 
@@ -240,8 +242,22 @@ impl DesktopModel {
         } else {
             None
         };
+        // Finding 12: when closing a non-current desktop whose windows move onto the CURRENT desktop,
+        // those hidden windows must be shown right away (owners before dialogs).
+        let mut to_show = Vec::new();
+        if switch.is_none() && neighbor == self.current {
+            for &h in &moved_windows {
+                if let Some(w) = self.windows.get(&h)
+                    && w.hidden_by_us
+                    && w.was_visible
+                {
+                    to_show.push(h);
+                }
+            }
+            self.sort_owners_first(&mut to_show);
+        }
         self.desktops.remove(idx);
-        Some(ClosePlan { closed: id, moved_to: neighbor, moved_windows, switch })
+        Some(ClosePlan { closed: id, moved_to: neighbor, moved_windows, to_show, switch })
     }
 
     /// Computes the root owner (cycle-safe) for a window given its immediate owner.
@@ -362,14 +378,44 @@ impl DesktopModel {
                 reshow_count: 0,
             },
         );
-        // Re-parent any existing windows that named `hwnd` as their owner.
-        let children: Vec<isize> = self.windows.values().filter(|w| w.owner == Some(hwnd)).map(|w| w.hwnd).collect();
-        for c in children {
-            if let Some(cw) = self.windows.get_mut(&c) {
-                cw.family = family;
+        // Recompute all families so out-of-order nested owners converge to their true root (M7).
+        self.recompute_families();
+        desktop
+    }
+
+    /// Recomputes every tracked window's root-owner family (cycle-safe, handles arbitrary order).
+    pub fn recompute_families(&mut self) {
+        let pairs: Vec<(isize, Option<isize>)> = self.windows.values().map(|w| (w.hwnd, w.owner)).collect();
+        let new_families: Vec<(isize, isize)> = pairs.into_iter().map(|(h, o)| (h, self.compute_family(h, o))).collect();
+        let mut unhideable_families = HashSet::new();
+        for (h, f) in &new_families {
+            if self.windows.get(h).is_some_and(|w| w.unhideable) {
+                unhideable_families.insert(*f);
             }
         }
-        desktop
+        for (h, f) in new_families {
+            if let Some(w) = self.windows.get_mut(&h) {
+                w.family = f;
+                if unhideable_families.contains(&f) {
+                    w.unhideable = true;
+                    if !w.hidden_by_us {
+                        w.desktop = None;
+                        w.pinned = false;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Takes over a window that a host before us has hidden and that could not be shown yet: it belongs to the current desktop, and
+    /// stays "hidden by us" until it is back.
+    pub fn adopt_hidden(&mut self, hwnd: isize, owner: Option<isize>, minimized: bool, topmost: bool) {
+        self.track_window(hwnd, owner, false, true, minimized, topmost);
+        let current = self.current;
+        if let Some(w) = self.windows.get_mut(&hwnd) {
+            w.desktop = Some(current);
+            w.hidden_by_us = true;
+        }
     }
 
     pub fn untrack_window(&mut self, hwnd: isize) -> Option<TrackedWindow> {
@@ -423,22 +469,35 @@ impl DesktopModel {
 
     /// Marks the **entire ownership family** of `hwnd` as unhideable and returns any members
     /// that were previously hidden by us (sorted owners-first) so the caller shows them right back.
+    /// H8: keeps `hidden_by_us` and `desktop` intact on still-hidden members until confirmed visible!
     pub fn mark_family_unhideable(&mut self, hwnd: isize) -> Vec<isize> {
         let family = self.windows.get(&hwnd).map(|w| w.family).unwrap_or(hwnd);
         let mut show_siblings = Vec::new();
         for w in self.windows.values_mut() {
             if w.family == family {
+                w.unhideable = true;
                 if w.hidden_by_us {
                     show_siblings.push(w.hwnd);
+                } else {
+                    w.desktop = None;
+                    w.pinned = false;
                 }
-                w.unhideable = true;
-                w.hidden_by_us = false;
-                w.desktop = None;
-                w.pinned = false;
             }
         }
         self.sort_owners_first(&mut show_siblings);
         show_siblings
+    }
+
+    /// Clears `desktop` and `pinned` once an unhideable window is confirmed visible.
+    pub fn finalize_unhideable_shown(&mut self, hwnd: isize) {
+        if let Some(w) = self.windows.get_mut(&hwnd) {
+            w.hidden_by_us = false;
+            w.was_visible = true;
+            if w.unhideable {
+                w.desktop = None;
+                w.pinned = false;
+            }
+        }
     }
 
     pub fn mark_hidden(&mut self, hwnd: isize, visible: bool, minimized: bool, topmost: bool) {
@@ -447,6 +506,13 @@ impl DesktopModel {
             w.was_visible = visible;
             w.was_minimized = minimized;
             w.topmost = topmost;
+        }
+    }
+
+    /// The window's own program has hidden it (closed to the tray, a dialog that is done).
+    pub fn note_app_hid(&mut self, hwnd: isize) {
+        if let Some(w) = self.windows.get_mut(&hwnd) {
+            w.was_visible = false;
         }
     }
 
@@ -742,5 +808,39 @@ mod tests {
         let plan2 = m.close_desktop(1).unwrap();
         assert_eq!(plan2.moved_to, d2);
         assert_eq!(m.desktop_of(10), Some(Some(d2)));
+    }
+
+    #[test]
+    fn finding_12_closing_non_current_desktop_shows_windows_moved_to_current() {
+        let mut m = DesktopModel::new();
+        let d2 = m.new_desktop(None);
+        m.track_window(10, None, false, true, false, false);
+        m.switch_to(d2);
+        m.track_window(20, None, false, true, false, false);
+        m.track_window(21, Some(20), false, true, false, false);
+        m.mark_hidden(20, true, false, false);
+        m.mark_hidden(21, true, false, false);
+
+        // Stay on Desktop 1, close Desktop 2: its windows move to Desktop 1 (current) and MUST be shown!
+        m.switch_to(1);
+        let plan = m.close_desktop(d2).unwrap();
+        assert!(plan.switch.is_none());
+        assert_eq!(plan.moved_to, 1);
+        assert_eq!(plan.to_show, vec![20, 21], "owner before dialog");
+    }
+
+    #[test]
+    fn m7_out_of_order_nested_owners_converge_to_one_family() {
+        let mut m = DesktopModel::new();
+        // Child (3) discovered first, then middle (2), then root (1): all must share root family 1.
+        m.track_window(3, Some(2), false, true, false, false);
+        m.track_window(2, Some(1), false, true, false, false);
+        m.track_window(1, None, false, true, false, false);
+        assert_eq!(m.family_members(3), vec![1, 2, 3]);
+        assert_eq!(m.family_members(1), vec![1, 2, 3]);
+        m.mark_family_unhideable(3);
+        assert!(m.is_on_all_desktops(1));
+        assert!(m.is_on_all_desktops(2));
+        assert!(m.is_on_all_desktops(3));
     }
 }

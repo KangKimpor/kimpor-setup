@@ -32,6 +32,26 @@ pub struct HostLaunch {
     /// Name of the event the host signals when its desktop is usable. The guard creates it and hands the name over
     /// in the environment variable `RUSTYFILES_SHELL_READY_EVENT`.
     pub ready_event: String,
+    /// Settings/state folder passed to the host via `--state-dir` (M10: never `KIMPORS_FILES_CONFIG_DIR`).
+    pub state_dir: Option<PathBuf>,
+}
+
+/// Result of checking/ending a previously recorded host process (Rule 7).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HostEnd {
+    /// No matching process is running.
+    NotRunning,
+    /// Matched process was ended and its exit was confirmed.
+    Ended,
+    /// Matched process could not be confirmed dead within the wait limit.
+    StillAlive,
+}
+
+/// A host that was just started. The start time is read from the handle of the new process, not by its id.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Spawned {
+    pub pid: u32,
+    pub start: Option<u64>,
 }
 
 /// What ended a wait.
@@ -52,8 +72,8 @@ pub enum PidWait {
 }
 
 pub trait Processes {
-    /// Creates the ready event, then starts the host. Returns its process id.
-    fn spawn_host(&mut self, launch: &HostLaunch) -> Result<u32, String>;
+    /// Creates the ready event, then starts the host.
+    fn spawn_host(&mut self, launch: &HostLaunch) -> Result<Spawned, String>;
     /// Waits for the host to exit or become ready, for `extra` (a waitable handle, 0 for none) or for the timeout.
     fn wait(&mut self, extra: isize, timeout_ms: Option<Millis>) -> Wait;
     /// Waits for any process id (the beside-guard watches a host it did not start). Process id 0 with no
@@ -66,11 +86,23 @@ pub trait Processes {
     }
     /// Does a top-level window of the running host not answer?
     fn host_hung(&mut self) -> bool;
-    fn kill_host(&mut self);
+    /// Ends the host started or adopted here. False only when there is one and its end could not be confirmed.
+    fn kill_host(&mut self) -> bool;
+    /// Confirms that the recorded host process is ended, and ends it if need be: only a process with this `pid`, this `start` time
+    /// and this `image`. Without a recorded start time nothing is ended, because the id may belong to another copy of the program by
+    /// now. Unknown state (access denied, unreadable image or start time) returns [`HostEnd::StillAlive`].
+    fn confirm_host_ended(&mut self, _pid: u32, _start: Option<u64>, _image: &Path) -> HostEnd {
+        HostEnd::NotRunning
+    }
     /// A host that this process did not start but the state file says is still running (`--panic` after its guard
-    /// died or hung): `kill_host` ends it, but only if the process with this id really runs `image`, because a
-    /// process id can be reused. Without a call to this, `kill_host` ends only a host this process started.
-    fn adopt_host(&mut self, pid: u32, image: &Path);
+    /// died or hung): `kill_host` ends it, but only if the process with this id really runs `image` and started at
+    /// `start`, because a process id can be reused.
+    fn adopt_host(&mut self, pid: u32, start: Option<u64>, image: &Path);
+    /// Explorer is about to take over: the session's start-up programs the host did not get to are left to Explorer, or finished by a
+    /// Files started for only that. `Ok(Some(line))`: what was done, for the log.
+    fn hand_over_startup(&mut self, _launch: &HostLaunch) -> Result<Option<&'static str>, String> {
+        Ok(None)
+    }
     /// The host binary exists and answers `--check`.
     fn host_self_test(&mut self, launch: &HostLaunch) -> bool;
     /// `explorer.exe` by its full path, never through PATH or App Paths.
@@ -142,6 +174,14 @@ pub trait HostLink {
     fn confirm_ready(&mut self) -> Result<(), String>;
 }
 
+/// The windows a dead host left hidden on its virtual desktops (`vdesk_journal`).
+pub trait HiddenWindows {
+    /// Asks for all of them to be shown, without waiting.
+    fn queue(&mut self, log: &mut dyn FnMut(&str));
+    /// Waits for what [`HiddenWindows::queue`] asked for (bounded) and takes the marks off the windows that are there.
+    fn finish(&mut self, log: &mut dyn FnMut(&str));
+}
+
 pub trait StateStore {
     fn load(&mut self) -> ShellStateFile;
     fn save(&mut self, file: &ShellStateFile) -> Result<(), String>;
@@ -161,6 +201,7 @@ pub struct Sys<'a> {
     pub session: &'a mut dyn Session,
     pub workarea: &'a mut dyn WorkAreas,
     pub taskbar: &'a mut dyn TaskbarVisibility,
+    pub hidden: &'a mut dyn HiddenWindows,
     pub store: &'a mut dyn StateStore,
     pub ui: &'a mut dyn Ui,
 }

@@ -2773,7 +2773,13 @@ pub fn main() {
     let desktop_preview = std::env::args().nth(1).as_deref() == Some(shell::desktop::args::ARG);
     // `--switcher-preview`: our window switcher, shown once (see shell::switcher); also treated like the bar preview below
     let switcher_preview = std::env::args().nth(1).as_deref() == Some(shell::switcher::ARG);
-    let bar_preview = desktop_preview || switcher_preview || std::env::args().nth(1).as_deref() == Some("--bar-preview");
+    let task_view_preview = std::env::args().nth(1).as_deref() == Some(shell::task_view::ARG);
+    // M11: refuse `--task-view-preview` without its own settings folder BEFORE starting anything else.
+    if task_view_preview && std::env::var_os("KIMPORS_FILES_CONFIG_DIR").is_none_or(|s| s.is_empty()) {
+        eprintln!("--task-view-preview requires KIMPORS_FILES_CONFIG_DIR");
+        return;
+    }
+    let bar_preview = desktop_preview || switcher_preview || task_view_preview || std::env::args().nth(1).as_deref() == Some("--bar-preview");
     // `--quick-search`: the quick search window, as its hotkey opens it (a shortcut of the
     // user's own can run this)
     let quick_search = std::env::args().nth(1).as_deref() == Some(quick_search::LAUNCH_ARG);
@@ -2950,10 +2956,10 @@ pub fn main() {
     // (nor from a portable copy while the installed one is there: those registrations are the installed copy's, discussion 1208)
     let portable_beside_installed = rf_win::portable::data_dir().is_some()
         && std::env::var_os("LOCALAPPDATA").is_some_and(|d| std::path::Path::new(&d).join(r"rustyfiles\current\rustyfiles.exe").is_file());
-    let registers = pick.is_none() && !dock && !switcher_preview && std::env::var_os("RUSTYFILES_CONFIG_DIR").is_none() && !portable_beside_installed;
+    let registers = pick.is_none() && !dock && !bar_preview && std::env::var_os("RUSTYFILES_CONFIG_DIR").is_none() && !portable_beside_installed;
     let dialog_follow = pick.is_none()
         && !dock
-        && !switcher_preview
+        && !bar_preview
         && !is_test_profile()
         && std::env::var_os("RUSTYFILES_MULTI_INSTANCE").is_none()
         && !portable_beside_installed;
@@ -3288,6 +3294,12 @@ pub fn main() {
                     cx.quit();
                 }
             }
+            None if task_view_preview => {
+                let args: Vec<String> = std::env::args().skip(2).collect();
+                if !shell::task_view::open_cli_preview(&args, cx) {
+                    cx.quit();
+                }
+            }
             None if bar_preview => taskbar_preview::open(cx),
             // the dock: three islands, no main window
             None if dock => dock::run(dock_messages.take(), cx),
@@ -3451,7 +3463,7 @@ pub fn main() {
         cx.on_app_quit(|cx| cx.background_spawn(async { hyperdrive::shutdown() })).detach();
         cx.on_window_closed(move |cx, id| {
             workspace::save_closed_placement(id, cx);
-            last_window::settle(cx, switcher_preview);
+            last_window::settle(cx, switcher_preview || task_view_preview);
         })
         .detach();
         cx.activate(true);

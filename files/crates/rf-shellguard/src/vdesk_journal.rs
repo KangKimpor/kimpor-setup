@@ -1,494 +1,497 @@
-//! `vdesk.json`: shared virtual-desktop journal and recovery (std + `crate::json` + `windows` only).
+//! Window-mark recovery for virtual desktops (`std` + `windows` only; no file journal).
 //!
-//! # File format and location
+//! # Design
 //!
-//! Path: `<state_dir>/vdesk.json` (same folder as `shell-state.json`).
-//! ```json
-//! {
-//!   "version": 1,
-//!   "current": 1,
-//!   "desktops": [{ "id": 1, "name": "Desktop 1" }],
-//!   "hidden": [{
-//!     "hwnd": 12345,
-//!     "pid": 6789,
-//!     "start": 133800000000000000,
-//!     "session_id": 1,
-//!     "class": "Notepad",
-//!     "marker": 987654321012345,
-//!     "minimized": false,
-//!     "topmost": false,
-//!     "depth": 0
-//!   }]
-//! }
-//! ```
+//! The mark on the window itself (`SetPropW` with [`MARKER_PROP`], value = desktop id >= 1) is the
+//! single source of truth. It lives and dies with the HWND in kernel memory — no file to corrupt,
+//! truncate, race on, or go stale; no handle-reuse or pid/start matching needed.
 //!
-//! Every write goes to `vdesk.json.tmp` in the same folder, calls `sync_all()` to flush to disk,
-//! and atomically renames over `vdesk.json`. Entries are written **before** hiding any window.
-//!
-//! # Recovery
-//!
-//! Call [`recover`] from host startup, clean shutdown, panic hook, and `rustyfiles-shellguard.exe`
-//! (before relaunching the host or starting Explorer). It is bounded to [`RECOVER_BUDGET`] (3 s),
-//! never panics, verifies `hwnd + pid + start + session_id + class + marker` on every handle,
-//! shows owners before dialogs, checks `IsWindowVisible` after a bounded wait and once more after
-//! [`LATE_HIDE_DELAY`] for late async hides, removes only confirmed-visible or gone/mismatched
-//! entries, and keeps unresolved entries in the journal.
+//! Recovery is always the same small, idempotent function for the guard, host start, host stop,
+//! and panic hook:
+//! 1. `EnumWindows` for every window carrying [`MARKER_PROP`].
+//! 2. Sort owners before their dialogs (`depth` ascending).
+//! 3. Queue `ShowWindowAsync(hwnd, if min { SW_SHOWMINNOACTIVE } else { SW_SHOWNA })` for every
+//!    marked window (even if currently visible, catching an in-flight `SW_HIDE` from a dead host),
+//!    with no waiting in between.
+//! 4. Wait for all queued windows together up to one shared deadline, then **always** perform a
+//!    final re-check after [`LATE_HIDE_DELAY`] (never skipped even if another window used the wait
+//!    budget) and re-queue any window that hid late.
+//! 5. Remove [`MARKER_PROP`] only from a window confirmed **visible** on the final check.
 
 use std::ffi::c_void;
-use std::io::{self, Write};
-use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use crate::json::Json;
-
-pub const FILE_NAME: &str = "vdesk.json";
-pub const VERSION: u64 = 1;
-/// Window property set on every window before hiding; recovery requires an exact match.
+/// Fixed window property name set before hiding a window (value = desktop id >= 1).
 pub const MARKER_PROP: &str = "Kimpors.VdeskMarker";
-/// Safety cap so a corrupt file cannot exhaust memory.
-pub const MAX_BYTES: u64 = 512 * 1024;
-/// Total wall-clock budget for [`recover`].
+/// Shared wall-clock budget for waiting on queued shows before the final late-hide re-check.
 pub const RECOVER_BUDGET: Duration = Duration::from_secs(3);
-/// Delay before the second pass to catch asynchronous hides that landed late.
+/// Always waited once after queued shows settle so late asynchronous hides are caught and re-shown.
 pub const LATE_HIDE_DELAY: Duration = Duration::from_millis(150);
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SavedDesktop {
-    pub id: u64,
-    pub name: String,
-}
-
-/// One window currently hidden by our host. Every identity field + the window-property marker must
-/// match before recovery ever calls `ShowWindowAsync` on this handle.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct HiddenEntry {
+/// One window carrying [`MARKER_PROP`] on the calling thread's desktop.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MarkedWindow {
     pub hwnd: isize,
-    pub pid: u32,
-    pub start: u64,
-    pub session_id: u32,
-    pub class: String,
-    pub marker: u64,
-    pub minimized: bool,
-    pub topmost: bool,
+    pub mark: u64,
     /// Owner depth (0 = root owner, 1+ = owned popup/dialog). Recovery shows lower depth first.
     pub depth: u32,
+    pub visible: bool,
+    pub minimized: bool,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Journal {
-    pub version: u64,
-    pub current: u64,
-    pub desktops: Vec<SavedDesktop>,
-    pub hidden: Vec<HiddenEntry>,
-}
-
-impl Default for Journal {
-    fn default() -> Self {
-        Self {
-            version: VERSION,
-            current: 1,
-            desktops: vec![SavedDesktop { id: 1, name: "Desktop 1".to_string() }],
-            hidden: Vec::new(),
-        }
-    }
-}
-
-/// Summary returned by [`recover`].
+/// Summary returned by [`recover`] and [`finish_shows`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Recovered {
-    /// Windows confirmed visible again (marker cleared, removed from journal).
+    /// Windows confirmed visible after the final late-hide check (mark removed).
     pub shown: usize,
-    /// Entries dropped because the window is gone or its identity/marker no longer matched.
-    pub forgotten: usize,
-    /// Entries still hidden or unconfirmed (kept in `vdesk.json` for the next recovery pass).
+    /// Marked windows that could not be queued or confirmed visible (mark kept for retry).
     pub unresolved: usize,
 }
 
-/// Live window facts read without sending messages to the target window.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct LiveIdentity {
-    pub pid: u32,
-    pub start: u64,
-    pub session_id: u32,
-    pub class: String,
-    pub marker: Option<u64>,
+/// Abstraction over Win32 window queries/shows so recovery rules are tested with fakes.
+pub trait RecoveryOps {
+    fn marked_windows(&mut self) -> Vec<MarkedWindow>;
+    fn is_visible(&mut self, hwnd: isize) -> bool;
+    fn is_minimized(&mut self, hwnd: isize) -> bool;
+    /// Still carries [`MARKER_PROP`] right now (avoids touching a window whose mark is gone).
+    fn has_mark(&mut self, hwnd: isize) -> bool;
+    /// Queues `ShowWindowAsync` without waiting. Never hides.
+    fn queue_show(&mut self, hwnd: isize, minimized: bool) -> bool;
+    /// Removes [`MARKER_PROP`] only if the window is currently visible.
+    fn clear_marker(&mut self, hwnd: isize);
+    fn sleep(&mut self, d: Duration);
+    fn now(&self) -> Instant;
 }
 
-pub fn path_in(dir: &Path) -> PathBuf {
-    dir.join(FILE_NAME)
+/// State carried between [`queue_shows`] and [`finish_shows`] so the guard can launch Explorer
+/// between queueing and waiting.
+pub struct QueuedRecovery {
+    queued: Vec<MarkedWindow>,
+    failed: usize,
 }
 
-/// Generates a non-zero random marker for `SetPropW`.
-pub fn new_marker() -> u64 {
-    use std::collections::hash_map::RandomState;
-    use std::hash::{BuildHasher, Hasher};
-    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-    let mut h = RandomState::new().build_hasher();
-    h.write_u64(COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
-    h.write_u32(std::process::id());
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(1);
-    h.write_u128(nanos);
-    let v = h.finish();
-    if v == 0 { 1 } else { v }
+impl QueuedRecovery {
+    pub fn empty() -> Self {
+        Self { queued: Vec::new(), failed: 0 }
+    }
 }
 
-impl Journal {
-    pub fn from_json_str(text: &str) -> Result<Journal, String> {
-        let doc = Json::parse(text.trim_start_matches('\u{feff}'))?;
-        if !doc.is_obj() {
-            return Err("vdesk.json is not an object".into());
-        }
-        let version = doc.get("version").and_then(Json::as_u64).unwrap_or(VERSION);
-        let current = doc.get("current").and_then(Json::as_u64).unwrap_or(1);
-        let mut desktops = Vec::new();
-        if let Some(arr) = doc.get("desktops").and_then(Json::as_arr) {
-            for item in arr {
-                let Some(id) = item.get("id").and_then(Json::as_u64) else { continue };
-                let name = item.get("name").and_then(Json::as_str).unwrap_or("").to_string();
-                if id != 0 {
-                    desktops.push(SavedDesktop { id, name });
-                }
-            }
-        }
-        if desktops.is_empty() {
-            desktops.push(SavedDesktop { id: 1, name: "Desktop 1".to_string() });
-        }
-        let mut hidden = Vec::new();
-        if let Some(arr) = doc.get("hidden").and_then(Json::as_arr) {
-            for item in arr {
-                let Some(hwnd) = item.get("hwnd").and_then(Json::as_i64) else { continue };
-                let Some(pid) = item.get("pid").and_then(Json::as_u64).and_then(|v| u32::try_from(v).ok()) else { continue };
-                let start = item.get("start").and_then(Json::as_u64).unwrap_or(0);
-                let session_id = item.get("session_id").and_then(Json::as_u64).and_then(|v| u32::try_from(v).ok()).unwrap_or(0);
-                let class = item.get("class").and_then(Json::as_str).unwrap_or("").to_string();
-                let marker = item.get("marker").and_then(Json::as_u64).unwrap_or(0);
-                let minimized = item.get("minimized").and_then(Json::as_bool).unwrap_or(false);
-                let topmost = item.get("topmost").and_then(Json::as_bool).unwrap_or(false);
-                let depth = item.get("depth").and_then(Json::as_u64).and_then(|v| u32::try_from(v).ok()).unwrap_or(0);
-                if hwnd != 0 && pid != 0 {
-                    hidden.push(HiddenEntry { hwnd: hwnd as isize, pid, start, session_id, class, marker, minimized, topmost, depth });
-                }
-            }
-        }
-        Ok(Journal { version, current, desktops, hidden })
-    }
-
-    pub fn to_json(&self) -> Json {
-        let desktops = self
-            .desktops
-            .iter()
-            .map(|d| Json::Obj(vec![("id".into(), Json::num(d.id)), ("name".into(), Json::Str(d.name.clone()))]))
-            .collect();
-        let hidden = self
-            .hidden
-            .iter()
-            .map(|e| {
-                Json::Obj(vec![
-                    ("hwnd".into(), Json::Num(e.hwnd.to_string())),
-                    ("pid".into(), Json::num(u64::from(e.pid))),
-                    ("start".into(), Json::num(e.start)),
-                    ("session_id".into(), Json::num(u64::from(e.session_id))),
-                    ("class".into(), Json::Str(e.class.clone())),
-                    ("marker".into(), Json::num(e.marker)),
-                    ("minimized".into(), Json::Bool(e.minimized)),
-                    ("topmost".into(), Json::Bool(e.topmost)),
-                    ("depth".into(), Json::num(u64::from(e.depth))),
-                ])
-            })
-            .collect();
-        Json::Obj(vec![
-            ("version".into(), Json::num(self.version)),
-            ("current".into(), Json::num(self.current)),
-            ("desktops".into(), Json::Arr(desktops)),
-            ("hidden".into(), Json::Arr(hidden)),
-        ])
-    }
-
-    pub fn load(path: &Path) -> Journal {
-        let Ok(meta) = std::fs::metadata(path) else { return Journal::default() };
-        if meta.len() > MAX_BYTES {
-            return Journal::default();
-        }
-        let Ok(bytes) = std::fs::read(path) else { return Journal::default() };
-        let Ok(text) = String::from_utf8(bytes) else { return Journal::default() };
-        Journal::from_json_str(&text).unwrap_or_default()
-    }
-
-    /// Writes atomically and flushes (`sync_all`) to disk before renaming over `path`.
-    pub fn save(&self, path: &Path) -> io::Result<()> {
-        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-            std::fs::create_dir_all(parent)?;
-        }
-        let mut tmp_name = path.as_os_str().to_owned();
-        tmp_name.push(".tmp");
-        let tmp = PathBuf::from(tmp_name);
-        let text = self.to_json().to_pretty();
-        let res = (|| -> io::Result<()> {
-            let mut f = std::fs::File::create(&tmp)?;
-            f.write_all(text.as_bytes())?;
-            f.sync_all()?;
-            drop(f);
-            std::fs::rename(&tmp, path)
-        })();
-        if res.is_err() {
-            let _ = std::fs::remove_file(&tmp);
-        }
-        res
-    }
-
-    pub fn record_hidden(&mut self, entry: HiddenEntry) {
-        if let Some(existing) = self.hidden.iter_mut().find(|e| e.hwnd == entry.hwnd) {
-            *existing = entry;
+/// Phase 1 (pure over [`RecoveryOps`]): queues shows for every marked window (owners before
+/// dialogs) with no waiting in between, including windows that still look visible right now.
+pub fn queue_shows_with(ops: &mut impl RecoveryOps) -> (Vec<MarkedWindow>, usize) {
+    let mut list = ops.marked_windows();
+    list.sort_by_key(|w| (w.depth, w.hwnd));
+    let mut queued = Vec::new();
+    let mut failed = 0usize;
+    for w in list {
+        let min = w.minimized || ops.is_minimized(w.hwnd);
+        if ops.queue_show(w.hwnd, min) {
+            queued.push(w);
         } else {
-            self.hidden.push(entry);
+            failed += 1;
+        }
+    }
+    (queued, failed)
+}
+
+/// Phase 2 (pure over [`RecoveryOps`]): waits together up to `budget`, **always** runs one final
+/// check after [`LATE_HIDE_DELAY`] (re-queueing any late hide), and removes [`MARKER_PROP`] only
+/// from windows confirmed visible on that final check.
+pub fn finish_shows_with(
+    queued: Vec<MarkedWindow>,
+    failed: usize,
+    budget: Duration,
+    ops: &mut impl RecoveryOps,
+) -> Recovered {
+    if queued.is_empty() {
+        return Recovered { shown: 0, unresolved: failed };
+    }
+    let deadline = ops.now() + budget;
+    let mut pending = queued;
+    let mut settled = Vec::new();
+
+    // Common deadline wait across all queued windows at once (hung ones never block healthy ones).
+    while !pending.is_empty() {
+        let mut next = Vec::new();
+        for w in pending {
+            if !ops.has_mark(w.hwnd) {
+                continue;
+            }
+            if ops.is_visible(w.hwnd) {
+                settled.push(w);
+            } else {
+                next.push(w);
+            }
+        }
+        pending = next;
+        if pending.is_empty() || ops.now() >= deadline {
+            break;
+        }
+        let left = deadline.saturating_duration_since(ops.now());
+        ops.sleep(Duration::from_millis(25).min(left));
+    }
+
+    // Always re-check after LATE_HIDE_DELAY, even if other windows exhausted `budget`.
+    ops.sleep(LATE_HIDE_DELAY);
+    let mut check_all = settled;
+    check_all.extend(pending);
+
+    let mut to_clear = Vec::new();
+    let mut late = Vec::new();
+    let mut unresolved = failed;
+    for w in check_all {
+        if !ops.has_mark(w.hwnd) {
+            continue;
+        }
+        if ops.is_visible(w.hwnd) {
+            to_clear.push(w);
+        } else {
+            let min = w.minimized || ops.is_minimized(w.hwnd);
+            if ops.queue_show(w.hwnd, min) {
+                late.push(w);
+            } else {
+                unresolved += 1;
+            }
         }
     }
 
-    pub fn remove_hidden(&mut self, hwnd: isize) {
-        self.hidden.retain(|e| e.hwnd != hwnd);
+    // Brief follow-up wait for any late hides that just got re-queued.
+    if !late.is_empty() {
+        let late_end = ops.now() + Duration::from_millis(200);
+        while !late.is_empty() {
+            let mut next = Vec::new();
+            for w in late {
+                if !ops.has_mark(w.hwnd) {
+                    continue;
+                }
+                if ops.is_visible(w.hwnd) {
+                    to_clear.push(w);
+                } else {
+                    next.push(w);
+                }
+            }
+            late = next;
+            if late.is_empty() || ops.now() >= late_end {
+                break;
+            }
+            let left = late_end.saturating_duration_since(ops.now());
+            ops.sleep(Duration::from_millis(25).min(left));
+        }
     }
+
+    // Remove the mark ONLY from windows that are still visible right now.
+    let mut shown = 0usize;
+    for w in to_clear {
+        if !ops.has_mark(w.hwnd) {
+            continue;
+        }
+        if ops.is_visible(w.hwnd) {
+            ops.clear_marker(w.hwnd);
+            shown += 1;
+        } else {
+            unresolved += 1;
+        }
+    }
+    unresolved += late.len();
+    Recovered { shown, unresolved }
 }
 
-pub fn parse_hidden(text: &str) -> Result<Vec<HiddenEntry>, String> {
-    Journal::from_json_str(text).map(|j| j.hidden)
+/// Real Win32 recovery ops. THE single `ShowWindowAsync(` call site in `rf-shellguard`.
+struct Win32Recovery;
+
+fn owner_depth(hwnd: isize) -> u32 {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::{GW_OWNER, GetWindow};
+    let mut cur = HWND(hwnd as *mut c_void);
+    let mut depth = 0u32;
+    while depth < 16 {
+        let owner = unsafe { GetWindow(cur, GW_OWNER) }.unwrap_or_default();
+        if owner.0.is_null() || owner == cur {
+            break;
+        }
+        depth += 1;
+        cur = owner;
+    }
+    depth
 }
 
-pub fn load_hidden(path: &Path) -> Vec<HiddenEntry> {
-    Journal::load(path).hidden
+fn read_mark(hwnd: isize) -> Option<u64> {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::GetPropW;
+    use windows::core::w;
+    let v = unsafe { GetPropW(HWND(hwnd as *mut c_void), w!("Kimpors.VdeskMarker")) };
+    (!v.0.is_null()).then_some(v.0 as usize as u64)
 }
 
-/// Replaces `hidden` atomically while preserving `desktops`, `current`, and `version`.
-pub fn save_hidden(path: &Path, kept: &[HiddenEntry]) -> io::Result<()> {
-    let mut j = Journal::load(path);
-    j.hidden = kept.to_vec();
-    j.save(path)
-}
+fn enum_marked_win32() -> Vec<MarkedWindow> {
+    use windows::Win32::Foundation::{HWND, LPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::{EnumWindows, IsIconic, IsWindowVisible};
+    use windows::core::BOOL;
 
-/// Returns `true` only when every identity field AND the window-property marker match.
-pub fn matches(e: &HiddenEntry, live: &LiveIdentity) -> bool {
-    e.marker != 0
-        && !e.class.is_empty()
-        && e.start != 0
-        && live.pid == e.pid
-        && live.start == e.start
-        && live.session_id == e.session_id
-        && live.class == e.class
-        && live.marker == Some(e.marker)
-}
+    unsafe extern "system" fn cb(hwnd: HWND, lp: LPARAM) -> BOOL {
+        let raw = hwnd.0 as isize;
+        if let Some(mark) = read_mark(raw) {
+            let out = unsafe { &mut *(lp.0 as *mut Vec<MarkedWindow>) };
+            let visible = unsafe { IsWindowVisible(hwnd).as_bool() };
+            let minimized = unsafe { IsIconic(hwnd).as_bool() };
+            out.push(MarkedWindow { hwnd: raw, mark, depth: owner_depth(raw), visible, minimized });
+        }
+        BOOL(1)
+    }
 
-/// Filters and sorts matching entries **owners before dialogs** (`depth` ascending).
-pub fn plan_show(entries: &[HiddenEntry], mut identity: impl FnMut(isize) -> Option<LiveIdentity>) -> Vec<HiddenEntry> {
     let mut out = Vec::new();
-    for e in entries {
-        let Some(live) = identity(e.hwnd) else { continue };
-        if matches(e, &live) {
-            out.push(e.clone());
-        }
+    unsafe {
+        let _ = EnumWindows(Some(cb), LPARAM(&mut out as *mut Vec<MarkedWindow> as isize));
     }
-    out.sort_by_key(|e| (e.depth, e.hwnd));
     out
 }
 
-fn live_identity(hwnd: isize) -> Option<LiveIdentity> {
-    use windows::Win32::Foundation::HWND;
-    use windows::Win32::System::RemoteDesktop::ProcessIdToSessionId;
-    use windows::Win32::UI::WindowsAndMessaging::{GetClassNameW, GetPropW, GetWindowThreadProcessId, IsWindow};
-    use windows::core::w;
-    if hwnd == 0 {
-        return None;
+impl RecoveryOps for Win32Recovery {
+    fn marked_windows(&mut self) -> Vec<MarkedWindow> {
+        enum_marked_win32()
     }
-    let h = HWND(hwnd as *mut c_void);
-    // SAFETY: read-only queries; never sends a message to the target window.
-    unsafe {
-        if !IsWindow(Some(h)).as_bool() {
-            return None;
-        }
-        let mut pid = 0u32;
-        GetWindowThreadProcessId(h, Some(&mut pid));
-        if pid == 0 {
-            return None;
-        }
-        let start = crate::win::tbwin::process_start_time(pid).unwrap_or(0);
-        let mut session_id = 0u32;
-        let _ = ProcessIdToSessionId(pid, &mut session_id);
-        let mut buf = [0u16; 128];
-        let n = GetClassNameW(h, &mut buf);
-        let class = String::from_utf16_lossy(&buf[..n.max(0) as usize]);
-        let prop = GetPropW(h, w!("Kimpors.VdeskMarker"));
-        let marker = if prop.0.is_null() { None } else { Some(prop.0 as usize as u64) };
-        Some(LiveIdentity { pid, start, session_id, class, marker })
+
+    fn is_visible(&mut self, hwnd: isize) -> bool {
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::UI::WindowsAndMessaging::IsWindowVisible;
+        unsafe { IsWindowVisible(HWND(hwnd as *mut c_void)).as_bool() }
     }
-}
 
-fn wait_visible_bounded(hwnd: isize, deadline: Instant) -> bool {
-    use windows::Win32::Foundation::HWND;
-    use windows::Win32::UI::WindowsAndMessaging::{IsWindow, IsWindowVisible};
-    let h = HWND(hwnd as *mut c_void);
-    for _ in 0..12 {
-        unsafe {
-            if !IsWindow(Some(h)).as_bool() {
-                return false;
-            }
-            if IsWindowVisible(h).as_bool() {
-                return true;
-            }
-        }
-        if Instant::now() >= deadline {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(25));
+    fn is_minimized(&mut self, hwnd: isize) -> bool {
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::UI::WindowsAndMessaging::IsIconic;
+        unsafe { IsIconic(HWND(hwnd as *mut c_void)).as_bool() }
     }
-    unsafe { IsWindowVisible(h).as_bool() }
-}
 
-fn recover_pass(entries: &[HiddenEntry], deadline: Instant) -> (Recovered, Vec<HiddenEntry>) {
-    use windows::Win32::Foundation::HWND;
-    use windows::Win32::UI::WindowsAndMessaging::{IsIconic, IsWindow, RemovePropW, SW_SHOWMINNOACTIVE, SW_SHOWNA, ShowWindowAsync};
-    use windows::core::w;
+    fn has_mark(&mut self, hwnd: isize) -> bool {
+        read_mark(hwnd).is_some()
+    }
 
-    let mut ordered = entries.to_vec();
-    ordered.sort_by_key(|e| (e.depth, e.hwnd));
-
-    let mut stats = Recovered::default();
-    let mut unresolved = Vec::new();
-    for e in ordered {
-        let Some(live) = live_identity(e.hwnd) else {
-            stats.forgotten += 1;
-            continue;
-        };
-        if !matches(&e, &live) {
-            stats.forgotten += 1;
-            continue;
-        }
-        let h = HWND(e.hwnd as *mut c_void);
-        if unsafe { windows::Win32::UI::WindowsAndMessaging::IsWindowVisible(h).as_bool() } {
-            unsafe {
-                let _ = RemovePropW(h, w!("Kimpors.VdeskMarker"));
-            }
-            stats.shown += 1;
-            continue;
-        }
-        if Instant::now() >= deadline {
-            unresolved.push(e);
-            continue;
-        }
-        let min = e.minimized || unsafe { IsIconic(h).as_bool() };
+    fn queue_show(&mut self, hwnd: isize, min: bool) -> bool {
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::UI::WindowsAndMessaging::{SW_SHOWMINNOACTIVE, SW_SHOWNA, ShowWindowAsync};
         let cmd = if min { SW_SHOWMINNOACTIVE } else { SW_SHOWNA };
-        if unsafe { ShowWindowAsync(h, cmd).as_bool() } && wait_visible_bounded(e.hwnd, deadline) {
-            unsafe {
+        unsafe { ShowWindowAsync(HWND(hwnd as *mut c_void), cmd).as_bool() }
+    }
+
+    fn clear_marker(&mut self, hwnd: isize) {
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::UI::WindowsAndMessaging::{IsWindowVisible, RemovePropW};
+        use windows::core::w;
+        let h = HWND(hwnd as *mut c_void);
+        unsafe {
+            if IsWindowVisible(h).as_bool() {
                 let _ = RemovePropW(h, w!("Kimpors.VdeskMarker"));
             }
-            stats.shown += 1;
-        } else if unsafe { IsWindow(Some(h)).as_bool() } {
-            unresolved.push(e);
-        } else {
-            stats.forgotten += 1;
         }
     }
-    stats.unresolved = unresolved.len();
-    (stats, unresolved)
+
+    fn sleep(&mut self, d: Duration) {
+        std::thread::sleep(d);
+    }
+
+    fn now(&self) -> Instant {
+        Instant::now()
+    }
 }
 
-/// Public recovery entry point for `rustyfiles-shellguard.exe` (and host start/shutdown/panic).
-///
-/// Bounded to [`RECOVER_BUDGET`] (~3 s), never panics, restores matching windows (owners before
-/// dialogs), checks again after [`LATE_HIDE_DELAY`] for late async hides, and keeps unresolved
-/// entries in `<state_dir>/vdesk.json`.
-pub fn recover(state_dir: &Path, log: &mut dyn FnMut(&str)) -> Recovered {
-    let deadline = Instant::now() + RECOVER_BUDGET;
-    let path = path_in(state_dir);
-    let mut journal = Journal::load(&path);
-    if journal.hidden.is_empty() {
+/// Lists `(hwnd, mark)` for every marked window on the calling thread's desktop.
+pub fn list_marked() -> Vec<(isize, u64)> {
+    enum_marked_win32().into_iter().map(|w| (w.hwnd, w.mark)).collect()
+}
+
+/// Phase 1: queues shows for all marked windows (owners before dialogs) without waiting.
+pub fn queue_shows(log: &mut dyn FnMut(&str)) -> QueuedRecovery {
+    let mut ops = Win32Recovery;
+    let (queued, failed) = queue_shows_with(&mut ops);
+    if !queued.is_empty() || failed > 0 {
+        log(&format!("vdesk: queued {} window(s), failed {failed}", queued.len()));
+    }
+    QueuedRecovery { queued, failed }
+}
+
+/// Phase 2: waits up to `budget`, always re-checks after [`LATE_HIDE_DELAY`], and removes marks
+/// only from visible windows.
+pub fn finish_shows(q: QueuedRecovery, budget: Duration, log: &mut dyn FnMut(&str)) -> Recovered {
+    if q.queued.is_empty() && q.failed == 0 {
         return Recovered::default();
     }
-    let (mut stats, mut unresolved) = recover_pass(&journal.hidden, deadline);
-    if !unresolved.is_empty() && Instant::now() + LATE_HIDE_DELAY < deadline {
-        std::thread::sleep(LATE_HIDE_DELAY);
-        let (stats2, unresolved2) = recover_pass(&unresolved, deadline);
-        stats.shown += stats2.shown;
-        stats.forgotten += stats2.forgotten;
-        unresolved = unresolved2;
-        stats.unresolved = unresolved.len();
-    }
-    journal.hidden = unresolved;
-    if let Err(e) = journal.save(&path) {
-        log(&format!("vdesk: could not update {}: {e}", path.display()));
-    }
-    if stats.shown > 0 || stats.forgotten > 0 || stats.unresolved > 0 {
-        log(&format!("vdesk: recovered {} window(s), forgot {}, unresolved {}", stats.shown, stats.forgotten, stats.unresolved));
+    let mut ops = Win32Recovery;
+    let stats = finish_shows_with(q.queued, q.failed, budget, &mut ops);
+    if stats.shown > 0 || stats.unresolved > 0 {
+        log(&format!("vdesk: recovered {} window(s), unresolved {}", stats.shown, stats.unresolved));
     }
     stats
+}
+
+/// [`crate::sys::HiddenWindows`] over the real windows.
+#[derive(Default)]
+pub struct RealHidden {
+    queued: Option<QueuedRecovery>,
+}
+
+impl crate::sys::HiddenWindows for RealHidden {
+    fn queue(&mut self, log: &mut dyn FnMut(&str)) {
+        self.queued = Some(queue_shows(log));
+    }
+
+    fn finish(&mut self, log: &mut dyn FnMut(&str)) {
+        if let Some(q) = self.queued.take() {
+            finish_shows(q, RECOVER_BUDGET, log);
+        }
+    }
+}
+
+/// Public recovery entry point (guard, host start, host stop, panic hook).
+/// Bounded (~3.35 s max), idempotent, safe to run twice or concurrently, never panics.
+pub fn recover(log: &mut dyn FnMut(&str)) -> Recovered {
+    let q = queue_shows(log);
+    finish_shows(q, RECOVER_BUDGET, log)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::{HashMap, HashSet};
 
-    #[test]
-    fn round_trips_full_journal_and_verifies_marker_session_class_and_order() {
-        let mut j = Journal::default();
-        j.desktops.push(SavedDesktop { id: 2, name: "Work".into() });
-        j.current = 2;
-        j.record_hidden(HiddenEntry { hwnd: 20, pid: 10, start: 100, session_id: 1, class: "#32770".into(), marker: 55, minimized: false, topmost: false, depth: 1 });
-        j.record_hidden(HiddenEntry { hwnd: 10, pid: 10, start: 100, session_id: 1, class: "App".into(), marker: 44, minimized: true, topmost: true, depth: 0 });
-        j.record_hidden(HiddenEntry { hwnd: 30, pid: 10, start: 100, session_id: 1, class: "App".into(), marker: 66, minimized: false, topmost: false, depth: 0 });
-        j.record_hidden(HiddenEntry { hwnd: 40, pid: 10, start: 100, session_id: 1, class: "App".into(), marker: 77, minimized: false, topmost: false, depth: 0 });
+    struct FakeOps {
+        marks: HashMap<isize, (u64, u32)>,
+        vis: HashSet<isize>,
+        min: HashSet<isize>,
+        refuse_show: HashSet<isize>,
+        hung: HashSet<isize>,
+        late_hide: Option<isize>,
+        calls: Vec<String>,
+        now: Instant,
+        slept_late: bool,
+    }
 
-        let text = j.to_json().to_pretty();
-        let loaded = Journal::from_json_str(&text).unwrap();
-        assert_eq!(loaded, j);
+    impl FakeOps {
+        fn new() -> Self {
+            Self {
+                marks: HashMap::new(),
+                vis: HashSet::new(),
+                min: HashSet::new(),
+                refuse_show: HashSet::new(),
+                hung: HashSet::new(),
+                late_hide: None,
+                calls: Vec::new(),
+                now: Instant::now(),
+                slept_late: false,
+            }
+        }
+    }
 
-        let to_show = plan_show(&loaded.hidden, |h| match h {
-            10 => Some(LiveIdentity { pid: 10, start: 100, session_id: 1, class: "App".into(), marker: Some(44) }),
-            20 => Some(LiveIdentity { pid: 10, start: 100, session_id: 1, class: "#32770".into(), marker: Some(55) }),
-            30 => Some(LiveIdentity { pid: 10, start: 100, session_id: 1, class: "App".into(), marker: Some(999) }), // marker mismatch
-            40 => Some(LiveIdentity { pid: 10, start: 100, session_id: 2, class: "App".into(), marker: Some(77) }), // session mismatch
-            _ => None,
-        });
-        assert_eq!(to_show.iter().map(|e| e.hwnd).collect::<Vec<_>>(), vec![10, 20], "owner before dialog; mismatches dropped");
+    impl RecoveryOps for FakeOps {
+        fn marked_windows(&mut self) -> Vec<MarkedWindow> {
+            self.marks
+                .iter()
+                .map(|(&hwnd, &(mark, depth))| MarkedWindow {
+                    hwnd,
+                    mark,
+                    depth,
+                    visible: self.vis.contains(&hwnd),
+                    minimized: self.min.contains(&hwnd),
+                })
+                .collect()
+        }
+        fn is_visible(&mut self, h: isize) -> bool {
+            self.vis.contains(&h)
+        }
+        fn is_minimized(&mut self, h: isize) -> bool {
+            self.min.contains(&h)
+        }
+        fn has_mark(&mut self, h: isize) -> bool {
+            self.marks.contains_key(&h)
+        }
+        fn queue_show(&mut self, h: isize, min: bool) -> bool {
+            self.calls.push(format!("show:{h}:min={min}"));
+            if self.refuse_show.contains(&h) {
+                return false;
+            }
+            if !self.hung.contains(&h) {
+                self.vis.insert(h);
+            }
+            true
+        }
+        fn clear_marker(&mut self, h: isize) {
+            self.calls.push(format!("clear:{h}"));
+            self.marks.remove(&h);
+        }
+        fn sleep(&mut self, d: Duration) {
+            self.now += d;
+            if d == LATE_HIDE_DELAY && !self.slept_late {
+                self.slept_late = true;
+                if let Some(target) = self.late_hide.take() {
+                    self.vis.remove(&target);
+                }
+            }
+        }
+        fn now(&self) -> Instant {
+            self.now
+        }
     }
 
     #[test]
-    fn save_and_load_preserve_desktops_and_unresolved_entries() {
-        let dir = std::env::temp_dir().join(format!("rf-sg-vdesk-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = path_in(&dir);
+    fn queues_owners_before_dialogs_and_even_when_visible() {
+        let mut ops = FakeOps::new();
+        ops.marks.insert(20, (2, 1)); // dialog
+        ops.marks.insert(10, (2, 0)); // owner
+        ops.vis.insert(10); // already visible (in-flight hide possible!)
+        ops.min.insert(20);
 
-        let mut j = Journal::default();
-        j.desktops.push(SavedDesktop { id: 2, name: "Code".into() });
-        j.current = 2;
-        j.record_hidden(HiddenEntry { hwnd: 10, pid: 20, start: 30, session_id: 1, class: "App".into(), marker: 99, minimized: false, topmost: false, depth: 0 });
-        j.save(&path).unwrap();
-        assert!(!dir.join("vdesk.json.tmp").exists());
-        assert_eq!(Journal::load(&path), j);
+        let (queued, failed) = queue_shows_with(&mut ops);
+        assert_eq!(failed, 0);
+        assert_eq!(queued.iter().map(|w| w.hwnd).collect::<Vec<_>>(), vec![10, 20]);
+        assert_eq!(ops.calls, vec!["show:10:min=false", "show:20:min=true"]);
 
-        save_hidden(&path, &[]).unwrap();
-        assert!(load_hidden(&path).is_empty());
-        let after = Journal::load(&path);
-        assert_eq!(after.current, 2);
-        assert_eq!(after.desktops.len(), 2);
-        let _ = std::fs::remove_dir_all(&dir);
+        let stats = finish_shows_with(queued, failed, RECOVER_BUDGET, &mut ops);
+        assert_eq!(stats, Recovered { shown: 2, unresolved: 0 });
+        assert!(ops.marks.is_empty());
     }
 
     #[test]
-    fn recover_on_missing_or_empty_journal_returns_zero_without_panicking() {
-        let dir = std::env::temp_dir().join(format!("rf-sg-vdesk-empty-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        let mut logs = Vec::new();
-        assert_eq!(recover(&dir, &mut |s| logs.push(s.to_string())), Recovered::default());
-        assert!(logs.is_empty());
+    fn hung_windows_never_block_healthy_ones_and_late_hide_is_always_checked() {
+        let mut ops = FakeOps::new();
+        for i in 1..=10 {
+            ops.marks.insert(i, (2, 0));
+            ops.hung.insert(i);
+        }
+        ops.marks.insert(99, (2, 0));
+        ops.late_hide = Some(99);
+
+        let (queued, failed) = queue_shows_with(&mut ops);
+        assert_eq!(queued.len(), 11);
+        let stats = finish_shows_with(queued, failed, RECOVER_BUDGET, &mut ops);
+        assert_eq!(stats, Recovered { shown: 1, unresolved: 10 });
+        assert!(!ops.marks.contains_key(&99), "healthy late-hidden window recovered and unmarked");
+        assert_eq!(ops.marks.len(), 10, "hung windows keep their marks for later retry");
+        assert_eq!(ops.calls.iter().filter(|c| *c == "show:99:min=false").count(), 2);
     }
 
     #[test]
-    fn markers_are_nonzero_and_distinct() {
-        let a = new_marker();
-        let b = new_marker();
-        assert_ne!(a, 0);
-        assert_ne!(b, 0);
-        assert_ne!(a, b);
+    fn refused_show_keeps_mark_and_two_recoveries_are_idempotent() {
+        let mut ops = FakeOps::new();
+        ops.marks.insert(1, (2, 0));
+        ops.marks.insert(2, (2, 0));
+        ops.refuse_show.insert(1);
+
+        let (q1, f1) = queue_shows_with(&mut ops);
+        let s1 = finish_shows_with(q1, f1, RECOVER_BUDGET, &mut ops);
+        assert_eq!(s1, Recovered { shown: 1, unresolved: 1 });
+        assert!(ops.marks.contains_key(&1), "refused window keeps mark");
+        assert!(!ops.marks.contains_key(&2));
+
+        // Second recovery after refusal clears does no harm and recovers window 1.
+        ops.refuse_show.clear();
+        let (q2, f2) = queue_shows_with(&mut ops);
+        let s2 = finish_shows_with(q2, f2, RECOVER_BUDGET, &mut ops);
+        assert_eq!(s2, Recovered { shown: 1, unresolved: 0 });
+        assert!(ops.marks.is_empty());
+
+        // Third recovery on clean state is a no-op.
+        let (q3, f3) = queue_shows_with(&mut ops);
+        let s3 = finish_shows_with(q3, f3, RECOVER_BUDGET, &mut ops);
+        assert_eq!(s3, Recovered { shown: 0, unresolved: 0 });
     }
 }

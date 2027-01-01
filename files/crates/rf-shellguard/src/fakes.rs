@@ -11,7 +11,7 @@ use std::rc::Rc;
 
 use crate::machine::{Message, Millis};
 use crate::statefile::{ShellStateFile, WorkAreaRec};
-use crate::sys::{Clock, Hotkey, HostLaunch, HostLink, PidWait, Processes, Registry, Session, StateStore, Sys, TaskbarVisibility, Ui, Wait, WorkAreas};
+use crate::sys::{Clock, HiddenWindows, Hotkey, HostLaunch, HostLink, PidWait, Processes, Registry, Session, Spawned, StateStore, Sys, TaskbarVisibility, Ui, Wait, WorkAreas};
 use crate::tbfakes::{Desktop, set_visible};
 use crate::tbmodel::{self, HideRecord};
 
@@ -76,6 +76,12 @@ pub struct ScriptProcs {
     pub last_pid: u32,
     /// Start times by process id, for `start_time`.
     pub start_times: Vec<(u32, u64)>,
+    /// Override returned by `confirm_host_ended` (Rule 7 tests).
+    pub confirm_end: crate::sys::HostEnd,
+    /// What `kill_host` answers.
+    pub kill_ends: bool,
+    /// What `hand_over_startup` answers.
+    pub startup: Result<Option<&'static str>, String>,
     rec: Rec,
     clock: Rc<Cell<Millis>>,
 }
@@ -93,6 +99,9 @@ impl ScriptProcs {
             explorer_is_shell: false,
             last_pid: 100,
             start_times: Vec::new(),
+            confirm_end: crate::sys::HostEnd::Ended,
+            kill_ends: true,
+            startup: Ok(None),
             rec,
             clock,
         }
@@ -100,15 +109,16 @@ impl ScriptProcs {
 }
 
 impl Processes for ScriptProcs {
-    fn spawn_host(&mut self, launch: &HostLaunch) -> Result<u32, String> {
+    fn spawn_host(&mut self, launch: &HostLaunch) -> Result<Spawned, String> {
         self.rec.borrow_mut().push(format!("procs.spawn_host {}", launch.exe.display()));
-        match self.spawn.pop_front() {
-            Some(r) => r,
+        let pid = match self.spawn.pop_front() {
+            Some(r) => r?,
             None => {
                 self.last_pid += 1;
-                Ok(self.last_pid)
+                self.last_pid
             }
-        }
+        };
+        Ok(Spawned { pid, start: self.start_time(pid) })
     }
     fn wait(&mut self, _extra: isize, _timeout_ms: Option<Millis>) -> Wait {
         let (adv, w) = self.waits.pop_front().expect("test script ran out of waits");
@@ -135,11 +145,20 @@ impl Processes for ScriptProcs {
     fn host_hung(&mut self) -> bool {
         self.hung.pop_front().unwrap_or(false)
     }
-    fn kill_host(&mut self) {
+    fn kill_host(&mut self) -> bool {
         self.rec.borrow_mut().push("procs.kill_host".into());
+        self.kill_ends
     }
-    fn adopt_host(&mut self, pid: u32, _image: &std::path::Path) {
+    fn confirm_host_ended(&mut self, pid: u32, _start: Option<u64>, _image: &std::path::Path) -> crate::sys::HostEnd {
+        self.rec.borrow_mut().push(format!("procs.confirm_host_ended {pid}"));
+        self.confirm_end
+    }
+    fn adopt_host(&mut self, pid: u32, _start: Option<u64>, _image: &std::path::Path) {
         self.rec.borrow_mut().push(format!("procs.adopt_host {pid}"));
+    }
+    fn hand_over_startup(&mut self, _launch: &HostLaunch) -> Result<Option<&'static str>, String> {
+        self.rec.borrow_mut().push("procs.hand_over_startup".into());
+        self.startup.clone()
     }
     fn explorer_owns_shell_window(&mut self) -> bool {
         self.rec.borrow_mut().push("procs.explorer_owns_shell_window".into());
@@ -311,6 +330,26 @@ impl TaskbarVisibility for NullTaskbar {
     }
 }
 
+/// No window is touched; records the calls.
+pub struct NullHidden {
+    rec: Rec,
+}
+
+impl NullHidden {
+    pub fn new(rec: Rec) -> NullHidden {
+        NullHidden { rec }
+    }
+}
+
+impl HiddenWindows for NullHidden {
+    fn queue(&mut self, _log: &mut dyn FnMut(&str)) {
+        self.rec.borrow_mut().push("hidden.queue".into());
+    }
+    fn finish(&mut self, _log: &mut dyn FnMut(&str)) {
+        self.rec.borrow_mut().push("hidden.finish".into());
+    }
+}
+
 /// The host's two events, as a fake: records what the guard did with them.
 pub struct FakeLink {
     pub arm_ok: bool,
@@ -386,6 +425,7 @@ pub struct World {
     pub session: FakeSession,
     pub workarea: NullWorkAreas,
     pub taskbar: NullTaskbar,
+    pub hidden: NullHidden,
     pub store: MemStore,
     pub ui: FakeUi,
 }
@@ -403,6 +443,7 @@ impl World {
             session: FakeSession::new(rec.clone()),
             workarea: NullWorkAreas::new(rec.clone()),
             taskbar: NullTaskbar::new(rec.clone()),
+            hidden: NullHidden::new(rec.clone()),
             store: MemStore::new(ShellStateFile::empty()),
             ui: FakeUi::default(),
             rec,
@@ -419,6 +460,7 @@ impl World {
             session: &mut self.session,
             workarea: &mut self.workarea,
             taskbar: &mut self.taskbar,
+            hidden: &mut self.hidden,
             store: &mut self.store,
             ui: &mut self.ui,
         }

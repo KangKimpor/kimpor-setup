@@ -481,13 +481,6 @@ pub fn is_windows_start(described: &str) -> bool {
     d.contains("startmenuexperiencehost.exe") || d.contains("searchhost.exe")
 }
 
-/// Seam for the Task View worker to handle Win+Tab in shell mode.
-static TASK_VIEW_HANDLER: OnceLock<std::sync::Mutex<Option<Box<dyn Fn(&mut App) -> bool + Send + Sync>>>> = OnceLock::new();
-
-pub fn set_task_view_handler(f: impl Fn(&mut App) -> bool + Send + Sync + 'static) {
-    *TASK_VIEW_HANDLER.get_or_init(|| std::sync::Mutex::new(None)).lock().unwrap_or_else(|e| e.into_inner()) = Some(Box::new(f));
-}
-
 /// Maps a switcher chord effect to a managed-Dock key action (pure).
 pub fn managed_key_for_effect(effect: Effect) -> Option<rf_win::managed_proto::KeyAction> {
     use rf_win::managed_proto::KeyAction;
@@ -909,30 +902,6 @@ impl Render for StandaloneSysMenu {
     }
 }
 
-/// Virtual desktop chords (Win+Ctrl+D, +F4, +Left, +Right): seam for the Task View worker.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum VdeskChord {
-    NewDesktop,
-    CloseDesktop,
-    PrevDesktop,
-    NextDesktop,
-}
-
-static VDESK_HANDLER: OnceLock<std::sync::Mutex<Option<Box<dyn Fn(VdeskChord, &mut App) -> bool + Send + Sync>>>> = OnceLock::new();
-
-pub fn set_vdesk_chord_handler(f: impl Fn(VdeskChord, &mut App) -> bool + Send + Sync + 'static) {
-    *VDESK_HANDLER.get_or_init(|| std::sync::Mutex::new(None)).lock().unwrap_or_else(|e| e.into_inner()) = Some(Box::new(f));
-}
-
-pub fn dispatch_vdesk_chord(chord: VdeskChord, cx: &mut App) -> bool {
-    if let Some(m) = VDESK_HANDLER.get() {
-        if let Some(f) = m.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
-            return f(chord, cx);
-        }
-    }
-    false
-}
-
 struct GpuiActions<'a> {
     cx: &'a mut App,
     shared: Arc<Shared>,
@@ -1052,26 +1021,19 @@ impl Actions for GpuiActions<'_> {
     }
 
     fn open_task_view(&mut self) -> bool {
-        if let Some(m) = TASK_VIEW_HANDLER.get() {
-            if let Some(f) = m.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
-                if f(self.cx) {
-                    return true;
-                }
-            }
-        }
         crate::shell::task_view::toggle(self.cx)
     }
 
     fn new_desktop(&mut self) {
-        let _ = rf_win::vdesk::new_desktop_and_switch();
+        rf_win::vdesk::new_desktop_and_switch();
     }
 
     fn close_desktop(&mut self) {
-        let _ = rf_win::vdesk::close_current_desktop();
+        rf_win::vdesk::close_current_desktop();
     }
 
     fn switch_desktop(&mut self, delta: i32) {
-        let _ = rf_win::vdesk::switch_dir(delta);
+        rf_win::vdesk::switch_dir(delta);
     }
 
     fn snap_window(&mut self, action: rf_win::shellhost::snap::SnapAction) {

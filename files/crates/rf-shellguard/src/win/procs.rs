@@ -19,7 +19,7 @@ use windows::core::{BOOL, PCWSTR, PWSTR};
 
 use super::wide;
 use crate::machine::Millis;
-use crate::sys::{HostLaunch, PidWait, Processes, Wait};
+use crate::sys::{HostEnd, HostLaunch, PidWait, Processes, Spawned, Wait};
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
@@ -39,7 +39,7 @@ pub struct RealProcesses {
     explorer_child: Option<Child>,
     explorer_starts: u32,
     /// A host this process did not start (see `Processes::adopt_host`).
-    adopted: Option<(u32, PathBuf)>,
+    adopted: Option<(u32, Option<u64>, PathBuf)>,
     /// Hide the console of children (tests spawn console programs).
     no_window: bool,
 }
@@ -147,19 +147,68 @@ fn same_file(a: &Path, b: &Path) -> bool {
     }
 }
 
-/// Ends the process `pid` if, and only if, it runs `image`. True when it was ended.
-fn end_process_running(pid: u32, image: &Path) -> bool {
+/// Is it certain that `pid` is not `image` any more? Windows gives ids out again: after a restart the id in the state file can belong
+/// to a service that may not be opened, and taking that for our host would end every sign-in in Explorer. The list of processes names
+/// those as well. False when the list cannot be read.
+fn runs_another_program(pid: u32, image: &Path) -> bool {
+    use windows::Win32::System::RemoteDesktop::{WTS_CURRENT_SERVER_HANDLE, WTS_PROCESS_INFOW, WTSEnumerateProcessesW, WTSFreeMemory};
+    let Some(ours) = image.file_name().and_then(|n| n.to_str()) else { return false };
+    let mut list: *mut WTS_PROCESS_INFOW = std::ptr::null_mut();
+    let mut count = 0u32;
+    // SAFETY: the list is Windows' own, read within `count` entries and freed once.
+    unsafe {
+        if WTSEnumerateProcessesW(Some(WTS_CURRENT_SERVER_HANDLE), 0, 1, &mut list, &mut count).is_err() || list.is_null() {
+            return false;
+        }
+        let same = std::slice::from_raw_parts(list, count as usize)
+            .iter()
+            .any(|p| p.ProcessId == pid && (p.pProcessName.is_null() || p.pProcessName.to_string().map_or(true, |n| n.eq_ignore_ascii_case(ours))));
+        WTSFreeMemory(list.cast());
+        !same
+    }
+}
+
+/// Ends the process `pid` if, and only if, it runs `image` and started at `expected_start`: the same program can have been given the
+/// same id again (an ordinary Files window of the user's).
+/// Unknown outcomes (access denied, unreadable image or start time, none recorded) return `HostEnd::StillAlive` (H1/H2).
+fn end_process_running_checked(pid: u32, expected_start: Option<u64>, image: &Path) -> HostEnd {
+    use windows::Win32::Foundation::ERROR_INVALID_PARAMETER;
     // SAFETY: the handle is opened, used and closed here.
     unsafe {
-        let Ok(h) = OpenProcess(PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE, false, pid) else { return false };
-        let ours = image_path_of(h).is_some_and(|p| same_file(&p, image));
-        if ours {
-            let _ = TerminateProcess(h, 1);
-            // Short, bounded: the next step (Explorer) must not start while the host's window is still on the screen.
-            WaitForSingleObject(h, 3_000);
+        let h = match OpenProcess(PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE, false, pid) {
+            Ok(h) => h,
+            Err(e) => {
+                // Only ERROR_INVALID_PARAMETER means the process does not exist; denied/other means it may live.
+                return if e.code() == ERROR_INVALID_PARAMETER.to_hresult() || runs_another_program(pid, image) {
+                    HostEnd::NotRunning
+                } else {
+                    HostEnd::StillAlive
+                };
+            }
+        };
+        let Some(img) = image_path_of(h) else {
+            let _ = CloseHandle(h);
+            return if runs_another_program(pid, image) { HostEnd::NotRunning } else { HostEnd::StillAlive };
+        };
+        if !same_file(&img, image) {
+            let _ = CloseHandle(h);
+            return HostEnd::NotRunning;
         }
+        match (expected_start, super::tbwin::start_time_of(h)) {
+            (Some(want), Some(got)) if got == want => {}
+            (Some(_), Some(_)) => {
+                let _ = CloseHandle(h);
+                return HostEnd::NotRunning;
+            }
+            _ => {
+                let _ = CloseHandle(h);
+                return HostEnd::StillAlive;
+            }
+        }
+        let _ = TerminateProcess(h, 1);
+        let ended = WaitForSingleObject(h, 3_000) == WAIT_OBJECT_0;
         let _ = CloseHandle(h);
-        ours
+        if ended { HostEnd::Ended } else { HostEnd::StillAlive }
     }
 }
 
@@ -341,7 +390,7 @@ fn delete_markers_under(parent: &str, mask: u8) -> bool {
 /// - Nothing started and state known: clears only markers this guard created itself so Explorer runs the lists.
 /// - Half-done list: keeps markers set (Explorer skips both lists) and starts `host_exe --finish-startup` without waiting.
 /// - Done or unknown: leaves markers alone.
-pub fn handle_startup_on_explorer_fallback(state_dir: &Path, host_exe: &Path) -> FallbackStartupAction {
+pub fn handle_startup_on_explorer_fallback(state_dir: &Path, host_exe: &Path) -> Result<FallbackStartupAction, String> {
     use windows::Win32::System::RemoteDesktop::ProcessIdToSessionId;
     let file_state = inspect_startup_file(state_dir);
     let mask = CREATED_MARKERS_MASK.load(std::sync::atomic::Ordering::Acquire);
@@ -350,20 +399,26 @@ pub fn handle_startup_on_explorer_fallback(state_dir: &Path, host_exe: &Path) ->
         FallbackStartupAction::ClearCreatedMarkers => {
             let mut session = 0u32;
             if unsafe { ProcessIdToSessionId(std::process::id(), &mut session) }.is_err() {
-                return FallbackStartupAction::Nothing;
+                return Ok(FallbackStartupAction::Nothing);
             }
             let parent = format!(r"Software\Microsoft\Windows\CurrentVersion\Explorer\SessionInfo\{session}");
             if delete_markers_under(&parent, mask) {
                 CREATED_MARKERS_MASK.store(0, std::sync::atomic::Ordering::Release);
             }
-            FallbackStartupAction::ClearCreatedMarkers
         }
         FallbackStartupAction::FinishWithHost => {
-            let _ = std::process::Command::new(host_exe).arg("--finish-startup").spawn();
-            FallbackStartupAction::FinishWithHost
+            finish_command(state_dir, host_exe).spawn().map_err(|e| e.to_string())?;
         }
-        FallbackStartupAction::Nothing => FallbackStartupAction::Nothing,
+        FallbackStartupAction::Nothing => {}
     }
+    Ok(action)
+}
+
+/// Files, started only to finish the start-up list of the session in `state_dir`.
+fn finish_command(state_dir: &Path, host_exe: &Path) -> Command {
+    let mut cmd = Command::new(host_exe);
+    cmd.arg("--finish-startup").arg("--state-dir").arg(state_dir);
+    cmd
 }
 
 pub fn mark_startup_run() -> bool {
@@ -543,7 +598,7 @@ fn wait_handles(handles: &[HANDLE], timeout_ms: Option<Millis>) -> Option<usize>
 }
 
 impl Processes for RealProcesses {
-    fn spawn_host(&mut self, launch: &HostLaunch) -> Result<u32, String> {
+    fn spawn_host(&mut self, launch: &HostLaunch) -> Result<Spawned, String> {
         self.close_ready();
         self.ready_seen = false;
         let name = wide(&launch.ready_event);
@@ -556,13 +611,17 @@ impl Processes for RealProcesses {
         self.alive = unsafe { CreateEventW(None, true, false, PCWSTR(name.as_ptr())) }.ok().map(|h| h.0 as isize);
         let mut cmd = Command::new(&launch.exe);
         cmd.args(&launch.args).env("RUSTYFILES_SHELL_READY_EVENT", &launch.ready_event).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+        if let Some(dir) = &launch.state_dir {
+            // M10: pass state dir as an argument so Files never mistakes a real shell start for a test profile.
+            cmd.arg("--state-dir").arg(dir);
+        }
         if self.no_window {
             cmd.creation_flags(CREATE_NO_WINDOW);
         }
         let child = cmd.spawn().map_err(|e| format!("{}: {e}", launch.exe.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()))?;
-        let pid = child.id();
+        let spawned = Spawned { pid: child.id(), start: super::tbwin::start_time_of(HANDLE(child.as_raw_handle())) };
         self.child = Some(child);
-        Ok(pid)
+        Ok(spawned)
     }
 
     fn wait(&mut self, extra: isize, timeout_ms: Option<Millis>) -> Wait {
@@ -655,18 +714,42 @@ impl Processes for RealProcesses {
         s.hung
     }
 
-    fn kill_host(&mut self) {
+    fn kill_host(&mut self) -> bool {
         if let Some(mut c) = self.child.take() {
             let _ = c.kill();
-            let _ = c.wait();
-        } else if let Some((pid, image)) = self.adopted.take() {
-            end_process_running(pid, &image);
+            // H2: bounded wait so a stuck child can never hold up Explorer.
+            let ended = unsafe { WaitForSingleObject(HANDLE(c.as_raw_handle()), 3_000) == WAIT_OBJECT_0 };
+            if ended {
+                let _ = c.wait();
+            }
+            ended
+        } else if let Some((pid, start, image)) = self.adopted.take() {
+            end_process_running_checked(pid, start, &image) != HostEnd::StillAlive
+        } else {
+            true
         }
     }
 
-    fn adopt_host(&mut self, pid: u32, image: &Path) {
+    fn confirm_host_ended(&mut self, pid: u32, start: Option<u64>, image: &Path) -> HostEnd {
+        if pid == 0 || pid == std::process::id() {
+            return HostEnd::NotRunning;
+        }
+        end_process_running_checked(pid, start, image)
+    }
+
+    fn hand_over_startup(&mut self, launch: &HostLaunch) -> Result<Option<&'static str>, String> {
+        // (with a stand-in for Explorer the real session's start-up list is none of this run's business)
+        let (None, Some(dir)) = (&self.explorer_stand_in, &launch.state_dir) else { return Ok(None) };
+        Ok(match handle_startup_on_explorer_fallback(dir, &launch.exe)? {
+            FallbackStartupAction::ClearCreatedMarkers => Some("cleared created start-up markers so Explorer runs the start-up list"),
+            FallbackStartupAction::FinishWithHost => Some("kept start-up markers and started Files to complete the start-up list"),
+            FallbackStartupAction::Nothing => None,
+        })
+    }
+
+    fn adopt_host(&mut self, pid: u32, start: Option<u64>, image: &Path) {
         if pid != 0 && pid != std::process::id() {
-            self.adopted = Some((pid, image.to_path_buf()));
+            self.adopted = Some((pid, start, image.to_path_buf()));
         }
     }
 
@@ -736,6 +819,38 @@ impl Drop for RealProcesses {
 
 #[cfg(test)]
 mod startup_mark_tests {
+    #[test]
+    fn an_id_windows_gave_to_something_else_is_not_our_host() {
+        use super::*;
+        let host = Path::new(r"C:\x\kimporfiles.exe");
+        assert!(runs_another_program(4, host), "the System process");
+        assert!(runs_another_program(0xFFFF_FFF0, host), "nobody");
+        let own = std::env::current_exe().unwrap();
+        assert!(!runs_another_program(std::process::id(), &own));
+        // id 4 may not be opened with the rights to end it: that alone must not read as "our host still runs"
+        assert_eq!(end_process_running_checked(4, None, host), HostEnd::NotRunning);
+    }
+
+    #[test]
+    fn a_process_is_only_ended_with_the_start_time_it_was_recorded_with() {
+        use super::*;
+        let ping = PathBuf::from(r"C:\Windows\System32\PING.EXE");
+        let mut child = Command::new(&ping).args(["-n", "30", "127.0.0.1"]).creation_flags(CREATE_NO_WINDOW).stdout(Stdio::null()).spawn().unwrap();
+        let start = crate::win::tbwin::start_time_of(HANDLE(child.as_raw_handle())).unwrap();
+        assert_eq!(end_process_running_checked(child.id(), None, &ping), HostEnd::StillAlive, "no start time: it may be another copy");
+        assert_eq!(end_process_running_checked(child.id(), Some(start + 1), &ping), HostEnd::NotRunning, "the host was an earlier process");
+        assert!(child.try_wait().unwrap().is_none(), "left alone both times");
+        assert_eq!(end_process_running_checked(child.id(), Some(start), &ping), HostEnd::Ended);
+        let _ = child.wait();
+    }
+
+    #[test]
+    fn the_rest_of_the_start_up_list_is_finished_in_the_same_settings_folder() {
+        use super::*;
+        let c = finish_command(Path::new(r"C:\my files\cfg"), Path::new(r"C:\x\kimporfiles.exe"));
+        assert_eq!(c.get_args().collect::<Vec<_>>(), ["--finish-startup", "--state-dir", r"C:\my files\cfg"]);
+    }
+
     #[test]
     fn startup_file_fallback_handles_partial_empty_unknown_and_preexisting_markers() {
         use super::{FallbackStartupAction, StartupFileState, classify_startup_file, create_markers_under, delete_markers_under, fallback_startup_action};

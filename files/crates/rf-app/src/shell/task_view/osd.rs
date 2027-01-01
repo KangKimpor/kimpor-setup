@@ -84,6 +84,10 @@ impl Render for OsdView {
 }
 
 pub fn show(notice: SwitchNotice, cx: &mut App) {
+    show_themed(notice, rf_win::accent::system_is_dark(), cx);
+}
+
+pub fn show_themed(notice: SwitchNotice, dark: bool, cx: &mut App) {
     if let Some(old) = cx.try_global::<ActiveOsd>() {
         let h = old.handle;
         let _ = h.update(cx, |_, window, _| window.remove_window());
@@ -92,7 +96,6 @@ pub fn show(notice: SwitchNotice, cx: &mut App) {
     let Some(mon) = rf_win::dock::primary_monitor() else {
         return;
     };
-    let dark = rf_win::accent::system_is_dark();
     let animations = rf_win::sysparams::client_area_animation();
     let scale = mon.scale();
     let w = (260.0 * scale).round() as i32;

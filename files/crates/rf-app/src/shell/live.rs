@@ -85,13 +85,19 @@ pub fn holds_edges() -> bool {
 }
 static MINIMIZED: Mutex<Option<MinimizedKeeper>> = Mutex::new(None);
 
+/// Whether this process was started by `kimpors-shellguard.exe` as the real Windows shell (H10).
+fn is_guarded_shell() -> bool {
+    std::env::var_os(rf_win::shellhost::ready::VAR).is_some_and(|s| !s.is_empty())
+}
+
 /// The host's start, after its windows exist: brings the parts in line with the mode it started in.
 pub fn start(cx: &mut App) {
+    let mode = current().unwrap_or_else(rf_win::shellhost::mode::detect);
+    CURRENT.store(code(mode), Ordering::Relaxed);
     start_vdesk_bridge(cx);
-    if let Some(dir) = crate::settings::app_dir() {
-        rf_win::vdesk::recover_journal_at_start(&dir);
+    if !sync_vdesk(mode) {
+        rf_win::vdesk::recover_marked_once();
     }
-    sync_vdesk(current(), cx);
     sync_keys(cx);
     sync_minimized();
     sync_work_area(cx);
@@ -107,6 +113,11 @@ pub fn start(cx: &mut App) {
         }
     })
     .detach();
+    // M6: re-check once after setup in case Explorer appeared between the initial look and the watcher.
+    let now_mode = rf_win::shellhost::mode::detect();
+    if now_mode != mode {
+        on_shell_changed(now_mode, cx);
+    }
 }
 
 enum VdeskUiMsg {
@@ -141,11 +152,14 @@ fn start_vdesk_bridge(cx: &mut App) {
 
 /// `SystemEvent::ShellChanged`: the shell window is another one now, the mode is `mode`.
 pub fn on_shell_changed(mode: ShellMode, cx: &mut App) {
-    if let Some(l) = change_line(current(), mode) {
+    let prev = current();
+    if let Some(l) = change_line(prev, mode) {
         log::info!("{l}");
     }
     CURRENT.store(code(mode), Ordering::Relaxed);
-    sync_vdesk(Some(mode), cx);
+    if !sync_vdesk(mode) && super::task_view::is_open(cx) {
+        super::task_view::close(cx);
+    }
     super::cover::shell_changed(cx);
     // Win+E and Win+D follow who owns the shell window
     super::keylayer::shell_changed(cx);
@@ -154,14 +168,12 @@ pub fn on_shell_changed(mode: ShellMode, cx: &mut App) {
     sync_work_area(cx);
 }
 
-fn sync_vdesk(mode: Option<ShellMode>, _cx: &mut App) {
-    if mode == Some(ShellMode::Shell) {
-        if let Some(dir) = crate::settings::app_dir() {
-            rf_win::vdesk::start(&dir);
-        }
-    } else if rf_win::vdesk::is_active() {
-        rf_win::vdesk::stop();
-    }
+/// Virtual desktops of our own run only when the guard started us as the real shell (H10), and as long as Explorer is not there.
+/// Returns whether they are wanted now.
+fn sync_vdesk(mode: ShellMode) -> bool {
+    let dir = (mode == ShellMode::Shell && is_guarded_shell()).then(crate::settings::app_dir).flatten();
+    rf_win::vdesk::set_wanted(dir.as_deref());
+    dir.is_some()
 }
 
 /// The dock's layout changed, or a dock's band did (the work areas the host keeps follow). Beside Explorer it costs a comparison.

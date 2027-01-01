@@ -9,10 +9,11 @@ use std::io::Write;
 use std::process::ExitCode;
 
 use rf_shellguard::cli::{self, Mode};
-use rf_shellguard::fakes::{MemRegistry, NoHotkey, NullTaskbar, NullWorkAreas, new_rec};
+use rf_shellguard::fakes::{MemRegistry, NoHotkey, NullHidden, NullTaskbar, NullWorkAreas, new_rec};
 use rf_shellguard::runner::{RunConfig, run_guard};
 use rf_shellguard::statefile::{self, FsStore, ShellStateFile};
-use rf_shellguard::sys::{Clock, HostLaunch, HostLink, Hotkey, Registry, Sys, TaskbarVisibility, WorkAreas};
+use rf_shellguard::sys::{Clock, HiddenWindows, HostLaunch, HostLink, Hotkey, Registry, Sys, TaskbarVisibility, WorkAreas};
+use rf_shellguard::vdesk_journal::RealHidden;
 use rf_shellguard::win::hotkey::RealHotkey;
 use rf_shellguard::win::link::RealLink;
 use rf_shellguard::win::procs::RealProcesses;
@@ -101,6 +102,7 @@ fn run_beside(args: &cli::Args, dir: &std::path::Path, pid: u32, log: &mut dyn F
     let mut session = RealSession::new(Names::real());
     let mut workarea = RealWorkAreas;
     let mut taskbar = RealTaskbar;
+    let mut hidden = RealHidden::default();
     let mut store = FsStore { path: statefile::path_in(dir) };
     let mut ui = RealUi;
     install_end_session_handler();
@@ -112,6 +114,7 @@ fn run_beside(args: &cli::Args, dir: &std::path::Path, pid: u32, log: &mut dyn F
         session: &mut session,
         workarea: &mut workarea,
         taskbar: &mut taskbar,
+        hidden: &mut hidden,
         store: &mut store,
         ui: &mut ui,
     };
@@ -140,6 +143,9 @@ fn run_shell(args: &cli::Args, dir: &std::path::Path, log: &mut dyn FnMut(&str))
     let mut real_taskbar = RealTaskbar;
     let mut null_taskbar = NullTaskbar::new(new_rec());
     let taskbar: &mut dyn TaskbarVisibility = if test { &mut null_taskbar } else { &mut real_taskbar };
+    let mut real_hidden = RealHidden::default();
+    let mut null_hidden = NullHidden::new(new_rec());
+    let hidden: &mut dyn HiddenWindows = if test { &mut null_hidden } else { &mut real_hidden };
     let mut store = FsStore { path: statefile::path_in(dir) };
     let mut ui = RealUi;
     install_end_session_handler();
@@ -149,7 +155,7 @@ fn run_shell(args: &cli::Args, dir: &std::path::Path, log: &mut dyn FnMut(&str))
         None => paths::host_exe(args.host.as_deref(), &state, std::env::current_exe().ok().as_deref()),
     };
     let host_args = if test { Vec::new() } else { vec!["--shell".to_string(), "--mode".to_string(), "shell".to_string()] };
-    let cfg = RunConfig { launch: HostLaunch { exe, args: host_args, ready_event: format!("Local\\kimpors-shell-ready-{}", std::process::id()) }, panic: args.panic, hidden_windows_in: Some(dir.to_path_buf()) };
+    let cfg = RunConfig { launch: HostLaunch { exe, args: host_args, ready_event: format!("Local\\kimpors-shell-ready-{}", std::process::id()), state_dir: Some(dir.to_path_buf()) }, panic: args.panic };
     use rf_shellguard::sys::Session;
     // Windows' host for Store apps, which Explorer would start: before the host, or Settings and the Store stay on their splash
     // screens (issue 771). Not for a test run, the panic drill, or a duplicate guard that will exit immediately (issue 4861).
@@ -182,6 +188,7 @@ fn run_shell(args: &cli::Args, dir: &std::path::Path, log: &mut dyn FnMut(&str))
         session: &mut session,
         workarea,
         taskbar,
+        hidden,
         store: &mut store,
         ui: &mut ui,
     };

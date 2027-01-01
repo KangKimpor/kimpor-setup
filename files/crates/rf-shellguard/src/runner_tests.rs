@@ -11,7 +11,7 @@ use crate::statefile::{ShellStateFile, WorkAreaRec};
 use crate::sys::{HostLaunch, PidWait, StateStore, Sys, Wait};
 
 fn cfg(panic: bool) -> RunConfig {
-    RunConfig { launch: HostLaunch { exe: PathBuf::from("C:\\app\\kimporfiles.exe"), args: vec!["--shell".into()], ready_event: "Local\\ready".into() }, panic, hidden_windows_in: None }
+    RunConfig { launch: HostLaunch { exe: PathBuf::from("C:\\app\\kimporfiles.exe"), args: vec!["--shell".into()], ready_event: "Local\\ready".into(), state_dir: None }, panic }
 }
 
 /// A world whose state file already knows this build, so the self-test does not run.
@@ -245,6 +245,7 @@ fn run_with_store(w: &mut World, store: &mut dyn StateStore, panic: bool) -> Run
         session: &mut w.session,
         workarea: &mut w.workarea,
         taskbar: &mut w.taskbar,
+        hidden: &mut w.hidden,
         store,
         ui: &mut w.ui,
     };
@@ -255,6 +256,7 @@ fn run_with_store(w: &mut World, store: &mut dyn StateStore, panic: bool) -> Run
 fn a_standalone_panic_ends_the_host_the_dead_guard_left() {
     let mut w = world();
     w.store.file.set_host_pid(Some(4242));
+    w.store.file.set_host_start(Some(7));
     w.procs.explorer_up.extend([false, true]);
     let (report, _) = go(&mut w, true);
     assert_eq!(report.outcome, Some(Outcome::FellBack(Reason::Panic)));
@@ -708,41 +710,137 @@ fn the_shell_from_before_ours_comes_back_with_the_fall_back() {
     assert_eq!(w.store.file.take_untold_fallback(), None);
 }
 
-/// The list of the windows a host had hidden for its virtual desktops is looked after before a host starts and, when the guard goes
-/// back to Explorer, before Explorer starts (the window in this list does not exist, so that means that it leaves the list).
+/// Mark-based recovery runs before starting the host and on fallback to Explorer.
 #[test]
 fn the_windows_a_dead_host_had_hidden_are_looked_after() {
-    use crate::vdesk_journal::{HiddenEntry, Journal, load_hidden, path_in};
-    let dir = std::env::temp_dir().join(format!("rf-sg-runner-vdesk-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let path = path_in(&dir);
-    let hide = || {
-        let mut j = Journal::default();
-        j.record_hidden(HiddenEntry { hwnd: 0x7fff_fff1, pid: 1, start: 1, session_id: 1, class: "Gone".into(), marker: 7, minimized: false, topmost: false, depth: 0 });
-        j.save(&path).unwrap();
-    };
-    hide();
     let mut w = world();
     w.procs.waits.extend([ready(101), (1000, Wait::Extra)]);
     w.hotkey.pressed.push_back(true);
     w.procs.explorer_up.extend([false, true]);
     let mut lines = Vec::new();
-    {
-        let mut log = |s: &str| {
-            // the running host hides another window
-            if s.starts_with("event: HostStarted") {
-                assert!(load_hidden(&path).is_empty(), "looked after before the host started");
-                hide();
-            }
-            lines.push(s.to_string());
-        };
+    let report = {
+        let mut log = |s: &str| lines.push(s.to_string());
         let mut sys = w.sys();
-        run_guard(&mut sys, &RunConfig { hidden_windows_in: Some(dir.clone()), ..cfg(false) }, &mut log);
-    }
-    let found: Vec<usize> = lines.iter().enumerate().filter(|(_, l)| l.starts_with("vdesk: recovered 0 window(s), forgot 1")).map(|(i, _)| i).collect();
-    assert_eq!(found.len(), 2, "{lines:?}");
-    let explorer = lines.iter().position(|l| l.starts_with("action:") && l.to_lowercase().contains("start explorer")).unwrap_or_else(|| panic!("{lines:?}"));
-    assert!(found[1] < explorer, "before Explorer starts: {lines:?}");
-    assert!(load_hidden(&path).is_empty());
-    let _ = std::fs::remove_dir_all(&dir);
+        run_guard(&mut sys, &cfg(false), &mut log)
+    };
+    assert_eq!(report.outcome, Some(Outcome::FellBack(Reason::Escape)));
+    assert_eq!(count(&w, "procs.start_explorer"), 1);
+}
+
+/// H1: when a recorded previous host cannot be confirmed dead, never start a second host or
+/// overwrite `host_pid`; still recover marked windows and fall back to Explorer.
+#[test]
+fn h1_still_alive_host_never_starts_second_host_and_falls_back_to_explorer() {
+    let mut w = world();
+    w.store.file.set_host_pid(Some(5555));
+    w.store.file.set_host_start(Some(99999));
+    w.procs.confirm_end = crate::sys::HostEnd::StillAlive;
+    w.procs.explorer_up.extend([false, true]);
+    let mut lines = Vec::new();
+    let report = {
+        let mut log = |s: &str| lines.push(s.to_string());
+        let mut sys = w.sys();
+        run_guard(&mut sys, &cfg(false), &mut log)
+    };
+    assert_eq!(count(&w, "procs.spawn_host"), 0, "must NEVER start a second host while old host may live");
+    assert_eq!(w.store.file.host_pid(), Some(5555), "must NOT overwrite recorded host pid");
+    assert_eq!(count(&w, "procs.start_explorer"), 1, "must still fall back to Explorer");
+    assert!(lines.iter().any(|l| l.contains("may still be alive")), "{lines:?}");
+    assert!(matches!(report.outcome, Some(Outcome::FellBack(_))));
+    assert_eq!(count(&w, "hidden."), 0, "the windows are still that host's: {:?}", w.calls());
+}
+
+#[test]
+fn hidden_windows_are_asked_for_before_explorer_and_waited_for_after_it() {
+    let mut w = world();
+    w.procs.waits.extend([ready(101), (1_000, Wait::Extra)]);
+    w.hotkey.pressed.push_back(true);
+    w.procs.explorer_up.extend([false, true]);
+    go(&mut w, false);
+    let calls = w.calls();
+    let last = |p: &str| calls.iter().rposition(|c| c == p).unwrap_or_else(|| panic!("{p} missing: {calls:?}"));
+    assert!(last("procs.kill_host") < last("hidden.queue"), "{calls:?}");
+    assert!(last("hidden.queue") < last("procs.start_explorer"), "{calls:?}");
+    assert!(last("procs.start_explorer") < last("hidden.finish"), "{calls:?}");
+}
+
+#[test]
+fn a_host_that_would_not_end_keeps_its_windows_until_it_is_gone_and_explorer_starts_all_the_same() {
+    let mut w = world();
+    // (the state file could not be written: the guard knows the host only as its own child)
+    w.store.file.writable = false;
+    w.procs.kill_ends = false;
+    w.procs.waits.extend([ready(101), (1_000, Wait::Extra)]);
+    w.hotkey.pressed.push_back(true);
+    w.procs.explorer_up.extend([false, true]);
+    let (report, _) = go(&mut w, false);
+    assert!(matches!(report.outcome, Some(Outcome::FellBack(_))));
+    assert_eq!(count(&w, "procs.start_explorer"), 1);
+    let after_kill = w.calls().into_iter().skip_while(|c| c != "procs.kill_host").filter(|c| c.starts_with("hidden.")).count();
+    assert_eq!(after_kill, 0, "{:?}", w.calls());
+}
+
+#[test]
+fn a_pending_restore_leaves_the_windows_alone_until_the_old_host_is_known_to_have_ended() {
+    let mut w = world();
+    w.store.file.set_pending_restore(true);
+    w.store.file.set_host_pid(Some(5555));
+    w.store.file.set_host_start(Some(7));
+    w.procs.waits.extend([ready(101), (1_000, Wait::Extra)]);
+    w.hotkey.pressed.push_back(true);
+    w.procs.explorer_up.extend([false, true]);
+    go(&mut w, false);
+    let calls = w.calls();
+    let first = |p: &str| calls.iter().position(|c| c.starts_with(p)).unwrap_or_else(|| panic!("{p} missing: {calls:?}"));
+    assert!(first("procs.confirm_host_ended") < first("hidden.queue"), "{calls:?}");
+}
+
+#[test]
+fn a_second_guard_leaves_the_running_host_and_its_windows_alone() {
+    let mut w = world();
+    w.store.file.set_host_pid(Some(5555));
+    w.store.file.set_host_start(Some(7));
+    w.session.guard_claimed = false;
+    let (report, _) = go(&mut w, false);
+    assert_eq!(report.outcome, Some(Outcome::AnotherGuard));
+    assert_eq!(count(&w, "hidden."), 0, "{:?}", w.calls());
+    assert_eq!(count(&w, "procs.confirm_host_ended"), 0, "{:?}", w.calls());
+}
+
+#[test]
+fn explorer_gets_its_second_try_before_anything_waits_for_windows() {
+    let mut w = world();
+    w.procs.waits.extend([ready(101), (1_000, Wait::Extra)]);
+    w.hotkey.pressed.push_back(true);
+    w.procs.explorer_up.extend([false, false, true]);
+    w.procs.explorer_start.extend([false, true]);
+    go(&mut w, false);
+    let calls = w.calls();
+    let starts: Vec<_> = calls.iter().enumerate().filter(|(_, c)| *c == "procs.start_explorer").map(|(i, _)| i).collect();
+    assert_eq!(starts.len(), 2, "{calls:?}");
+    assert!(!calls[starts[0]..starts[1]].iter().any(|c| c == "hidden.finish"), "{calls:?}");
+    assert!(calls[starts[1]..].iter().any(|c| c == "hidden.finish"), "{calls:?}");
+}
+
+#[test]
+fn the_start_up_list_is_handed_over_once_even_when_explorer_needs_two_starts() {
+    let mut w = world();
+    w.procs.waits.extend([ready(101), (1_000, Wait::Extra)]);
+    w.hotkey.pressed.push_back(true);
+    w.procs.explorer_up.extend([false, false, true]);
+    w.procs.startup = Err("no such file".into());
+    let (_, lines) = go(&mut w, false);
+    assert_eq!(count(&w, "procs.start_explorer"), 2);
+    assert_eq!(count(&w, "procs.hand_over_startup"), 1);
+    assert!(lines.iter().any(|l| l.contains("start-up programs") && l.contains("no such file")), "{lines:?}");
+}
+
+#[test]
+fn a_recorded_host_without_a_start_time_is_not_adopted() {
+    let mut w = world();
+    w.store.file.set_host_pid(Some(4242));
+    w.procs.explorer_up.extend([false, true]);
+    go(&mut w, true);
+    assert_eq!(count(&w, "procs.adopt_host"), 0, "the id may be another program's by now");
+    assert_eq!(count(&w, "procs.start_explorer"), 1);
 }
