@@ -271,7 +271,7 @@ pub fn save_fields_tracked(cell: &BaselineCell, path: &Path, fields: &[(&str, Op
     let _lock = FileLock::acquire(path);
     let changes: Vec<Change> = fields.iter().map(|(k, v)| Change { path: vec![(*k).to_string()], value: v.clone() }).collect();
     let base_table = match read_state(path) {
-        FileState::Parsed(t) => t,
+        FileState::Table(t) => t,
         FileState::Missing => Table::new(),
         FileState::Unreadable => return Saved::Unreadable,
         FileState::Broken => {
