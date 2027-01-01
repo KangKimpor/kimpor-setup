@@ -367,14 +367,21 @@ fn tab_column_snap_hit(
 
 /// Logical x of tab 0 in the rendered top tab strip (before scroll), matching `TitleBar` + `render_titlebar` + `render_top_tab_strip`.
 fn tab_strip_start_x(fullscreen: bool, rem: Pixels, session_label_width: Option<f32>, control_margin: f32) -> f32 {
-    let base = if cfg!(target_os = "macos") {
+    tab_strip_start_x_for(false, fullscreen, rem, session_label_width, control_margin)
+}
+
+fn tab_strip_start_x_for(windows_theme: bool, fullscreen: bool, rem: Pixels, session_label_width: Option<f32>, control_margin: f32) -> f32 {
+    let base = if windows_theme {
+        px(EXPLORER_TITLEBAR_INSET)
+    } else if cfg!(target_os = "macos") {
         rf_ui::tokens::caption::TRAFFIC_LIGHTS
     } else {
         rf_ui::tokens::caption::START
     };
+    let lead = if windows_theme { 0. } else { TITLEBAR_LEAD };
     let drag_inset = f32::from(rf_ui::title_bar::window_drag_inset(base, fullscreen, rem));
     let session_w = session_label_width.map_or(0.0, |w| control_margin + w);
-    drag_inset + TITLEBAR_LEAD + session_w + control_margin
+    drag_inset + lead + session_w + control_margin
 }
 
 /// Visible right edge (logical px, client coordinates) of the rendered top tab strip: the strip's natural
@@ -7242,7 +7249,20 @@ impl Workspace {
                             .group_hover("tab", |s| s.visible())
                             .hover(|s| s.bg(if finder_tabs { p.finder_control_strong() } else { p.pressed }))
                             .when(finder_tabs, |d| d.active(|s| s.bg(p.finder_control_pressed())))
-                            .child(if windows_theme && cfg!(target_os = "windows") { crate::icons::windows_theme_glyph("\u{E8BB}", px(8.5)) } else { Icon::new(L::X).size(icon::XS).into_any_element() })
+                            .child({
+                                #[cfg(target_os = "windows")]
+                                {
+                                    if windows_theme {
+                                        crate::icons::windows_theme_glyph("\u{E8BB}", px(8.5))
+                                    } else {
+                                        Icon::new(L::X).size(icon::XS).into_any_element()
+                                    }
+                                }
+                                #[cfg(not(target_os = "windows"))]
+                                {
+                                    Icon::new(L::X).size(icon::XS).into_any_element()
+                                }
+                            })
                             // the press stays with the x: the tab's own press would bring the tab forward first, so closing a tab in the
                             // back showed it for a moment (#145)
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -7363,9 +7383,9 @@ impl Workspace {
             .role(Role::Button)
             .aria_label(t!("Yeni sekme"))
             .flex_shrink_0()
-            .ml(px(if windows_theme { control_margin + 6. } else { control_margin }))
+            .ml(px(if windows_theme { control_margin + EXPLORER_NEW_TAB_GAP_EXTRA } else { control_margin }))
             .tooltip(|_, cx| rf_ui::tooltip::label(t!("Yeni sekme  (Ctrl+T) · sağ tık: tüm sekmeler"), cx))
-            .when(windows_theme, |d| d.w(px(32.)).h(px(24.)).pt(px(2.)))
+            .when(windows_theme, |d| d.w(px(EXPLORER_NEW_TAB_W)).h(px(24.)).pt(px(2.)))
             .when(!windows_theme, |d| d.size(px(TITLEBAR_NEW_TAB_SIZE)))
             // (level with the tabs and the tab actions button in both looks: issue 168)
             .mb(px(if windows_theme { 4. } else { 2. }))
@@ -7494,9 +7514,8 @@ impl Workspace {
         let (tabs, new_tab): (Option<AnyElement>, Option<AnyElement>) = if vertical_tabs {
             (None, None)
         } else {
-            let lead_delta = if windows_theme { TITLEBAR_LEAD } else { 0. };
-            let strip_start = tab_strip_start_x(fullscreen, rem, session_label_width, control_margin) - lead_delta;
-            let tab_strip_w = titlebar_tabs_width(self.viewport_w, session_label_width, control_margin, reserved) + lead_delta;
+            let strip_start = tab_strip_start_x_for(windows_theme, fullscreen, rem, session_label_width, control_margin);
+            let tab_strip_w = titlebar_tabs_width_for(windows_theme, self.viewport_w, session_label_width, control_margin, reserved);
             let (tabs, plus) = self.render_top_tab_strip(p, tab_strip_w, control_margin, window, cx);
             self.tab_strip_start_x = strip_start;
             self.tab_strip_end_x = tab_strip_end_x(strip_start, control_margin, tab_strip_w, &self.tab_widths);
@@ -11193,7 +11212,7 @@ impl Workspace {
         let len = self.places.read(cx).pinned.len();
         let position = cx.global::<crate::settings::Settings>().recycle_pin_position.unwrap_or(len).min(len);
         let active = self.active_tab().read(cx).location() == &Location::RecycleBin;
-        let accent = p.accent;
+        let ring = p.ring();
         // in the accent like the other pinned items, instead of the muted grey used beside Settings at the bottom
         let item = self.sidebar_item(
             "sb-recycle".into(), L::Trash, p.accent, t!("Geri Dönüşüm Kutusu").into(),
@@ -11202,7 +11221,7 @@ impl Workspace {
         div().id("sb-recycle-pin-wrap").flex_shrink_0()
             .on_drag(RecyclePinDrag { ix: position }, |d, _, _, cx| cx.new(|_| d.clone()))
             .drag_over::<PinDrag>(move |s, d, _, _| {
-                if d.ix < position { s.border_b_2().border_color(accent) } else { s.border_t_2().border_color(accent) }
+                if d.ix < position { s.border_b_2().border_color(ring) } else { s.border_t_2().border_color(ring) }
             })
             .on_drop(cx.listener(|this, d: &PinDrag, _, cx| this.move_sidebar_pin(Some(&d.path), None, cx)))
             .child(item)
@@ -11551,7 +11570,7 @@ impl Workspace {
                     })),
             )
         });
-        let accent = p.accent;
+        let ring = p.ring();
         let (hd_top, recycle_place, recycle_shown, recycle_position) = {
             let s = cx.global::<crate::settings::Settings>();
             (
@@ -11593,15 +11612,15 @@ impl Workspace {
                     .on_drag(drag, |d: &PinDrag, _, _, cx| cx.new(|_| d.clone()))
                     .drag_over::<PinDrag>(move |s, d: &PinDrag, _, _| {
                         // moving down inserts after the target, moving up before it
-                        if d.ix < i { s.border_b_2().border_color(accent) } else { s.border_t_2().border_color(accent) }
+                        if d.ix < i { s.border_b_2().border_color(ring) } else { s.border_t_2().border_color(ring) }
                     })
                     .on_drop(cx.listener(move |this, d: &PinDrag, _, cx| this.move_sidebar_pin(Some(&d.path), Some(&target_path), cx)))
                     .drag_over::<RecyclePinDrag>(move |s, d: &RecyclePinDrag, _, _| {
-                        if d.ix <= i { s.border_b_2().border_color(accent) } else { s.border_t_2().border_color(accent) }
+                        if d.ix <= i { s.border_b_2().border_color(ring) } else { s.border_t_2().border_color(ring) }
                     })
                     .on_drop(cx.listener(move |this, _: &RecyclePinDrag, _, cx| this.move_sidebar_pin(None, Some(&recycle_target), cx)))
                     // a bookmark dropped on a pin is pinned too
-                    .drag_over::<bookmarks_bar::BookmarkDrag>(move |s, _, _, _| s.border_t_2().border_color(accent))
+                    .drag_over::<bookmarks_bar::BookmarkDrag>(move |s, _, _, _| s.border_t_2().border_color(ring))
                     .on_drop(cx.listener(|this, d: &bookmarks_bar::BookmarkDrag, _, cx| this.pin_bookmark(d, cx)))
                     .child(item),
             );
@@ -12580,6 +12599,10 @@ fn format_selection_status(
 const TITLEBAR_LEAD: f32 = 32.;
 const TITLEBAR_WINDOW_BUTTONS_W: f32 = 150.;
 const TITLEBAR_NEW_TAB_SIZE: f32 = 28.;
+/// Windows 11 Explorer title bar leading inset (must match `rf_ui::title_bar::ExplorerTitleBar`).
+const EXPLORER_TITLEBAR_INSET: f32 = 6.;
+const EXPLORER_NEW_TAB_W: f32 = 32.;
+const EXPLORER_NEW_TAB_GAP_EXTRA: f32 = 6.;
 /// See `titlebar_drag_width`.
 const TITLEBAR_DRAG_W: f32 = 40.;
 const TITLEBAR_DRAG_FROM_W: f32 = 400.;
@@ -13269,9 +13292,15 @@ fn finder_tab_strip_end_x(strip_start_x: f32, gap: f32, avail_tabs_w: f32, width
 }
 
 fn titlebar_tabs_width(viewport_width: f32, session_label_width: Option<f32>, control_margin: f32, reserved: f32) -> f32 {
+    titlebar_tabs_width_for(false, viewport_width, session_label_width, control_margin, reserved)
+}
+
+fn titlebar_tabs_width_for(windows_theme: bool, viewport_width: f32, session_label_width: Option<f32>, control_margin: f32, reserved: f32) -> f32 {
     let titlebar_width = titlebar_content_width(viewport_width, 0., reserved);
     let session_label_width = session_label_width.map_or(0., |width| width + control_margin);
-    (titlebar_width - TITLEBAR_LEAD - TITLEBAR_NEW_TAB_SIZE - control_margin - session_label_width - titlebar_drag_width(viewport_width, reserved)).max(0.)
+    let lead = if windows_theme { 0. } else { TITLEBAR_LEAD };
+    let new_tab = if windows_theme { EXPLORER_NEW_TAB_W + EXPLORER_NEW_TAB_GAP_EXTRA } else { TITLEBAR_NEW_TAB_SIZE };
+    (titlebar_width - lead - new_tab - control_margin - session_label_width - titlebar_drag_width(viewport_width, reserved)).max(0.)
 }
 
 /// The bare strip kept after the "+" button: with many tabs they filled the whole bar and there was nothing left to move the window by
@@ -17644,6 +17673,12 @@ mod picker_single_pane_tests {
         // Layout: caption::START (12) + TITLEBAR_LEAD (32) + control_margin (4) = 48.
         let base = 48.0;
         assert_eq!(tab_strip_start_x(false, px(16.), None, 4.0), base);
+        assert_eq!(super::tab_strip_start_x_for(true, false, px(16.), None, 4.0), 6.0 + 4.0, "Explorer bar uses 6 px leading inset and no sidebar button");
+        assert_eq!(
+            super::titlebar_tabs_width_for(true, 1000., None, 4.0, 150.),
+            1000. - 150. - 38. - 4. - 40.,
+            "Explorer bar reserves 32 px plus button + 6 px extra gap and no leading button"
+        );
         let ws = [36.0, 36.0, 140.0, 80.0];
         let strip_end = 44.0 + 36.0 + 4.0 + 36.0 + 4.0 + 140.0 + 4.0 + 80.0 + 4.0; // 352.0
         assert_eq!(tab_snap_slot_from_widths(58.0, &ws, base, strip_end, 4.0, None, 2, 0.0), 2);

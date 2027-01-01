@@ -182,6 +182,18 @@ pub struct BarLayout {
     offset: Pixels,
 }
 
+const EXPLORER_THIN_TOP_INSET: f32 = 14.;
+
+fn effective_track(track: Bounds<Pixels>, axis: Axis, explorer_thin: bool) -> Bounds<Pixels> {
+    if explorer_thin && axis == Axis::Vertical {
+        let top = px(EXPLORER_THIN_TOP_INSET);
+        let height = (track.size.height - top).max(px(0.));
+        Bounds::new(point(track.origin.x, track.origin.y + top), size(track.size.width, height))
+    } else {
+        track
+    }
+}
+
 impl Element for Scrollbar {
     type RequestLayoutState = ();
     type PrepaintState = Option<BarLayout>;
@@ -214,7 +226,7 @@ impl Element for Scrollbar {
             state.activity.get().needs_track(self.mode, offset).then(|| Rc::clone(state))
         })?;
         let bounds = self.handle.bounds();
-        let track = self.track(bounds, layout);
+        let track = effective_track(self.track(bounds, layout), self.axis, self.explorer_thin);
         let inset = if self.classic.is_some() { scroll::CLASSIC_INSET } else { scroll::INSET };
         let Some(thumb) = Thumb::new(track, self.axis, bounds.size.along(self.axis), extent, offset, inset) else {
             // A resize can remove the track before the pointer is released.
@@ -388,8 +400,6 @@ impl State {
             let mut bounds = thumb.bounds(hit.bounds, width, bar.classic.is_some());
             if bar.explorer_thin && thumb.axis == Axis::Vertical {
                 bounds.origin.x = hit.bounds.right() - right_inset - width;
-                bounds.origin.y += px(14.);
-                bounds.size.height = (bounds.size.height - px(14.)).max(px(12.));
             }
             let ink = if let Some(colors) = bar.classic {
                 let mut ink = colors.thumb;
@@ -667,5 +677,18 @@ mod tests {
         assert!(fade.since.is_none());
         assert_eq!(fade.sample(true, midway, false), 1.);
         assert!(fade.since.is_none());
+    }
+
+    #[test]
+    fn explorer_thin_track_inset_matches_paint_and_hit_testing() {
+        let raw = Bounds::new(point(px(230.), px(100.)), size(px(16.), px(200.)));
+        let thin = super::effective_track(raw, Axis::Vertical, true);
+        assert_eq!(thin.origin.y, px(114.));
+        assert_eq!(thin.size.height, px(186.));
+        let thumb = Thumb::new(thin, Axis::Vertical, px(100.), px(300.), px(0.), scroll::INSET).unwrap();
+        // Clicking the empty 14 px top strip above the visible thumb must miss.
+        assert!(thumb.grab(point(px(236.), px(108.))).is_none());
+        // Clicking inside the visible thumb hits.
+        assert!(thumb.grab(point(px(236.), px(114.) + scroll::INSET)).is_some());
     }
 }

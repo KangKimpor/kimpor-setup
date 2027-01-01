@@ -4,9 +4,7 @@
 use crate::t;
 use crate::image_cache::ImageCache;
 use crate::settings::{PlaceholderIconsPref, Settings};
-use gpui::{AnyElement, App, Entity, InteractiveElement, IntoElement, Pixels, Styled, StyledImage, img, px};
-#[cfg(windows)]
-use gpui::{ParentElement, div};
+use gpui::{AnyElement, App, Entity, InteractiveElement, IntoElement, ParentElement, Pixels, Styled, StyledImage, div, img, px};
 use rf_core::Entry;
 use rf_ui::{IconName as L, LoadingIcon};
 use std::path::Path;

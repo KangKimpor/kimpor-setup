@@ -12312,6 +12312,7 @@ impl FolderView {
                 .overflow_hidden()
                 .child(div().min_w_0().whitespace_nowrap().overflow_hidden().text_ellipsis().child(label))
                 .when_some(place.filter(|_| explorer_hdr), |d, place| {
+                    #[cfg(not(target_os = "windows"))]
                     let arrow = if place.1 == SortDir::Asc { L::ChevronUp } else { L::ChevronDown };
                     d.child(
                         div()
@@ -12321,10 +12322,15 @@ impl FolderView {
                             .right_0()
                             .flex()
                             .justify_center()
-                            .child(if cfg!(target_os = "windows") {
-                                crate::icons::windows_theme_glyph(if place.1 == SortDir::Asc { "\u{E70E}" } else { "\u{E70D}" }, px(8.))
-                            } else {
-                                Icon::new(arrow).size(px(9.)).text_color(p.text_secondary).into_any_element()
+                            .child({
+                                #[cfg(target_os = "windows")]
+                                {
+                                    crate::icons::windows_theme_glyph(if place.1 == SortDir::Asc { "\u{E70E}" } else { "\u{E70D}" }, px(8.))
+                                }
+                                #[cfg(not(target_os = "windows"))]
+                                {
+                                    Icon::new(arrow).size(px(9.)).text_color(p.text_secondary).into_any_element()
+                                }
                             }),
                     )
                 })
@@ -12435,13 +12441,13 @@ impl FolderView {
                 if vis.duration {
                     cells.push((ColKey::Duration, plain("h-duration", t!("Süre"), w[DURATION_COL]).child(handle(DURATION_COL, cx))));
                 }
-                let accent = p.accent;
+                let ring = p.ring();
                 let cells: Vec<(ColKey, AnyElement)> = cells
                     .into_iter()
                     .map(|(key, cell)| {
                         let cell = cell
                             .on_drag(ColumnMove(ColPlace::Fixed(key)), |_, _, _, cx| cx.new(|_| ColumnGhost))
-                            .drag_over::<ColumnMove>(move |s, _, _, _| s.border_l_2().border_color(accent))
+                            .drag_over::<ColumnMove>(move |s, _, _, _| s.border_l_2().border_color(ring))
                             .on_drop(cx.listener(move |this, m: &ColumnMove, _, cx| this.move_column(m.0, ColPlace::Fixed(key), cx)));
                         (key, cell.into_any_element())
                     })
