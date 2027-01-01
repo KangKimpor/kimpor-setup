@@ -10397,10 +10397,17 @@ impl Workspace {
                 }
             }
         } else {
+            let show_this_pc = windows_theme && (matches!(loc, Location::Path(_) | Location::Search { .. } | Location::Shell { .. }) || loc.is_this_pc());
+            let target = if show_this_pc { this_pc_target.clone() } else { Location::Home };
+            let label = if show_this_pc {
+                this_pc_label.clone()
+            } else {
+                crate::i18n::td(&Location::Home.title()).to_string()
+            };
             let home_icon = div()
                 .id("crumb-home")
                 .role(Role::Button)
-                .aria_label(crate::i18n::td(&Location::Home.title()).to_string())
+                .aria_label(label)
                 // every part of the path is as tall as the row's text parts, so the whole of what lights up can be clicked
                 .h(px(CRUMB_H))
                 .flex()
@@ -10409,7 +10416,7 @@ impl Workspace {
                 .rounded(theme::RADIUS_SM)
                 .hover(|s| s.bg(p.hover))
                 .child(if windows_theme {
-                    if matches!(loc, Location::Path(_) | Location::Search { .. } | Location::Shell { .. }) || loc.is_this_pc() {
+                    if show_this_pc {
                         crate::icons::explorer_svg_icon(crate::icons::ExplorerSvg::ThisPc, px(16.), p.dark)
                     } else {
                         self.images
@@ -10420,9 +10427,9 @@ impl Workspace {
                 } else {
                     Icon::new(L::House).size(icon::SM).text_color(p.text_secondary).into_any_element()
                 })
-                .on_click(cx.listener(|this, _, window, cx| {
+                .on_click(cx.listener(move |this, _, window, cx| {
                     cx.stop_propagation();
-                    this.navigate(Location::Home, window, cx);
+                    this.navigate(target.clone(), window, cx);
                 }));
             row = row.child(home_icon);
         }
@@ -11333,7 +11340,7 @@ impl Workspace {
             let todo: Vec<PathBuf> = pinned
                 .iter()
                 .map(|f| f.path.clone())
-                .filter(|p| p.parent().is_some() && !self.sidebar_overlays_asked.contains(p))
+                .filter(|p| should_scan_sidebar_overlay(p) && !self.sidebar_overlays_asked.contains(p))
                 .collect();
             if !todo.is_empty() {
                 for p in &todo {
@@ -11505,7 +11512,7 @@ impl Workspace {
         // line shows where a dropped folder goes (`pin_insert`), so the header no longer turns into a "drop here to pin" row while
         // files are dragged. (That row first stood under the pins and pushed everything below it down, issue 301; then the header said
         // it itself.)
-        let pins_folded = folded("pinned");
+        let pins_folded = pins_section_folded(explorer_look, folded("pinned"));
         let pin_label = if finder { t!("Favoriler") } else { t!("Sabitlenenler") };
         let pin_heading = if cx.global::<crate::settings::Settings>().projects_on && !rail {
             self.project_heading(header(""), p, cx)
@@ -11616,6 +11623,22 @@ impl Workspace {
             ));
         }
         head = head.children(recycle_item);
+        // When Explorer hides the Favorites heading and there are no pins yet, keep a drop target so folders can still be pinned.
+        if explorer_look && none_pinned && !rail {
+            head = head.child(
+                h_flex()
+                    .id("sb-pin-drop-empty")
+                    .min_h(px(28.))
+                    .px_2()
+                    .gap_2()
+                    .items_center()
+                    .rounded(theme::explorer_radius())
+                    .text_xs()
+                    .text_color(p.text_tertiary)
+                    .drag_over::<ExternalPaths>(move |s, _, _, _| s.bg(drop_bg))
+                    .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| this.pin_dropped(paths, cx))),
+            );
+        }
         // (the narrow rail has no header to say it in: there the row stays)
         if ext_drag && rail {
             head = head.child(
@@ -12018,11 +12041,16 @@ impl Workspace {
             ));
         }
         col = col.child(div().h(px(if extra_compact { 4. } else { 8. })).when(explorer_look, |d| d.flex_shrink_0()));
+        // Files: Settings stays at the bottom of the sidebar, under a divider (unless it is a button of its own, in the address row)
+        let settings_on_bar = cx.global::<crate::settings::Settings>().toolbar_extra.iter().any(|k| k == "settings");
+        let show_bottom = !explorer_look;
+        let show_settings = if finder { self.picker.is_none() } else { !explorer_look && !settings_on_bar };
         // HyperDownload and the Recycle Bin: at the bottom above Settings, in the list under the tags, or the Recycle Bin pinned
-        // among folders (Settings › Appearance › Sidebar sections, PR 847)
+        // among folders (Settings › Appearance › Sidebar sections, PR 847). Only build rows that will actually be shown, because
+        // `sidebar_item` registers keyboard navigation targets (tab_focus_cycle).
         let mut bottom: Vec<AnyElement> = Vec::new();
         // HyperDownload's page, when the add-on is installed (above the Recycle Bin)
-        if bin_layout.hd_in_list || bin_layout.hd_at_bottom {
+        if bin_layout.hd_in_list || (bin_layout.hd_at_bottom && show_bottom) {
             let row = self.sidebar_item(
                 "sb-downloads".into(),
                 L::ArrowDownToLine,
@@ -12043,28 +12071,28 @@ impl Workspace {
                 bottom.push(row.into_any_element());
             }
         }
-        if (bin_layout.recycle_at_bottom && !(finder && self.picker.is_some())) || (bin_layout.recycle_in_list && !finder) {
+        if (bin_layout.recycle_at_bottom && show_bottom && !(finder && self.picker.is_some())) || (bin_layout.recycle_in_list && !finder) {
             let row = self.sidebar_item(
                 "sb-recycle".into(), L::Trash, p.text_secondary, t!("Geri Dönüşüm Kutusu").into(),
                 Location::RecycleBin, cur == Location::RecycleBin, false, None, p, cx, &["user-trash"],
             );
             if bin_layout.recycle_in_list { col = col.child(row); } else { bottom.push(row.into_any_element()); }
         }
-        let settings = self.sidebar_item(
-            "sb-settings".into(),
-            L::Settings,
-            p.text_secondary,
-            t!("Ayarlar").into(),
-            Location::Settings,
-            cur == Location::Settings,
-            false,
-            None,
-            p,
-            cx,
-            &[],
-        );
-        // Files: Settings stays at the bottom of the sidebar, under a divider (unless it is a button of its own, in the address row)
-        let settings_on_bar = cx.global::<crate::settings::Settings>().toolbar_extra.iter().any(|k| k == "settings");
+        let settings = show_settings.then(|| {
+            self.sidebar_item(
+                "sb-settings".into(),
+                L::Settings,
+                p.text_secondary,
+                t!("Ayarlar").into(),
+                Location::Settings,
+                cur == Location::Settings,
+                false,
+                None,
+                p,
+                cx,
+                &[],
+            )
+        });
         v_flex()
             .w(px(if self.sidebar_rail { RAIL_W } else { self.sidebar_w }))
             .h_full()
@@ -12143,7 +12171,7 @@ impl Workspace {
                     )
             })
             // (not while Settings is the command bar's button: issue 295; and never in the Finder-look Open/Save picker or Explorer look)
-            .when(if finder { self.picker.is_none() } else { !explorer_look && !settings_on_bar }, |d| {
+            .when_some(settings, |d, settings| {
                 d.when(!finder, |d| d.child(div().when(!explorer_look, |d| d.mx_2()).h(px(1.)).when(explorer_look, |d| d.flex_shrink_0()).bg(p.divider)))
                     // (in the Explorer look with the list's own insets, so that its row lines up with the places above it: 8 px in at
                     // the left, it stood 6 px right of them and ran past their right edge; on the rail, 2 px a side like the list there)
@@ -17426,6 +17454,21 @@ fn should_probe_sidebar_path(path: &Path) -> bool {
     !rf_win::fastcopy::on_wsl(path)
 }
 
+/// Whether the Windows 11 sidebar may query shell overlay icons for `path` without risking
+/// waking a stopped WSL2 VM or blocking on an offline network/remote share.
+#[cfg(any(windows, test))]
+fn should_scan_sidebar_overlay(path: &Path) -> bool {
+    path.parent().is_some()
+        && should_probe_sidebar_path(path)
+        && !rf_win::drives::is_network_path(path)
+        && !rf_win::ftp::is_remote(path)
+}
+
+/// Explorer hides the Favorites heading, so a folded state saved from the macOS look must be ignored.
+fn pins_section_folded(explorer_look: bool, folded_saved: bool) -> bool {
+    !explorer_look && folded_saved
+}
+
 #[cfg(test)]
 mod picker_single_pane_tests {
     use super::{Location, can_sort_or_filter, dual_pane_allowed, filter_button_enabled, should_probe_sidebar_path};
@@ -17437,6 +17480,18 @@ mod picker_single_pane_tests {
         assert!(!dual_pane_allowed(true, false));
         assert!(!dual_pane_allowed(false, true));
         assert!(!dual_pane_allowed(true, true));
+    }
+
+    #[test]
+    fn explorer_ignores_saved_folded_pins_and_skips_wsl_or_remote_overlays() {
+        assert!(!super::pins_section_folded(true, true));
+        assert!(super::pins_section_folded(false, true));
+        assert!(!super::pins_section_folded(false, false));
+
+        assert!(!super::should_scan_sidebar_overlay(Path::new(r"\\wsl.localhost\Ubuntu\home\me")));
+        assert!(!super::should_scan_sidebar_overlay(Path::new(r"\\server\share\docs")));
+        assert!(!super::should_scan_sidebar_overlay(Path::new(r"ftp://example.com/files")));
+        assert!(!super::should_scan_sidebar_overlay(Path::new(r"C:\")));
     }
 
     #[test]
