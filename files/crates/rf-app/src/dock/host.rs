@@ -3463,6 +3463,9 @@ pub fn run(messages: Option<UnboundedReceiver<String>>, cx: &mut App) {
         told_bands: Vec::new(),
     };
     let as_shell = is_shell_session();
+    if as_shell && !rf_win::shellhost::mode::end_last() {
+        log::warn!("dock: SetProcessShutdownParameters(0x101, 0) failed");
+    }
     let initial_look = cx.try_global::<Settings>().map_or(crate::settings::DockLook::Windows11, |s| s.kimpor_dock_look);
     let initial_bar = choose_session_bar(as_shell, initial_look, false);
     let (city, locate) = (prefs.city.clone(), prefs.location);
