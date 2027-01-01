@@ -14,6 +14,7 @@ mod gfx;
 mod hooks;
 mod icons;
 mod login;
+mod managed;
 mod menu;
 mod panel;
 mod pad;
@@ -45,42 +46,57 @@ fn running_instance() -> Option<HWND> {
 }
 
 unsafe extern "system" fn on_crash(_: *const EXCEPTION_POINTERS) -> i32 {
-    taskbar::rescue(false);
+    if !managed::active() {
+        taskbar::rescue(false);
+    }
     EXCEPTION_CONTINUE_SEARCH
 }
 
 const EXCEPTION_CONTINUE_SEARCH: i32 = 0;
 
 fn main() {
-    let arg = std::env::args().nth(1).unwrap_or_default();
+    let args: Vec<String> = std::env::args().collect();
+    let arg = args.get(1).map(String::as_str).unwrap_or_default();
     if arg == "--restore" {
         // Escape hatch: brings the Windows taskbar back whatever state things are in.
         return taskbar::rescue(true);
     }
     if arg == "--apps" {
-        return catalog::make(std::env::args().nth(2).as_deref() == Some("1"));
+        return catalog::make(args.get(2).map(String::as_str) == Some("1"));
     }
     if arg == "--tiles" {
-        return tiles::make(std::env::args().skip(2));
+        return tiles::make(args.into_iter().skip(2));
     }
-    // The test bench keeps to itself.
-    if let Some(h) = running_instance().filter(|_| !cfg!(feature = "snapshot")) {
-        if arg == "--autostart" {
+    let managed_pipe = managed::parse_arg(&args);
+    if managed_pipe.is_none() && arg == "--autostart" && check_autostart_handoff() {
+        return;
+    }
+    // The test bench and managed mode keep to themselves.
+    if managed_pipe.is_none() {
+        if let Some(h) = running_instance().filter(|_| !cfg!(feature = "snapshot")) {
+            if arg == "--autostart" {
+                return;
+            }
+            let msg = if arg == "--quit" { WM_CLOSE } else { wnd::WM_TOGGLE };
+            unsafe {
+                let _ = PostMessageW(Some(h), msg, WPARAM(0), LPARAM(0));
+            }
             return;
         }
-        let msg = if arg == "--quit" { WM_CLOSE } else { wnd::WM_TOGGLE };
-        unsafe {
-            let _ = PostMessageW(Some(h), msg, WPARAM(0), LPARAM(0));
-        }
-        return;
     }
     if arg == "--quit" {
         return;
     }
 
+    if let Some(pipe) = managed_pipe {
+        managed::start(pipe);
+    }
+
     let default_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
-        taskbar::rescue(false);
+        if !managed::active() {
+            taskbar::rescue(false);
+        }
         default_hook(info);
     }));
     unsafe {
@@ -89,13 +105,47 @@ fn main() {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
     }
     if let Err(e) = run() {
-        taskbar::rescue(false);
-        let text = windows::core::HSTRING::from(format!("Kimpor's Dock could not start.\n\n{e}"));
-        unsafe { MessageBoxW(None, &text, windows::core::w!("Kimpor's Dock"), MB_ICONERROR) };
+        if !managed::active() {
+            taskbar::rescue(false);
+            let text = windows::core::HSTRING::from(format!("Kimpor's Dock could not start.\n\n{e}"));
+            unsafe { MessageBoxW(None, &text, windows::core::w!("Kimpor's Dock"), MB_ICONERROR) };
+        }
     }
     // Everything is put away by now. Leaving the ordinary way runs the unload code of every DLL,
     // and Intel's shader compiler sometimes spins in there forever on a core of its own.
     let _ = unsafe { TerminateProcess(GetCurrentProcess(), 0) };
+}
+
+/// Checks whether `--autostart` without `KIMPORS_FILES_EXE` should exit (shellguard is the shell)
+/// or hand off to `<files exe> --dock` (Files is set to the Windows 11 look). Returns true when handled.
+fn check_autostart_handoff() -> bool {
+    let has_files_env = std::env::var_os("KIMPORS_FILES_EXE").is_some_and(|v| !v.is_empty());
+    if has_files_env {
+        return false;
+    }
+    let shell = reg::string(r"Software\Microsoft\Windows NT\CurrentVersion\Winlogon", "Shell");
+    let config_dir = std::env::var_os("KIMPORS_FILES_CONFIG_DIR")
+        .filter(|v| !v.is_empty())
+        .map(std::path::PathBuf::from)
+        .or_else(|| std::env::var_os("LOCALAPPDATA").map(|d| std::path::PathBuf::from(d).join("KimporsDock").join("Files")));
+    let settings = config_dir.and_then(|d| std::fs::read_to_string(d.join("settings.toml")).ok());
+    match apps::files_support::autostart_decision(false, shell.as_deref(), settings.as_deref()) {
+        apps::files_support::AutostartAction::Continue => false,
+        apps::files_support::AutostartAction::Exit => true,
+        apps::files_support::AutostartAction::StartFilesDock => {
+            if let Some(files_exe) = apps::files() {
+                let _ = std::process::Command::new(files_exe)
+                    .arg("--dock")
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .spawn();
+                true
+            } else {
+                false
+            }
+        }
+    }
 }
 
 /// Sleeps until the compositor starts its next frame.
@@ -139,6 +189,9 @@ fn main_loop() -> windows::core::Result<()> {
         }
         while let Some(e) = wnd::pop() {
             app.handle(e);
+        }
+        for action in managed::pop_key_actions() {
+            app.handle_managed_key(action);
         }
         let now = Instant::now();
         // After a pause, start with one nominal frame rather than a leap.

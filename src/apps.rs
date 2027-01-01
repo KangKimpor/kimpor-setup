@@ -18,7 +18,7 @@ use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 #[path = "files_support.rs"]
-mod files_support;
+pub(crate) mod files_support;
 use files_support::{command_program, folder_title, pinned_folders, refresh_due, search_uri, NEW_WINDOW, WIN_SETTINGS};
 pub use files_support::{escape, THIS_PC};
 
@@ -73,6 +73,20 @@ pub struct Tracker {
 impl Tracker {
     /// Every window that would have had a taskbar button, front to back.
     pub fn windows(&mut self) -> Vec<AppWindow> {
+        if crate::managed::active() {
+            if let Some(list) = crate::managed::current_windows() {
+                self.known.clear();
+                return list
+                    .into_iter()
+                    .map(|w| {
+                        let hwnd = HWND(w.hwnd as isize as *mut _);
+                        let id = Identity { aumid: w.aumid, exe: w.exe.to_lowercase() };
+                        self.known.insert(hwnd.0 as isize, id.clone());
+                        AppWindow { hwnd, id }
+                    })
+                    .collect();
+            }
+        }
         let handles = app_windows();
         self.known.retain(|h, _| handles.iter().any(|w| w.0 as isize == *h));
         handles
@@ -507,6 +521,10 @@ fn spawn_files(exe: &str, arg: &str) -> std::io::Result<()> {
 
 /// Open a folder or a scoped search in the companion. Windows handles the same URI if it is gone.
 pub fn open_files(uri: String) {
+    if crate::managed::active() {
+        crate::managed::send_open_files(uri);
+        return;
+    }
     let _ = std::thread::Builder::new().spawn(move || {
         if files().is_none_or(|exe| spawn_files(&exe, &uri).is_err()) {
             launch(&uri);

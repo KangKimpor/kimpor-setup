@@ -15,6 +15,9 @@ static ENABLED: AtomicBool = AtomicBool::new(false);
 
 /// Populates the cached login state without blocking startup.
 pub fn init() {
+    if crate::managed::active() {
+        return;
+    }
     let run = reg::exists(RUN_KEY, NAME);
     ENABLED.store(run, Relaxed);
     if cfg!(feature = "snapshot") {
@@ -34,6 +37,9 @@ pub fn enabled() -> bool {
 
 /// Enables or disables instant launch at login for `exe`.
 pub fn set(on: bool, exe: &Path) -> bool {
+    if crate::managed::active() {
+        return false;
+    }
     if !on {
         reg::delete(RUN_KEY, NAME);
         let _ = schtasks(&["/Delete", "/TN", NAME, "/F"]);

@@ -39,6 +39,9 @@ pub fn done_switching() {
 const TAG: usize = 0x4b44_4f43;
 
 pub fn start() {
+    if crate::managed::active() {
+        return;
+    }
     let turn = next();
     let _ = std::thread::Builder::new().name("keys".into()).stack_size(64 << 10).spawn(move || unsafe {
         let mut m = MSG::default();

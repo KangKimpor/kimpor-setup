@@ -175,6 +175,94 @@ pub fn folder_title(target: &str) -> Option<&str> {
     target.trim_end_matches(['\\', '/']).rsplit(['\\', '/']).next()
 }
 
+/// What `kimpors-dock.exe --autostart` should do before showing anything.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AutostartAction {
+    /// Start this macOS Dock normally.
+    Continue,
+    /// Leave at once: the shell guard runs the session host, which manages the Dock.
+    Exit,
+    /// Start `<files exe> --dock` instead and leave: Files is set to the Windows 11 look.
+    StartFilesDock,
+}
+
+/// Decides what `--autostart` does when launched from the Dock's own sign-in entry (without `KIMPORS_FILES_EXE`).
+pub fn autostart_decision(has_files_exe_env: bool, winlogon_shell: Option<&str>, settings_toml: Option<&str>) -> AutostartAction {
+    if has_files_exe_env {
+        return AutostartAction::Continue;
+    }
+    if winlogon_shell.is_some_and(names_shellguard) {
+        return AutostartAction::Exit;
+    }
+    if settings_toml.is_some_and(wants_windows_11_dock) {
+        return AutostartAction::StartFilesDock;
+    }
+    AutostartAction::Continue
+}
+
+fn names_shellguard(shell: &str) -> bool {
+    let shell = shell.trim();
+    command_program(shell)
+        .and_then(|p| p.rsplit(['\\', '/']).next())
+        .is_some_and(|name| name.eq_ignore_ascii_case("kimpors-shellguard.exe"))
+        || shell.to_ascii_lowercase().contains("kimpors-shellguard.exe")
+}
+
+/// True when top-level TOML keys say `kimpor_dock_enabled = true` and `kimpor_dock_look = "windows_11"`.
+pub fn wants_windows_11_dock(input: &str) -> bool {
+    let enabled = top_level_bool(input, "kimpor_dock_enabled") == Some(true);
+    let look = top_level_string(input, "kimpor_dock_look");
+    enabled && look.as_deref() == Some("windows_11")
+}
+
+fn top_level_value<'a>(input: &'a str, wanted: &str) -> Option<&'a str> {
+    let mut s = input.trim_start_matches('\u{feff}');
+    loop {
+        s = trivia(s);
+        if s.is_empty() || s.starts_with('[') {
+            return None;
+        }
+        let key = if s.starts_with(['"', '\'']) {
+            string(&mut s)?
+        } else {
+            let n = s.find(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '-').unwrap_or(s.len());
+            if n == 0 {
+                return None;
+            }
+            let (key, rest) = s.split_at(n);
+            s = rest;
+            key.to_owned()
+        };
+        let rest = s.trim_start_matches([' ', '\t']);
+        if key == wanted {
+            if let Some(after_eq) = rest.strip_prefix('=') {
+                return Some(after_eq.trim_start_matches([' ', '\t']));
+            }
+        }
+        s = next_line(s)?;
+    }
+}
+
+fn top_level_bool(input: &str, key: &str) -> Option<bool> {
+    let v = top_level_value(input, key)?;
+    for (lit, val) in [("true", true), ("false", false)] {
+        if let Some(rest) = v.strip_prefix(lit) {
+            let rest = rest.trim_start_matches([' ', '\t']);
+            if rest.is_empty() || rest.starts_with(['#', '\r', '\n']) {
+                return Some(val);
+            }
+        }
+    }
+    None
+}
+
+fn top_level_string(input: &str, key: &str) -> Option<String> {
+    let mut v = top_level_value(input, key)?;
+    let out = string(&mut v)?;
+    let rest = v.trim_start_matches([' ', '\t']);
+    (rest.is_empty() || rest.starts_with(['#', '\r', '\n'])).then_some(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -227,5 +315,43 @@ pinned = ['D:\Another']
             assert_eq!(pinned_folders(input), None);
         }
         assert_eq!(pinned_folders("pinned = [] # empty\r\n"), Some(vec![]));
+    }
+
+    #[test]
+    fn autostart_decision_avoids_two_docks() {
+        assert_eq!(
+            autostart_decision(true, Some(r"C:\a\kimpors-shellguard.exe"), Some("kimpor_dock_enabled = true\nkimpor_dock_look = \"windows_11\"\n")),
+            AutostartAction::Continue,
+            "started by Files itself"
+        );
+        assert_eq!(
+            autostart_decision(false, Some(r#""C:\Users\x\AppData\Local\KimporsDock\Shell\abc\kimpors-shellguard.exe""#), None),
+            AutostartAction::Exit,
+            "guard is the shell"
+        );
+        assert_eq!(
+            autostart_decision(false, Some("explorer.exe"), Some("kimpor_dock_enabled = true\nkimpor_dock_look = \"windows_11\"\n")),
+            AutostartAction::StartFilesDock,
+            "Files wants the Windows 11 Dock"
+        );
+        assert_eq!(
+            autostart_decision(false, None, Some("kimpor_dock_enabled = true\nkimpor_dock_look = \"mac_os\"\n")),
+            AutostartAction::Continue,
+            "Files wants the macOS Dock"
+        );
+        assert_eq!(
+            autostart_decision(false, None, Some("kimpor_dock_enabled = false\nkimpor_dock_look = \"windows_11\"\n")),
+            AutostartAction::Continue,
+            "Dock is disabled in Files"
+        );
+        assert_eq!(
+            autostart_decision(false, None, Some("[other]\nkimpor_dock_enabled = true\nkimpor_dock_look = \"windows_11\"\n")),
+            AutostartAction::Continue,
+            "ignore nested TOML tables"
+        );
+        assert_eq!(
+            autostart_decision(false, None, Some("kimpor_dock_enabled = true # on\r\nkimpor_dock_look = 'windows_11' # win11\r\n")),
+            AutostartAction::StartFilesDock,
+        );
     }
 }

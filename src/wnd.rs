@@ -410,7 +410,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             // Windows may end the process as soon as this returns, so there is no later.
             // If Open at Login is enabled, leave auto-hide intact across reboot so Explorer
             // doesn't flash the original taskbar before we launch on next sign-in.
-            if !crate::login::enabled() {
+            if !crate::managed::active() && !crate::login::enabled() {
                 crate::taskbar::rescue(false);
             }
             push(Event::EndSession);
@@ -423,7 +423,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
         // The dock's input window has no surface; claiming the erase avoids needless work.
         WM_ERASEBKGND => return LRESULT(1),
         m if m == SHELL_MSG.load(Relaxed) && id == Id::Main => push(Event::Shell(wp.0 as u32, lp.0)),
-        m if m == TASKBAR_MSG.load(Relaxed) && id == Id::Main && !crate::tray::asked() => push(Event::ExplorerRestarted),
+        m if m == TASKBAR_MSG.load(Relaxed) && id == Id::Main && !crate::managed::active() && !crate::tray::asked() => push(Event::ExplorerRestarted),
         _ => return DefWindowProcW(hwnd, msg, wp, lp),
     }
     match msg {

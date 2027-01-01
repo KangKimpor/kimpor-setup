@@ -178,10 +178,12 @@ fn after(ms: u64) -> Instant {
 impl App {
     pub fn new() -> Result<Self> {
         let mut cfg = Config::load();
-        login::init();
-        if cfg.replace {
-            // Hide Explorer's taskbar at once before GPU/window setup finishes.
-            taskbar::hide_now();
+        if !crate::managed::active() {
+            login::init();
+            if cfg.replace {
+                // Hide Explorer's taskbar at once before GPU/window setup finishes.
+                taskbar::hide_now();
+            }
         }
         let (tx, rx) = channel();
         let out = Poster { tx, wake: wnd::wake };
@@ -247,7 +249,7 @@ impl App {
 
     fn start(&mut self) -> Result<()> {
         self.files.refresh();
-        if self.ctx.cfg.replace {
+        if self.ctx.cfg.replace && !crate::managed::active() {
             self.take_over();
         }
         self.dock.items.push(Item::new(Kind::Launcher, true));
@@ -288,6 +290,9 @@ impl App {
         self.arm(Timer::Sleep, REST);
         self.arm(Timer::Apps, 5000); // when starting up is out of the way
         self.arm(Timer::Still, 700); // the taskbar has finished sliding away by then
+        if crate::managed::active() {
+            crate::managed::send_ready();
+        }
         Ok(())
     }
 
@@ -306,9 +311,13 @@ impl App {
     fn reserve(&mut self) {
         let m = self.ctx.monitor;
         let bar = if self.ctx.cfg.fullscreen { 0 } else { self.bar.win.bottom - self.bar.win.top };
-        self.shell.reserve(self.bar.hwnd, Id::Bar, m, bar);
         let px = self.dock_space();
-        self.shell.reserve(self.dock.input, Id::DockInput, m, px);
+        if crate::managed::active() {
+            crate::managed::send_band_edges(bar, px);
+        } else {
+            self.shell.reserve(self.bar.hwnd, Id::Bar, m, bar);
+            self.shell.reserve(self.dock.input, Id::DockInput, m, px);
+        }
         self.space = px;
     }
 
@@ -325,6 +334,9 @@ impl App {
     }
 
     fn take_over(&mut self) {
+        if crate::managed::active() {
+            return;
+        }
         if self.ctx.cfg.taskbar.is_none() {
             // Remember the user's own setting before touching it, even if we later crash.
             self.shell.flush(); // it may still be giving the taskbar back from last time
@@ -340,6 +352,9 @@ impl App {
     }
 
     fn give_back(&mut self) {
+        if crate::managed::active() {
+            return;
+        }
         taskbar::watch(false);
         hooks::stop();
         tray::stop();
@@ -347,6 +362,33 @@ impl App {
         if let Some(s) = self.ctx.cfg.taskbar.take() {
             self.shell.restore(s);
             self.ctx.cfg.save();
+        }
+    }
+
+    pub fn handle_managed_key(&mut self, action: crate::managed::proto::KeyAction) {
+        use crate::managed::proto::KeyAction;
+        match action {
+            KeyAction::Start | KeyAction::Search => self.toggle_pad(),
+            KeyAction::SwitchNext => self.switch_step(false),
+            KeyAction::SwitchPrev => self.switch_step(true),
+            KeyAction::SwitchCommit => self.switch_to(),
+            KeyAction::SwitchCancel => self.switch.close(),
+            KeyAction::WinA | KeyAction::WinN => self.toggle_panel(),
+            KeyAction::WinNumber(n) => {
+                let target = self.dock.items.iter().filter(|i| i.app().is_some()).nth(n as usize).and_then(|i| {
+                    if let Some(h) = i.windows.first().copied() {
+                        Some(Do::Raise(h.0 as isize))
+                    } else {
+                        i.app().map(|a| Do::NewWindow(a.path.clone()))
+                    }
+                });
+                if let Some(cmd) = target {
+                    self.run(cmd);
+                }
+            }
+            KeyAction::VolumeUp => self.ctx.worker.send(Cmd::VolumeStep(0.02)),
+            KeyAction::VolumeDown => self.ctx.worker.send(Cmd::VolumeStep(-0.02)),
+            KeyAction::VolumeMute => self.ctx.worker.send(Cmd::VolumeStep(0.0)),
         }
     }
 
@@ -366,6 +408,10 @@ impl App {
     }
 
     fn release_space(&self) {
+        if crate::managed::active() {
+            crate::managed::send_band_edges(0, 0);
+            return;
+        }
         taskbar::lower_icons(0);
         let m = self.ctx.monitor;
         self.shell.reserve(self.bar.hwnd, Id::Bar, m, 0);
@@ -512,7 +558,7 @@ impl App {
         }
         let list = self.tracker.windows();
         self.set_visible(!self.fullscreen(&list));
-        if self.ctx.cfg.replace {
+        if self.ctx.cfg.replace && !crate::managed::active() {
             if let Some(t) = self.peeking {
                 if t.elapsed().as_secs() >= 2 && !taskbar::in_use() {
                     self.peeking = None;
@@ -526,7 +572,7 @@ impl App {
         }
         self.check_over(&list);
         self.place_icons();
-        if self.ctx.cfg.replace {
+        if self.ctx.cfg.replace && !crate::managed::active() {
             tray::start(bar::tray_icon(self.ctx.scale) as u32); // unless it runs already
         }
         tray::stay_first();
@@ -923,6 +969,9 @@ impl App {
 
     /// The keys of what we replace belong to us for as long as we do.
     fn claim_keys(&self) {
+        if crate::managed::active() {
+            return;
+        }
         // A game on another display wants them just as much.
         let mut i = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
         let front = unsafe {
@@ -1357,19 +1406,25 @@ impl App {
 
     fn settings_rows(&self) -> Vec<Row> {
         let c = &self.ctx.cfg;
-        vec![
+        let managed = crate::managed::active();
+        let mut rows = vec![
             Row::Slider("Size", (c.icon - 32.0) / 40.0, Do::Size),
             Row::Slider("Magnification", c.magnify - 1.0, Do::Magnify),
             Row::Line,
             Row::Check("Full Screen Apps".into(), c.fullscreen, Do::FullScreen),
             Row::Check("Automatically Hide Dock".into(), c.autohide, Do::AutoHide),
             Row::Check("Clear Glass Icons".into(), c.clear_icons, Do::ClearIcons),
-            Row::Check("Replace Windows Taskbar".into(), c.replace, Do::Replace),
-            Row::Check("Show in Screenshots".into(), c.in_captures, Do::InCaptures),
-            Row::Check("Open at Login".into(), login::enabled(), Do::AtLogin),
-            Row::Line,
-            Row::Action("Quit Kimpor's Dock".into(), Do::Quit),
-        ]
+        ];
+        if !managed {
+            rows.push(Row::Check("Replace Windows Taskbar".into(), c.replace, Do::Replace));
+        }
+        rows.push(Row::Check("Show in Screenshots".into(), c.in_captures, Do::InCaptures));
+        if !managed {
+            rows.push(Row::Check("Open at Login".into(), login::enabled(), Do::AtLogin));
+        }
+        rows.push(Row::Line);
+        rows.push(Row::Action("Quit Kimpor's Dock".into(), Do::Quit));
+        rows
     }
 
     fn dock_menu(&mut self, x: f32, y: f32) {
@@ -1524,9 +1579,11 @@ impl App {
                 self.bar.dirty = true;
             }
             Do::Peek => {
-                self.peeking = Some(Instant::now());
-                self.curtains();
-                self.shell.peek();
+                if !crate::managed::active() {
+                    self.peeking = Some(Instant::now());
+                    self.curtains();
+                    self.shell.peek();
+                }
             }
             Do::Lock => _ = unsafe { LockWorkStation() },
             Do::Sleep => {
@@ -1572,19 +1629,23 @@ impl App {
                 self.load_icons(true);
             }
             Do::Replace => {
-                self.ctx.cfg.replace ^= true;
-                if self.ctx.cfg.replace { self.take_over() } else { self.give_back() }
-                self.claim_keys();
-                self.ctx.cfg.save();
-                self.arm(Timer::Rebuild, 600);
+                if !crate::managed::active() {
+                    self.ctx.cfg.replace ^= true;
+                    if self.ctx.cfg.replace { self.take_over() } else { self.give_back() }
+                    self.claim_keys();
+                    self.ctx.cfg.save();
+                    self.arm(Timer::Rebuild, 600);
+                }
             }
             Do::InCaptures => {
                 self.ctx.cfg.in_captures ^= true;
                 self.ctx.cfg.save();
             }
             Do::AtLogin => {
-                if let Ok(p) = std::env::current_exe() {
-                    login::set(!login::enabled(), &p);
+                if !crate::managed::active() {
+                    if let Ok(p) = std::env::current_exe() {
+                        login::set(!login::enabled(), &p);
+                    }
                 }
             }
             Do::SetOutput(id) => self.ctx.worker.send(Cmd::Output(id)),
@@ -1930,6 +1991,7 @@ impl App {
                 self.close_panel();
                 let rows = match self.bar.spot_at(x) {
                     Some(Spot::Icon(key)) => return tray::click(key, true, x as i32, y as i32),
+                    Some(Spot::Tray) if tray::running() && crate::managed::active() => vec![Row::Check("Notification Icons".into(), self.ctx.cfg.tray, Do::Tray)],
                     Some(Spot::Tray) if tray::running() => vec![Row::Check("Notification Icons".into(), self.ctx.cfg.tray, Do::Tray), Row::Action("Show Windows Tray".into(), Do::Peek)],
                     _ => self.settings_rows(),
                 };
@@ -2112,7 +2174,11 @@ impl App {
                 if e == Event::SettingsChanged {
                     self.files.invalidate();
                 }
-                self.st.dark = crate::sys::theme::is_dark();
+                if let Some(dark) = crate::managed::theme_dark() {
+                    self.st.dark = dark;
+                } else {
+                    self.st.dark = crate::sys::theme::is_dark();
+                }
                 self.bar.dirty |= self.bar.solid;
                 self.panel.sync(&self.st);
                 // Wallpapers cross-fade for about a second.
@@ -2140,11 +2206,13 @@ impl App {
             }
             Event::Tray => self.arm_once(Timer::Tray, 60),
             Event::ExplorerRestarted => {
-                if self.ctx.cfg.replace {
-                    taskbar::hide_now();
-                    self.shell.hide();
+                if !crate::managed::active() {
+                    if self.ctx.cfg.replace {
+                        taskbar::hide_now();
+                        self.shell.hide();
+                    }
+                    self.arm(Timer::Rebuild, 800);
                 }
-                self.arm(Timer::Rebuild, 800);
             }
             Event::TrashChanged => self.arm(Timer::Trash, 600),
             Event::EndSession => {
