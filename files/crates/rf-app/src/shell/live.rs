@@ -95,6 +95,18 @@ pub fn start(cx: &mut App) {
     sync_keys(cx);
     sync_minimized();
     sync_work_area(cx);
+    // Recompute combined work areas whenever appbar registrations or managed Dock bands change (#19).
+    let (wa_tx, mut wa_rx) = futures::channel::mpsc::unbounded::<()>();
+    rf_win::trayhost::appbar_server::set_on_work_area_change(move || {
+        let _ = wa_tx.unbounded_send(());
+    });
+    cx.spawn(async move |cx| {
+        use futures::StreamExt as _;
+        while wa_rx.next().await.is_some() {
+            let _ = cx.update(sync_work_area);
+        }
+    })
+    .detach();
 }
 
 enum VdeskUiMsg {
@@ -365,6 +377,22 @@ fn sync_work_area(cx: &App) {
             return;
         }
         let plan = work_plan(&displays, home, &others, &docked);
+        // Combine dock bands with managed Dock shell bands and live registered appbars (#19).
+        let mon_rects: Vec<rf_win::trayhost::appbar_server::MonitorRect> = displays
+            .iter()
+            .map(|d| rf_win::trayhost::appbar_server::MonitorRect {
+                name: d.name.clone(),
+                rect: rf_win::tray_wire::Rect { left: d.info.rect.left, top: d.info.rect.top, right: d.info.rect.right, bottom: d.info.rect.bottom },
+                primary: d.primary,
+            })
+            .collect();
+        let (combined_areas, dead_cbs) = rf_win::trayhost::appbar_server::combined_work_areas(
+            &mon_rects,
+            rf_win::trayhost::win::is_window,
+        );
+        if !dead_cbs.is_empty() {
+            rf_win::trayhost::win::notify_appbar_callbacks(&dead_cbs);
+        }
         // a monitor that left the plan (its dock went) gets back what it had; one that is gone is forgotten
         for (name, k) in g.iter_mut() {
             if k.active()
@@ -388,7 +416,14 @@ fn sync_work_area(cx: &App) {
                 g.push((w.name.clone(), WorkAreaKeeper::new()));
             }
             let Some((_, k)) = g.iter_mut().find(|(n, _)| *n == w.name) else { continue };
-            match k.apply_on(&SystemShell, &mut SystemSetter, Some(w.band), w.monitor, w.work, edge) {
+            let mut want = rf_win::shellhost::workarea::target_on(w.monitor, w.band, edge);
+            if let Some((_, combined)) = combined_areas.iter().find(|(n, _)| n == &w.name) {
+                want.left = want.left.max(combined.left);
+                want.top = want.top.max(combined.top);
+                want.right = want.right.min(combined.right);
+                want.bottom = want.bottom.min(combined.bottom);
+            }
+            match k.apply_rect(&SystemShell, &mut SystemSetter, Some(want), w.monitor, w.work) {
                 Done::Nothing => {}
                 done => log::info!("work area of {}: {done:?}", w.name),
             }

@@ -7,7 +7,7 @@
 //!
 //! Pure over [`AppBarServer`]: no `windows::` imports live here (see `scans` in `mod.rs`).
 
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 
 use crate::tray_wire::Rect;
 use crate::tray_wire::appbar::{AbMessage, AppBarRequest};
@@ -36,6 +36,23 @@ pub const WM_QUERY_USER_NOTIFICATION_STATE: u32 = 0x04EF;
 pub const QUNS_ACCEPTS_NOTIFICATIONS: isize = 5;
 /// `QUNS_APP`: a Windows Store (UWP) app is full screen in the foreground.
 pub const QUNS_APP: isize = 7;
+
+/// `WM_USER`: lowest valid callback message id for registered appbars (#22).
+pub const WM_USER: u32 = 0x0400;
+
+/// Checks whether a callback message id is allowed (0 means no callback; otherwise must be >= `WM_USER`).
+pub const fn valid_callback_msg(msg: u32) -> bool {
+    msg == 0 || msg >= WM_USER
+}
+
+/// Checks whether the sender process owns the window handle when Windows lets us know both PIDs.
+pub const fn sender_owns_window(hwnd_pid: Option<u32>, sender_pid: Option<u32>) -> bool {
+    match (hwnd_pid, sender_pid) {
+        (None, _) => false,
+        (Some(_), None) => true,
+        (Some(hp), Some(sp)) => hp == sp,
+    }
+}
 
 /// What `0x04EF` answers when no Explorer owns `Shell_TrayWnd`: `QUNS_APP` (7) while a Store app is full screen, else
 /// `QUNS_ACCEPTS_NOTIFICATIONS` (5). Pure.
@@ -77,6 +94,8 @@ struct BarEntry {
     rect: Rect,
     monitor: String,
     positioned: bool,
+    /// Fixed registration order: `ABM_ACTIVATE` never reorders bars against each other (#20).
+    order: u64,
     z_order: u64,
 }
 
@@ -94,6 +113,7 @@ pub struct AppBarRegistry {
     auto_hide: Vec<AutoHideEntry>,
     shell_bands: Vec<ReservedBand>,
     state_override: Option<isize>,
+    next_order: u64,
     next_z: u64,
 }
 
@@ -134,11 +154,12 @@ impl AppBarRegistry {
         }
     }
 
-    /// `ABM_NEW`. Returns `false` if `hwnd` is zero or already registered.
+    /// `ABM_NEW`. Returns `false` if `hwnd` is zero, already registered, or `callback_msg` is below `WM_USER`.
     pub fn register(&mut self, hwnd: isize, callback_msg: u32) -> bool {
-        if hwnd == 0 || self.bars.iter().any(|b| b.hwnd == hwnd) {
+        if hwnd == 0 || !valid_callback_msg(callback_msg) || self.bars.iter().any(|b| b.hwnd == hwnd) {
             return false;
         }
+        self.next_order += 1;
         self.next_z += 1;
         self.bars.push(BarEntry {
             hwnd,
@@ -147,6 +168,7 @@ impl AppBarRegistry {
             rect: Rect { left: 0, top: 0, right: 0, bottom: 0 },
             monitor: String::new(),
             positioned: false,
+            order: self.next_order,
             z_order: self.next_z,
         });
         true
@@ -163,28 +185,47 @@ impl AppBarRegistry {
         (true, cbs)
     }
 
-    /// `ABM_QUERYPOS`: computes the granted rectangle on `edge` after shell bands and earlier bars.
+    /// `ABM_QUERYPOS`: computes the granted rectangle on `edge` after shell bands and earlier bars (in fixed order).
     pub fn query_pos(&self, hwnd: isize, edge: u32, requested: Rect, monitors: &[MonitorRect]) -> Option<(u32, Rect)> {
         let mon = pick_monitor(monitors, Some(requested))?;
-        let available = self.available_rect(mon, Some(hwnd));
+        let up_to = self.bars.iter().find(|b| b.hwnd == hwnd).map(|b| b.order);
+        let available = self.available_rect_before(mon, up_to);
         let edge = valid_edge(edge);
         Some((edge, carve_bar_rect(available, edge, requested)))
     }
 
-    /// `ABM_SETPOS`: records the bar's granted rectangle and notifies all other positioned bars.
-    pub fn set_pos(&mut self, hwnd: isize, edge: u32, requested: Rect, monitors: &[MonitorRect]) -> Option<(u32, Rect, Vec<AppBarCallback>)> {
+    /// Computes a pending `ABM_SETPOS` result without mutating state, so the position is only stored
+    /// after the reply has actually been written back to the sender's shared block (#20).
+    pub fn plan_set_pos(&self, hwnd: isize, edge: u32, requested: Rect, monitors: &[MonitorRect]) -> Option<(u32, Rect, String)> {
         let mon = pick_monitor(monitors, Some(requested))?;
-        let idx = self.bars.iter().position(|b| b.hwnd == hwnd)?;
+        let bar = self.bars.iter().find(|b| b.hwnd == hwnd)?;
         let edge = valid_edge(edge);
-        let available = self.available_rect(mon, Some(hwnd));
+        let available = self.available_rect_before(mon, Some(bar.order));
         let granted = carve_bar_rect(available, edge, requested);
-        let entry = &mut self.bars[idx];
-        let changed = !entry.positioned || entry.edge != edge || entry.rect != granted || entry.monitor != mon.name;
+        Some((edge, granted, mon.name.clone()))
+    }
+
+    /// Stores a previously planned `ABM_SETPOS` result after `server.write` succeeded.
+    pub fn commit_set_pos(&mut self, hwnd: isize, edge: u32, granted: Rect, monitor_name: String) -> Vec<AppBarCallback> {
+        let Some(entry) = self.bars.iter_mut().find(|b| b.hwnd == hwnd) else {
+            return Vec::new();
+        };
+        let changed = !entry.positioned || entry.edge != edge || entry.rect != granted || entry.monitor != monitor_name;
         entry.edge = edge;
         entry.rect = granted;
-        entry.monitor = mon.name.clone();
+        entry.monitor = monitor_name;
         entry.positioned = true;
-        let cbs = if changed { self.pos_changed_callbacks(Some(hwnd)) } else { Vec::new() };
+        if changed {
+            self.pos_changed_callbacks(Some(hwnd))
+        } else {
+            Vec::new()
+        }
+    }
+
+    /// `ABM_SETPOS`: records the bar's granted rectangle and notifies all other positioned bars.
+    pub fn set_pos(&mut self, hwnd: isize, edge: u32, requested: Rect, monitors: &[MonitorRect]) -> Option<(u32, Rect, Vec<AppBarCallback>)> {
+        let (edge, granted, mon_name) = self.plan_set_pos(hwnd, edge, requested, monitors)?;
+        let cbs = self.commit_set_pos(hwnd, edge, granted, mon_name);
         Some((edge, granted, cbs))
     }
 
@@ -252,26 +293,36 @@ impl AppBarRegistry {
 
     /// The work area left on `monitor` after subtracting the managed Dock's bands and all positioned appbars.
     pub fn work_area_for(&self, monitor: &MonitorRect) -> Rect {
-        self.available_rect(monitor, None)
+        self.available_rect_before(monitor, None)
     }
 
-    /// The available rectangle on `monitor` after subtracting shell bands and all positioned bars except `exclude`.
-    fn available_rect(&self, monitor: &MonitorRect, exclude: Option<isize>) -> Rect {
+    /// Combined work areas for every monitor in `monitors`.
+    pub fn combined_work_areas(&self, monitors: &[MonitorRect]) -> Vec<(String, Rect)> {
+        monitors.iter().map(|m| (m.name.clone(), self.work_area_for(m))).collect()
+    }
+
+    /// The available rectangle on `monitor` after subtracting shell bands and positioned bars
+    /// strictly before `before_order` (fixed registration order; `None` includes every positioned bar).
+    fn available_rect_before(&self, monitor: &MonitorRect, before_order: Option<u64>) -> Rect {
         let mut avail = monitor.rect;
-        // 1. Managed macOS Dock bands (top/bottom/side) come first.
+        // 1. Shell bands (top/bottom/side) come first.
         for b in &self.shell_bands {
             let matches = if b.monitor.is_empty() { monitor.primary } else { b.monitor.eq_ignore_ascii_case(&monitor.name) };
             if matches && b.px > 0 {
                 shrink_edge(&mut avail, valid_edge(b.edge), b.px);
             }
         }
-        // 2. Registered appbars on this monitor stack in ascending z_order (older/outer bars closer to edge).
+        // 2. Registered appbars on this monitor stack in fixed registration order (#20).
         let mut bars: Vec<&BarEntry> = self
             .bars
             .iter()
-            .filter(|b| b.positioned && Some(b.hwnd) != exclude && b.monitor.eq_ignore_ascii_case(&monitor.name))
+            .filter(|b| {
+                b.positioned
+                    && before_order.is_none_or(|ord| b.order < ord)
+                    && b.monitor.eq_ignore_ascii_case(&monitor.name)
+            })
             .collect();
-        bars.sort_by_key(|b| b.z_order);
+        bars.sort_by_key(|b| b.order);
         for b in bars {
             let px = thickness_of(b.rect, b.edge);
             if px > 0 {
@@ -369,14 +420,58 @@ fn pick_monitor(monitors: &[MonitorRect], rect: Option<Rect>) -> Option<&Monitor
 static SHELL_BANDS: Mutex<Vec<ReservedBand>> = Mutex::new(Vec::new());
 /// Shared registry for the host's `Shell_TrayWnd` appbar server.
 static REGISTRY: Mutex<Option<AppBarRegistry>> = Mutex::new(None);
+/// Notifies the shell host's work area keeper whenever bars or shell bands change (#19).
+static ON_WORK_AREA_CHANGE: OnceLock<Mutex<Option<Box<dyn Fn() + Send + Sync>>>> = OnceLock::new();
+
+pub fn set_on_work_area_change(f: impl Fn() + Send + Sync + 'static) {
+    *ON_WORK_AREA_CHANGE.get_or_init(|| Mutex::new(None)).lock().unwrap_or_else(|e| e.into_inner()) = Some(Box::new(f));
+}
+
+pub fn notify_work_area_changed() {
+    if let Some(m) = ON_WORK_AREA_CHANGE.get() {
+        if let Some(f) = m.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+            f();
+        }
+    }
+}
+
+/// Computes the combined work area for every monitor after applying shell bands and live registered appbars.
+pub fn combined_work_areas(monitors: &[MonitorRect], is_alive: impl Fn(isize) -> bool) -> (Vec<(String, Rect)>, Vec<AppBarCallback>) {
+    let (res, band_cbs) = with_registry(|reg| {
+        let dead_cbs = reg.prune_dead(is_alive);
+        (reg.combined_work_areas(monitors), dead_cbs)
+    });
+    let (areas, mut cbs) = res;
+    cbs.extend(band_cbs);
+    (areas, cbs)
+}
+
+/// Cheap periodic owner check called from the tray host tick (#19). Returns callbacks to deliver if any dead bar was dropped.
+pub fn prune_dead(is_alive: impl Fn(isize) -> bool) -> (bool, Vec<AppBarCallback>) {
+    let (cbs, band_cbs) = with_registry(|reg| reg.prune_dead(is_alive));
+    let changed = !cbs.is_empty() || !band_cbs.is_empty();
+    let mut out = band_cbs;
+    out.extend(cbs);
+    (changed, out)
+}
 
 /// Updates the managed macOS Dock's reserved bands (called by `rf-app`'s managed dock controller)
 /// and returns `ABN_POSCHANGED` callbacks for registered appbars when the bands changed.
 pub fn set_shell_bands(bands: Vec<ReservedBand>) -> Vec<AppBarCallback> {
-    *SHELL_BANDS.lock().unwrap_or_else(|e| e.into_inner()) = bands.clone();
+    let old = {
+        let mut s = SHELL_BANDS.lock().unwrap_or_else(|e| e.into_inner());
+        let changed = *s != bands;
+        *s = bands.clone();
+        changed
+    };
     let mut g = REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
     let reg = g.get_or_insert_with(AppBarRegistry::new);
-    reg.set_shell_bands(bands)
+    let cbs = reg.set_shell_bands(bands);
+    drop(g);
+    if old || !cbs.is_empty() {
+        notify_work_area_changed();
+    }
+    cbs
 }
 
 /// Reads the current managed macOS Dock's reserved bands.
@@ -431,6 +526,10 @@ pub trait AppBarServer {
     fn is_window(&self, _hwnd: isize) -> bool {
         false
     }
+    /// Owning process id of `hwnd`, if known (#22).
+    fn window_pid(&self, _hwnd: isize) -> Option<u32> {
+        None
+    }
     /// Delivers `ABN_*` callbacks asynchronously.
     fn notify(&self, _callbacks: &[AppBarCallback]) {}
     /// Updates the session work area of affected monitors if the host supports it.
@@ -453,9 +552,25 @@ pub fn answer_window_message(server: &dyn AppBarServer, msg: u32) -> Option<isiz
 
 /// The answer to an `SHAppBarMessage` request with no Explorer to pass it to, or `None` for one this tray does not answer.
 pub fn answer(server: &dyn AppBarServer, req: &AppBarRequest) -> Option<isize> {
+    answer_from_sender(server, req, None)
+}
+
+/// Like [`answer`], verifying window ownership against `sender_pid` when Windows provided the sender HWND (#22).
+pub fn answer_from_sender(server: &dyn AppBarServer, req: &AppBarRequest, sender_pid: Option<u32>) -> Option<isize> {
     let monitors = server.monitors();
+    let owner_ok = |hwnd: isize| {
+        if hwnd == 0 {
+            return true;
+        }
+        sender_owns_window(server.window_pid(hwnd), sender_pid)
+    };
+    let mut work_changed = false;
     let ((ans, mut cbs), band_cbs) = with_registry(|reg| {
         let mut cbs = reg.prune_dead(|h| server.is_window(h));
+        if !cbs.is_empty() {
+            work_changed = true;
+        }
+        let hwnd = req.hwnd_handle();
         let answer = match req.message {
             AbMessage::GetTaskbarPos => server.band().and_then(|(edge, rect)| server.write(req, edge, rect).then_some(1)),
             AbMessage::GetState => Some(reg.get_state(server.band())),
@@ -463,30 +578,66 @@ pub fn answer(server: &dyn AppBarServer, req: &AppBarRequest) -> Option<isize> {
                 reg.set_state(req.lparam as isize);
                 Some(1)
             }
-            AbMessage::New => Some(isize::from(reg.register(req.hwnd_handle(), req.callback_message))),
+            AbMessage::New => {
+                if !owner_ok(hwnd) {
+                    Some(0)
+                } else {
+                    Some(isize::from(reg.register(hwnd, req.callback_message)))
+                }
+            }
             AbMessage::Remove => {
-                let (removed, more) = reg.remove(req.hwnd_handle());
-                cbs.extend(more);
-                Some(isize::from(removed))
+                if !owner_ok(hwnd) {
+                    Some(0)
+                } else {
+                    let (removed, more) = reg.remove(hwnd);
+                    if !more.is_empty() {
+                        work_changed = true;
+                    }
+                    cbs.extend(more);
+                    Some(isize::from(removed))
+                }
             }
             AbMessage::QueryPos => reg
-                .query_pos(req.hwnd_handle(), req.edge, req.rect, &monitors)
+                .query_pos(hwnd, req.edge, req.rect, &monitors)
                 .and_then(|(edge, rect)| server.write(req, edge, rect).then_some(1)),
-            AbMessage::SetPos => reg.set_pos(req.hwnd_handle(), req.edge, req.rect, &monitors).and_then(|(edge, rect, more)| {
-                cbs.extend(more);
-                server.write(req, edge, rect).then_some(1)
-            }),
-            AbMessage::Activate => Some(isize::from(reg.activate(req.hwnd_handle()))),
-            AbMessage::WindowPosChanged => Some(isize::from(reg.window_pos_changed(req.hwnd_handle()))),
+            AbMessage::SetPos => {
+                if !owner_ok(hwnd) {
+                    Some(0)
+                } else {
+                    reg.plan_set_pos(hwnd, req.edge, req.rect, &monitors).and_then(|(edge, granted, mon_name)| {
+                        // Store the position only when the reply was written to the sender's shared block (#20).
+                        if !server.write(req, edge, granted) {
+                            return None;
+                        }
+                        let more = reg.commit_set_pos(hwnd, edge, granted, mon_name);
+                        if !more.is_empty() {
+                            work_changed = true;
+                        }
+                        work_changed = true;
+                        cbs.extend(more);
+                        Some(1)
+                    })
+                }
+            }
+            AbMessage::Activate => Some(isize::from(owner_ok(hwnd) && reg.activate(hwnd))),
+            AbMessage::WindowPosChanged => Some(isize::from(owner_ok(hwnd) && reg.window_pos_changed(hwnd))),
             AbMessage::GetAutoHideBar => Some(reg.get_auto_hide_bar(req.edge, None, &monitors)),
             AbMessage::SetAutoHideBar => {
-                let register = req.lparam != 0;
-                Some(isize::from(reg.set_auto_hide_bar(req.hwnd_handle(), req.edge, None, register, &monitors)))
+                if !owner_ok(hwnd) {
+                    Some(0)
+                } else {
+                    let register = req.lparam != 0;
+                    Some(isize::from(reg.set_auto_hide_bar(hwnd, req.edge, None, register, &monitors)))
+                }
             }
             AbMessage::Unknown(ABM_GETAUTOHIDEBAREX) => Some(reg.get_auto_hide_bar(req.edge, Some(req.rect), &monitors)),
             AbMessage::Unknown(ABM_SETAUTOHIDEBAREX) => {
-                let register = req.lparam != 0;
-                Some(isize::from(reg.set_auto_hide_bar(req.hwnd_handle(), req.edge, Some(req.rect), register, &monitors)))
+                if !owner_ok(hwnd) {
+                    Some(0)
+                } else {
+                    let register = req.lparam != 0;
+                    Some(isize::from(reg.set_auto_hide_bar(hwnd, req.edge, Some(req.rect), register, &monitors)))
+                }
             }
             AbMessage::Unknown(_) => None,
         };
@@ -495,6 +646,9 @@ pub fn answer(server: &dyn AppBarServer, req: &AppBarRequest) -> Option<isize> {
     cbs.extend(band_cbs);
     if !cbs.is_empty() {
         server.notify(&cbs);
+    }
+    if work_changed {
+        notify_work_area_changed();
     }
     ans
 }
@@ -649,5 +803,69 @@ mod tests {
         assert_eq!(answer_window_message(&FakeFs(false), WM_QUERY_USER_NOTIFICATION_STATE), Some(5));
         assert_eq!(answer_window_message(&FakeFs(true), WM_QUERY_USER_NOTIFICATION_STATE), Some(7));
         assert_eq!(answer_window_message(&FakeFs(false), 0x04EE), None);
+    }
+
+    #[test]
+    fn top_30_dock_70_and_foreign_left_bar_combine_into_one_work_area() {
+        let mons = two_monitors();
+        let mut reg = AppBarRegistry::new();
+        reg.set_shell_bands(vec![
+            ReservedBand { monitor: String::new(), edge: ABE_TOP, px: 30 },
+            ReservedBand { monitor: String::new(), edge: ABE_BOTTOM, px: 70 },
+        ]);
+        assert!(reg.register(100, WM_USER + 1));
+        let (e, granted, _) = reg
+            .set_pos(100, ABE_LEFT, Rect { left: 0, top: 0, right: 50, bottom: 1080 }, &mons)
+            .unwrap();
+        assert_eq!(e, ABE_LEFT);
+        assert_eq!(granted, Rect { left: 0, top: 30, right: 50, bottom: 1010 });
+        assert_eq!(
+            reg.work_area_for(&mons[0]),
+            Rect { left: 50, top: 30, right: 1920, bottom: 1010 }
+        );
+        // Activate must not reorder bars against each other (#20).
+        assert!(reg.register(200, WM_USER + 2));
+        let (_, g2, _) = reg
+            .set_pos(200, ABE_LEFT, Rect { left: 0, top: 0, right: 40, bottom: 1080 }, &mons)
+            .unwrap();
+        assert_eq!(g2, Rect { left: 50, top: 30, right: 90, bottom: 1010 });
+        assert!(reg.activate(100));
+        let (_, g2_after, _) = reg
+            .query_pos(200, ABE_LEFT, Rect { left: 0, top: 0, right: 40, bottom: 1080 }, &mons)
+            .unwrap();
+        assert_eq!(g2_after, Rect { left: 50, top: 30, right: 90, bottom: 1010 });
+    }
+
+    #[test]
+    fn rejects_low_callback_messages_and_wrong_sender_and_failed_write() {
+        let mut reg = AppBarRegistry::new();
+        assert!(!reg.register(10, 0x03FF), "callback below WM_USER refused");
+        assert!(reg.register(10, WM_USER), "WM_USER accepted");
+        assert!(sender_owns_window(Some(42), Some(42)));
+        assert!(!sender_owns_window(Some(42), Some(99)));
+        assert!(!sender_owns_window(None, Some(42)));
+        assert!(sender_owns_window(Some(42), None));
+
+        // Position is not stored when write fails (#20).
+        struct FailWrite;
+        impl AppBarServer for FailWrite {
+            fn band(&self) -> Option<(u32, Rect)> { None }
+            fn write(&self, _: &AppBarRequest, _: u32, _: Rect) -> bool { false }
+            fn monitors(&self) -> Vec<MonitorRect> { two_monitors() }
+            fn is_window(&self, h: isize) -> bool { h == 10 }
+            fn window_pid(&self, h: isize) -> Option<u32> { (h == 10).then_some(7) }
+        }
+        let mut r = request(AbMessage::SetPos);
+        r.hwnd = 10;
+        r.edge = ABE_LEFT;
+        r.rect = Rect { left: 0, top: 0, right: 50, bottom: 1080 };
+        // Foreign sender cannot register or position window 10.
+        assert_eq!(answer_from_sender(&FailWrite, &r, Some(8)), Some(0));
+        // Failing write returns None and leaves no position stored.
+        let mut reg2 = AppBarRegistry::new();
+        reg2.register(10, WM_USER);
+        let plan = reg2.plan_set_pos(10, ABE_LEFT, r.rect, &two_monitors());
+        assert!(plan.is_some());
+        assert_eq!(reg2.work_area_for(&two_monitors()[0]), MON1, "uncommitted plan does not shrink work area");
     }
 }

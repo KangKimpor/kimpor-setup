@@ -903,6 +903,14 @@ fn tick() {
         if n > 0 {
             log::debug!("tray host: {n} icon(s) dropped, their windows are gone");
         }
+        // Cheap periodic check for dead appbar owners so crashed bars release their work area (#19).
+        let (changed, cbs) = super::appbar_server::prune_dead(|h| h != 0 && unsafe { IsWindow(Some(hwnd_of(h))).as_bool() });
+        if !cbs.is_empty() {
+            notify_appbar_callbacks(&cbs);
+        }
+        if changed {
+            super::appbar_server::notify_work_area_changed();
+        }
     }
 }
 
@@ -1095,16 +1103,35 @@ impl super::appbar_server::AppBarServer for Win32AppBar {
     }
 
     fn write(&self, req: &crate::tray_wire::appbar::AppBarRequest, edge: u32, rect: crate::tray_wire::Rect) -> bool {
+        use windows::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, MEM_COMMIT, PAGE_READWRITE, VirtualQuery};
         use windows::Win32::UI::Shell::{SHLockShared, SHUnlockShared};
-        // SAFETY: the handle and the process id come with the request; `SHLockShared` checks them and gives null for a bad pair. The
-        // block is at least the `APPBARDATA` shell32 allocated for the answer, and is released before this returns.
+        // shell32 allocates the shared block in the tray owner's process (ours) and puts our PID in source_pid (#21).
+        if req.source_pid != std::process::id() {
+            return false;
+        }
+        // SAFETY: verify the mapped region size via VirtualQuery and the APPBARDATA cbSize field before writing.
         unsafe {
             let p = SHLockShared(HANDLE(req.shared_memory as isize as *mut c_void), req.source_pid);
             if p.is_null() {
                 return false;
             }
-            let abd = std::slice::from_raw_parts_mut(p as *mut u8, crate::tray_wire::appbar::ABD_LEN);
-            let written = crate::tray_wire::appbar::write_reply(abd, edge, rect);
+            let mut mbi = MEMORY_BASIC_INFORMATION::default();
+            let queried = VirtualQuery(Some(p), &mut mbi, size_of::<MEMORY_BASIC_INFORMATION>());
+            let valid_size = queried == size_of::<MEMORY_BASIC_INFORMATION>()
+                && mbi.State == MEM_COMMIT
+                && mbi.RegionSize >= crate::tray_wire::appbar::ABD_LEN
+                && (mbi.Protect.0 & PAGE_READWRITE.0) != 0;
+            let written = if valid_size {
+                let abd = std::slice::from_raw_parts_mut(p as *mut u8, crate::tray_wire::appbar::ABD_LEN);
+                let cb_size = u32::from_le_bytes([abd[0], abd[1], abd[2], abd[3]]) as usize;
+                if cb_size >= crate::tray_wire::appbar::ABD_LEN {
+                    crate::tray_wire::appbar::write_reply(abd, edge, rect)
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
             let _ = SHUnlockShared(p);
             written
         }
@@ -1125,9 +1152,18 @@ impl super::appbar_server::AppBarServer for Win32AppBar {
         hwnd != 0 && unsafe { IsWindow(Some(hwnd_of(hwnd))).as_bool() }
     }
 
+    fn window_pid(&self, hwnd: isize) -> Option<u32> {
+        if hwnd == 0 || !unsafe { IsWindow(Some(hwnd_of(hwnd))).as_bool() } {
+            return None;
+        }
+        let mut pid = 0u32;
+        unsafe { GetWindowThreadProcessId(hwnd_of(hwnd), Some(&mut pid)) };
+        (pid != 0).then_some(pid)
+    }
+
     fn notify(&self, callbacks: &[super::appbar_server::AppBarCallback]) {
         for cb in callbacks {
-            if cb.hwnd != 0 && cb.msg != 0 {
+            if cb.hwnd != 0 && super::appbar_server::valid_callback_msg(cb.msg) && cb.msg != 0 && self.is_window(cb.hwnd) {
                 unsafe {
                     let _ = PostMessageW(Some(hwnd_of(cb.hwnd)), cb.msg, WPARAM(cb.wparam), LPARAM(cb.lparam));
                 }
@@ -1157,6 +1193,12 @@ impl super::appbar_server::AppBarServer for Win32AppBar {
 pub fn notify_appbar_callbacks(callbacks: &[super::appbar_server::AppBarCallback]) {
     use super::appbar_server::AppBarServer;
     Win32AppBar.notify(callbacks);
+}
+
+/// Whether `hwnd` still exists (used by `rf-app`'s work area keeper when pruning dead appbars).
+pub fn is_window(hwnd: isize) -> bool {
+    use super::appbar_server::AppBarServer;
+    Win32AppBar.is_window(hwnd)
 }
 
 /// Updates the managed macOS Dock's reserved bands and posts `ABN_POSCHANGED` to registered appbars.

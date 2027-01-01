@@ -144,7 +144,10 @@ impl Core {
         // (shell mode: nobody else can tell a program where the taskbar is; issue 4468)
         let served = match (&relayed, &parsed) {
             (Relayed::NoTarget, Ok(TrayRequest::AppBar(req))) if !self.cfg.log_only => match self.appbar.get() {
-                Some(server) => self.guarded(|| super::appbar_server::answer(server.as_ref(), req)).flatten(),
+                Some(server) => {
+                    let sender_pid = (raw.wparam != 0).then(|| server.window_pid(raw.wparam as isize)).flatten();
+                    self.guarded(|| super::appbar_server::answer_from_sender(server.as_ref(), req, sender_pid)).flatten()
+                }
                 None => None,
             },
             _ => None,
