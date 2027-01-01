@@ -42,7 +42,7 @@ use windows::Win32::UI::HiDpi::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 fn running_instance() -> Option<HWND> {
-    unsafe { FindWindowW(wnd::CLASS, wnd::MAIN_TITLE).ok().filter(|h| !h.is_invalid()) }
+    unsafe { FindWindowW(wnd::class(), wnd::main_title()).ok().filter(|h| !h.is_invalid()) }
 }
 
 unsafe extern "system" fn on_crash(_: *const EXCEPTION_POINTERS) -> i32 {

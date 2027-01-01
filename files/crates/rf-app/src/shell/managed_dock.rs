@@ -186,6 +186,40 @@ pub fn pipe_base_for(pid: u32, seq: u64) -> String {
     format!(r"\\.\pipe\kimpors-managed-dock-{pid}-{seq}")
 }
 
+/// Returns the isolated config directory set for this Files process, if any.
+pub fn files_config_dir() -> Option<PathBuf> {
+    std::env::var_os("KIMPORS_FILES_CONFIG_DIR")
+        .filter(|v| !v.is_empty())
+        .or_else(|| std::env::var_os("RUSTYFILES_CONFIG_DIR").filter(|v| !v.is_empty()))
+        .map(PathBuf::from)
+}
+
+/// Resolves `(KIMPOR_CONFIG_DIR, KIMPOR_WINDOW_CLASS, KIMPOR_WINDOW_TITLE)` for a child Dock.
+/// In a test profile, refuses to start unless Files has its own config directory.
+pub fn dock_profile_env(
+    is_test: bool,
+    files_cfg_dir: Option<&std::path::Path>,
+    pid: u32,
+) -> Result<Option<(PathBuf, String, String)>, String> {
+    if !is_test {
+        return Ok(None);
+    }
+    let Some(dir) = files_cfg_dir.filter(|p| !p.as_os_str().is_empty()) else {
+        return Err("refusing to start Dock in a test profile without its own config directory".to_string());
+    };
+    let dock_dir = dir.join("dock");
+    let mut h: u32 = 0x811c_9dc5;
+    for b in dock_dir.to_string_lossy().to_ascii_lowercase().bytes() {
+        h ^= b as u32;
+        h = h.wrapping_mul(0x0100_0193);
+    }
+    Ok(Some((
+        dock_dir,
+        format!("KimporsDockTest-{pid}-{h:08x}"),
+        format!("KimporsDockMainTest-{pid}-{h:08x}"),
+    )))
+}
+
 // ---------------------------------------------------------------- process state & callbacks
 
 static SEQ: AtomicU64 = AtomicU64::new(1);
@@ -457,6 +491,7 @@ fn run_once(
         .map_err(|e| format!("dock_executable: {e}"))?;
 
     let job = create_kill_on_close_job()?;
+    let test_env = dock_profile_env(crate::is_test_profile(), files_config_dir().as_deref(), std::process::id())?;
     let mut cmd = Command::new(&dock_exe);
     cmd.arg("--managed")
         .arg(pipe_base)
@@ -465,6 +500,12 @@ fn run_once(
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .creation_flags(0x0000_0200); // CREATE_NEW_PROCESS_GROUP
+    if let Some((dock_dir, win_class, win_title)) = &test_env {
+        std::fs::create_dir_all(dock_dir).map_err(|e| format!("create dock config dir: {e}"))?;
+        cmd.env("KIMPOR_CONFIG_DIR", dock_dir)
+            .env("KIMPOR_WINDOW_CLASS", win_class)
+            .env("KIMPOR_WINDOW_TITLE", win_title);
+    }
 
     let mut child = cmd.spawn().map_err(|e| format!("spawn {}: {e}", dock_exe.display()))?;
     let child_pid = child.id();
@@ -771,5 +812,18 @@ mod tests {
         assert_eq!(click_kind_to_host_event(TrayClickKind::KeySelect), HostEvent::KeyboardSelect);
         assert!(click_options(TrayClickKind::HoverIn).rich_popups);
         assert!(!click_options(TrayClickKind::Left).rich_popups);
+    }
+
+    #[test]
+    fn test_profile_requires_own_dock_config_dir_and_unique_window_names() {
+        assert_eq!(dock_profile_env(false, None, 42), Ok(None));
+        assert!(dock_profile_env(true, None, 42).is_err());
+        assert!(dock_profile_env(true, Some(std::path::Path::new("")), 42).is_err());
+        let (dir, cls, ttl) = dock_profile_env(true, Some(std::path::Path::new(r"C:\tmp\rf-test")), 42)
+            .unwrap()
+            .unwrap();
+        assert_eq!(dir, std::path::PathBuf::from(r"C:\tmp\rf-test\dock"));
+        assert!(cls.starts_with("KimporsDockTest-42-") && cls != "KimporsDock");
+        assert!(ttl.starts_with("KimporsDockMainTest-42-") && ttl != "KimporsDockMain");
     }
 }

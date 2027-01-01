@@ -5,6 +5,7 @@
 
 use std::cell::RefCell;
 use std::collections::VecDeque;
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicIsize, AtomicU32, Ordering::Relaxed};
 use windows::core::{w, Result, PCWSTR};
 use windows::Win32::Foundation::*;
@@ -120,8 +121,60 @@ thread_local! {
     static TRACKING: RefCell<Vec<isize>> = const { RefCell::new(Vec::new()) };
 }
 
-pub const CLASS: PCWSTR = w!("KimporsDock");
-pub const MAIN_TITLE: PCWSTR = w!("KimporsDockMain");
+/// Deterministic class name and main window title. Explicit env vars win; otherwise a non-empty
+/// `KIMPOR_CONFIG_DIR` gets a hashed test suffix so isolated copies never collide with the user's Dock.
+pub fn window_names(
+    config_dir: Option<&str>,
+    explicit_class: Option<&str>,
+    explicit_title: Option<&str>,
+) -> (String, String) {
+    let class = explicit_class
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let title = explicit_title
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    if let (Some(c), Some(t)) = (class.clone(), title.clone()) {
+        return (c, t);
+    }
+    if let Some(dir) = config_dir.filter(|s| !s.is_empty()) {
+        let mut h: u32 = 0x811c_9dc5;
+        for b in dir.to_ascii_lowercase().bytes() {
+            h ^= b as u32;
+            h = h.wrapping_mul(0x0100_0193);
+        }
+        return (
+            class.unwrap_or_else(|| format!("KimporsDockTest-{h:08x}")),
+            title.unwrap_or_else(|| format!("KimporsDockMainTest-{h:08x}")),
+        );
+    }
+    (
+        class.unwrap_or_else(|| "KimporsDock".to_string()),
+        title.unwrap_or_else(|| "KimporsDockMain".to_string()),
+    )
+}
+
+fn names_utf16() -> &'static (Vec<u16>, Vec<u16>) {
+    static NAMES: OnceLock<(Vec<u16>, Vec<u16>)> = OnceLock::new();
+    NAMES.get_or_init(|| {
+        let cfg = std::env::var("KIMPOR_CONFIG_DIR").ok();
+        let cls = std::env::var("KIMPOR_WINDOW_CLASS").ok();
+        let ttl = std::env::var("KIMPOR_WINDOW_TITLE").ok();
+        let (c, t) = window_names(cfg.as_deref(), cls.as_deref(), ttl.as_deref());
+        (
+            c.encode_utf16().chain(std::iter::once(0)).collect(),
+            t.encode_utf16().chain(std::iter::once(0)).collect(),
+        )
+    })
+}
+
+pub fn class() -> PCWSTR {
+    PCWSTR(names_utf16().0.as_ptr())
+}
+
+pub fn main_title() -> PCWSTR {
+    PCWSTR(names_utf16().1.as_ptr())
+}
 
 pub fn push(e: Event) {
     QUEUE.with_borrow_mut(|q| {
@@ -156,7 +209,7 @@ pub fn main_window() -> HWND {
 
 pub fn register() -> Result<()> {
     unsafe {
-        let class = WNDCLASSW { lpfnWndProc: Some(proc), hInstance: GetModuleHandleW(None)?.into(), hCursor: LoadCursorW(None, IDC_ARROW)?, lpszClassName: CLASS, ..Default::default() };
+        let class = WNDCLASSW { lpfnWndProc: Some(proc), hInstance: GetModuleHandleW(None)?.into(), hCursor: LoadCursorW(None, IDC_ARROW)?, lpszClassName: class(), ..Default::default() };
         if RegisterClassW(&class) == 0 {
             return Err(windows::core::Error::from_thread());
         }
@@ -179,7 +232,7 @@ pub fn create(id: Id) -> Result<HWND> {
         _ => WS_EX_TOPMOST | WS_EX_NOACTIVATE,
     };
     unsafe {
-        let hwnd = CreateWindowExW(ex, CLASS, if id == Id::Main { MAIN_TITLE } else { w!("Kimpor's Dock") }, WS_POPUP, 0, 0, 1, 1, None, None, Some(GetModuleHandleW(None)?.into()), Some(id as isize as *const _))?;
+        let hwnd = CreateWindowExW(ex, class(), if id == Id::Main { main_title() } else { w!("Kimpor's Dock") }, WS_POPUP, 0, 0, 1, 1, None, None, Some(GetModuleHandleW(None)?.into()), Some(id as isize as *const _))?;
         if id == Id::Main {
             MAIN.store(hwnd.0 as isize, Relaxed);
             let _ = RegisterShellHookWindow(hwnd);
@@ -429,5 +482,22 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
     match msg {
         WM_MOUSEMOVE | WM_LBUTTONDOWN | WM_LBUTTONUP | WM_RBUTTONUP | WM_KEYDOWN | WM_APPBAR | WM_TRAY | WM_HOOK | WM_TOGGLE | WM_TRASH => LRESULT(0),
         _ => DefWindowProcW(hwnd, msg, wp, lp),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn window_names_isolate_config_dir_and_honor_explicit_env() {
+        assert_eq!(window_names(None, None, None), ("KimporsDock".into(), "KimporsDockMain".into()));
+        let (c, t) = window_names(Some(r"C:\tmp\test-dock"), None, None);
+        assert!(c.starts_with("KimporsDockTest-") && c != "KimporsDock");
+        assert!(t.starts_with("KimporsDockMainTest-") && t != "KimporsDockMain");
+        assert_eq!(
+            window_names(Some(r"C:\tmp\test-dock"), Some("CustomClass"), Some("CustomTitle")),
+            ("CustomClass".into(), "CustomTitle".into())
+        );
     }
 }
