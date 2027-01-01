@@ -827,7 +827,7 @@ mod tests {
             .unwrap();
         assert_eq!(g2, Rect { left: 50, top: 30, right: 90, bottom: 1010 });
         assert!(reg.activate(100));
-        let (_, g2_after, _) = reg
+        let (_, g2_after) = reg
             .query_pos(200, ABE_LEFT, Rect { left: 0, top: 0, right: 40, bottom: 1080 }, &mons)
             .unwrap();
         assert_eq!(g2_after, Rect { left: 50, top: 30, right: 90, bottom: 1010 });
