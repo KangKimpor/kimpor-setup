@@ -11,6 +11,9 @@ pub struct RunConfig {
     pub launch: HostLaunch,
     /// `--panic` on the command line.
     pub panic: bool,
+    /// Where the host keeps the list of the windows its virtual desktops have hidden (`None`: there are no such windows to look for).
+    /// A host that is gone cannot show them again, so the guard does, before it starts another host and before it falls back to Explorer.
+    pub hidden_windows_in: Option<std::path::PathBuf>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -98,6 +101,13 @@ impl Runner<'_, '_> {
         });
     }
 
+    /// Shows the windows again that a host which is gone had hidden for its virtual desktops. Nothing to do (and no time) without a list.
+    fn show_hidden_windows(&mut self) {
+        if let Some(dir) = &self.cfg.hidden_windows_in {
+            crate::vdesk_journal::recover(dir, self.log);
+        }
+    }
+
     /// Performs one action and returns the event that reports it.
     fn exec(&mut self, action: &Action) -> Option<Event> {
         (self.log)(&format!("action: {}", action.describe()));
@@ -105,6 +115,7 @@ impl Runner<'_, '_> {
         let ok = match action {
             Action::ClaimIdentity => self.sys.session.create_shell_ready_event().map_err(|e| (self.log)(&format!("ShellReadyEvent: {e}"))).is_ok(),
             Action::StartHost => {
+                self.show_hidden_windows();
                 return Some(match self.sys.procs.spawn_host(&self.cfg.launch) {
                     Ok(pid) => {
                         // So that `--panic` can end this host even if this guard is gone by then.
@@ -141,6 +152,8 @@ impl Runner<'_, '_> {
                 true
             }
             Action::RestoreWorkAreas => {
+                // (every way back to Explorer comes through here, after the host has ended)
+                self.show_hidden_windows();
                 // Read fresh: the rectangles are the host's, written after this guard started.
                 let saved = self.sys.store.load().original_work_areas();
                 let r = self.sys.workarea.restore(&saved);
