@@ -281,13 +281,14 @@ fn lookup_app_name(aumid: &str) -> String {
     if let Ok(apps) = crate::apps::list() {
         let pairs: Vec<(&str, &str)> = apps.iter().map(|a| (a.id.as_str(), a.name.as_str())).collect();
         found = resolve_app_name(aumid, &pairs);
-        if found.is_empty()
-            && let Some(exe) = apps.iter().find(|a| a.id.eq_ignore_ascii_case(aumid.trim())).and_then(|a| a.target.as_ref())
+    }
+    if found.is_empty() {
+        let p = std::path::Path::new(aumid.trim());
+        if p.is_file()
+            && let Some(info) = crate::pe::info(p)
+            && !info.description.trim().is_empty()
         {
-            let info = crate::pe::version(exe);
-            if let Some(desc) = info.description.filter(|s| !s.trim().is_empty()) {
-                found = desc;
-            }
+            found = info.description;
         }
     }
     if let Ok(mut guard) = cache.lock() {
