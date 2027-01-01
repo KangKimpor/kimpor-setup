@@ -139,14 +139,27 @@ impl RunReport {
     }
 }
 
-/// Says whether this sign-in has been run already. The real one keeps its answer outside the host process (see `system.rs`).
+/// Stable per-entry key saved in the session marker so a host restart neither skips unstarted entries nor repeats started ones.
+pub fn entry_session_key(entry: &StartupEntry) -> String {
+    format!("{}:{}", entry.source.label(), clean(&entry.name))
+}
+
+/// Says whether this sign-in (and each individual entry) has been started already.
+/// The real one keeps its answer outside the host process (see `system.rs`).
 pub trait SessionMarker {
     fn already_ran(&self) -> bool;
     fn mark_ran(&mut self);
+    /// Whether this specific entry was already started in this sign-in session.
+    fn entry_started(&self, _key: &str) -> bool {
+        false
+    }
+    /// Persist this specific entry as started BEFORE moving on to the next entry.
+    fn mark_entry_started(&mut self, _key: &str) {}
 }
 
-/// `run_all` for a host: nothing at all when this sign-in already ran the list (`None`), otherwise the run, marked as done when it
-/// was not stopped early.
+/// `run_all` for a host: nothing at all when this sign-in already finished the list (`None`), otherwise runs every entry not
+/// already recorded in `marker`, recording each entry as started BEFORE launching the next, and marking the whole session done
+/// when it was not stopped early.
 pub fn run_session(
     entries: &[StartupEntry],
     plan: &Plan,
@@ -158,7 +171,7 @@ pub fn run_session(
     if marker.already_ran() {
         return None;
     }
-    let report = run_all(entries, plan, launcher, store, pacer);
+    let report = run_with_marker(entries, plan, launcher, store, pacer, Some(marker));
     if !report.stopped_early {
         marker.mark_ran();
     }
@@ -167,9 +180,22 @@ pub fn run_session(
 
 /// Carries out `plan` over `entries`. A host that may be restarted by the guard uses [`run_session`] instead.
 pub fn run_all(entries: &[StartupEntry], plan: &Plan, launcher: &mut dyn Launcher, store: &mut dyn RunOnceStore, pacer: &mut dyn Pacer) -> RunReport {
+    run_with_marker(entries, plan, launcher, store, pacer, None)
+}
+
+fn run_with_marker(
+    entries: &[StartupEntry],
+    plan: &Plan,
+    launcher: &mut dyn Launcher,
+    store: &mut dyn RunOnceStore,
+    pacer: &mut dyn Pacer,
+    mut marker: Option<&mut dyn SessionMarker>,
+) -> RunReport {
     let mut report = RunReport::default();
     // entries whose launch may not happen because their value could not be deleted first
     let mut blocked: HashSet<usize> = HashSet::new();
+    // entries skipped because they were already marked started in an earlier run of this sign-in session
+    let mut already_started: HashSet<usize> = HashSet::new();
     // entries that were started, waited for, and ended: only those may have a "delete after" done
     let mut ended: HashSet<usize> = HashSet::new();
     let pacer = RefCell::new(pacer);
@@ -196,6 +222,15 @@ pub fn run_all(entries: &[StartupEntry], plan: &Plan, launcher: &mut dyn Launche
                     push(Some(entry), Outcome::BadIndex);
                     continue;
                 };
+                if already_started.contains(&entry) {
+                    continue;
+                }
+                if when == DeleteWhen::BeforeLaunch
+                    && marker.as_ref().is_some_and(|m| m.entry_started(&entry_session_key(e)))
+                {
+                    already_started.insert(entry);
+                    continue;
+                }
                 if when == DeleteWhen::AfterRun && !ended.contains(&entry) {
                     // the command did not run to its end: the value stays, and the next sign-in tries again
                     continue;
@@ -218,13 +253,27 @@ pub fn run_all(entries: &[StartupEntry], plan: &Plan, launcher: &mut dyn Launche
                     push(Some(entry), Outcome::BadIndex);
                     continue;
                 };
+                if already_started.contains(&entry) {
+                    push(Some(entry), Outcome::Skipped(SkipReason::AlreadyStartedInSession));
+                    continue;
+                }
                 if blocked.contains(&entry) {
                     push(Some(entry), Outcome::NotLaunchedDeleteFailed);
+                    continue;
+                }
+                let key = entry_session_key(e);
+                if marker.as_ref().is_some_and(|m| m.entry_started(&key)) {
+                    already_started.insert(entry);
+                    push(Some(entry), Outcome::Skipped(SkipReason::AlreadyStartedInSession));
                     continue;
                 }
                 if recheck_running && launcher.already_running(e) {
                     push(Some(entry), Outcome::Skipped(SkipReason::AlreadyRunning));
                     continue;
+                }
+                // Record this entry as started BEFORE launching it, so a host crash or restart neither repeats it nor skips later entries.
+                if let Some(m) = marker.as_deref_mut() {
+                    m.mark_entry_started(&key);
                 }
                 let stop = || pacer.borrow_mut().stop_requested();
                 match launcher.launch(&LaunchRequest { entry: e, wait_exit_ms, stop: &stop }) {
@@ -564,6 +613,46 @@ mod tests {
         let report = run_session(&again, &plan, &mut launcher, &mut FakeStore::default(), &mut FakePacer { ready: true, ..Default::default() }, &mut marker).unwrap();
         assert_eq!(launcher.started, vec!["b"]);
         assert!(!report.stopped_early && marker.ran);
+    }
+
+    #[test]
+    fn a_host_restart_mid_run_neither_skips_nor_repeats_any_entry() {
+        #[derive(Default)]
+        struct EntryMarker {
+            done: bool,
+            started: HashSet<String>,
+            events: Vec<String>,
+        }
+        impl SessionMarker for EntryMarker {
+            fn already_ran(&self) -> bool { self.done }
+            fn mark_ran(&mut self) { self.done = true; }
+            fn entry_started(&self, key: &str) -> bool { self.started.contains(key) }
+            fn mark_entry_started(&mut self, key: &str) {
+                self.events.push(format!("mark:{key}"));
+                self.started.insert(key.to_string());
+            }
+        }
+        let l = vec![
+            test_entry(RunUser, 1, "first", r"C:\a.exe", ""),
+            test_entry(RunUser, 2, "second", r"C:\b.exe", ""),
+            test_entry(RunOnceUser, 1, "once", r"C:\c.exe", ""),
+        ];
+        let plan = build(&l, &PlanOptions::default());
+        let mut marker = EntryMarker::default();
+        let mut launcher = FakeLauncher::default();
+        let mut store = FakeStore::default();
+        // Run 1 stops after the first entry (wait shell, settle, launch first -> stop before second).
+        let r1 = run_session(&l, &plan, &mut launcher, &mut store, &mut FakePacer { ready: true, stop_after: Some(3), ..Default::default() }, &mut marker).unwrap();
+        assert!(r1.stopped_early && !marker.done);
+        assert_eq!(launcher.started, vec!["first"]);
+        assert!(marker.entry_started(&entry_session_key(&l[0])));
+        assert!(!marker.entry_started(&entry_session_key(&l[1])));
+        // Run 2 (after host restart) skips `first` and starts `second` and `once`, then marks session done.
+        let mut launcher2 = FakeLauncher::default();
+        let r2 = run_session(&l, &plan, &mut launcher2, &mut store, &mut FakePacer { ready: true, ..Default::default() }, &mut marker).unwrap();
+        assert!(!r2.stopped_early && marker.done);
+        assert_eq!(launcher2.started, vec!["second", "once"]);
+        assert!(r2.records.iter().any(|r| r.entry == Some(0) && r.outcome == Outcome::Skipped(SkipReason::AlreadyStartedInSession)));
     }
 
     #[test]
