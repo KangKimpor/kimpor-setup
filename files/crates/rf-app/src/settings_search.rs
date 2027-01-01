@@ -1009,8 +1009,8 @@ mod tests {
                 assert!(!parse(ph).words.is_empty(), "{ph:?} is only little words");
             }
         }
-        // (thirty FAQ rows; the two taskbar-layout switches are one choice since M27)
-        assert_eq!(POPULAR.len(), 29);
+        // (thirty FAQ rows; the two taskbar-layout switches are one choice since M27, and the one that caught Explorer windows is gone)
+        assert_eq!(POPULAR.len(), 28);
         assert_eq!(WORDS.iter().map(|w| w.0).collect::<HashSet<_>>().len(), WORDS.len(), "a title twice in the words");
     }
 
