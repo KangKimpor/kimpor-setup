@@ -590,7 +590,7 @@ impl Launcher for ShellLauncher {
     fn already_running(&mut self, entry: &StartupEntry) -> bool {
         // a fresh look: the list was read some time ago
         let now = RunningSet::new(&SystemProcesses.snapshot());
-        matches!(now.state_of(&entry.program, entry.presence == Presence::Found), super::model::Running::Yes | super::model::Running::Maybe)
+        matches!(now.state_of(&entry.program, &entry.args, entry.presence == Presence::Found), super::model::Running::Yes | super::model::Running::Maybe)
     }
 
     fn launch(&mut self, req: &LaunchRequest) -> Result<LaunchOutcome, LaunchError> {
@@ -722,13 +722,25 @@ pub struct FileSessionMarker {
     key: String,
     /// The other keys of this same sign-in (the linked token's): a file that holds one of them was written by this sign-in too.
     also: Vec<String>,
+    /// Entries already marked started during an in-progress run of this sign-in session.
+    started: std::collections::HashSet<String>,
+    /// True once the entire start-up run finished without stopping early.
+    done: bool,
 }
 
 impl FileSessionMarker {
     pub const FILE_NAME: &'static str = "shell-startup-session.txt";
 
     pub fn new(dir: &Path, key: &str) -> FileSessionMarker {
-        FileSessionMarker { path: dir.join(Self::FILE_NAME), key: key.trim().to_string(), also: Vec::new() }
+        let mut m = FileSessionMarker {
+            path: dir.join(Self::FILE_NAME),
+            key: key.trim().to_string(),
+            also: Vec::new(),
+            started: std::collections::HashSet::new(),
+            done: false,
+        };
+        m.load();
+        m
     }
 
     /// The marker with every key of one sign-in: it writes the first (the smallest, the same from either side of the UAC pair) and
@@ -738,7 +750,65 @@ impl FileSessionMarker {
         keys.sort();
         keys.dedup();
         let key = keys.first().cloned().unwrap_or_default();
-        FileSessionMarker { path: dir.join(Self::FILE_NAME), key, also: keys }
+        let mut m = FileSessionMarker {
+            path: dir.join(Self::FILE_NAME),
+            key,
+            also: keys,
+            started: std::collections::HashSet::new(),
+            done: false,
+        };
+        m.load();
+        m
+    }
+
+    fn key_matches(&self, first_line: &str) -> bool {
+        !self.key.is_empty() && (first_line == self.key || self.also.iter().any(|k| k == first_line))
+    }
+
+    fn load(&mut self) {
+        self.started.clear();
+        self.done = false;
+        let Ok(text) = std::fs::read_to_string(&self.path) else { return };
+        let mut lines = text.lines();
+        let Some(first) = lines.next().map(str::trim) else { return };
+        if !self.key_matches(first) {
+            return;
+        }
+        let rest: Vec<&str> = lines.map(str::trim).filter(|l| !l.is_empty()).collect();
+        if rest.is_empty() {
+            // Legacy single-line marker written by an older version means the whole sign-in already ran.
+            self.done = true;
+            return;
+        }
+        for line in rest {
+            if line == "DONE" {
+                self.done = true;
+            } else if let Some(entry) = line.strip_prefix("ENTRY ") {
+                self.started.insert(entry.to_string());
+            }
+        }
+    }
+
+    fn save(&self) {
+        if self.key.is_empty() {
+            return;
+        }
+        if let Some(dir) = self.path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let mut buf = format!("{}\n{}\n", self.key, if self.done { "DONE" } else { "PARTIAL" });
+        let mut keys: Vec<&String> = self.started.iter().collect();
+        keys.sort();
+        for k in keys {
+            buf.push_str("ENTRY ");
+            buf.push_str(k);
+            buf.push('\n');
+        }
+        // written beside and renamed over, so that a crash in the middle leaves the previous state intact
+        let tmp = self.path.with_extension("tmp");
+        if std::fs::write(&tmp, buf.as_bytes()).is_ok() && std::fs::rename(&tmp, &self.path).is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
     }
 
     /// For this sign-in; `None` when the logon session cannot be read (the caller then decides what to do without a memory).
@@ -750,23 +820,88 @@ impl FileSessionMarker {
 
 impl SessionMarker for FileSessionMarker {
     fn already_ran(&self) -> bool {
-        !self.key.is_empty()
-            && std::fs::read_to_string(&self.path).is_ok_and(|t| t.trim() == self.key || self.also.iter().any(|k| k == t.trim()))
+        if self.key.is_empty() {
+            return false;
+        }
+        let Ok(text) = std::fs::read_to_string(&self.path) else {
+            return false;
+        };
+        let mut lines = text.lines();
+        let Some(first) = lines.next().map(str::trim) else {
+            return false;
+        };
+        if !self.key_matches(first) {
+            return false;
+        }
+        let rest: Vec<&str> = lines.map(str::trim).filter(|l| !l.is_empty()).collect();
+        rest.is_empty() || rest.iter().any(|l| *l == "DONE")
     }
 
     fn mark_ran(&mut self) {
-        if self.key.is_empty() {
-            return;
+        self.done = true;
+        self.save();
+    }
+
+    fn entry_started(&self, key: &str) -> bool {
+        self.started.contains(key)
+    }
+
+    fn mark_entry_started(&mut self, key: &str) {
+        self.started.insert(key.to_string());
+        self.save();
+    }
+}
+
+/// Subkey names under `RunOnceEx` that are metadata rather than runnable sections.
+pub fn runonceex_has_work(subkeys: &[String]) -> bool {
+    subkeys.iter().any(|k| {
+        let t = k.trim();
+        !t.is_empty() && !t.eq_ignore_ascii_case("Flags") && !t.eq_ignore_ascii_case("Title")
+    })
+}
+
+/// Windows' own processor for `HKLM\...\RunOnceEx` entries (requires elevation, same as `HKLM RunOnce`).
+pub fn runonceex_command(windows_dir: &str) -> (String, String) {
+    let exe = format!("{}\\System32\\rundll32.exe", windows_dir.trim_end_matches(['\\', '/']));
+    (exe, "iernonce.dll,RunOnceExProcess".to_string())
+}
+
+/// Read-only check for pending `RunOnceEx` subkeys in HKLM (native and 32-bit views).
+pub fn pending_runonceex() -> Vec<String> {
+    let sub = wide(r"SOFTWARE\Microsoft\Windows\CurrentVersion\RunOnceEx");
+    let mut out = Vec::new();
+    for view in [View::Native, View::Wow32] {
+        let mut key = HKEY::default();
+        let opened = unsafe {
+            RegOpenKeyExW(
+                root_of(Hive::LocalMachine),
+                PCWSTR(sub.as_ptr()),
+                None,
+                windows::Win32::System::Registry::KEY_READ | view_flag(view),
+                &mut key,
+            )
+        };
+        if opened != ERROR_SUCCESS {
+            continue;
         }
-        if let Some(dir) = self.path.parent() {
-            let _ = std::fs::create_dir_all(dir);
+        let mut idx = 0u32;
+        loop {
+            let mut buf = [0u16; 256];
+            let mut len = buf.len() as u32;
+            let rc = unsafe {
+                windows::Win32::System::Registry::RegEnumKeyExW(key, idx, Some(PWSTR(buf.as_mut_ptr())), &mut len, None, None, None, None)
+            };
+            if rc != ERROR_SUCCESS {
+                break;
+            }
+            out.push(String::from_utf16_lossy(&buf[..len as usize]));
+            idx += 1;
         }
-        // written beside and renamed over, so that a crash in the middle leaves the old key, not half of a new one
-        let tmp = self.path.with_extension("tmp");
-        if std::fs::write(&tmp, &self.key).is_ok() && std::fs::rename(&tmp, &self.path).is_err() {
-            let _ = std::fs::remove_file(&tmp);
+        unsafe {
+            let _ = RegCloseKey(key);
         }
     }
+    out
 }
 
 /// Waits with the thread: a plain sleep, or, when a stop channel is given, a wait that ends as soon as the host says stop.
@@ -1014,7 +1149,39 @@ mod tests {
         let mut none = FileSessionMarker::new(&dir.join("other"), "  ");
         none.mark_ran();
         assert!(!none.already_ran() && !dir.join("other").exists());
+        // per-entry partial progress survives a simulated host restart in the same sign-in, and finishes cleanly
+        let partial_dir = dir.join("partial");
+        let mut p1 = FileSessionMarker::new(&partial_dir, "9a-8b");
+        p1.mark_entry_started("HKCU Run:first");
+        assert!(!p1.already_ran());
+        assert!(p1.entry_started("HKCU Run:first"));
+        let mut p2 = FileSessionMarker::new(&partial_dir, "9a-8b");
+        assert!(!p2.already_ran(), "partial run must continue remaining entries after restart");
+        assert!(p2.entry_started("HKCU Run:first"));
+        assert!(!p2.entry_started("HKCU Run:second"));
+        p2.mark_entry_started("HKCU Run:second");
+        p2.mark_ran();
+        let p3 = FileSessionMarker::new(&partial_dir, "9a-8b");
+        assert!(p3.already_ran());
+        assert!(p3.entry_started("HKCU Run:first") && p3.entry_started("HKCU Run:second"));
+        // legacy single-line format still counts as done for the same sign-in
+        let legacy_dir = dir.join("legacy");
+        std::fs::create_dir_all(&legacy_dir).unwrap();
+        std::fs::write(legacy_dir.join(FileSessionMarker::FILE_NAME), "7c-6d\n").unwrap();
+        assert!(FileSessionMarker::new(&legacy_dir, "7c-6d").already_ran());
+        assert!(!FileSessionMarker::new(&legacy_dir, "7c-6e").already_ran());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn runonceex_filters_metadata_and_builds_rundll32_command() {
+        assert!(!runonceex_has_work(&[]));
+        assert!(!runonceex_has_work(&["Flags".into(), "title".into(), "  ".into()]));
+        assert!(runonceex_has_work(&["Flags".into(), "001".into()]));
+        assert_eq!(
+            runonceex_command(r"C:\Windows\"),
+            (r"C:\Windows\System32\rundll32.exe".into(), "iernonce.dll,RunOnceExProcess".into())
+        );
     }
 
     #[test]
