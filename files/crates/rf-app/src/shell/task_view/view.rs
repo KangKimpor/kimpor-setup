@@ -52,6 +52,11 @@ pub fn should_restore_previous_fg(reason: CloseReason) -> bool {
     matches!(reason, CloseReason::CancelRestorePrevious)
 }
 
+/// M9: remove a card only after the window is confirmed gone (never on a cancelled "Save?" prompt).
+pub fn should_remove_card_after_close(window_still_exists: bool) -> bool {
+    !window_still_exists
+}
+
 /// One window shown in Task View, enriched with its real screen rect for the 200 ms glide motion.
 #[derive(Clone, Debug)]
 pub struct CardEntry {
@@ -241,9 +246,7 @@ impl TaskView {
         // M2: refresh Task View whenever the worker publishes a finished virtual-desktop change.
         if !preview_only {
             let (tx, mut rx) = futures::channel::mpsc::unbounded::<()>();
-            vdesk::subscribe(move || {
-                let _ = tx.unbounded_send(());
-            });
+            vdesk::subscribe_while(move || tx.unbounded_send(()).is_ok());
             cx.spawn(async move |this, cx| {
                 use futures::StreamExt as _;
                 while rx.next().await.is_some() {
@@ -519,8 +522,8 @@ impl TaskView {
         cx.spawn(async move |this, cx| {
             for delay_ms in [150u64, 250, 500] {
                 cx.background_executor().timer(Duration::from_millis(delay_ms)).await;
-                let gone = !rf_win::window::exists(hwnd);
-                if gone {
+                let exists = rf_win::window::exists(hwnd);
+                if should_remove_card_after_close(exists) {
                     let _ = this.update(cx, |v, cx| {
                         v.all_windows.retain(|e| e.item.hwnd != hwnd);
                         v.window_desktops.remove(&hwnd);
@@ -1224,12 +1227,18 @@ impl Render for TaskView {
 
 #[cfg(test)]
 mod tests {
-    use super::{CloseReason, should_restore_previous_fg};
+    use super::{CloseReason, should_remove_card_after_close, should_restore_previous_fg};
 
     #[test]
     fn finding_11_only_cancel_restores_previous_foreground() {
         assert!(should_restore_previous_fg(CloseReason::CancelRestorePrevious));
         assert!(!should_restore_previous_fg(CloseReason::SwitchDesktop));
         assert!(!should_restore_previous_fg(CloseReason::ActivateWindow(42)));
+    }
+
+    #[test]
+    fn m9_cancelled_save_dialog_keeps_card() {
+        assert!(!should_remove_card_after_close(true), "window stayed alive (e.g. Save? cancelled): keep card");
+        assert!(should_remove_card_after_close(false), "window is gone: remove card");
     }
 }
