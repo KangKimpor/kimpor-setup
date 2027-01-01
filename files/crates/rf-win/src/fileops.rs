@@ -1284,7 +1284,7 @@ mod tests {
     /// stays held is still asked about.
     #[test]
     fn a_short_hold_is_waited_out_before_the_in_use_window() {
-        let file = std::env::temp_dir().join(format!("rf-held-{}", std::process::id()));
+        let file = std::env::temp_dir().join(format!("rf-short-hold-{}", std::process::id()));
         std::fs::write(&file, b"x").unwrap();
         let run_with = |held_for: u32| {
             let asked = Arc::new(std::sync::atomic::AtomicU32::new(0));
