@@ -284,7 +284,7 @@ impl RenderOnce for ExplorerTitleBar {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let rem = window.rem_size();
         let (background, text, side) = match self.surface {
-            Surface::Window { background, text, .. } => (background, text, gpui::px(12.)),
+            Surface::Window { background, text, .. } => (background, text, gpui::px(13.)),
             Surface::Overlay => (caption::OVERLAY, gpui::white(), caption::OVERLAY_ICON),
         };
         let layout = layout(window, cx);
@@ -294,7 +294,7 @@ impl RenderOnce for ExplorerTitleBar {
         let maximized = window.is_maximized();
         let (bw, bh) = (self.button_width, self.button_height);
         let buttons = |group| {
-            visible(group, controls).map(move |b| self.surface.button_sized(b, self.labels, maximized, side, bw).h(bh))
+            visible(group, controls).map(move |b| self.surface.button_sized(b, self.labels, maximized, side, bw).h(bh).pb(gpui::px(2.4)))
         };
         let mut bar = h_flex().id("title-bar").w_full().flex_shrink_0().h(self.height)
             .items_start()

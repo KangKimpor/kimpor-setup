@@ -7059,7 +7059,7 @@ impl Workspace {
                     // tab actions button on its left, issue 168: "the tabs should have some more space to the top, so the icons ... align")
                     .h(px(tab_h))
                     .w(px(tab_w))
-                    .when(windows_theme, |d| d.relative().pl(px(7.5)).pr(px(4. + end_room)).gap(px(9.6)).text_size(px(12.)).font_weight(FontWeight::SEMIBOLD))
+                    .when(windows_theme, |d| d.relative().pl(px(7.5)).pr(px(4. + end_room)).gap(px(10.4)).text_size(px(12.4)).font_weight(FontWeight::SEMIBOLD))
                     .when(!windows_theme, |d| d.pl_3().pr(px(4. + end_room)).gap_2().text_sm())
                     .items_center()
                     .when(pinned && !named_pin, |d| d.px(px(0.)).justify_center())
@@ -7368,7 +7368,7 @@ impl Workspace {
             #[cfg(target_os = "windows")]
             {
                 crate::icons::windows_theme_icon_glyph(L::Plus)
-                    .map(|glyph| div().font_weight(FontWeight::MEDIUM).child(crate::icons::windows_theme_glyph(glyph, px(13.))).into_any_element())
+                    .map(|glyph| div().font_weight(FontWeight::MEDIUM).child(crate::icons::windows_theme_glyph(glyph, px(12.))).into_any_element())
                     .unwrap_or_else(fluent_plus)
             }
             #[cfg(not(target_os = "windows"))]
@@ -7573,7 +7573,7 @@ impl Workspace {
                         }))
                     });
         if windows_theme {
-            p.explorer_title_bar(titlebar_h, px(46.4), px(32.), window.is_window_active(), bar_body).into_any_element()
+            p.explorer_title_bar(titlebar_h, px(47.2), px(32.), window.is_window_active(), bar_body).into_any_element()
         } else {
             p.title_bar(titlebar_h, bar_body).into_any_element()
         }
@@ -9288,7 +9288,7 @@ impl Workspace {
                 .flex_shrink_0()
                 .h(px(35.))
                 .pl(px(17.5))
-                .pr(px(10.))
+                .pr(px(14.))
                 .gap_1()
                 .items_center()
                 .rounded(theme::explorer_radius())
@@ -9306,7 +9306,7 @@ impl Workspace {
                         this.search_history_key(ev, cx);
                     }
                 }))
-                .child(div().flex_1().min_w_0().overflow_hidden().text_size(px(14.)).child(if searching {
+                .child(div().flex_1().min_w_0().overflow_hidden().pb(px(2.4)).text_size(px(14.4)).child(if searching {
                     crate::text_menu::input(&self.search).appearance(false).clear_button(crate::t!("Temizle")).into_any_element()
                 } else {
                     div()
@@ -9316,7 +9316,7 @@ impl Workspace {
                         .into_any_element()
                 }))
                 .children(searching.then(|| self.render_search_history(p, cx)).flatten())
-                .child(div().flex_shrink_0().child(Icon::new(L::Search).size(px(14.)).text_color(p.text_secondary)))
+                .child(div().flex_shrink_0().child(Icon::new(L::Search).size(px(12.4)).text_color(p.text_secondary)))
                 .on_click(cx.listener(|this, _, window, cx| {
                     if !this.search_mode {
                         this.enter_search(window, cx);
@@ -9527,9 +9527,9 @@ impl Workspace {
                     L::Ellipsis => {
                         #[cfg(target_os = "windows")]
                         if let Some(glyph) = crate::icons::windows_theme_icon_glyph(icon) {
-                            return crate::icons::windows_theme_glyph(glyph, px(18.5));
+                            return crate::icons::windows_theme_glyph(glyph, px(20.));
                         }
-                        return Icon::new(icon).size(px(18.5)).into_any_element();
+                        return Icon::new(icon).size(px(20.)).into_any_element();
                     }
                     _ => {}
                 }
@@ -9614,14 +9614,14 @@ impl Workspace {
                         .aria_selected(selected)
                         .h(px(43.))
                         .min_w(px(89.))
-                        .mr(px(10.))
+                        .mr(px(8.))
                         .pt(px(4.))
-                        .gap(px(9.6))
+                        .gap(px(8.))
                         .flex_shrink_0()
                         .items_center()
                         .justify_center()
                         .rounded(theme::explorer_radius())
-                        .text_size(px(12.))
+                        .text_size(px(12.6))
                         .text_color(if enabled { p.text } else { theme::explorer_disabled_icon(p) })
                         .hover(|s| s.bg(p.hover))
                         .active(|s| s.bg(p.pressed))
@@ -9649,13 +9649,13 @@ impl Workspace {
                 .role(Role::Button)
                 .aria_label(accessible_name(crate::i18n::t(tip)))
                 .when(windows_theme, |d| {
-                    let d = d.h(px(43.)).pt(px(4.)).justify_center().text_size(px(12.));
+                    let d = d.h(px(43.)).pt(px(4.)).justify_center().text_size(px(12.4));
                     match id {
                         // (at least as wide as Explorer's: a longer word in another language makes them wider)
-                        "cb-new" if worded => d.min_w(px(91.6)).ml(px(2.4)).gap(px(7.2)).font_weight(FontWeight::MEDIUM),
-                        "cb-sort" if worded => d.min_w(px(96.)).pr(px(4.)).gap(px(6.)),
-                        "cb-view" if worded => d.min_w(px(86.)).pr(px(4.)).gap(px(6.)),
-                        "cb-more" => d.w(px(52.)).pr(px(8.)),
+                        "cb-new" if worded => d.min_w(px(90.6)).ml(px(1.5)).gap(px(8.)).font_weight(FontWeight::MEDIUM),
+                        "cb-sort" if worded => d.min_w(px(96.8)).pr(px(4.)).gap(px(8.4)),
+                        "cb-view" if worded => d.min_w(px(86.)).pr(px(4.)).gap(px(8.4)),
+                        "cb-more" => d.w(px(52.)).pr(px(1.)),
                         _ => d.px_2().gap_1(),
                     }
                 })
@@ -9668,7 +9668,11 @@ impl Workspace {
                 .when(look.icon(), |d| d.child(div().flex().when(accent_icons && enabled, |d| d.text_color(p.accent)).child(toolbar_icon(icon))))
                 .children(label.map(|l| div().when(windows_theme, |d| d.pt(px(2.4))).whitespace_nowrap().child(l)))
                 // (Explorer's "See more" has no arrow, issue 229; nor with Windows' pictures in the other look, issue 403)
-                .when(!(windows_icons && id == "cb-more"), |d| d.child(div().text_color(p.text_secondary).child(if windows_theme { Icon::new(L::ChevronDown).size(px(11.5)).into_any_element() } else { toolbar_icon(L::ChevronDown) })))
+                .when(!(windows_icons && id == "cb-more"), |d| d.child(div().text_color(p.text_secondary).when(windows_theme, |d| d.ml(px(-1.8)).mb(px(0.8))).child(match windows_theme {
+                    #[cfg(target_os = "windows")]
+                    true => crate::icons::windows_theme_glyph("\u{E70D}", px(8.)),
+                    _ => toolbar_icon(L::ChevronDown),
+                })))
                 .when(enabled, |d| {
                     d.hover(|s| s.bg(p.hover)).active(|s| s.bg(p.pressed)).on_click(cx.listener(move |this, _ev: &ClickEvent, window, cx| {
                         let menu = which(this, cx);
@@ -9679,7 +9683,7 @@ impl Workspace {
                 })
                 .child(canvas(move |b, _, _| reported.set(b), |_, _, _, _| ()).absolute().top_0().left_0().size_full())
         };
-        let sep = || div().w(px(1.)).h(px(20.)).when(windows_theme, |d| d.ml(px(3.5)).mr(px(1.9))).when(!windows_theme, |d| d.mx_1()).bg(p.divider);
+        let sep = || div().w(px(1.)).h(px(20.)).when(windows_theme, |d| d.ml(px(2.7)).mr(px(1.1))).when(!windows_theme, |d| d.mx_1()).bg(p.divider);
         // which buttons the user wants (Settings > Appearance > Toolbar buttons)
         let (hidden, extras, commands) = {
             let st = cx.global::<crate::settings::Settings>();
@@ -10342,9 +10346,9 @@ impl Workspace {
                 .justify_center()
                 .when(finder_bar, |d| d.w(px(18.)).flex_shrink_0().rounded(seg_radius).cursor_pointer())
                 .when(!finder_bar && !windows_theme, |d| d.px_0p5().rounded(theme::RADIUS_SM))
-                .when(!finder_bar && windows_theme, |d| d.px(px(8.)).rounded(theme::explorer_radius()))
+                .when(!finder_bar && windows_theme, |d| d.px(px(6.)).rounded(theme::explorer_radius()))
                 .hover(move |s| s.bg(if in_pair { part_hover } else { p.hover }).text_color(p.text)).active(move |s| s.bg(part_pressed))
-                .child(Icon::new(L::ChevronRight).size(if windows_theme { px(14.) } else { icon::XS }).text_color(if windows_theme { p.text.opacity(0.88) } else { p.text_tertiary }))
+                .child(Icon::new(L::ChevronRight).size(if windows_theme { px(15.) } else { icon::XS }).text_color(if windows_theme { p.text.opacity(0.88) } else { p.text_tertiary }))
                 .on_hover({
                     let dir = dir.clone();
                     cx.listener(move |this, hovered: &bool, window, cx| {
@@ -10438,12 +10442,12 @@ impl Workspace {
                 .h(px(CRUMB_H))
                 .flex()
                 .items_center()
-                .map(|d| if windows_theme { d.pl(px(6.4)).pr(px(5.6)) } else { d.px_1() })
+                .map(|d| if windows_theme { d.pl(px(5.6)).pr(px(8.)).pb(px(1.6)) } else { d.px_1() })
                 .rounded(theme::RADIUS_SM)
                 .hover(|s| s.bg(p.hover))
                 .child(if windows_theme {
                     if show_this_pc {
-                        crate::icons::explorer_svg_icon(crate::icons::ExplorerSvg::ThisPc, px(16.), p.dark)
+                        crate::icons::explorer_svg_icon(crate::icons::ExplorerSvg::ThisPc, px(17.6), p.dark)
                     } else {
                         self.images
                             .update(cx, |images, cx| images.shell_icon_ui("::{f874310e-b6b7-47dc-bc84-b9e6b38f5903}", 16, cx))
@@ -10511,7 +10515,7 @@ impl Workspace {
                                 .rounded(theme::RADIUS_SM)
                                 .text_color(p.text_secondary)
                                 .hover(|s| s.bg(p.hover).text_color(p.text))
-                                .child(if windows_theme { div().pb(px(1.)).child(Icon::new(L::Ellipsis).size(px(14.)).text_color(p.text)).into_any_element() } else { div().child("…").into_any_element() })
+                                .child(if windows_theme { div().pb(px(3.2)).child(Icon::new(L::Ellipsis).size(px(14.)).text_color(p.text)).into_any_element() } else { div().child("…").into_any_element() })
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     cx.stop_propagation();
                                     this.navigate(h.clone(), window, cx);
@@ -10550,7 +10554,7 @@ impl Workspace {
                     .cursor_pointer()
                     .whitespace_nowrap()
                     .when(finder_bar && last, |d| d.min_w_0().truncate().text_color(p.text).font_weight(FontWeight::MEDIUM))
-                    .when(!finder_bar && windows_theme, |d| d.text_size(px(14.4)).text_color(p.text))
+                    .when(!finder_bar && windows_theme, |d| d.pb(px(2.4)).text_size(px(14.4)).text_color(p.text))
                     .when(!finder_bar && !windows_theme && last, |d| d.font_weight(FontWeight::SEMIBOLD))
                     .when(!last && !windows_theme, |d| d.text_color(p.text_secondary))
                     .hover(move |s| s.bg(part_hover).text_color(p.text)).active(move |s| s.bg(part_pressed))
@@ -10939,7 +10943,7 @@ impl Workspace {
             // A row of the scrolling sidebar never shrinks: squeezed to its least height, a drive's second line ran into the next row.
             .flex_shrink_0()
             .min_h(px(row_h))
-            .when(windows_theme, |d| d.pl(if rail { px(8.) } else { px(33.) }).pr(if pin_at_edge { px(0.) } else { px(8.) }))
+            .when(windows_theme, |d| d.pl(if rail { px(8.) } else { px(33.) }).pr(if pin_at_edge { px(1.6) } else { px(8.) }))
             .when(!windows_theme, |d| d.px(if rail { px(8.) } else { px(10.) }))
             .when(from_rail, |d| d.pl(px(rail_peek_icon_pad(windows_theme, icon_px, crate::settings::text_rem()))))
             .when(!compact && !medium, |d| d.py_1())
@@ -11034,6 +11038,8 @@ impl Workspace {
                     div()
                         .id((pin_id.clone(), "unpin"))
                         .size(px(pin_box))
+                        // (the name runs up to the pin, as Explorer's does)
+                        .when(windows_theme, |d| d.ml(px(-9.6)))
                         .flex()
                         .items_center()
                         .justify_center()
@@ -11048,7 +11054,7 @@ impl Workspace {
                             }
                         }))
                         .child(if windows_theme {
-                            crate::icons::explorer_svg_icon(crate::icons::ExplorerSvg::PinFilled, px(pin_icon.max(16.)), p.dark)
+                            crate::icons::explorer_svg_icon(crate::icons::ExplorerSvg::PinFilled, px(pin_icon.max(15.)), p.dark)
                         } else {
                             Icon::new(L::Pin)
                                 .size(px(pin_icon))
@@ -11420,7 +11426,7 @@ impl Workspace {
             let s = cx.global::<crate::settings::Settings>();
             (s.sidebar_compact || s.sidebar_extra_compact, s.sidebar_medium && !s.sidebar_compact && !s.sidebar_extra_compact, s.sidebar_extra_compact)
         };
-        let below_divider = if compact { px(0.) } else if medium { px(4.) } else if explorer_look { px(16.) } else { px(8.) };
+        let below_divider = if compact { px(0.) } else if medium { px(4.) } else if explorer_look { px(15.2) } else { px(8.) };
         // a section folded with a click on its heading shows the heading alone (issues 351 and 1050); not on the rail, whose headings
         // are bare dividers with nothing to click on: there every section stays open
         let folded_keys = cx.global::<crate::settings::Settings>().sidebar_folded.clone();
@@ -11480,7 +11486,7 @@ impl Workspace {
             .track_scroll(&sidebar_scroll)
             // (the rail keeps no room for the scrollbar: on a strip 56 px wide those 20 px and the 8 on the right put the icons, the
             // drives' letters and the dividers off its middle, as in the Open / Save dialog, which starts on the rail)
-            .when(explorer_look && !rail, |d| d.pl(px(2.)).pr(px(14.)).pt(px(7.)).pb_2().scrollbar_width(px(bar_room)))
+            .when(explorer_look && !rail, |d| d.pl(px(2.)).pr(px(14.)).pt(px(6.2)).pb_2().scrollbar_width(px(bar_room)))
             .when(explorer_look && rail, |d| d.px(px(2.)).py_2())
             .when(!explorer_look, |d| d.px(px(if finder { 10. } else { 8. })).when(finder, |d| d.py_0()).when(!finder, |d| d.py_1()))
             .on_drag_move::<ExternalPaths>(cx.listener(|this, ev: &DragMoveEvent<ExternalPaths>, _, cx| {
@@ -11532,7 +11538,7 @@ impl Workspace {
             ));
         }
         if !rail && explorer_look {
-            head = head.child(div().ml(px(15.6)).mr(px(4.)).mt(px(if extra_compact { 4. } else { 14. })).mb(below_divider).h(px(1.)).flex_shrink_0().bg(section_divider));
+            head = head.child(div().ml(px(9.2)).mr(px(13.6)).mt(px(if extra_compact { 4. } else { 16.4 })).mb(below_divider).h(px(1.)).flex_shrink_0().bg(section_divider));
         }
         // Dropping folders on the header pins them at the end of the list (the way in while nothing is pinned yet); between the pins a
         // line shows where a dropped folder goes (`pin_insert`), so the header no longer turns into a "drop here to pin" row while
@@ -11726,7 +11732,7 @@ impl Workspace {
         // (not on the rail: there every section after the pins starts with a line of its own, its heading, and this one made two
         // lines between the pins and the drives; Discord thread 1583420830069690378, the Open / Save dialog's sidebar)
         if explorer_look && !pins_apart && !rail {
-            head = head.child(div().ml(px(15.6)).mr(px(4.)).mt(px(if extra_compact { 4. } else { 8. })).mb(below_divider).h(px(1.)).flex_shrink_0().bg(section_divider));
+            head = head.child(div().ml(px(9.2)).mr(px(13.6)).mt(px(if extra_compact { 4. } else { 8. })).mb(below_divider).h(px(1.)).flex_shrink_0().bg(section_divider));
         }
         let pins_top = if pins_apart {
             Some(
@@ -12343,7 +12349,7 @@ impl Workspace {
         if in_folder {
             left = left.child(crate::i18n::items(count));
             if explorer_status {
-                left = left.child(div().w(px(1.)).h(px(12.)).bg(p.text_tertiary));
+                left = left.child(div().ml(px(-1.6)).w(px(1.)).h(px(12.8)).bg(p.text_tertiary));
             }
             if sel > 0 {
                 let (s, dur_shown) = format_selection_status(sel, sel_size, has_dir, sel_dur);

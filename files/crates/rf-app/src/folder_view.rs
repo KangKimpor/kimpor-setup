@@ -13166,7 +13166,7 @@ impl FolderView {
                             Some(w) => d.w(px(w)).flex_shrink_0(),
                             None => d.flex_1().min_w(px(180.)),
                         })
-                        .when(cx.global::<crate::settings::Settings>().windows_file_explorer_theme, |d| d.pl(px(8.6)).pr_2().gap_1p5())
+                        .when(cx.global::<crate::settings::Settings>().windows_file_explorer_theme, |d| d.pl(px(10.2)).pr_2().gap(px(4.4)))
                         .when(!cx.global::<crate::settings::Settings>().windows_file_explorer_theme && !finder, |d| d.px_2().gap_2())
                         .when(finder, |d| d.pr_2().gap(px(9.)))
                         .items_center()

@@ -351,11 +351,11 @@ impl Render for DetailsPane {
                     )
                     .child(
                         v_flex().pl(px(21.6)).pr(px(20.8)).pt(px(25.)).pb(px(16.)).gap(px(14.))
-                            .child(div().text_size(px(16.)).font_weight(FontWeight::SEMIBOLD).child(heading))
+                            .child(div().text_size(px(16.4)).font_weight(FontWeight::SEMIBOLD).child(heading))
                             .child(if entry.is_dir() && item_count.is_some() {
                                 h_flex()
-                                    .py(px(14.)).px(px(12.))
-                                    .gap(px(12.))
+                                    .py(px(13.)).px(px(12.))
+                                    .gap(px(10.4))
                                     .items_center()
                                     .rounded(theme::explorer_radius())
                                     .bg(p.content_bg)
@@ -379,8 +379,8 @@ impl Render for DetailsPane {
                                         div()
                                             .flex_1()
                                             .min_w_0()
-                                            .text_size(px(13.))
-                                            .line_height(px(19.))
+                                            .text_size(px(14.))
+                                            .line_height(px(20.))
                                             .text_color(p.text)
                                             .child(t!("Daha fazla bilgi almak ve bulut içeriğinizi paylaşmak için tek bir dosya seçin.")),
                                     )
