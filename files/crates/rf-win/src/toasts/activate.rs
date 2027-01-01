@@ -779,7 +779,7 @@ pub(super) mod tests {
             }
             path
         };
-        let links = [write("other.lnk", "Other", true), write("plain.lnk", "Browser", false), write("browser.lnk", "Browser", true)];
+        let links = vec![write("other.lnk", "Other", true), write("plain.lnk", "Browser", false), write("browser.lnk", "Browser", true)];
         assert_eq!(super::shortcut_activator("browser", links.clone()), Some(handler));
         assert_eq!(super::shortcut_activator("Nobody", links.clone()), None);
         assert_eq!(super::shortcut_activator("Browser", links[..2].to_vec()), None, "a shortcut that names none");
