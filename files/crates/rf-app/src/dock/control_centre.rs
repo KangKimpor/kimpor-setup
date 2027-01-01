@@ -319,7 +319,20 @@ pub fn ask_detail(detail: Detail, cx: &mut App) {
 
 /// Exact height of the Windows 11 Quick Settings panel (plus separate floating Media card when present),
 /// computed strictly from the sections that are drawn — no guesswork padding.
+#[cfg(test)]
 pub fn win11_qs_height(tile_count: usize, in_use: bool, media: bool, sound: bool, brightness: bool) -> f32 {
+    win11_qs_height_with_detail(tile_count, in_use, media, sound, brightness, None)
+}
+
+/// Same as [`win11_qs_height`], taking the active expanded detail list height (if Wi-Fi / Bluetooth / Audio devices are open).
+pub fn win11_qs_height_with_detail(
+    tile_count: usize,
+    in_use: bool,
+    media: bool,
+    sound: bool,
+    brightness: bool,
+    detail_h: Option<f32>,
+) -> f32 {
     let mut parts = 0usize;
     let mut inner_h = 20.0 + 16.0; // pt(20) + pb(16)
     if in_use {
@@ -339,6 +352,10 @@ pub fn win11_qs_height(tile_count: usize, in_use: bool, media: bool, sound: bool
     }
     if sound {
         inner_h += 36.0;
+        parts += 1;
+    }
+    if let Some(dh) = detail_h {
+        inner_h += dh.max(0.0);
         parts += 1;
     }
     if parts > 1 {
@@ -599,8 +616,23 @@ impl CcView {
     pub fn height(&self, cx: &App) -> f32 {
         let shown = self.shown_now(cx);
         if super::skin::win11() {
-            let tile_count = shown.tiles + self.quick_now(cx).len();
-            return win11_qs_height(tile_count, shown.in_use, shown.media, shown.sound, shown.brightness > 0);
+            let layout = cc_model::layout(&shown);
+            let mut has_in_use = false;
+            let mut has_tiles = false;
+            let mut has_sound = false;
+            let mut has_brightness = false;
+            for s in layout.before.iter().chain(&layout.after) {
+                match s {
+                    Section::InUse => has_in_use = true,
+                    Section::Tiles(_) => has_tiles = true,
+                    Section::Sound => has_sound = true,
+                    Section::Brightness(_) => has_brightness = true,
+                    Section::Media | Section::Bottom | Section::Detail(..) => {}
+                }
+            }
+            let tile_count = if has_tiles { shown.tiles + self.quick_now(cx).len() } else { 0 };
+            let detail_h = layout.area.as_ref().map(|a| a.place(self.unfold.value(self.now_ms())));
+            return win11_qs_height_with_detail(tile_count, has_in_use, shown.media, has_sound, has_brightness, detail_h);
         }
         self.unfold.host_height(&shown, super::grow_host::active_for(PanelId::CONTROL_CENTRE, cx), self.now_ms())
     }
@@ -2943,5 +2975,8 @@ mod tests {
         let many_switches = super::win11_qs_height(15, false, false, true, true);
         // 5 rows would be 383 dip, capped at 240 dip scrollable tile area.
         assert_eq!(many_switches, 20.0 + 16.0 + 240.0 + 14.0 + 36.0 + 14.0 + 36.0 + 48.0);
+
+        let with_detail = super::win11_qs_height_with_detail(4, false, false, false, false, Some(220.0));
+        assert_eq!(with_detail, 20.0 + 16.0 + (67.0 * 2.0 + 12.0) + 14.0 + 220.0 + 48.0);
     }
 }

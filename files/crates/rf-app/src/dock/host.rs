@@ -1790,13 +1790,10 @@ fn on_system_event(ev: SystemEvent, cx: &mut App) {
         SystemEvent::ThemeChanged => {
             rf_win::dock::win11_settings::refresh();
             if super::skin::win11() {
-                rf_win::dock::layout::set_win11_align_left(!super::skin::align_center());
-            }
-            let scale = cx.try_global::<Env>().map_or(1.0, |e| e.scale);
-            publish_env(scale, cx);
-            if super::skin::win11() {
-                request_layout(cx);
-                super::band_backdrop::refresh(cx);
+                apply_win11_os_settings(cx);
+            } else {
+                let scale = cx.try_global::<Env>().map_or(1.0, |e| e.scale);
+                publish_env(scale, cx);
             }
             if let Some(env) = cx.try_global::<Env>() {
                 crate::shell::managed_dock::send_theme(env.dark);
@@ -4202,6 +4199,24 @@ fn plan_look_transition(from_win11: bool, to_win11: bool) -> Option<LookTransiti
 }
 
 /// Ensures the read-only Windows 11 taskbar registry watcher is hooked up to this host (idempotent across look toggles).
+/// Applies the cached Windows 11 taskbar settings to alignment, theme, clock timers (all monitors), layout, and backdrop.
+/// Shared by `ThemeChanged` and the registry watcher so whichever refreshes the cache first updates the clock cadence too.
+fn apply_win11_os_settings(cx: &mut App) {
+    if !super::skin::win11() {
+        return;
+    }
+    rf_win::dock::layout::set_win11_align_left(!super::skin::align_center());
+    let scale = cx.try_global::<Env>().map_or(1.0, |e| e.scale);
+    publish_env(scale, cx);
+    // M15: update seconds setting on ALL monitors' right islands, not just the home dock.
+    for right in right_islands(cx) {
+        right.update(cx, |r, cx| r.clock_setting_changed(cx));
+    }
+    request_layout(cx);
+    super::band_backdrop::refresh(cx);
+    cx.refresh_windows();
+}
+
 fn ensure_win11_os_watcher(cx: &mut App) {
     static WIRED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     if WIRED.swap(true, std::sync::atomic::Ordering::Relaxed) {
@@ -4214,21 +4229,7 @@ fn ensure_win11_os_watcher(cx: &mut App) {
     cx.spawn(async move |cx| {
         use futures::StreamExt;
         while os_rx.next().await.is_some() {
-            let _ = cx.update(|cx| {
-                if !super::skin::win11() {
-                    return;
-                }
-                rf_win::dock::layout::set_win11_align_left(!super::skin::align_center());
-                let scale = cx.try_global::<Env>().map_or(1.0, |e| e.scale);
-                publish_env(scale, cx);
-                // M15: update seconds setting on ALL monitors' right islands, not just the home dock.
-                for right in right_islands(cx) {
-                    right.update(cx, |r, cx| r.clock_setting_changed(cx));
-                }
-                request_layout(cx);
-                super::band_backdrop::refresh(cx);
-                cx.refresh_windows();
-            });
+            let _ = cx.update(apply_win11_os_settings);
         }
     })
     .detach();
@@ -4269,11 +4270,13 @@ fn on_look_changed(to_win11: bool, cx: &mut App) {
     if plan.stop_island_glass {
         for (hwnd, glass, _, _) in &jobs {
             glass.borrow_mut().release();
+            let _ = hit::clear_region(*hwnd);
             let _ = island::make_popup(*hwnd);
         }
     }
     if plan.start_island_glass {
         for (hwnd, glass, unit, parts) in &jobs {
+            island::restore_island_frame(*hwnd);
             let _ = island::make_island(*hwnd);
             if let Some(parts) = parts {
                 hit::set_region(*hwnd, parts);

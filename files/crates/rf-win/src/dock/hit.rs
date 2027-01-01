@@ -157,6 +157,13 @@ pub fn set_region(hwnd: isize, parts: &[Part]) -> bool {
     }
 }
 
+/// Removes any Win32 clipping region from `hwnd` so the full window surface is visible again (used on live look switch).
+pub fn clear_region(hwnd: isize) -> bool {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::Graphics::Gdi::SetWindowRgn;
+    unsafe { SetWindowRgn(HWND(hwnd as *mut _), None, true) != 0 }
+}
+
 /// Where the client area's top-left corner is inside the window's own rectangle, device px ((0, 0) for a window with no frame, and
 /// when the window cannot be asked).
 pub fn client_origin_in_window(hwnd: isize) -> (i32, i32) {

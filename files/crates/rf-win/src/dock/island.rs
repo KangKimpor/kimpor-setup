@@ -229,6 +229,21 @@ pub fn make_popup(hwnd: isize) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Undoes [`make_popup`]'s frameless registration when an HWND returns to the ordinary floating island role.
+pub fn restore_island_frame(hwnd: isize) {
+    let removed = {
+        let mut list = FRAMELESS.lock().unwrap_or_else(|p| p.into_inner());
+        let before = list.len();
+        list.retain(|h| *h != hwnd);
+        list.len() != before
+    };
+    if removed {
+        unsafe {
+            let _ = SetWindowPos(hwnd_of(hwnd), None, 0, 0, 0, 0, SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+        }
+    }
+}
+
 /// [`make_popup`] for a pop-up that only SHOWS something and is never pointed at (the input language shown at the caret,
 /// `lang_hint.rs`): every click and the pointer's moves go through it to whatever lies under it, in any process, as if it were not
 /// there.
