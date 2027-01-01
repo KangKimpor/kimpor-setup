@@ -23,7 +23,7 @@ use std::sync::OnceLock;
 use std::time::Duration;
 
 use windows::Win32::Foundation::FreeLibrary;
-use windows::Win32::System::Com::{CLSCTX_LOCAL_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize};
+use windows::Win32::System::Com::{CLSCTX_LOCAL_SERVER, COINIT_APARTMENTTHREADED, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize};
 use windows::Win32::System::LibraryLoader::GetProcAddress;
 use windows::Win32::UI::Shell::{SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SHELLEXECUTEINFOW, ShellExecuteExW};
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
@@ -58,12 +58,14 @@ pub enum ActivationType {
 pub struct ToastLaunch {
     pub launch: String,
     pub activation_type: ActivationType,
+    /// Explicit `targetPackageFamilyName` attribute when the toast asks Windows to launch a protocol in a specific package.
+    pub target_package: Option<String>,
 }
 
 impl fmt::Debug for ToastLaunch {
     /// Never prints the user's launch payload so it cannot leak into logs.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "ToastLaunch {{ activation_type: {:?}, launch_len: {} }}", self.activation_type, self.launch.len())
+        write!(f, "ToastLaunch {{ activation_type: {:?}, launch_len: {}, has_target_package: {} }}", self.activation_type, self.launch.len(), self.target_package.is_some())
     }
 }
 
@@ -75,7 +77,7 @@ pub(super) fn toast_xml(payload: &[u8]) -> Option<&str> {
     (!text.is_empty()).then_some(text)
 }
 
-/// Extracts `launch` and `activationType` from a raw UTF-8 toast XML payload stored in `wpndatabase.db`.
+/// Extracts `launch`, `activationType`, and optional explicit target package from a raw UTF-8 toast XML payload.
 pub fn parse_toast_xml(payload: &[u8]) -> Option<ToastLaunch> {
     let doc = roxmltree::Document::parse(toast_xml(payload)?).ok()?;
     let root = doc.root_element();
@@ -83,6 +85,11 @@ pub fn parse_toast_xml(payload: &[u8]) -> Option<ToastLaunch> {
         return None;
     }
     let launch = root.attribute("launch").unwrap_or_default().to_string();
+    let target_package = root
+        .attribute("targetPackageFamilyName")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
     let activation_type = match root.attribute("activationType").map(str::trim) {
         None | Some("") => ActivationType::Foreground,
         Some(s) if s.eq_ignore_ascii_case("foreground") => ActivationType::Foreground,
@@ -91,7 +98,7 @@ pub fn parse_toast_xml(payload: &[u8]) -> Option<ToastLaunch> {
         Some(s) if s.eq_ignore_ascii_case("system") => ActivationType::System,
         Some(_) => ActivationType::Other,
     };
-    Some(ToastLaunch { launch, activation_type })
+    Some(ToastLaunch { launch, activation_type, target_package })
 }
 
 /// Result of attempting to run a clicked notification's own activation action.
@@ -355,7 +362,25 @@ impl DbRow<'_> {
 /// Allowed clock skew between `UserNotification.CreationTime` and `wpndatabase.db`'s `ArrivalTime`.
 const MAX_ARRIVAL_SKEW_SECS: i64 = 5;
 
+/// Cap on hung activation worker threads so repeated hanging handlers cannot leak threads forever.
+const MAX_HUNG_ACTIVATORS: usize = 4;
+static HUNG_ACTIVATORS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+fn can_spawn_activator() -> bool {
+    let hung = HUNG_ACTIVATORS.load(std::sync::atomic::Ordering::Acquire);
+    if hung >= MAX_HUNG_ACTIVATORS {
+        log::debug!("notifications: refusing activation worker ({hung} previous handlers hung)");
+        return false;
+    }
+    true
+}
+
+fn note_hung_activator() {
+    HUNG_ACTIVATORS.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+}
+
 /// True when the database row's sender and timestamp match the clicked notification.
+/// A missing timestamp on either side returns `false` so only the sending program is opened.
 fn row_matches_sender(row_app_id: &str, row_arrival_ticks: i64, expected_app_id: &str, expected_created_unix: i64) -> bool {
     let expected = expected_app_id.trim();
     let row_id = row_app_id.trim();
@@ -370,13 +395,11 @@ fn row_matches_sender(row_app_id: &str, row_arrival_ticks: i64, expected_app_id:
     if !sender_ok {
         return false;
     }
-    if expected_created_unix > 0 {
-        let row_unix = super::unix_from_ticks(row_arrival_ticks);
-        if (row_unix - expected_created_unix).abs() > MAX_ARRIVAL_SKEW_SECS {
-            return false;
-        }
+    let row_unix = super::unix_from_ticks(row_arrival_ticks);
+    if expected_created_unix <= 0 || row_unix <= 0 {
+        return false;
     }
-    true
+    (row_unix - expected_created_unix).abs() <= MAX_ARRIVAL_SKEW_SECS
 }
 
 /// Reads and parses the XML payload of toast `id` from `db_path`, verifying that it belongs to `expected_app_id`
@@ -425,11 +448,15 @@ pub fn custom_activator_clsid(app_id: &str) -> Option<GUID> {
 }
 
 /// The handler a desktop program names on its Start menu shortcut and nowhere else (`System.AppUserModel.ToastActivatorCLSID`), as
-/// Chrome, Edge and Discord do. Runs COM on its own thread with a time limit so nothing blocks the shared shell thread.
-fn shortcut_activator(app_id: &str, links: Vec<std::path::PathBuf>) -> Option<GUID> {
+/// Chrome, Edge and Discord do. Both listing and COM run on its own thread with a time limit so nothing blocks the shared shell thread.
+fn shortcut_activator(app_id: &str, links: Option<Vec<std::path::PathBuf>>) -> Option<GUID> {
+    if !can_spawn_activator() {
+        return None;
+    }
     let app_id = app_id.to_string();
     let (tx, rx) = std::sync::mpsc::sync_channel(1);
     let started = std::thread::Builder::new().name("rf-toast-shortcut".into()).spawn(move || {
+        let links = links.unwrap_or_else(start_menu_links);
         let init = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
         let found = links.into_iter().find_map(|link| activator_of_link(&link, &app_id));
         if init.is_ok() {
@@ -437,7 +464,17 @@ fn shortcut_activator(app_id: &str, links: Vec<std::path::PathBuf>) -> Option<GU
         }
         let _ = tx.send(found);
     });
-    started.ok().and_then(|_| rx.recv_timeout(Duration::from_secs(10)).ok()).flatten()
+    match started.ok().and_then(|_| match rx.recv_timeout(Duration::from_secs(10)) {
+        Ok(found) => Some(found),
+        Err(_) => {
+            note_hung_activator();
+            log::debug!("notifications: shortcut activator lookup timed out");
+            None
+        }
+    }) {
+        Some(found) => found,
+        None => None,
+    }
 }
 
 /// The notification handler the shortcut `link` names, when it is one of `app_id`.
@@ -488,6 +525,9 @@ unsafe trait INotificationActivationCallback: IUnknown {
 /// Invokes a notification sender's out-of-process COM `CustomActivator` (`INotificationActivationCallback::Activate`)
 /// on a thread of its own, with a 15-second limit so an unresponsive sender cannot hang the worker or block removal.
 fn invoke_custom_activator(clsid: &GUID, app_id: &str, launch: &str) -> ActivateOutcome {
+    if !can_spawn_activator() {
+        return ActivateOutcome::NotHandled;
+    }
     allow_any_foreground();
     let clsid = *clsid;
     let app_id = app_id.to_string();
@@ -521,42 +561,46 @@ fn invoke_custom_activator(clsid: &GUID, app_id: &str, launch: &str) -> Activate
             ActivateOutcome::NotHandled
         }
         Err(_) => {
+            note_hung_activator();
             log::debug!("notifications: CustomActivator did not answer in time");
             ActivateOutcome::TimedOut
         }
     }
 }
 
-/// Checks whether a protocol URI may be handed to `app_id`: if the URI names a package family or `app_id` is packaged,
-/// never hand it to a *different* package.
-fn protocol_target_family(app_id: &str, uri: &str) -> Result<Option<String>, ()> {
-    let app_family = crate::plm::family_of_aumid(app_id).map(str::to_string);
-    let uri_family = crate::plm::family_of_link(uri).map(str::to_string);
-    match (app_family, uri_family) {
-        (Some(af), Some(uf)) if !af.eq_ignore_ascii_case(&uf) => Err(()),
-        (Some(af), _) => Ok(Some(af)),
-        (None, Some(uf)) => Ok(Some(uf)),
-        (None, None) => Ok(None),
+/// Resolves the explicit target package for a protocol launch from the notification XML (never guessed from the sender's package).
+/// Known built-in links like `ms-settings:` still map to their own package; ordinary `https:` links of a packaged sender go to
+/// the default browser (`None`).
+fn protocol_target_family<'a>(xml_target_package: Option<&'a str>, uri: &str) -> Option<&'a str> {
+    if let Some(pkg) = xml_target_package.map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(pkg);
     }
+    crate::plm::family_of_link(uri)
 }
 
 /// Opens a validated protocol URI on its own thread with a time limit (never the shared shell thread).
 /// When `target_family` is set, uses WinRT `LauncherOptions::SetTargetApplicationPackageFamilyName` so the URI
 /// goes strictly to that package and never to another program.
 fn open_protocol_uri(uri: &str, target_family: Option<&str>) -> ActivateOutcome {
+    if !can_spawn_activator() {
+        return ActivateOutcome::NotHandled;
+    }
     allow_any_foreground();
     let uri = uri.to_string();
     let target_family = target_family.map(str::to_string);
     let (tx, rx) = std::sync::mpsc::sync_channel(1);
     let started = std::thread::Builder::new().name("rf-toast-protocol".into()).spawn(move || {
         let res = if let Some(family) = target_family {
-            crate::sysstatus::init_mta();
+            let init = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
             let launch = (|| -> windows::core::Result<bool> {
                 let parsed = windows::Foundation::Uri::CreateUri(&windows::core::HSTRING::from(uri.as_str()))?;
                 let opts = windows::System::LauncherOptions::new()?;
                 opts.SetTargetApplicationPackageFamilyName(&windows::core::HSTRING::from(family.as_str()))?;
                 windows::System::Launcher::LaunchUriWithOptionsAsync(&parsed, &opts)?.join()
             })();
+            if init.is_ok() {
+                unsafe { CoUninitialize() };
+            }
             match launch {
                 Ok(true) => Ok(()),
                 Ok(false) => Err(-1i32),
@@ -592,6 +636,7 @@ fn open_protocol_uri(uri: &str, target_family: Option<&str>) -> ActivateOutcome 
             ActivateOutcome::NotHandled
         }
         Err(_) => {
+            note_hung_activator();
             log::debug!("notifications: protocol activation timed out");
             ActivateOutcome::TimedOut
         }
@@ -612,14 +657,17 @@ pub fn activate_toast(id: u32, app_id: &str, expected_created_unix: i64) -> Acti
 
     // 1. Protocol activation (e.g. Snipping Tool's `ms-screensketch:edit?...`, issue 6479).
     if info.activation_type == ActivationType::Protocol && is_safe_protocol_uri(&info.launch) {
-        if let Ok(target_family) = protocol_target_family(app_id, &info.launch) {
-            if let Some(family) = &target_family {
-                crate::plm::after_launch(family);
+        let target_family = protocol_target_family(info.target_package.as_deref(), &info.launch);
+        if let Some(family) = target_family {
+            crate::plm::after_launch(family);
+        }
+        match open_protocol_uri(&info.launch, target_family) {
+            ActivateOutcome::NotHandled if info.target_package.is_some() => {
+                // Explicit target package could not be honoured: only open the sending program.
+                return ActivateOutcome::NotHandled;
             }
-            match open_protocol_uri(&info.launch, target_family.as_deref()) {
-                ActivateOutcome::NotHandled => {}
-                other => return other,
-            }
+            ActivateOutcome::NotHandled => {}
+            other => return other,
         }
     }
 
@@ -638,7 +686,7 @@ pub fn activate_toast(id: u32, app_id: &str, expected_created_unix: i64) -> Acti
     if allow_custom
         && !info.launch.is_empty()
         && crate::plm::family_of_aumid(app_id).is_none()
-        && let Some(clsid) = shortcut_activator(app_id, start_menu_links())
+        && let Some(clsid) = shortcut_activator(app_id, None)
         && !tried_clsids.contains(&clsid)
     {
         match invoke_custom_activator(&clsid, app_id, &info.launch) {
@@ -673,8 +721,7 @@ fn allow_any_foreground() {
     }
 }
 
-const MAX_START_MENU_DIRS: usize = 512;
-const MAX_START_MENU_LINKS: usize = 2048;
+const MAX_START_MENU_ENTRIES: usize = 4096;
 
 fn is_reparse_point(meta: &std::fs::Metadata) -> bool {
     use std::os::windows::fs::MetadataExt;
@@ -682,30 +729,32 @@ fn is_reparse_point(meta: &std::fs::Metadata) -> bool {
     meta.file_type().is_symlink() || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
 }
 
-fn walk_start_menu_links(roots: Vec<std::path::PathBuf>, max_dirs: usize, max_links: usize) -> Vec<std::path::PathBuf> {
+fn walk_start_menu_links(roots: Vec<std::path::PathBuf>, max_entries: usize) -> Vec<std::path::PathBuf> {
     let mut out = Vec::new();
     let mut dirs = roots;
-    let mut seen_dirs = 0usize;
+    let mut seen_entries = 0usize;
     while let Some(dir) = dirs.pop() {
-        if seen_dirs >= max_dirs || out.len() >= max_links {
+        if seen_entries >= max_entries {
             break;
         }
-        seen_dirs += 1;
+        // Check root folders too: never follow symlinks or NTFS junctions.
+        let Ok(dir_meta) = std::fs::symlink_metadata(&dir) else { continue };
+        if is_reparse_point(&dir_meta) || !dir_meta.is_dir() {
+            continue;
+        }
         let Ok(entries) = std::fs::read_dir(dir) else { continue };
         for entry in entries.flatten() {
-            if out.len() >= max_links {
+            if seen_entries >= max_entries {
                 break;
             }
+            seen_entries += 1;
             let p = entry.path();
-            // Do not follow symlinks or NTFS junctions while scanning Start Menu.
             let Ok(meta) = std::fs::symlink_metadata(&p) else { continue };
             if is_reparse_point(&meta) {
                 continue;
             }
             if meta.is_dir() {
-                if dirs.len() + seen_dirs < max_dirs {
-                    dirs.push(p);
-                }
+                dirs.push(p);
             } else if meta.is_file() && p.extension().is_some_and(|e| e.eq_ignore_ascii_case("lnk")) {
                 out.push(p);
             }
@@ -722,7 +771,7 @@ fn start_menu_links() -> Vec<std::path::PathBuf> {
     if let Some(p) = std::env::var_os("PROGRAMDATA") {
         dirs.push(std::path::PathBuf::from(p).join(r"Microsoft\Windows\Start Menu\Programs"));
     }
-    walk_start_menu_links(dirs, MAX_START_MENU_DIRS, MAX_START_MENU_LINKS)
+    walk_start_menu_links(dirs, MAX_START_MENU_ENTRIES)
 }
 #[cfg(test)]
 pub(super) mod tests {
@@ -780,9 +829,9 @@ pub(super) mod tests {
             path
         };
         let links = vec![write("other.lnk", "Other", true), write("plain.lnk", "Browser", false), write("browser.lnk", "Browser", true)];
-        assert_eq!(super::shortcut_activator("browser", links.clone()), Some(handler));
-        assert_eq!(super::shortcut_activator("Nobody", links.clone()), None);
-        assert_eq!(super::shortcut_activator("Browser", links[..2].to_vec()), None, "a shortcut that names none");
+        assert_eq!(super::shortcut_activator("browser", Some(links.clone())), Some(handler));
+        assert_eq!(super::shortcut_activator("Nobody", Some(links.clone())), None);
+        assert_eq!(super::shortcut_activator("Browser", Some(links[..2].to_vec())), None, "a shortcut that names none");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -791,7 +840,7 @@ pub(super) mod tests {
         let xml = b"<toast scenario='reminder' launch='action=open&amp;id=42'><actions><action id='button1' activationType='background'/></actions></toast>";
         assert_eq!(
             parse_toast_xml(xml),
-            Some(ToastLaunch { launch: "action=open&id=42".into(), activation_type: ActivationType::Foreground })
+            Some(ToastLaunch { launch: "action=open&id=42".into(), activation_type: ActivationType::Foreground, target_package: None })
         );
     }
 
@@ -800,18 +849,26 @@ pub(super) mod tests {
         let mut with_bom = b"\xEF\xBB\xBF<toast launch=\"hello\"/>\0\0".to_vec();
         assert_eq!(
             parse_toast_xml(&with_bom),
-            Some(ToastLaunch { launch: "hello".into(), activation_type: ActivationType::Foreground })
+            Some(ToastLaunch { launch: "hello".into(), activation_type: ActivationType::Foreground, target_package: None })
         );
         with_bom.clear();
         assert_eq!(parse_toast_xml(&with_bom), None);
-        assert_eq!(parse_toast_xml(b"<toast/>"), Some(ToastLaunch { launch: String::new(), activation_type: ActivationType::Foreground }));
+        assert_eq!(parse_toast_xml(b"<toast/>"), Some(ToastLaunch { launch: String::new(), activation_type: ActivationType::Foreground, target_package: None }));
         assert_eq!(
             parse_toast_xml(b"<toast activationType=\"Background\" launch=\"bg\"/>"),
-            Some(ToastLaunch { launch: "bg".into(), activation_type: ActivationType::Background })
+            Some(ToastLaunch { launch: "bg".into(), activation_type: ActivationType::Background, target_package: None })
         );
         assert_eq!(
             parse_toast_xml(b"<toast activationType=\"system\"/>"),
-            Some(ToastLaunch { launch: String::new(), activation_type: ActivationType::System })
+            Some(ToastLaunch { launch: String::new(), activation_type: ActivationType::System, target_package: None })
+        );
+        assert_eq!(
+            parse_toast_xml(b"<toast activationType=\"protocol\" launch=\"myproto:open\" targetPackageFamilyName=\"Vendor.App_1234567890abc\"/>"),
+            Some(ToastLaunch {
+                launch: "myproto:open".into(),
+                activation_type: ActivationType::Protocol,
+                target_package: Some("Vendor.App_1234567890abc".into()),
+            })
         );
         assert_eq!(parse_toast_xml(b"<tile/>"), None);
         assert_eq!(parse_toast_xml(b"<toast broken"), None);
@@ -959,15 +1016,18 @@ pub(super) mod tests {
             Some(ToastLaunch {
                 launch: "ms-screensketch:edit?isTemporary=true&token=xyz".into(),
                 activation_type: ActivationType::Protocol,
+                target_package: None,
             })
         );
-        // Sender mismatch or timestamp skew > 5s must be refused.
+        // N2: sender mismatch, timestamp skew > 5s, OR missing time on either side must be refused.
         assert_eq!(read_launch_from_db(db.path(), 101, "Other.App", unix), None);
         assert_eq!(read_launch_from_db(db.path(), 101, "App.One", unix + 60), None);
+        assert_eq!(read_launch_from_db(db.path(), 101, "App.One", 0), None);
+        assert!(!super::row_matches_sender("App.One", 0, "App.One", unix));
         // ParentId takes precedence over child PrimaryId.
         assert_eq!(
             read_launch_from_db(db.path(), 102, "App.Parent", unix),
-            Some(ToastLaunch { launch: "action=open".into(), activation_type: ActivationType::Foreground })
+            Some(ToastLaunch { launch: "action=open".into(), activation_type: ActivationType::Foreground, target_package: None })
         );
         // Non-toast rows and missing ids return None.
         assert_eq!(read_launch_from_db(db.path(), 103, "App.One", unix), None);
@@ -975,7 +1035,7 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn rejects_unsafe_uris_and_cross_package_protocols_and_limits_start_menu_walk() {
+    fn rejects_unsafe_uris_and_respects_explicit_target_package_and_entry_limit() {
         for bad in [
             "file:///C:/Windows/notepad.exe",
             "cmd:/c calc",
@@ -994,23 +1054,22 @@ pub(super) mod tests {
         assert!(is_safe_protocol_uri("https://example.com/ok"));
         assert!(is_safe_protocol_uri("ms-screensketch:edit?isTemporary=true&token=abc"));
 
-        // Different package target must be refused.
-        let a = "Microsoft.Windows.Photos_8wekyb3d8bbwe!App";
-        let b_uri = "ms-settings:display";
-        assert!(super::protocol_target_family(a, b_uri).is_err());
+        // N1: explicit target package is honoured; without one, an ordinary https link goes to the default browser (None).
         assert_eq!(
-            super::protocol_target_family("Microsoft.ScreenSketch_8wekyb3d8bbwe!App", "ms-screensketch:edit"),
-            Ok(Some("Microsoft.ScreenSketch_8wekyb3d8bbwe".into()))
+            super::protocol_target_family(Some("Vendor.App_8wekyb3d8bbwe"), "myproto:open"),
+            Some("Vendor.App_8wekyb3d8bbwe")
         );
+        assert_eq!(super::protocol_target_family(None, "https://example.com/ok"), None);
+        assert_eq!(super::protocol_target_family(None, "ms-settings:display"), Some(crate::plm::SETTINGS_FAMILY));
 
-        // Start-menu walker respects max_links bound.
+        // N3: Start-menu walker respects single max_entries bound.
         let dir = std::env::temp_dir().join(format!("rf-toast-walk-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         for i in 0..5 {
             std::fs::write(dir.join(format!("a{i}.lnk")), b"x").unwrap();
         }
-        assert_eq!(super::walk_start_menu_links(vec![dir.clone()], 10, 2).len(), 2);
+        assert_eq!(super::walk_start_menu_links(vec![dir.clone()], 2).len(), 2);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
