@@ -1345,6 +1345,40 @@ fn read_existing_quick_access_pins() -> anyhow::Result<Vec<PathBuf>> {
 /// Quick Access pins off the UI thread and persists them only if they add folders beyond the
 /// default known folders (and `Settings.pinned` is still `None`).
 #[cfg(windows)]
+fn collect_explorer_pins(entries: Vec<rf_win::quick_access::QuickAccessPin>) -> (Vec<PathBuf>, Option<usize>) {
+    let mut folders: Vec<PathBuf> = Vec::new();
+    let mut recycle_pos = None;
+    for entry in entries {
+        match entry {
+            rf_win::quick_access::QuickAccessPin::Folder(p) => {
+                // Keep every pin Explorer reports without probing existence on disk (H2a):
+                // cloud/network pins that are temporarily offline must never be dropped forever.
+                if !p.as_os_str().is_empty() && recent_probe_allowed(&p) && !folders.iter().any(|x| same_folder(x, &p)) {
+                    folders.push(p);
+                }
+            }
+            rf_win::quick_access::QuickAccessPin::RecycleBin => {
+                recycle_pos = Some(folders.len());
+            }
+        }
+    }
+    (folders, recycle_pos)
+}
+
+fn apply_seeded_pins(s: &mut crate::settings::Settings, merged: Vec<PathBuf>, recycle_pos: Option<usize>) {
+    if s.pinned.is_none() {
+        s.pinned = Some(merged);
+    }
+    if let Some(pos) = recycle_pos {
+        // Only place Recycle Bin if the user has not moved or pinned it while we were reading (H2b).
+        if s.sidebar_recycle_place == crate::settings::SidebarRecyclePlace::Bottom && s.recycle_pin_position.is_none() {
+            s.sidebar_recycle_place = crate::settings::SidebarRecyclePlace::Pinned;
+            s.recycle_pin_position = Some(pos);
+        }
+    }
+}
+
+#[cfg(windows)]
 fn seed_quick_access_if_unset(cx: &mut Context<Places>) {
     static SEEDED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     if SEEDED.swap(true, std::sync::atomic::Ordering::Relaxed) {
@@ -1362,26 +1396,13 @@ fn seed_quick_access_if_unset(cx: &mut Context<Places>) {
                     }
                 };
                 if explorer {
-                    let mut folders: Vec<PathBuf> = Vec::new();
-                    let mut recycle_pos = None;
-                    for entry in entries {
-                        match entry {
-                            rf_win::quick_access::QuickAccessPin::Folder(p) => {
-                                if !p.as_os_str().is_empty() && recent_probe_allowed(&p) && p.is_dir() && !folders.iter().any(|x| same_folder(x, &p)) {
-                                    folders.push(p);
-                                }
-                            }
-                            rf_win::quick_access::QuickAccessPin::RecycleBin => {
-                                recycle_pos = Some(folders.len());
-                            }
-                        }
-                    }
+                    let (folders, recycle_pos) = collect_explorer_pins(entries);
                     return (!folders.is_empty()).then_some((folders, recycle_pos));
                 }
                 let qa: Vec<PathBuf> = entries
                     .into_iter()
                     .filter_map(|e| match e {
-                        rf_win::quick_access::QuickAccessPin::Folder(p) if !p.as_os_str().is_empty() && recent_probe_allowed(&p) && p.is_dir() => Some(p),
+                        rf_win::quick_access::QuickAccessPin::Folder(p) if !p.as_os_str().is_empty() && recent_probe_allowed(&p) => Some(p),
                         _ => None,
                     })
                     .collect();
@@ -1396,11 +1417,7 @@ fn seed_quick_access_if_unset(cx: &mut Context<Places>) {
                 if still_unset {
                     // Saving Settings refreshes Places and updates Kimpor's Dock Jump List.
                     crate::settings::update(cx, move |s| {
-                        s.pinned = Some(merged);
-                        if let Some(pos) = recycle_pos {
-                            s.sidebar_recycle_place = crate::settings::SidebarRecyclePlace::Pinned;
-                            s.recycle_pin_position = Some(pos);
-                        }
+                        apply_seeded_pins(s, merged, recycle_pos);
                     });
                 }
             });
@@ -1449,8 +1466,44 @@ pub fn sync_from_windows_quick_access(_cx: &mut App) {}
 
 #[cfg(test)]
 mod quick_access_sync_tests {
-    use super::merge_quick_access_pins;
+    use super::{apply_seeded_pins, merge_quick_access_pins};
     use std::path::PathBuf;
+
+    #[cfg(windows)]
+    #[test]
+    fn explorer_seed_keeps_offline_pins_and_recycle_position_but_skips_wsl() {
+        use rf_win::quick_access::QuickAccessPin;
+        let offline = PathBuf::from(r"Z:\definitely-not-mounted\Project");
+        let wsl = PathBuf::from(r"\\wsl.localhost\Ubuntu\home\me");
+        let docs = PathBuf::from(r"C:\Users\Test\Documents");
+        let (folders, recycle_pos) = super::collect_explorer_pins(vec![
+            QuickAccessPin::Folder(offline.clone()),
+            QuickAccessPin::Folder(wsl),
+            QuickAccessPin::RecycleBin,
+            QuickAccessPin::Folder(docs.clone()),
+        ]);
+        assert_eq!(folders, vec![offline, docs]);
+        assert_eq!(recycle_pos, Some(1));
+    }
+
+    #[test]
+    fn seeded_pins_do_not_overwrite_user_recycle_place_or_pins() {
+        let mut s = crate::settings::Settings::default();
+        s.sidebar_recycle_place = crate::settings::SidebarRecyclePlace::List;
+        apply_seeded_pins(&mut s, vec![PathBuf::from(r"C:\A")], Some(0));
+        assert_eq!(s.pinned, Some(vec![PathBuf::from(r"C:\A")]));
+        assert_eq!(s.sidebar_recycle_place, crate::settings::SidebarRecyclePlace::List);
+        assert_eq!(s.recycle_pin_position, None);
+
+        // Existing pinned list stays untouched as well.
+        let keep = vec![PathBuf::from(r"C:\Keep")];
+        s.pinned = Some(keep.clone());
+        s.sidebar_recycle_place = crate::settings::SidebarRecyclePlace::Bottom;
+        apply_seeded_pins(&mut s, vec![PathBuf::from(r"C:\Other")], Some(1));
+        assert_eq!(s.pinned, Some(keep));
+        assert_eq!(s.sidebar_recycle_place, crate::settings::SidebarRecyclePlace::Pinned);
+        assert_eq!(s.recycle_pin_position, Some(1));
+    }
 
     #[test]
     fn merge_preserves_existing_order_and_appends_new_pins() {
