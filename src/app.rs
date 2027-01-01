@@ -1470,7 +1470,7 @@ impl App {
         let it = &self.dock.items[i];
         match &it.kind {
             Kind::Launcher => self.toggle_pad(),
-            Kind::Trash => apps::launch(TRASH),
+            Kind::Trash => apps::open_files(TRASH.into()),
             Kind::App(a) if it.windows.is_empty() => {
                 apps::launch(&a.path);
                 self.dock.items[i].start_bounce(5);

@@ -288,16 +288,19 @@ pub fn explorer() -> String {
     format!("{}\\explorer.exe", std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".into())).to_lowercase()
 }
 
-/// First-run pins: File Explorer plus whatever is pinned to the Windows taskbar.
+/// First-run pins: Kimpor's Files when available (otherwise File Explorer), plus whatever is pinned to the Windows taskbar.
 pub fn default_pins() -> Vec<String> {
+    let companion = files();
     let mut out = vec![];
     if let Ok(appdata) = std::env::var("APPDATA") {
         let dir = Path::new(&appdata).join("Microsoft\\Internet Explorer\\Quick Launch\\User Pinned\\TaskBar");
         let mut files: Vec<_> = std::fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("lnk"))).collect();
         files.sort_by_key(|p| !p.to_string_lossy().contains("Explorer"));
-        out.extend(files.iter().map(|p| p.to_string_lossy().into_owned()));
+        out.extend(files.iter().filter(|p| companion.is_none() || !p.to_string_lossy().contains("Explorer")).map(|p| p.to_string_lossy().into_owned()));
     }
-    if !out.iter().any(|p| p.contains("Explorer")) {
+    if let Some(files_exe) = companion {
+        out.insert(0, files_exe);
+    } else if !out.iter().any(|p| p.contains("Explorer")) {
         out.insert(0, explorer());
     }
     out.push("shell:AppsFolder\\windows.immersivecontrolpanel_cw5n1h2txyewy!microsoft.windows.immersivecontrolpanel".into());
