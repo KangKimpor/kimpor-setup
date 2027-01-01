@@ -2,7 +2,8 @@
 
 **Why:** Files is meant to be the everyday file manager (later the whole desktop), and every new version is a manual download from a
 private project. It should look for new versions, fetch them and replace itself. Approved by the user on 2026-12-31: a public
-repository with the downloads only, the code stays private.
+repository with the downloads only, the code stays private. **Changed on 2027-01-01:** the user made the project itself public, so its own
+releases are the source and there is no separate downloads repository.
 
 **Goals:** "Check for updates" with progress in Settings › About; "Update automatically", on by default (existing installs are
 turned on once); an update that does not start is undone by itself.
@@ -18,7 +19,7 @@ turned on once); an update that does not start is undone by itself.
 
 ## How it works
 
-- **Feed:** `https://github.com/KangKimpor/kimpors-files-downloads/releases/latest/download/latest.json`:
+- **Feed:** `https://github.com/KangKimpor/kimpor-setup/releases/latest/download/latest.json`:
   `{"version":"0.4.0","sha256":"…","size":105422848}`. No API, so no rate limit. The program is always
   `releases/download/v<version>/kimporfiles.exe` of the same repository; the feed cannot name another address.
 - **Check:** 30 s after the start, then every 2 h while "Update automatically" is on, and on the button. Automatic: downloads what it

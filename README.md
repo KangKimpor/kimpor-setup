@@ -91,8 +91,8 @@ file operations finish. Background mode and automatic DirectLook startup are off
 
 Files updates itself: it looks for a new version every two hours, downloads it in the background and installs it the next time
 Files starts, or at once with **Restart and update**. If a new version does not start, the old one is put back. Turn it off or
-look by hand in **Settings → About**. Versions come from the public
-[kimpors-files-downloads](https://github.com/KangKimpor/kimpors-files-downloads) repository, which has the program and no code.
+look by hand in **Settings → About**. Versions come from
+this repository's [releases](https://github.com/KangKimpor/kimpor-setup/releases).
 
 The [MIT license](files/LICENSE) and [third-party notices](files/THIRD-PARTY-NOTICES.md) are available
 in **Settings → About**.
@@ -107,7 +107,7 @@ dialog helper built in. Each successful build clears the other entries in `dist`
 Files development profile. The Dock executable and optional Open/Save helper are also copied to
 `target\bundle` for `set-default-files.ps1`. Pass `-NoDialogs` to skip building and embedding the helper.
 
-To publish a version, raise it in `Cargo.toml` and `files/Cargo.toml`, commit, build, and run
+To publish a version, raise it in `Cargo.toml` and `files/Cargo.toml`, commit, push, build, and run
 `./publish-release.ps1 -Notes notes.md` (`-DryRun` only checks). Every copy of Files finds it from there.
 
 For the Dock alone, run

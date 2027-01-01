@@ -17,8 +17,6 @@ pub enum Tip {
     CatchExplorer,
     /// An archive was browsed here: Windows' default app for archives can be rustyfiles too.
     Archives,
-    /// Disk usage walked a hard disk whose file table the administrator switch would have read.
-    Admin,
     /// After some days of use: the Dock.
     Dock,
     /// Running in the background is off (a settings file from before 1.2.0 keeps it off): every window is a start from scratch, and
@@ -27,14 +25,13 @@ pub enum Tip {
 }
 
 impl Tip {
-    pub const ALL: [Tip; 6] = [Tip::FileManager, Tip::CatchExplorer, Tip::Archives, Tip::Admin, Tip::Dock, Tip::Background];
+    pub const ALL: [Tip; 5] = [Tip::FileManager, Tip::CatchExplorer, Tip::Archives, Tip::Dock, Tip::Background];
 
     pub fn key(self) -> &'static str {
         match self {
             Tip::FileManager => "file-manager",
             Tip::CatchExplorer => "catch-explorer",
             Tip::Archives => "archives",
-            Tip::Admin => "admin",
             Tip::Dock => "dock",
             Tip::Background => "background",
         }
@@ -45,14 +42,12 @@ impl Tip {
     }
 }
 
-/// What the tips are decided from, besides the settings: what is read elsewhere (the registry, the helper's task) and the moment.
+/// What the tips are decided from, besides the settings: what is read elsewhere (the registry) and the moment.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Facts {
     pub now_ms: i64,
     /// rustyfiles is the default file manager.
     pub file_manager: bool,
-    /// The administrator switch is on.
-    pub admin: bool,
     /// A copy, move or delete is running.
     pub busy: bool,
     /// The star or coffee strip is due: it has the window's foot.
@@ -67,7 +62,6 @@ fn settled(t: Tip, s: &Settings, f: &Facts) -> bool {
             // Explorer-window interception is intentionally disabled in Kimpor's Files.
             Tip::CatchExplorer => true,
             Tip::Archives => s.quick_setup_clicked.iter().any(|k| k == "archives"),
-            Tip::Admin => f.admin,
             // Kimpor's Dock already owns the dock, taskbar, top bar, launcher, and Alt+Tab.
             Tip::Dock => true,
             Tip::Background => s.run_in_background,
@@ -271,8 +265,8 @@ mod tests {
         let mut s = used_for(5, 20);
         s.quick_setup_closed = false;
         assert_eq!(due(&s, &at(NOW)), None, "Home shows them already");
-        note_wanted(Tip::Admin, &mut s);
-        assert_eq!(due(&s, &at(NOW)), Some(Tip::Admin), "one asked for on screen still comes");
+        note_wanted(Tip::Archives, &mut s);
+        assert_eq!(due(&s, &at(NOW)), Some(Tip::Archives), "one asked for on screen still comes");
         s.tips_off = true;
         assert_eq!(due(&s, &at(NOW)), None);
     }
@@ -302,10 +296,9 @@ enum Item {
     Dialogs,
     Background,
     StartWithWindows,
-    Admin,
 }
 
-const ITEMS: [Item; 9] = [
+const ITEMS: [Item; 8] = [
     Item::Dock,
     Item::FileManager,
     Item::CatchExplorer,
@@ -314,16 +307,14 @@ const ITEMS: [Item; 9] = [
     Item::Dialogs,
     Item::Background,
     Item::StartWithWindows,
-    Item::Admin,
 ];
 
-/// What is read outside the settings: the registrations (kept by the start-up and the switches) and the helper's task.
+/// What is read outside the settings: the registrations (kept by the start-up and the switches).
 struct Now {
     file_manager: bool,
     dialogs: bool,
     has_dialog_dll: bool,
     start_with_windows: bool,
-    admin: bool,
 }
 
 /// What is read from the disk and the registry for Quick setup: whether the dialogs' DLL is beside the program, whether rustyfiles
@@ -359,7 +350,6 @@ fn now() -> Now {
         dialogs: crate::FILE_DIALOGS.load(Relaxed),
         has_dialog_dll,
         start_with_windows,
-        admin: crate::admin_helper::ON.load(Relaxed),
     }
 }
 
@@ -386,11 +376,6 @@ impl Item {
             Item::Dialogs => (L::FolderOpen, t!("Aç / Kaydet pencereleri"), t!("Diğer programların dosya açma ve kaydetme pencereleri rustyfiles ile açılır")),
             Item::Background => (L::Zap, t!("Arka planda çalış"), t!("Pencere kapanınca da hazır bekler; klasörler birkaç kat hızlı açılır")),
             Item::StartWithWindows => (L::Power, t!("Windows ile başlat"), t!("Oturum açılınca arka planda başlar")),
-            Item::Admin => (
-                L::ShieldCheck,
-                t!("Yönetici izni gereken özellikler"),
-                t!("Windows bir kez izin sorar; sonra örneğin sabit diskte Disk kullanımı çok daha hızlı çıkar"),
-            ),
         }
     }
 
@@ -403,7 +388,6 @@ impl Item {
             Item::Dialogs => tx("Diğer programlar dosyayı burada seçer", "Other apps pick their files here"),
             Item::Background => tx("Pencere kapandıktan sonra klasörler daha hızlı açılır", "Folders open faster after the window closes"),
             Item::StartWithWindows => tx("Oturum açtığınızda hazır olur", "Ready when you sign in"),
-            Item::Admin => tx("Windows bir kez sorar; Disk kullanımı hızlanır", "Windows asks once; Disk usage gets faster"),
             Item::Dock | Item::Glass | Item::CatchExplorer => self.texts().2,
         }
     }
@@ -418,7 +402,6 @@ impl Item {
             Item::Dialogs => include_str!("../assets/setup/dialogs.svg"),
             Item::Background => include_str!("../assets/setup/background.svg"),
             Item::StartWithWindows => include_str!("../assets/setup/startup.svg"),
-            Item::Admin => include_str!("../assets/setup/admin.svg"),
         }
     }
 
@@ -434,7 +417,7 @@ impl Item {
         .into_any_element()
     }
 
-    /// Shown at all: the dialogs need their DLL beside the program, the administrator switch a feature that uses it.
+    /// Shown at all: the dialogs need their DLL beside the program.
     fn offered(self, n: &Now) -> bool {
         // Linux has no Explorer to replace or catch, no dock or HyperGlass, no Windows dialogs, archive page or start-up entry:
         // a switch for one of them did nothing there
@@ -446,7 +429,6 @@ impl Item {
             // (the Dock is inside the finished program only: a build without it has nothing to start)
             Item::Dock => cfg!(all(windows, kimpor_dock_embedded)),
             Item::Dialogs => n.has_dialog_dll || n.dialogs,
-            Item::Admin => crate::admin_helper::OFFERED || n.admin,
             _ => true,
         }
     }
@@ -461,7 +443,6 @@ impl Item {
             Item::Dialogs => n.dialogs,
             Item::Background => s.run_in_background,
             Item::StartWithWindows => n.start_with_windows,
-            Item::Admin => n.admin,
         }
     }
 }
@@ -531,11 +512,6 @@ fn turn(item: Item, on: bool, cx: &mut App) {
                 }
             }
         }),
-        Item::Admin => {
-            if !crate::admin_helper::busy() {
-                crate::admin_helper::toggle(on, cx);
-            }
-        }
     }
 }
 
@@ -842,11 +818,6 @@ impl Tip {
                 t!("Arşivler çift tıklayınca da rustyfiles'ta açılabilir: Windows'un sayfasında rustyfiles'ı seçin."),
                 t!("Seç"),
             ),
-            Tip::Admin => (
-                L::ShieldCheck,
-                t!("Bu sabit diskte Disk kullanımı çok daha hızlı çıkabilir. Yönetici izni gereken özellikleri açarsanız Windows bir kez sorar."),
-                t!("Aç"),
-            ),
             Tip::Dock => (L::PanelBottom, t!("rustyfiles Dock'unu denemek ister misiniz? Görev çubuğunun yerine geçer, tek anahtarla kapanır."), t!("Dene")),
             Tip::Background => (
                 L::Zap,
@@ -861,14 +832,13 @@ impl Tip {
             Tip::FileManager => turn_asked(Item::FileManager, true, window, cx),
             Tip::CatchExplorer => turn(Item::CatchExplorer, true, cx),
             Tip::Archives => turn(Item::Archives, true, cx),
-            Tip::Admin => turn(Item::Admin, true, cx),
             Tip::Dock => turn(Item::Dock, true, cx),
             Tip::Background => turn(Item::Background, true, cx),
         }
     }
 }
 
-/// Something on screen showed that a tip would help (an archive browsed here, a hard disk walked without the helper).
+/// Something on screen showed that a tip would help (an archive browsed here).
 pub fn wanted(t: Tip, cx: &mut App) {
     let s = cx.global::<Settings>();
     if s.tips_off || s.tips_done.iter().any(|d| d == t.key()) || s.tips_waiting.iter().any(|w| w == t.key()) {
@@ -880,15 +850,10 @@ pub fn wanted(t: Tip, cx: &mut App) {
 /// The tip's strip at the window's foot, when one is due.
 pub fn strip(p: &Palette, busy: bool, cx: &mut App) -> Option<AnyElement> {
     let p = *p;
-    // Disk usage walked a hard disk the helper would have read (admin_helper::fast_tree)
-    if crate::admin_helper::WOULD_HELP.swap(false, Relaxed) {
-        cx.defer(|cx| wanted(Tip::Admin, cx));
-    }
     let s = cx.global::<Settings>();
     let facts = Facts {
         now_ms: chrono::Utc::now().timestamp_millis(),
         file_manager: crate::DEFAULT_FM.load(Relaxed),
-        admin: crate::admin_helper::ON.load(Relaxed),
         busy,
         other_strip: crate::installer::star_due(s) || crate::installer::donate_due(s),
     };

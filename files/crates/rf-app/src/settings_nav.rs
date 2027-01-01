@@ -89,7 +89,6 @@ pub enum Sub {
     Ferry,
     Organizer,
     Performance,
-    Admin,
     Developer,
     Diagnostics,
     Updates,
@@ -149,7 +148,7 @@ const fn s(sub: Sub, cat: Cat, icon: L, name: &'static str, blurb: &'static str,
 }
 
 /// Every sub-page, in the order its category lists them.
-pub static SUBS: [SubInfo; 60] = [
+pub static SUBS: [SubInfo; 59] = [
     s(Sub::Overview, Cat::Overview, L::Grid2x2, "Genel bakış", "En çok sorulan ayarlar, son değişiklikler ve özellikler", true),
     s(Sub::WindowsExplorer, Cat::Windows, L::FolderOpen, "Dosya Gezgini'nin yerine", "Klasörler, Win+E ve Dosya Gezgini rustyfiles'ta açılsın ya da Explorer kalsın", true),
     s(Sub::WindowsStartup, Cat::Windows, L::Power, "Açılış ve arka plan", "Windows ile başlatma, pencere kapanınca arka planda çalışma", true),
@@ -224,7 +223,6 @@ pub static SUBS: [SubInfo; 60] = [
     s(Sub::Updates, Cat::Advanced, L::Download, "Güncellemeler", "Güncelleme denetimi, güncelleme kanalı, yenilikler", true),
     s(Sub::GeneralBackup, Cat::Advanced, L::Archive, "Yedekleme ve sıfırlama", "Ayarları dışa ve içe aktarma, ayar dosyası, tümünü sıfırlama", true),
     s(Sub::Performance, Cat::Advanced, L::Gauge, "Performans", "Çizim yöntemi, küçük resim önbelleği", true),
-    s(Sub::Admin, Cat::Advanced, L::ShieldCheck, "İzinler", "Yönetici izni gereken özellikler", true),
     s(Sub::Developer, Cat::Advanced, L::Code, "Araçlar", "Terminal, metin düzenleyici, kod düzenleyici, Git", true),
     s(Sub::Diagnostics, Cat::Advanced, L::FileText, "Tanılama", "Günlük dosyası, bu bilgisayarda hız testi", true),
     s(Sub::Privacy, Cat::Advanced, L::Lock, "Gizlilik özeti", "Veri okuyan ya da gönderen her şey, bir bakışta", true),
@@ -312,7 +310,6 @@ pub fn simple_sub(sub: Sub) -> Sub {
         | Sub::Ferry
         | Sub::Organizer
         | Sub::Performance
-        | Sub::Admin
         | Sub::Developer
         | Sub::Diagnostics
         | Sub::Privacy => Sub::WindowsExplorer,
@@ -476,7 +473,6 @@ pub(crate) const MOVED: &[(&str, Sub)] = &[
     ("general/backup", Sub::GeneralBackup),
     ("general/seasonal", Sub::GeneralSeasonal),
     ("advanced/performance", Sub::Performance),
-    ("advanced/admin", Sub::Admin),
     ("advanced/developer", Sub::Developer),
     ("advanced/diagnostics", Sub::Diagnostics),
     ("advanced/speed", Sub::Diagnostics),
@@ -546,7 +542,6 @@ pub fn drawn_on(page: crate::settings_spec::Page) -> Sub {
         P::About => Sub::About,
         P::Backup => Sub::GeneralBackup,
         P::Performance => Sub::Performance,
-        P::Permissions => Sub::Admin,
         P::Tools => Sub::Developer,
         P::Diagnostics => Sub::Diagnostics,
     }
@@ -628,7 +623,6 @@ pub fn arg_of(sub: Sub) -> &'static str {
         Sub::Ferry => "ferry",
         Sub::Organizer => "organizer",
         Sub::Performance => "performance",
-        Sub::Admin => "permissions",
         Sub::Developer => "tools",
         Sub::Diagnostics => "diagnostics",
         Sub::Updates => "updates",
@@ -774,7 +768,7 @@ mod tests {
 
     /// The sub-pages the redesign made, or moved to a category it renamed (5.1, M14 on): their pair is their new address, no old
     /// argument (the old ones that named the moved pages are in `MOVED`).
-    const NEW_SUBS: [Sub; 28] = [
+    const NEW_SUBS: [Sub; 27] = [
         Sub::Overview,
         Sub::WindowsExplorer,
         Sub::WindowsStartup,
@@ -792,7 +786,6 @@ mod tests {
         Sub::GeneralStartup,
         Sub::Updates,
         Sub::Performance,
-        Sub::Admin,
         Sub::Developer,
         Sub::Diagnostics,
         Sub::Privacy,
@@ -868,7 +861,6 @@ mod tests {
         ("addons/organizer", "addons/organizer", Sub::Organizer, false),
         ("advanced", "system/language", Sub::GeneralLanguage, true),
         ("advanced/performance", "system/performance", Sub::Performance, false),
-        ("advanced/admin", "system/permissions", Sub::Admin, false),
         ("advanced/developer", "system/tools", Sub::Developer, false),
         ("advanced/diagnostics", "system/diagnostics", Sub::Diagnostics, false),
         ("speed", "system/diagnostics#action:speed_test", Sub::Diagnostics, false),
