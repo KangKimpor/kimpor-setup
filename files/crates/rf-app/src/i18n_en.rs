@@ -4389,7 +4389,7 @@ pub const EN: &[(&str, &str)] = &[
     ("İnternet", "Internet"),
     ("Medya", "Media"),
     ("Sistem", "System"),
-    ("Araçlar", "Utilities"),
+    ("Yardımcı programlar", "Utilities"),
     ("Diğer uygulamalar", "Other apps"),
     ("Sola yasla", "Snap left"),
     ("Sağa yasla", "Snap right"),

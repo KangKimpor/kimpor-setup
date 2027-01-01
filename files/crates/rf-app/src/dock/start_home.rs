@@ -968,7 +968,7 @@ pub(super) fn win11_category(app: &AppEntry) -> &'static str {
     } else if has(&["setting", "control panel", "explorer", "task manager", "defender", "security", "system", "registry", "store", "files"]) {
         t!("Sistem")
     } else if has(&["calculator", "calc", "zip", "archive", "compress", "magnifier", "map", "weather", "tool", "utility"]) {
-        t!("Araçlar")
+        t!("Yardımcı programlar")
     } else {
         t!("Diğer uygulamalar")
     }
