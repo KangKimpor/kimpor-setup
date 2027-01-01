@@ -492,7 +492,8 @@ pub fn managed_key_for_effect(effect: Effect) -> Option<rf_win::managed_proto::K
         Effect::Move(Dir::Left | Dir::Up) => Some(KeyAction::SwitchPrev),
         Effect::Move(Dir::Right | Dir::Down) => Some(KeyAction::SwitchNext),
         Effect::Choose => Some(KeyAction::SwitchCommit),
-        Effect::Cancel | Effect::Close => Some(KeyAction::SwitchCancel),
+        Effect::Cancel => Some(KeyAction::SwitchCancel),
+        Effect::Close => Some(KeyAction::SwitchClose),
     }
 }
 
@@ -500,9 +501,16 @@ pub fn managed_key_for_effect(effect: Effect) -> Option<rf_win::managed_proto::K
 /// managed macOS Dock is running, #11).
 static HOST_SWITCHER_OPEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// Minimal clickable Win+X menu used when no Windows 11 left island exists (macOS Dock mode, #10).
+/// Standalone Win+X menu used when no Windows 11 left island exists (macOS Dock mode, #10).
+/// Shares its rows, order, access-key letters and actions directly with `crate::dock::sys_menu`.
 fn open_standalone_sys_menu(cx: &mut App) -> bool {
-    let bounds = Bounds::centered(None, size(px(230.0), px(220.0)), cx);
+    let rows = crate::dock::sys_menu::rows();
+    let max_h = cx
+        .primary_display()
+        .map(|d| (f32::from(d.bounds().size.height) - 48.0).max(160.0))
+        .unwrap_or(680.0);
+    let menu_h = (crate::dock::sys_menu::height(&rows, 32.0) + 4.0).min(max_h);
+    let bounds = Bounds::centered(None, size(px(252.0), px(menu_h)), cx);
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
         kind: WindowKind::PopUp,
@@ -525,7 +533,17 @@ fn open_standalone_sys_menu(cx: &mut App) -> bool {
             .detach();
             let focus = cx.focus_handle();
             focus.focus(window, cx);
-            StandaloneSysMenu { dark, focus }
+            StandaloneSysMenu {
+                dark,
+                focus,
+                scroll: ScrollHandle::new(),
+                rows,
+                hot: 0,
+                power: rf_win::dock::power::Menu::Closed,
+                power_items: Vec::new(),
+                power_hi: 0,
+                confirm_yes: false,
+            }
         })
     })
     .detach();
@@ -535,53 +553,352 @@ fn open_standalone_sys_menu(cx: &mut App) -> bool {
 struct StandaloneSysMenu {
     dark: bool,
     focus: FocusHandle,
+    scroll: ScrollHandle,
+    rows: Vec<crate::dock::sys_menu::Row>,
+    hot: usize,
+    power: rf_win::dock::power::Menu,
+    power_items: Vec<rf_win::dock::power::Action>,
+    power_hi: usize,
+    confirm_yes: bool,
+}
+
+impl StandaloneSysMenu {
+    fn choose_main(&mut self, act: crate::dock::sys_menu::Act, window: &mut Window, cx: &mut Context<Self>) {
+        if act == crate::dock::sys_menu::Act::Power {
+            self.power_items = rf_win::dock::power::items(
+                rf_win::dock::power::hibernate_offered(),
+                rf_win::dock::power::switch_user_offered(),
+            );
+            self.power_hi = 1.min(self.power_items.len());
+            self.power = rf_win::dock::power::Menu::Open;
+            cx.notify();
+            return;
+        }
+        crate::dock::sys_menu::perform_act(act);
+        window.remove_window();
+    }
+
+    fn choose_power(&mut self, action: rf_win::dock::power::Action, window: &mut Window, cx: &mut Context<Self>) {
+        let (menu, step) = self.power.choose(action, crate::dock::skip_power_confirmation(cx));
+        self.power = menu;
+        self.confirm_yes = false;
+        if let rf_win::dock::power::Step::Run(a) = step {
+            rf_win::look::win::allow_any_foreground();
+            cx.background_spawn(async move {
+                if let Err(e) = rf_win::dock::power::perform(a) {
+                    log::warn!("dock: power action failed: {e:#}");
+                }
+            })
+            .detach();
+            window.remove_window();
+            return;
+        }
+        cx.notify();
+    }
+
+    fn answer_power(&mut self, yes: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let (menu, step) = self.power.answer(yes);
+        self.power = menu;
+        if let rf_win::dock::power::Step::Run(a) = step {
+            rf_win::look::win::allow_any_foreground();
+            cx.background_spawn(async move {
+                if let Err(e) = rf_win::dock::power::perform(a) {
+                    log::warn!("dock: power action failed: {e:#}");
+                }
+            })
+            .detach();
+            window.remove_window();
+            return;
+        }
+        cx.notify();
+    }
+
+    fn on_key(&mut self, key: &str, shift: bool, window: &mut Window, cx: &mut Context<Self>) {
+        use crate::dock::sys_menu;
+        use rf_win::dock::power::Menu as PowerMenu;
+        match self.power {
+            PowerMenu::Closed => {
+                let n = self.rows.len();
+                match key {
+                    "escape" => window.remove_window(),
+                    "down" => {
+                        self.hot = sys_menu::step_index(self.hot, 1, n);
+                        self.scroll.scroll_to_item(sys_menu::scroll_child_index(&self.rows, self.hot));
+                        cx.notify();
+                    }
+                    "up" => {
+                        self.hot = sys_menu::step_index(self.hot, -1, n);
+                        self.scroll.scroll_to_item(sys_menu::scroll_child_index(&self.rows, self.hot));
+                        cx.notify();
+                    }
+                    "tab" => {
+                        self.hot = sys_menu::step_index(self.hot, if shift { -1 } else { 1 }, n);
+                        self.scroll.scroll_to_item(sys_menu::scroll_child_index(&self.rows, self.hot));
+                        cx.notify();
+                    }
+                    "home" => {
+                        self.hot = 0;
+                        self.scroll.scroll_to_item(0);
+                        cx.notify();
+                    }
+                    "end" => {
+                        self.hot = n.saturating_sub(1);
+                        self.scroll.scroll_to_item(sys_menu::scroll_child_index(&self.rows, self.hot));
+                        cx.notify();
+                    }
+                    "enter" | "space" => {
+                        if let Some(row) = self.rows.get(self.hot).copied() {
+                            self.choose_main(row.act, window, cx);
+                        }
+                    }
+                    k => {
+                        if let Some(act) = sys_menu::letter_act(k).filter(|a| self.rows.iter().any(|r| r.act == *a)) {
+                            self.choose_main(act, window, cx);
+                        }
+                    }
+                }
+            }
+            PowerMenu::Open => {
+                let total = 1 + self.power_items.len();
+                match key {
+                    "escape" | "left" | "backspace" => {
+                        self.power = PowerMenu::Closed;
+                        cx.notify();
+                    }
+                    "down" => {
+                        self.power_hi = sys_menu::step_index(self.power_hi, 1, total);
+                        cx.notify();
+                    }
+                    "up" => {
+                        self.power_hi = sys_menu::step_index(self.power_hi, -1, total);
+                        cx.notify();
+                    }
+                    "tab" => {
+                        self.power_hi = sys_menu::step_index(self.power_hi, if shift { -1 } else { 1 }, total);
+                        cx.notify();
+                    }
+                    "home" => {
+                        self.power_hi = 0;
+                        cx.notify();
+                    }
+                    "end" => {
+                        self.power_hi = total - 1;
+                        cx.notify();
+                    }
+                    "enter" | "space" => {
+                        if self.power_hi == 0 {
+                            self.power = PowerMenu::Closed;
+                            cx.notify();
+                        } else if let Some(&action) = self.power_items.get(self.power_hi - 1) {
+                            self.choose_power(action, window, cx);
+                        }
+                    }
+                    k => {
+                        if let Some(action) = sys_menu::letter_power(k).filter(|a| self.power_items.contains(a)) {
+                            self.choose_power(action, window, cx);
+                        }
+                    }
+                }
+            }
+            PowerMenu::Confirming(_) => match key {
+                "escape" => {
+                    self.power = PowerMenu::Open;
+                    cx.notify();
+                }
+                "left" | "right" | "up" | "down" | "tab" => {
+                    self.confirm_yes = !self.confirm_yes;
+                    cx.notify();
+                }
+                "enter" | "space" => self.answer_power(self.confirm_yes, window, cx),
+                _ => {}
+            },
+        }
+    }
 }
 
 impl Render for StandaloneSysMenu {
-    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
-        let (bg, border, fg) = if self.dark {
-            (rgb(0x202124), rgba(0xffffff28), rgb(0xf4f4f5))
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        use rf_ui::{FluentBuilder as _, Icon, IconName as L, tokens::icon};
+        use rf_win::dock::power::Menu as PowerMenu;
+        let (bg, border, fg, muted, hover_bg, sep) = if self.dark {
+            (rgb(0x202124), rgba(0xffffff28), rgb(0xf4f4f5), rgb(0xb4b4bb), rgba(0xffffff1a), rgba(0xffffff1c))
         } else {
-            (rgb(0xf8f8fa), rgba(0x00000024), rgb(0x18181b))
+            (rgb(0xf8f8fa), rgba(0x00000024), rgb(0x18181b), rgb(0x52525b), rgba(0x00000012), rgba(0x00000018))
         };
-        let row = |id: &'static str, label: &'static str, run: fn()| {
-            div()
-                .id(id)
-                .px_3()
-                .py_1p5()
-                .rounded(px(6.0))
-                .text_sm()
-                .text_color(fg)
-                .cursor_pointer()
-                .on_mouse_down(MouseButton::Left, move |_, window, _| {
-                    run();
-                    window.remove_window();
-                })
-                .child(label)
+        let body: AnyElement = match self.power {
+            PowerMenu::Closed => {
+                let mut col = div()
+                    .id("standalone-sys-list")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .track_scroll(&self.scroll)
+                    .flex()
+                    .flex_col();
+                let mut prev_group: Option<u8> = None;
+                for (ix, row) in self.rows.iter().copied().enumerate() {
+                    if prev_group.is_some_and(|g| g != row.group) {
+                        col = col.child(div().h(px(crate::dock::sys_menu::SEPARATOR_H)).flex().items_center().px_2().child(div().h(px(1.0)).w_full().bg(sep)));
+                    }
+                    prev_group = Some(row.group);
+                    let hot = ix == self.hot;
+                    col = col.child(
+                        div()
+                            .id(("sx-row", ix))
+                            .h(px(32.0))
+                            .px_2p5()
+                            .rounded(px(6.0))
+                            .flex()
+                            .items_center()
+                            .gap_2p5()
+                            .text_sm()
+                            .text_color(fg)
+                            .cursor_pointer()
+                            .when(hot, |d| d.bg(hover_bg))
+                            .hover(move |s| s.bg(hover_bg))
+                            .on_mouse_move(cx.listener(move |this, _, _, cx| {
+                                if this.hot != ix {
+                                    this.hot = ix;
+                                    cx.notify();
+                                }
+                            }))
+                            .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, window, cx| {
+                                this.choose_main(row.act, window, cx);
+                            }))
+                            .child(Icon::new(row.icon).size(icon::SM).text_color(muted))
+                            .child(div().flex_1().truncate().child(row.label)),
+                    );
+                }
+                col.into_any_element()
+            }
+            PowerMenu::Open => {
+                let mut col = div().flex().flex_col();
+                let back_hot = self.power_hi == 0;
+                col = col
+                    .child(
+                        div()
+                            .id("sx-power-back")
+                            .h(px(32.0))
+                            .px_2p5()
+                            .rounded(px(6.0))
+                            .flex()
+                            .items_center()
+                            .gap_2p5()
+                            .text_sm()
+                            .text_color(fg)
+                            .cursor_pointer()
+                            .when(back_hot, |d| d.bg(hover_bg))
+                            .hover(move |s| s.bg(hover_bg))
+                            .on_mouse_move(cx.listener(|this, _, _, cx| {
+                                if this.power_hi != 0 {
+                                    this.power_hi = 0;
+                                    cx.notify();
+                                }
+                            }))
+                            .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                                this.power = PowerMenu::Closed;
+                                cx.notify();
+                            }))
+                            .child(Icon::new(L::ChevronLeft).size(icon::SM).text_color(muted))
+                            .child(crate::t!("Geri")),
+                    )
+                    .child(div().h(px(crate::dock::sys_menu::SEPARATOR_H)).flex().items_center().px_2().child(div().h(px(1.0)).w_full().bg(sep)));
+                for (ix, &action) in self.power_items.iter().enumerate() {
+                    let hi = ix + 1;
+                    let hot = self.power_hi == hi;
+                    col = col.child(
+                        div()
+                            .id(("sx-power", ix))
+                            .h(px(32.0))
+                            .px_2p5()
+                            .rounded(px(6.0))
+                            .flex()
+                            .items_center()
+                            .gap_2p5()
+                            .text_sm()
+                            .text_color(fg)
+                            .cursor_pointer()
+                            .when(hot, |d| d.bg(hover_bg))
+                            .hover(move |s| s.bg(hover_bg))
+                            .on_mouse_move(cx.listener(move |this, _, _, cx| {
+                                if this.power_hi != hi {
+                                    this.power_hi = hi;
+                                    cx.notify();
+                                }
+                            }))
+                            .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, window, cx| {
+                                this.choose_power(action, window, cx);
+                            }))
+                            .child(Icon::new(crate::dock::start::power_icon(action)).size(icon::SM).text_color(muted))
+                            .child(crate::dock::start::power_label(action)),
+                    );
+                }
+                col.into_any_element()
+            }
+            PowerMenu::Confirming(action) => div()
+                .flex_1()
+                .p_3()
+                .flex()
+                .flex_col()
+                .justify_center()
+                .gap_3()
+                .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).text_color(fg).child(crate::dock::start::power_label(action)))
+                .child(div().text_xs().text_color(muted).child(crate::t!("Emin misiniz?")))
+                .child(
+                    div()
+                        .flex()
+                        .justify_end()
+                        .gap_2()
+                        .child(
+                            div()
+                                .id("sx-confirm-no")
+                                .px_3()
+                                .py_1p5()
+                                .rounded(px(6.0))
+                                .text_xs()
+                                .text_color(fg)
+                                .cursor_pointer()
+                                .when(!self.confirm_yes, |d| d.bg(hover_bg))
+                                .hover(move |s| s.bg(hover_bg))
+                                .on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| {
+                                    this.answer_power(false, window, cx);
+                                }))
+                                .child(crate::t!("İptal")),
+                        )
+                        .child(
+                            div()
+                                .id("sx-confirm-yes")
+                                .px_3()
+                                .py_1p5()
+                                .rounded(px(6.0))
+                                .text_xs()
+                                .text_color(fg)
+                                .cursor_pointer()
+                                .when(self.confirm_yes, |d| d.bg(hover_bg))
+                                .hover(move |s| s.bg(hover_bg))
+                                .on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| {
+                                    this.answer_power(true, window, cx);
+                                }))
+                                .child(crate::t!("Evet")),
+                        ),
+                )
+                .into_any_element(),
         };
         div()
             .id("standalone-sys-menu")
             .track_focus(&self.focus)
-            .on_key_down(|e, window, _| {
-                if e.keystroke.key == "escape" {
-                    window.remove_window();
-                }
-            })
+            .on_key_down(cx.listener(|this, e: &KeyDownEvent, window, cx| {
+                this.on_key(&e.keystroke.key.to_ascii_lowercase(), e.keystroke.modifiers.shift, window, cx);
+            }))
             .size_full()
-            .p_2()
+            .p(px(6.0))
             .bg(bg)
             .border_1()
             .border_color(border)
             .rounded(px(10.0))
             .flex()
             .flex_col()
-            .gap_0p5()
-            .child(row("sx-settings", crate::t!("Ayarlar"), || crate::dock::panel_parts::open_uri("ms-settings:")))
-            .child(row("sx-taskmgr", crate::t!("Görev Yöneticisi"), || crate::dock::actions::open_task_manager_using(None, true)))
-            .child(row("sx-files", crate::t!("Kimpor's Files"), || crate::dock::actions::run_rustyfiles(vec![crate::workspace::WIN_E_ARG.to_string()])))
-            .child(row("sx-run", crate::t!("Çalıştır"), || { let _ = rf_win::shell::open_run_dialog(); }))
-            .child(row("sx-term", crate::t!("Terminal"), || crate::dock::panel_parts::open_uri("ms-terminal:")))
-            .child(row("sx-devmgmt", crate::t!("Aygıt Yöneticisi"), || { let _ = std::process::Command::new("mmc.exe").arg("devmgmt.msc").spawn(); }))
+            .child(body)
     }
 }
 
@@ -741,6 +1058,9 @@ impl Actions for GpuiActions<'_> {
     }
 
     fn focus_tray(&mut self) -> bool {
+        if crate::shell::managed_dock::is_running() {
+            return crate::shell::managed_dock::send_key(rf_win::managed_proto::KeyAction::FocusTray);
+        }
         crate::dock::focus_tray_strip(self.cx)
     }
 
@@ -1710,7 +2030,7 @@ mod tests {
         assert_eq!(managed_key_for_effect(Effect::Move(Dir::Left)), Some(KeyAction::SwitchPrev));
         assert_eq!(managed_key_for_effect(Effect::Choose), Some(KeyAction::SwitchCommit));
         assert_eq!(managed_key_for_effect(Effect::Cancel), Some(KeyAction::SwitchCancel));
-        assert_eq!(managed_key_for_effect(Effect::Close), Some(KeyAction::SwitchCancel));
+        assert_eq!(managed_key_for_effect(Effect::Close), Some(KeyAction::SwitchClose));
         assert!(!is_windows_start("0x9 chrome.exe[7] Chrome_WidgetWin_1 'start menu experience host - Google'"), "a title does not make it Start");
         assert!(!is_windows_start("none"));
     }

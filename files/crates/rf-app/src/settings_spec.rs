@@ -220,8 +220,6 @@ pub(crate) const PLACEMENT: &[Place] = {
     use Page::*;
     use Role::*;
     &[
-    // 1.1 windows/explorer
-    p("catch_explorer_windows", Some(WindowsExplorer), Child),
     // 1.1 windows/startup
     p("kimpor_dock_enabled", Some(WindowsStartup), Top),
     p("kimpor_dock_look", Some(WindowsStartup), Child),
@@ -1401,7 +1399,6 @@ pub(crate) const LABELS: &[(&str, &str, Shown)] = &[
     ("index_hard_drives", "Sabit diskleri de dizinle", Shown::Switch),
     ("name_index", "rustyfiles'ın ad dizini (hızlı)", Shown::Switch),
     ("search_index", "Windows Arama dizini (dosya içerikleri, kind:, size:)", Shown::Switch),
-    ("catch_explorer_windows", "Explorer pencereleri rustyfiles'a taşınsın", Shown::Switch),
     ("picker_see_through", "Aç / Kaydet penceresinde de HyperGlass", Shown::Switch),
     ("picker_sidebar_rail", "Aç / Kaydet penceresinde kenar çubuğu açık", Shown::Flipped),
     ("dialog_auto_jump", "Aç / Kaydet penceresi açık rustyfiles klasöründe başlasın", Shown::Switch),
