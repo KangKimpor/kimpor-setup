@@ -4118,6 +4118,7 @@ impl FolderView {
         // (a customised folder's icon may have changed without its time or attributes: ask for those again; a phone's pictures
         // are kept by keys of their own, which this does not move)
         crate::image_cache::refresh_folder_icons();
+        icons::clear_type_name_cache();
         self.item_counts.clear();
         self.item_count_polling = false;
         if let Some(p) = self.location().path() {
@@ -4276,7 +4277,6 @@ impl FolderView {
         cx.notify();
     }
 
-    /// Asks for the overlays of the names drawn and not asked yet, a batch at a time, until none are left.
     /// Resolves Windows shell display names for file extensions in this listing off the UI thread.
     fn warm_type_names(&self, cx: &mut Context<Self>) {
         #[cfg(windows)]
@@ -4293,7 +4293,15 @@ impl FolderView {
             cx.spawn(async move |this, cx| {
                 let changed = cx.background_spawn(async move { icons::warm_type_names(exts) }).await;
                 if changed {
-                    let _ = this.update(cx, |_, cx| cx.notify());
+                    let _ = this.update(cx, |v, cx| {
+                        // Invalidate auto-measured Type width and refresh group headings if grouped by Type (M1).
+                        v.auto_key = None;
+                        v.auto_cols.w[2] = None;
+                        if v.group == GroupBy::Type {
+                            v.rebuild_visible();
+                        }
+                        cx.notify();
+                    });
                 }
             })
             .detach();
@@ -20272,6 +20280,27 @@ mod search_narrow_tests {
         assert!(super::finder_datetime_at(at(2026, 12, 29, 21, 10).timestamp_millis(), now).ends_with("21:10"));
         let older = super::finder_datetime_at(at(2026, 6, 30, 8, 39).timestamp_millis(), now);
         assert!(older.starts_with("30 ") && older.contains("2026") && older.ends_with("08:39"), "{older}");
+    }
+}
+
+#[cfg(test)]
+mod explorer_d_code_tests {
+    use std::borrow::Cow;
+
+    #[test]
+    fn two_extensions_sharing_one_windows_type_name_share_one_group() {
+        let mut table = super::GroupTable {
+            groups: Vec::new(),
+            first_by_rank: Default::default(),
+            by_label: Default::default(),
+            name_ids: Default::default(),
+            type_ids: Default::default(),
+        };
+        let a = table.id(1, false, || Cow::Owned("JPEG File".to_string()));
+        let b = table.id(1, false, || Cow::Owned("JPEG File".to_string()));
+        assert_eq!(a, b);
+        assert_eq!(table.groups.len(), 1);
+        assert_eq!(table.groups[0].1.as_ref(), "JPEG File");
     }
 }
 

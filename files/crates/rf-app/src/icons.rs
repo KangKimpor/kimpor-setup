@@ -661,11 +661,22 @@ pub fn warm_type_names(exts: Vec<String>) -> bool {
     let mut changed = false;
     let mut cache = type_name_cache().lock().unwrap_or_else(|e| e.into_inner());
     for (ext, name) in resolved {
-        if cache.insert(ext, name.clone()).is_none() && name.is_some() {
-            changed = true;
+        // Only cache resolved names so temporary lookup failures can retry on the next pass (M2).
+        if let Some(name) = name {
+            if cache.insert(ext, Some(name)).is_none() {
+                changed = true;
+            }
         }
     }
     changed
+}
+
+/// Drops cached Windows shell file-type names so association changes (or F5) re-query Windows (M2).
+pub fn clear_type_name_cache() {
+    #[cfg(windows)]
+    if let Ok(mut cache) = type_name_cache().lock() {
+        cache.clear();
+    }
 }
 
 #[cfg(not(windows))]
