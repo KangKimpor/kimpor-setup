@@ -728,6 +728,7 @@ impl Render for LeftIsland {
             .id("dock-logo")
             .relative()
             .size(px(if win11 { super::skin::CELL_SIZE } else { plan::LOGO } * k))
+            .when(win11, |d| d.pt(px(1.0 / scale_factor.max(1.0))))
             .flex()
             .items_center()
             .justify_center()

@@ -280,7 +280,8 @@ pub fn islands_win11_aligned(work: Rect, scale: f32, widths: Widths, mirrored: b
     let bottom = work.bottom;
     let top = bottom - h;
     let (lw, mw, rw) = (px(widths.left, scale).max(0), px(widths.middle, scale).max(0), px(widths.right, scale).max(0));
-    let gap = if lw > 0 && mw > 0 { px(WIN11_CELL_GAP, scale) } else { 0 };
+    // Native Windows 11 build 26300 leaves 1 physical px between Start and Task View (0.8 dip at 125 %).
+    let gap = if lw > 0 && mw > 0 { (WIN11_CELL_GAP * scale).round() as i32 + 1 } else { 0 };
     if mirrored {
         let right = Rect::from_xywh(work.left, top, rw, h);
         let avail = (work.right - right.right).max(0);
@@ -562,24 +563,24 @@ mod tests {
             assert_eq!(i.middle.height(), h);
             assert_eq!(i.right.height(), h);
             assert_eq!(i.right.right, work.right, "right side sits flush with trailing edge");
-            assert_eq!(i.middle.left - i.left.right, 0, "no gap between Start/Search and Task View/apps in native Windows 11");
+            assert_eq!(i.middle.left - i.left.right, 1, "1 px Start/Task View gap in native Windows 11");
             let group_mid = i.left.left + i.middle.right;
             assert!((group_mid - (work.left + work.right)).abs() <= 1, "group centred at scale {scale}");
             // Leading-edge alignment (TaskbarAl == 0)
             let l = islands_win11_aligned(work, scale, w, false, true);
             assert_eq!(l.left.left, work.left);
-            assert_eq!(l.middle.left, l.left.right);
+            assert_eq!(l.middle.left, l.left.right + 1);
             // Mirrored RTL
             let r = islands_win11_aligned(work, scale, w, true, false);
             assert_eq!(r.right.left, work.left, "RTL right side sits flush at screen left");
-            assert_eq!(r.left.left - r.middle.right, 0, "RTL keeps zero gap");
+            assert_eq!(r.left.left - r.middle.right, 1, "RTL keeps 1 px Start/Task View gap");
             assert!(r.left.left > r.middle.left, "RTL places Start/Search to the right of apps");
             let r_mid = r.middle.left + r.left.right;
             assert!((r_mid - (work.left + work.right)).abs() <= 1, "RTL group centred at scale {scale}");
             // Mirrored RTL + leading-edge alignment
             let rl = islands_win11_aligned(work, scale, w, true, true);
             assert_eq!(rl.left.right, work.right);
-            assert_eq!(rl.middle.right, rl.left.left);
+            assert_eq!(rl.middle.right, rl.left.left - 1);
         }
         // Narrow screen clamps cleanly without overlap
         let narrow = Rect::from_xywh(0, 0, 480, 800);

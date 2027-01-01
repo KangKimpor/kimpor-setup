@@ -218,6 +218,18 @@ pub fn wifi_steps(bars: u8) -> u8 {
     }
 }
 
+/// Windows 11 taskbar mapping from `ConnectionProfile::GetSignalBars()` (0..=5, derived from WLAN signal quality:
+/// 0=0 %, 1=1..20 %, 2=21..40 %, 3=41..60 %, 4=61..80 %, 5=81..100 %) to the shell's 4-level Wi-Fi glyph (dot + 0..3 arcs).
+/// Unlike [`wifi_steps`], 4 bars (>60 %) lights all three arcs, matching the Windows 11 shell.
+pub fn win11_wifi_steps(bars: u8) -> u8 {
+    match bars {
+        0 => 0,
+        1 => 1,
+        2 | 3 => 2,
+        _ => 3,
+    }
+}
+
 /// `IanaInterfaceType` of an adapter, to the kind of link it is: 6 Ethernet, 71 Wi-Fi, 243 / 244 mobile broadband; the rest (tunnels,
 /// virtual adapters, 131 / 53) is "something else".
 pub fn link_of_iana(iana: u32) -> &'static str {
@@ -591,6 +603,7 @@ mod tests {
         let steps: Vec<u8> = (0..=5).map(wifi_steps).collect();
         assert_eq!(steps, vec![0, 1, 1, 2, 2, 3]);
         assert_eq!(wifi_steps(200), 3, "a value out of range is full, not a panic");
+        assert_eq!((0..=5).map(win11_wifi_steps).collect::<Vec<_>>(), vec![0, 1, 2, 2, 3, 3]);
     }
 
     #[test]

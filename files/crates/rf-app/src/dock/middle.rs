@@ -1761,15 +1761,21 @@ impl MiddleIsland {
         self.last_glass = [0.0, 0.0, vw, vh];
         self.last_edge = vh;
 
-        let cell_top = (vh - skin::CELL_SIZE) / 2.0;
+        let cell_top = (vh - skin::CELL_SIZE) / 2.0 + 1.0 / scale.max(1.0);
         let plate_inset = (skin::CELL_SIZE - skin::PLATE_SIZE) / 2.0;
         let task_view_x = lay.task_view_x;
 
         let mut cells: Vec<AnyElement> = Vec::with_capacity(lay.visible_apps + 2);
         if show_tv {
-            // Task View button: native Windows 11 overlapping rounded filled squares (front solid white/dark, back translucent grey).
-            let tv_front = if dark { gpui::rgb(0xE5E5E5) } else { gpui::rgb(0x3A3A3A) };
-            let tv_back = if dark { gpui::hsla(0.0, 0.0, 0.78, 0.36) } else { gpui::hsla(0.0, 0.0, 0.45, 0.38) };
+            // Task View button: native Windows 11 overlapping rounded squares (30 x 27 px at 125 %):
+            // front square (top-right) uses a vertical white-to-light-grey gradient; back square (bottom-left)
+            // sits over it as translucent grey so the overlap matches Windows 11's glass blend.
+            let tv_front = if dark {
+                gpui::linear_gradient(180.0, gpui::linear_color_stop(gpui::rgb(0xF8F8F8), 0.0), gpui::linear_color_stop(gpui::rgb(0xE5E5E5), 1.0))
+            } else {
+                gpui::linear_gradient(180.0, gpui::linear_color_stop(gpui::rgb(0x464646), 0.0), gpui::linear_color_stop(gpui::rgb(0x2E2E2E), 1.0))
+            };
+            let tv_back = if dark { gpui::hsla(0.0, 0.0, 0.65, 0.45) } else { gpui::hsla(0.0, 0.0, 0.35, 0.45) };
             let tv_btn = div()
                 .id("dock-task-view")
                 .absolute()
@@ -1793,25 +1799,28 @@ impl MiddleIsland {
                         .child(
                             div()
                                 .relative()
-                                .size(px(24.0))
-                                // Front square (top-right, solid light in dark mode)
+                                .w(px(24.0))
+                                .h(px(21.6))
+                                // Front square (top-right, white -> light grey gradient)
                                 .child(
                                     div()
                                         .absolute()
-                                        .right(px(0.5))
-                                        .top(px(1.0))
-                                        .size(px(16.0))
-                                        .rounded(px(2.0))
+                                        .right(px(0.0))
+                                        .top(px(0.0))
+                                        .w(px(17.6))
+                                        .h(px(16.0))
+                                        .rounded(px(1.6))
                                         .bg(tv_front),
                                 )
-                                // Back square (bottom-left, translucent grey overlapping front for native glass overlap)
+                                // Back square (bottom-left, translucent grey over front for native overlap)
                                 .child(
                                     div()
                                         .absolute()
-                                        .left(px(1.0))
-                                        .bottom(px(1.0))
-                                        .size(px(16.0))
-                                        .rounded(px(2.0))
+                                        .left(px(0.0))
+                                        .bottom(px(0.0))
+                                        .w(px(17.6))
+                                        .h(px(16.0))
+                                        .rounded(px(1.6))
                                         .bg(tv_back),
                                 ),
                         ),
