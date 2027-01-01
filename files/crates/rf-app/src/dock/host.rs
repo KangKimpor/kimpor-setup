@@ -3176,8 +3176,8 @@ fn show_failover_notice(reason: String, cx: &mut App) {
     };
     let title = SharedString::from(crate::t!("Kimpor's Dock"));
     let body = SharedString::from(reason);
-    let opened = cx.open_window(options, |_, cx| {
-        cx.new(|_| FailoverNotice { title, body, bg, border, fg, muted })
+    let opened = cx.open_window(options, move |_, cx| {
+        cx.new(move |_| FailoverNotice { title, body, bg, border, fg, muted })
     });
     cx.spawn(async move |cx| {
         if let Ok(handle) = opened.await {
