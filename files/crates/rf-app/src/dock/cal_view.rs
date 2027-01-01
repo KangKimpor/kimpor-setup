@@ -37,6 +37,7 @@ use rf_win::toasts::listener::{self, Watch};
 use rf_win::toasts::{self, Group, Snapshot};
 
 use super::cal_feed::FeedDay;
+use super::icons::{self, IconCache};
 use super::notif_state;
 use super::panel_parts::{self, Look};
 use crate::glass_watch::{self, PopupGlass};
@@ -152,18 +153,57 @@ pub fn focus_remaining_mins(end_epoch: Option<u64>, now_epoch: u64) -> Option<u3
     Some(((rem + 59) / 60).max(1) as u32)
 }
 
-/// Windows 11 notifications card height: compact 120 dip when empty, grows with grouped content up to `max_h`, then scrolls.
-pub fn win11_notif_height(groups: usize, items: usize, max_h: f32) -> f32 {
-    if items == 0 {
-        return 120.0_f32.min(max_h.max(120.0));
-    }
-    let est = 56.0 + (groups as f32) * 32.0 + (items as f32) * 62.0 + 12.0;
-    est.clamp(120.0, max_h.max(120.0))
+/// The Windows 11 notification card, logical px (measured at 125 % on build 26300): its header, a program's heading, and a
+/// notification's line with the time above its texts.
+const W11_NOTIF_HEAD_H: f32 = 48.0;
+const W11_GROUP_H: f32 = 40.0;
+const W11_TIME_H: f32 = 32.0;
+const W11_LINE_H: f32 = 20.0;
+/// A program's picture in its heading.
+const W11_ICON: f32 = 16.0;
+/// Maximum number of program pictures kept while the panel is hidden.
+const W11_MAX_ICONS: usize = 64;
+
+/// How tall a notification is estimated: the line with its time, its title, and up to two lines of its text.
+fn win11_item_height(title: &str, body: &str) -> f32 {
+    let lines = if body.is_empty() { 0 } else { (body.lines().map(|l| l.chars().count().div_ceil(48).max(1)).sum::<usize>()).min(2) };
+    W11_TIME_H + 12.0 + 16.0 + W11_LINE_H * (usize::from(!title.is_empty()) + lines) as f32
+}
+
+/// Windows 11 notifications card height: compact 120 dip when empty, else as tall as its `content` up to `max_h`, then it scrolls.
+pub fn win11_notif_height(content: f32, max_h: f32) -> f32 {
+    let wanted = if content <= 0.0 { 120.0 } else { 2.0 + W11_NOTIF_HEAD_H + content };
+    wanted.clamp(120.0, max_h.max(120.0))
 }
 
 /// Windows 11 calendar card height when expanded vs collapsed.
 pub fn win11_cal_height(collapsed: bool) -> f32 {
     if collapsed { 52.0 + 44.0 } else { 462.0 }
+}
+
+/// The × at the right end of a program's heading or a notification, as tall as its line: seen under the pointer or with the keyboard.
+fn win11_x(id: impl Into<ElementId>, h: f32, focus: &FocusHandle, fg: Hsla, hover: Hsla, ring: Hsla) -> Stateful<Div> {
+    div()
+        .id(id)
+        .w(px(40.0))
+        .h(px(h))
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .justify_center()
+        .opacity(0.0)
+        .border_1()
+        .border_color(transparent_black())
+        .text_color(fg)
+        .track_focus(focus)
+        .focus_visible(move |s| s.opacity(1.0).border_color(ring))
+        .hover(move |s| s.bg(hover))
+        .child(crate::icons::windows_theme_glyph("\u{E8BB}", px(10.0)))
+}
+
+fn capital(word: &str) -> String {
+    let mut c = word.chars();
+    c.next().map(|f| f.to_uppercase().chain(c).collect()).unwrap_or_default()
 }
 
 /// Changes the saved Focus session (or another of this panel's settings) as every other setting is changed.
@@ -421,6 +461,10 @@ pub struct CalView {
     notif_mute_busy: bool,
     notif_mute_gen: u64,
     notif_reported_h: f32,
+    notif_icons: IconCache,
+    /// The user's short time and date patterns, for when a notification came.
+    short_time: String,
+    date_pattern: String,
 }
 
 impl CalView {
@@ -446,6 +490,9 @@ impl CalView {
             notif_mute_busy: false,
             notif_mute_gen: 0,
             notif_reported_h: 0.0,
+            notif_icons: IconCache::default(),
+            short_time: "HH:mm".into(),
+            date_pattern: "dd.MM.yyyy".into(),
             stops: RefCell::new(HashMap::new()),
             model: CalModel::new(calendar::today()),
             first_dow: 0,
@@ -474,8 +521,7 @@ impl CalView {
         self.labels = calendar::LocalizedLabels::default();
         self.pattern = calendar::long_time_pattern();
         let f = clock::system_formats();
-        self.am = f.am;
-        self.pm = f.pm;
+        (self.am, self.pm, self.short_time, self.date_pattern) = (f.am, f.pm, f.time, f.date);
         self.other_clocks = clock::other_clocks();
         if let Some(s) = cx.try_global::<crate::settings::Settings>() {
             self.collapsed = s.dock_win11_calendar_collapsed;
@@ -531,6 +577,8 @@ impl CalView {
         self._tick = None;
         self.hot_day = None;
         if self.notif_live.is_some() || !self.notif_tasks.is_empty() || self.notif_snapshot.is_some() {
+            let evicted = self.notif_icons.prune_returning(W11_MAX_ICONS, |_| true);
+            super::tray_strip::retire(evicted, cx);
             self.notif_live = None;
             self.notif_tasks.clear();
             self.notif_snapshot = None;
@@ -543,14 +591,67 @@ impl CalView {
     }
 
     fn max_win11_notif_h(&self, cx: &App) -> f32 {
-        let work_h = super::host::monitor_work(cx).map_or(864.0, |(scale, r)| (r.bottom - r.top) as f32 / scale.max(1.0));
-        let cal_h = win11_cal_height(self.collapsed);
-        (work_h - super::skin::FLYOUT_GAP - cal_h - super::skin::FLYOUT_GAP - 16.0).max(120.0)
+        // the room above the bar, as the panel is placed in it (`panel::placed`), less the 8 px Windows leaves at the screen's top
+        let room = super::host::monitor_work(cx).map_or(816.0, |(scale, work)| {
+            let bar = super::host::visible_glass_rect(super::host::Kind::Right, cx).map_or(work.bottom, |g| g.top);
+            (bar - work.top) as f32 / scale.max(1.0)
+        });
+        (room - super::skin::FLYOUT_GAP - win11_cal_height(self.collapsed) - super::skin::FLYOUT_GAP - 8.0).max(120.0)
+    }
+
+    /// The height of everything in the notification list, 0 while there is nothing.
+    fn notif_content_h(&self) -> f32 {
+        let Some(snap) = &self.notif_snapshot else { return 0.0 };
+        let items: f32 = snap.toasts.iter().map(|t| win11_item_height(&t.title, &toasts::body_lines(&t.body)) + 1.0).sum();
+        items + self.notif_groups.len() as f32 * W11_GROUP_H
+    }
+
+    /// The pictures of the programs in the list, in its order; one that has not come yet is asked for.
+    fn group_pictures(&mut self, cx: &mut Context<Self>) -> Vec<Option<std::sync::Arc<RenderImage>>> {
+        let scale = cx.try_global::<super::look::Env>().map_or(1.0, |e| e.scale);
+        let px_size = (W11_ICON * scale.max(1.0)).ceil() as u32;
+        let ids: Vec<String> = self.notif_groups.iter().map(|g| g.app_id.clone()).collect();
+        ids.into_iter()
+            .map(|id| {
+                if id.is_empty() {
+                    return None;
+                }
+                let key = super::notif_view::icon_key(&id, px_size);
+                let img = self.notif_icons.get(&key);
+                if img.is_none() && self.notif_icons.start_loading(&key, Instant::now()) {
+                    cx.spawn(async move |this, cx| {
+                        let srcs = vec![rf_win::dock::IconSource::Packaged(id)];
+                        let bgra = cx.background_executor().spawn(async move { icons::load_bgra(&srcs, px_size) }).await;
+                        let _ = this.update(cx, |me, cx| {
+                            me.notif_icons.finish(&key, bgra.and_then(icons::to_image), Instant::now());
+                            cx.notify();
+                        });
+                    })
+                    .detach();
+                }
+                img
+            })
+            .collect()
+    }
+
+    /// When a notification came, as Windows 11 writes it: the time today, "Yesterday", or the date.
+    fn notif_when(&self, created: i64, now: i64, today: i64) -> String {
+        let clock_text = |pattern: &str| toasts::local_clock(created).map(|t| clock::format_pattern(pattern, &t, &self.am, &self.pm)).unwrap_or_default();
+        if created <= 0 {
+            return String::new();
+        }
+        let day = toasts::local_day(created);
+        if created > now || day == today {
+            clock_text(&self.short_time)
+        } else if today - day == 1 {
+            capital(t!("dün"))
+        } else {
+            clock_text(&self.date_pattern)
+        }
     }
 
     fn win11_panel_height(&self, cx: &App) -> f32 {
-        let items = self.notif_snapshot.as_ref().map_or(0, |s| s.toasts.len());
-        let notif_h = win11_notif_height(self.notif_groups.len(), items, self.max_win11_notif_h(cx));
+        let notif_h = win11_notif_height(self.notif_content_h(), self.max_win11_notif_h(cx));
         notif_h + super::skin::FLYOUT_GAP + win11_cal_height(self.collapsed)
     }
 
@@ -662,6 +763,12 @@ impl CalView {
             live.remove(id);
         }
         cx.notify();
+    }
+
+    fn dismiss_group(&mut self, ids: &[u32], cx: &mut Context<Self>) {
+        for &id in ids {
+            self.dismiss_notif(id, cx);
+        }
     }
 
     fn open_notif_app(&mut self, id: u32, cx: &mut Context<Self>) {
@@ -913,10 +1020,70 @@ impl CalView {
             .into_any_element()
     }
 
+    /// The month's line as Windows 11 draws it: the name on the left, two solid arrows on the right.
+    fn render_nav11(&self, look: &Look, labels: &calendar::LocalizedLabels, line: Hsla, cx: &mut Context<Self>) -> AnyElement {
+        let (hover, pressed, ring) = (look.pal.hover_fill().hsla(), look.pal.pressed_fill().hsla(), look.pal.ring());
+        let secondary = look.pal.text_secondary().hsla();
+        let button = |id: &'static str, focus: FocusHandle| {
+            div()
+                .id(id)
+                .h(px(37.6))
+                .flex()
+                .items_center()
+                .rounded(px(4.0))
+                .border_1()
+                .border_color(transparent_black())
+                .cursor_pointer()
+                .track_focus(&focus)
+                .focus_visible(move |s| s.border_color(ring))
+                .hover(move |s| s.bg(hover))
+                .active(move |s| s.bg(pressed))
+        };
+        let step = |id: &'static str, glyph: &'static str, tip: &'static str, by: i32, cx: &mut Context<Self>| {
+            let on = self.model.can_step(by);
+            button(id, self.stop(id, 0, cx))
+                .w(px(35.2))
+                .ml(px(6.4))
+                .justify_center()
+                .text_color(if on { secondary } else { secondary.opacity(0.4) })
+                .tooltip(move |_, cx| rf_ui::tooltip::label(tip, cx))
+                .child(crate::icons::windows_theme_glyph(glyph, px(8.0)))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.model.step_month(by);
+                    cx.notify();
+                }))
+        };
+        h_flex()
+            .flex_shrink_0()
+            .border_t_1()
+            .border_color(line)
+            .pt(px(10.4))
+            .pl(px(7.0))
+            .child(
+                button("cal-title", self.stop("cal-title", 0, cx))
+                    .w(px(236.8))
+                    .pl(px(11.0))
+                    .text_size(px(14.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .tooltip(move |_, cx| rf_ui::tooltip::label(t!("Bugüne dön"), cx))
+                    .child(labels.month_title().to_owned())
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.model.go_today();
+                        cx.notify();
+                    })),
+            )
+            .child(step("cal-prev", "\u{EDDB}", t!("Önceki ay"), -1, cx))
+            .child(step("cal-next", "\u{EDDC}", t!("Sonraki ay"), 1, cx))
+            .into_any_element()
+    }
+
     fn render_grid(&self, look: &Look, labels: &calendar::LocalizedLabels, cx: &mut Context<Self>) -> AnyElement {
         let secondary = look.pal.text_secondary().hsla();
         let hover = look.pal.hover_fill().hsla();
-        let mut heads = h_flex().w_full().h(px(HEAD_H)).flex_shrink_0();
+        let win11 = super::skin::win11();
+        // Windows 11: 40.8 px days, 6.4 apart across and 1.6 down, under a 56.8 px line with the weekdays (measured at 125 %)
+        let (head_h, cell_h, day) = if win11 { (56.8, 42.4, 40.8) } else { (HEAD_H, CELL_H, CELL_H - 4.0) };
+        let mut heads = h_flex().w_full().h(px(head_h)).flex_shrink_0().when(win11, |d| d.pt(px(5.6)));
         let show_weeks = cx.global::<crate::settings::Settings>().dock_calendar_weeks;
         // A fixed gutter leaves the seven day columns aligned and their keyboard and hover indices unchanged.
         let week_label = |text: String| {
@@ -927,9 +1094,12 @@ impl CalView {
             heads = heads.child(week_label("ISO".to_owned()));
         }
         for wd in calendar::column_weekdays(self.first_dow) {
-            heads = heads.child(div().flex_1().min_w_0().flex().items_center().justify_center().text_xs().text_color(secondary).child(labels.day_short(wd).to_owned()));
+            heads = heads.child(
+                div().flex_1().min_w_0().flex().items_center().justify_center().text_xs().map(|d| if win11 { d.font_weight(FontWeight::SEMIBOLD) } else { d.text_color(secondary) }).child(labels.day_short(wd).to_owned()),
+            );
         }
-        let mut rows = v_flex().w_full().flex_shrink_0().child(heads);
+        // (the first day stands 6.4 px from the card's edge, and half the gap is in its column)
+        let mut rows = v_flex().w_full().flex_shrink_0().when(win11, |d| d.px(px(2.2))).child(heads);
         let grid = self.model.grid(self.first_dow);
         // the days of the grid that have an event: a dot under the number for each calendar
         let marked = match (grid.first().and_then(|r| r.first()), grid.last().and_then(|r| r.last())) {
@@ -939,7 +1109,7 @@ impl CalView {
         let several = super::cal_feed::several();
         let colours = feed_colours(&super::cal_feed::colours(), look.accent);
         for (r, row) in grid.iter().enumerate() {
-            let mut line = h_flex().w_full().h(px(CELL_H)).flex_shrink_0();
+            let mut line = h_flex().w_full().h(px(cell_h)).flex_shrink_0();
             if show_weeks {
                 line = line.child(week_label(format!("{:02}", calendar::row_iso_week(row))));
             }
@@ -961,25 +1131,25 @@ impl CalView {
                         .id(("cal-day", r * 7 + c))
                         .flex_1()
                         .min_w_0()
-                        .h(px(CELL_H))
+                        .h(px(cell_h))
                         .flex()
-                        .items_center()
+                        .map(|d| if win11 { d.items_start() } else { d.items_center() })
                         .justify_center()
                         .cursor_pointer()
                         .child(
                             div()
-                                .size(px(CELL_H - 4.0))
+                                .size(px(day))
                                 .flex()
                                 .items_center()
                                 .justify_center()
                                 .rounded_full()
                                 .border_2()
                                 .border_color(if chosen { ring } else { transparent_black() })
-                                .text_size(px(13.))
+                                .text_size(px(if win11 { 14. } else { 13. }))
                                 .text_color(text)
                                 .when_some(fill, |d, f| d.bg(f).font_weight(FontWeight::SEMIBOLD))
                                 .when(is_hot && fill.is_none(), move |d| d.bg(hover))
-                                .when(is_hot, |d| d.shadow_md())
+                                .when(is_hot && !win11, |d| d.shadow_md())
                                 .relative()
                                 .child(date.day.to_string())
                                 .when_some(marked.get(&date), |d, feeds| {
@@ -1103,6 +1273,7 @@ impl Render for CalView {
         let look = Look::of(pal);
         let lang = calendar_lang(cx.global::<crate::settings::Settings>().language);
         self.labels.update(lang, self.model.chosen.year, self.model.chosen.month, self.model.today);
+        let pictures = if super::skin::win11() { self.group_pictures(cx) } else { Vec::new() };
         let labels = &self.labels;
         // The island's glass is growing into this panel (`grow_host.rs`): the motion decides what is seen, the 120 ms easing stays out of it.
         let grown = super::grow_host::view_frame(super::panel::CALENDAR, cx);
@@ -1135,37 +1306,49 @@ impl Render for CalView {
             let items_count = self.notif_snapshot.as_ref().map_or(0, |s| s.toasts.len());
             let can_remove = self.notif_snapshot.as_ref().is_some_and(Snapshot::removal_offered);
             let max_notif_h = self.max_win11_notif_h(cx);
-            let notif_h = win11_notif_height(self.notif_groups.len(), items_count, max_notif_h);
+            let notif_h = win11_notif_height(self.notif_content_h(), max_notif_h);
 
             let notif_content: AnyElement = match &self.notif_snapshot {
                 Some(snap) if !snap.toasts.is_empty() => {
-                    let mut list = v_flex().id("cal-notif-scroll").flex_1().min_h_0().overflow_y_scroll().gap(px(8.0));
-                    for g in &self.notif_groups {
-                        let app_label = snap.toasts.get(g.items[0]).map_or("", |t| t.app.as_str()).to_string();
-                        let mut grp = v_flex().gap(px(4.0));
-                        grp = grp.child(
-                            div()
-                                .px(px(2.0))
-                                .text_xs()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(secondary)
-                                .truncate()
-                                .child(app_label),
+                    let mut list = v_flex().id("cal-notif-scroll").flex_1().min_h_0().overflow_y_scroll();
+                    let now = toasts::now_unix();
+                    let today = toasts::local_day(now);
+                    for (gi, g) in self.notif_groups.iter().enumerate() {
+                        let name = if g.app.trim().is_empty() { t!("Bilinmeyen uygulama").to_string() } else { g.app.clone() };
+                        let ids: Vec<u32> = g.items.iter().filter_map(|&i| snap.toasts.get(i)).map(|t| t.id).collect();
+                        let group_focus = self.stop("cal-notif-group-x", gi, cx);
+                        list = list.child(
+                            h_flex()
+                                .group("cal-notif-group")
+                                .h(px(W11_GROUP_H))
+                                .flex_shrink_0()
+                                .pl(px(15.0))
+                                .gap(px(8.0))
+                                .items_center()
+                                .child(div().size(px(W11_ICON)).flex_shrink_0().when_some(pictures.get(gi).cloned().flatten(), |d, i| d.child(img(i).size(px(W11_ICON)))))
+                                .child(div().flex_1().min_w_0().truncate().text_size(px(12.0)).line_height(px(16.0)).child(name))
+                                .when(can_remove, |d| {
+                                    d.child(
+                                        win11_x(("cal-notif-group-x", gi), 40.0, &group_focus, secondary, hover_bg, ring)
+                                            .group_hover("cal-notif-group", |s| s.opacity(1.0))
+                                            .on_click(cx.listener(move |this, _, _, cx| this.dismiss_group(&ids, cx))),
+                                    )
+                                }),
                         );
                         for &ti in &g.items {
                             let Some(t) = snap.toasts.get(ti) else { continue };
                             let tid = t.id;
                             let title = t.title.clone();
-                            let body = t.body.clone();
+                            let body = toasts::body_lines(&t.body);
                             let dismiss_focus = self.stop("cal-notif-x", tid as usize, cx);
                             let open_focus = self.stop("cal-notif-item", tid as usize, cx);
-                            grp = grp.child(
-                                h_flex()
+                            list = list.child(
+                                v_flex()
                                     .id(("cal-notif-item", tid as usize))
+                                    .group("cal-notif-item")
                                     .w_full()
-                                    .p(px(8.0))
-                                    .gap(px(8.0))
-                                    .rounded(px(6.0))
+                                    .mb(px(1.0))
+                                    .flex_shrink_0()
                                     .bg(card_bg_subtle)
                                     .border_1()
                                     .border_color(transparent_black())
@@ -1173,45 +1356,36 @@ impl Render for CalView {
                                     .focus_visible(move |s| s.border_color(ring))
                                     .cursor_pointer()
                                     .hover(move |s| s.bg(hover_bg))
-                                    .items_start()
                                     .child(
-                                        v_flex()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .gap(px(2.0))
-                                            .when(!title.is_empty(), |d| {
-                                                d.child(div().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(look.pal.text().hsla()).truncate().child(title))
-                                            })
-                                            .when(!body.is_empty(), |d| {
-                                                d.child(div().text_xs().text_color(secondary).line_clamp(2).child(body))
+                                        h_flex()
+                                            .h(px(W11_TIME_H))
+                                            .pl(px(15.0))
+                                            .items_center()
+                                            .child(div().flex_1().min_w_0().truncate().text_size(px(12.0)).text_color(secondary).child(self.notif_when(t.created, now, today)))
+                                            .when(can_remove, |d| {
+                                                d.child(
+                                                    win11_x(("cal-notif-x", tid as usize), W11_TIME_H, &dismiss_focus, secondary, hover_bg, ring)
+                                                        .group_hover("cal-notif-item", |s| s.opacity(1.0))
+                                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                                            cx.stop_propagation();
+                                                            this.dismiss_notif(tid, cx);
+                                                        })),
+                                                )
                                             }),
                                     )
-                                    .when(can_remove, |d| {
-                                        d.child(
-                                            div()
-                                                .id(("cal-notif-x", tid as usize))
-                                                .size(px(20.0))
-                                                .flex_shrink_0()
-                                                .rounded(px(4.0))
-                                                .border_1()
-                                                .border_color(transparent_black())
-                                                .track_focus(&dismiss_focus)
-                                                .focus_visible(move |s| s.border_color(ring))
-                                                .flex()
-                                                .items_center()
-                                                .justify_center()
-                                                .hover(move |s| s.bg(hover_bg))
-                                                .child(Icon::new(L::X).size(px(12.0)).text_color(secondary))
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    cx.stop_propagation();
-                                                    this.dismiss_notif(tid, cx);
-                                                })),
-                                        )
-                                    })
+                                    .child(
+                                        v_flex()
+                                            .px(px(15.0))
+                                            .pt(px(11.0))
+                                            .pb(px(15.0))
+                                            .text_size(px(14.0))
+                                            .line_height(px(W11_LINE_H))
+                                            .when(!title.is_empty(), |d| d.child(div().font_weight(FontWeight::SEMIBOLD).truncate().child(title)))
+                                            .when(!body.is_empty(), |d| d.child(div().text_color(secondary).line_clamp(2).text_ellipsis().child(body))),
+                                    )
                                     .on_click(cx.listener(move |this, _, _, cx| this.open_notif_app(tid, cx))),
                             );
                         }
-                        list = list.child(grp);
                     }
                     list.into_any_element()
                 }
@@ -1231,9 +1405,8 @@ impl Render for CalView {
             let notif_card = v_flex()
                 .w_full()
                 .h(px(notif_h))
-                .p(px(16.0))
-                .gap(px(10.0))
                 .flex_shrink_0()
+                .overflow_hidden()
                 .occlude()
                 .bg(fill)
                 .rounded(px(super::skin::FLYOUT_RADIUS))
@@ -1241,6 +1414,9 @@ impl Render for CalView {
                 .border_color(border)
                 .child(
                     h_flex()
+                        .h(px(W11_NOTIF_HEAD_H))
+                        .pl(px(16.0))
+                        .pr(px(16.6))
                         .flex_shrink_0()
                         .items_center()
                         .justify_between()
@@ -1252,9 +1428,9 @@ impl Render for CalView {
                                 .child(
                                     div()
                                         .id("cal-dnd")
-                                        .size(px(28.0))
+                                        .size(px(32.0))
                                         .rounded(px(4.0))
-                                        .bg(if self.notif_muted { active_neutral } else { card_bg_subtle })
+                                        .when(self.notif_muted, |d| d.bg(look.accent))
                                         .border_1()
                                         .border_color(transparent_black())
                                         .track_focus(&dnd_focus)
@@ -1265,7 +1441,8 @@ impl Render for CalView {
                                         .cursor_pointer()
                                         .hover(move |s| s.bg(hover_bg))
                                         .tooltip(|_, cx| rf_ui::tooltip::label(t!("Rahatsız etmeyin"), cx))
-                                        .child(Icon::new(if self.notif_muted { L::BellOff } else { L::Bell }).size(px(13.0)).text_color(if self.notif_muted { look.pal.text().hsla() } else { secondary }))
+                                        .text_color(if self.notif_muted { look.on_accent } else { look.pal.text().hsla() })
+                                        .child(crate::icons::windows_theme_glyph("\u{E7ED}", px(16.0)))
                                         .on_click(cx.listener(|this, _, _, cx| this.toggle_dnd(cx))),
                                 )
                                 .when(items_count > 0 && can_remove, |d| {
@@ -1287,7 +1464,7 @@ impl Render for CalView {
                                             .text_xs()
                                             .text_color(look.pal.text().hsla())
                                             .hover(move |s| s.bg(hover_bg))
-                                            .child(t!("Bildirimleri temizle"))
+                                            .child(t!("Tümünü temizle"))
                                             .on_click(cx.listener(|this, _, _, cx| this.clear_all_notifs(cx))),
                                     )
                                 }),
@@ -1306,8 +1483,9 @@ impl Render for CalView {
             let start_focus = self.stop("cal-focus-btn", 0, cx);
             let collapse_focus = self.stop("cal-collapse", 0, cx);
             let focus_row = h_flex()
-                .h(px(44.0))
-                .px(px(16.0))
+                .h(px(if self.collapsed { 44.0 } else { 48.6 }))
+                .pl(px(15.8))
+                .pr(px(16.6))
                 .flex_shrink_0()
                 .border_t_1()
                 .border_color(border)
@@ -1315,7 +1493,6 @@ impl Render for CalView {
                 .justify_between()
                 .child(
                     h_flex()
-                        .gap(px(8.0))
                         .items_center()
                         .child(
                             div()
@@ -1332,14 +1509,13 @@ impl Render for CalView {
                                 .justify_center()
                                 .cursor_pointer()
                                 .hover(move |s| s.bg(hover_bg))
-                                .text_xs()
-                                .child("−")
+                                .child(crate::icons::windows_theme_glyph("\u{E738}", px(12.0)))
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.focus_mins = this.focus_mins.saturating_sub(5).max(5);
                                     cx.notify();
                                 })),
                         )
-                        .child(div().min_w(px(52.0)).text_center().text_xs().text_color(look.pal.text().hsla()).child(focus_label))
+                        .child(div().w(px(80.8)).text_center().text_size(px(14.0)).font_weight(FontWeight::SEMIBOLD).child(focus_label))
                         .child(
                             div()
                                 .id("cal-focus-inc")
@@ -1355,8 +1531,7 @@ impl Render for CalView {
                                 .justify_center()
                                 .cursor_pointer()
                                 .hover(move |s| s.bg(hover_bg))
-                                .text_xs()
-                                .child("+")
+                                .child(crate::icons::windows_theme_glyph("\u{E710}", px(12.0)))
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.focus_mins = (this.focus_mins + 5).min(120);
                                     cx.notify();
@@ -1366,9 +1541,11 @@ impl Render for CalView {
                 .child(
                     h_flex()
                         .id("cal-focus-btn")
-                        .h(px(26.0))
-                        .px(px(12.0))
-                        .gap(px(5.0))
+                        .h(px(24.0))
+                        .min_w(px(71.2))
+                        .px(px(10.0))
+                        .gap(px(6.0))
+                        .justify_center()
                         .rounded(px(4.0))
                         .bg(if focus_rem.is_some() { active_neutral } else { card_bg_subtle })
                         .border_1()
@@ -1379,7 +1556,7 @@ impl Render for CalView {
                         .cursor_pointer()
                         .hover(move |s| s.bg(hover_bg))
                         .text_xs()
-                        .child(Icon::new(if focus_rem.is_some() { L::Square } else { L::Play }).size(px(10.0)).text_color(look.pal.text().hsla()))
+                        .child(crate::icons::windows_theme_glyph(if focus_rem.is_some() { "\u{E71A}" } else { "\u{F5B0}" }, px(10.0)))
                         .child(focus_btn_text)
                         .on_click(cx.listener(|this, _, _, cx| this.toggle_focus_session(cx))),
                 );
@@ -1397,15 +1574,15 @@ impl Render for CalView {
                 .justify_between()
                 .child(
                     v_flex()
-                        .p(px(16.0))
-                        .gap(px(GAP))
                         .child(
                             h_flex()
-                                .h(px(36.0))
+                                .h(px(50.0))
+                                .pl(px(16.0))
+                                .pr(px(16.6))
                                 .flex_shrink_0()
                                 .items_center()
                                 .justify_between()
-                                .child(div().text_size(px(14.0)).font_weight(FontWeight::SEMIBOLD).child(labels.long_date().to_owned()))
+                                .child(div().text_size(px(14.0)).font_weight(FontWeight::SEMIBOLD).child(labels.day_title().to_owned()))
                                 .child(
                                     div()
                                         .id("cal-collapse")
@@ -1421,14 +1598,14 @@ impl Render for CalView {
                                         .justify_center()
                                         .cursor_pointer()
                                         .hover(move |s| s.bg(hover_bg))
-                                        .child(Icon::new(if self.collapsed { L::ChevronUp } else { L::ChevronDown }).size(px(12.0)).text_color(secondary))
+                                        .child(crate::icons::windows_theme_glyph(if self.collapsed { "\u{E70E}" } else { "\u{E70D}" }, px(10.0)))
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.set_collapsed(!this.collapsed, cx);
                                         })),
                                 ),
                         )
                         .when(!self.collapsed, |d| {
-                            d.child(self.render_nav(&look, labels, cx)).child(self.render_grid(&look, labels, cx))
+                            d.child(self.render_nav11(&look, labels, border, cx)).child(self.render_grid(&look, labels, cx))
                         }),
                 )
                 .child(focus_row);
@@ -1691,10 +1868,13 @@ mod tests {
         assert_eq!(super::focus_remaining_mins(Some(161), 100), Some(2));
         assert_eq!(super::focus_remaining_mins(Some(1900), 100), Some(30));
 
-        assert_eq!(super::win11_notif_height(0, 0, 420.0), 120.0);
-        let grown = super::win11_notif_height(2, 4, 420.0);
+        assert_eq!(super::win11_notif_height(0.0, 420.0), 120.0);
+        let one = super::W11_GROUP_H + super::win11_item_height("Title", "One line");
+        assert_eq!(super::win11_item_height("Title", "One line"), 100.0);
+        assert_eq!(super::win11_item_height("Title", &"word ".repeat(40)), 120.0, "two lines at most");
+        let grown = super::win11_notif_height(one, 420.0);
         assert!(grown > 120.0 && grown < 420.0, "grown={grown}");
-        assert_eq!(super::win11_notif_height(8, 30, 420.0), 420.0);
+        assert_eq!(super::win11_notif_height(30.0 * one, 420.0), 420.0);
         assert_eq!(super::win11_cal_height(false), 462.0);
         assert_eq!(super::win11_cal_height(true), 96.0);
     }

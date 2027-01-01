@@ -61,7 +61,7 @@ const MAX_ICONS: usize = 64;
 const AGE_EVERY: Duration = Duration::from_secs(20);
 
 /// Cache key for a notification app icon at a given physical pixel size.
-fn icon_key(app_id: &str, px_size: u32) -> String {
+pub(super) fn icon_key(app_id: &str, px_size: u32) -> String {
     format!("n:{app_id}@{px_size}")
 }
 

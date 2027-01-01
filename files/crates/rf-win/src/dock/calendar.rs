@@ -305,6 +305,7 @@ pub struct LocalizedLabels {
     date_key: Option<Date>,
     month_title: String,
     long_date: String,
+    day_title: String,
     weekdays: [String; 7],
 }
 
@@ -326,6 +327,7 @@ impl LocalizedLabels {
         }
         if self.date_key != Some(today) {
             self.long_date = windows_long_date(today, lang).unwrap_or_else(|| long_date(today, fallback_lang(lang)));
+            self.day_title = windows_day_title(today, lang).unwrap_or_else(|| self.long_date.clone());
             self.date_key = Some(today);
         }
     }
@@ -336,6 +338,11 @@ impl LocalizedLabels {
 
     pub fn long_date(&self) -> &str {
         &self.long_date
+    }
+
+    /// The date without its year, as Windows 11's calendar is headed ("Thursday, November 12").
+    pub fn day_title(&self) -> &str {
+        &self.day_title
     }
 
     pub fn day_short(&self, weekday: u8) -> &str {
@@ -392,6 +399,53 @@ fn windows_month_title(year: i32, month: u8, lang: CalendarLocale) -> Option<Str
 fn windows_long_date(date: Date, lang: CalendarLocale) -> Option<String> {
     use windows::Win32::Globalization::DATE_LONGDATE;
     windows_date(date, lang, DATE_LONGDATE, None)
+}
+
+fn windows_day_title(date: Date, lang: CalendarLocale) -> Option<String> {
+    use windows::Win32::Globalization::{ENUM_DATE_FORMATS_FLAGS, LOCALE_SLONGDATE};
+    let pattern = without_year(&windows_locale_text(lang, LOCALE_SLONGDATE)?)?;
+    windows_date(date, lang, ENUM_DATE_FORMATS_FLAGS(0), Some(&pattern))
+}
+
+/// A long date pattern without its year and what ties the year to its neighbours: "dddd, MMMM d, yyyy" → "dddd, MMMM d",
+/// "dddd, d 'de' MMMM 'de' yyyy" → "dddd, d 'de' MMMM", "yyyy'年'M'月'd'日'" → "M'月'd'日'". The weekday is put in front of a pattern
+/// that has none. `None` when nothing is left.
+fn without_year(pattern: &str) -> Option<String> {
+    // the pattern's parts: a run of one letter, a quoted text, or what stands between
+    let mut parts: Vec<String> = Vec::new();
+    let mut quoted = false;
+    for c in pattern.chars() {
+        let join = match parts.last().and_then(|p| p.chars().next()) {
+            _ if quoted => true,
+            Some(first) if c.is_ascii_alphabetic() => first == c,
+            Some(first) => c != '\'' && !first.is_ascii_alphabetic() && first != '\'',
+            None => false,
+        };
+        if join {
+            parts.last_mut()?.push(c);
+        } else {
+            parts.push(c.to_string());
+        }
+        if c == '\'' {
+            quoted = !quoted;
+        }
+    }
+    let field = |p: &String| p.starts_with(['d', 'M', 'y', 'g']);
+    let year = parts.iter().position(|p| p.starts_with('y'))?;
+    // a year at the end goes with what stands before it, one in front or in the middle with what follows it
+    let next = parts[year + 1..].iter().position(field).map(|i| year + 1 + i);
+    let range = match next {
+        Some(next) => year..next,
+        None => parts[..year].iter().rposition(field).map_or(0, |i| i + 1)..parts.len(),
+    };
+    parts.drain(range);
+    parts.retain(|p| !p.starts_with('g'));
+    let left = parts.concat();
+    let left = left.trim().trim_matches([',', '.']).trim();
+    if left.is_empty() {
+        return None;
+    }
+    Some(if left.contains("ddd") { left.to_owned() } else { format!("dddd, {left}") })
 }
 
 fn windows_weekday_short(lang: CalendarLocale, weekday: u8) -> Option<String> {
@@ -509,6 +563,21 @@ mod tests {
 
     fn d(y: i32, m: u8, day: u8) -> Date {
         Date::new(y, m, day).unwrap()
+    }
+
+    #[test]
+    fn the_days_title_leaves_the_year_out() {
+        for (pattern, want) in [
+            ("dddd, MMMM d, yyyy", "dddd, MMMM d"),
+            ("d MMMM yyyy dddd", "d MMMM dddd"),
+            ("dddd, d 'de' MMMM 'de' yyyy", "dddd, d 'de' MMMM"),
+            ("dddd, d. MMMM yyyy", "dddd, d. MMMM"),
+            ("yyyy'年'M'月'd'日'", "dddd, M'月'd'日'"),
+            ("d MMMM yyyy 'г.'", "dddd, d MMMM"),
+        ] {
+            assert_eq!(super::without_year(pattern).as_deref(), Some(want), "{pattern}");
+        }
+        assert_eq!(super::without_year("yyyy"), None);
     }
 
     #[test]
@@ -707,6 +776,9 @@ mod tests {
         assert_eq!(month_title(2026, 11, Lang::En), "November 2026");
         assert_eq!(long_date(d(2026, 11, 12), Lang::Tr), "12 Kasım 2026 Perşembe");
         assert_eq!(long_date(d(2026, 11, 12), Lang::En), "Thursday, November 12, 2026");
+        let mut labels = LocalizedLabels::default();
+        labels.update(CalendarLocale::Named("en-US"), 2026, 11, d(2026, 11, 12));
+        assert_eq!(labels.day_title(), "Thursday, November 12");
         // any other language: Windows' own names for it, with the month as the language writes it inside a date (issue 2350)
         let ru = Lang::Locale("ru");
         assert_eq!(month_name(12, ru), "Декабрь");

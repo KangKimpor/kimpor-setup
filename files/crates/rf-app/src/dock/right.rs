@@ -472,7 +472,7 @@ impl RightIsland {
     /// The Windows 11 look's clock width, and whether the bell and the "Show desktop" strip stand after it.
     fn win11_ends(&self, cx: &App) -> (f32, bool, bool) {
         let strip = self.mon.is_home() && show_desktop_on(cx);
-        let bell = self.content.bell && super::notif_state::badge(cx).unwrap_or(0) > 0;
+        let bell = self.content.bell && super::skin::show_bell();
         (self.win11_clock_w.unwrap_or_else(|| super::skin::clock_box_width_for(&self.lines.time, &self.lines.date, strip)), bell, strip)
     }
 
@@ -1414,7 +1414,7 @@ impl Render for RightIsland {
         let rtl = win11 && super::skin::is_rtl();
         let dark = pal.mix < 0.5;
         let show_sd = home && show_desktop_on(cx);
-        let show_bell = self.content.bell && (!win11 || badge.unwrap_or(0) > 0);
+        let show_bell = self.content.bell && (!win11 || super::skin::show_bell());
         let plate_r = px(if win11 { super::skin::PLATE_RADIUS } else { 8.0 } * k);
         let btn_h = px(if win11 { super::skin::PLATE_SIZE } else { plan::CLOCK_H } * k);
         let clock_pad_r = if show_sd { super::skin::CLOCK_PAD_RIGHT_WITH_STRIP } else { super::skin::CLOCK_PAD_RIGHT_NO_STRIP };
@@ -1422,6 +1422,7 @@ impl Render for RightIsland {
             let font_px = px(super::skin::CLOCK_TEXT_SIZE * k);
             let mut style = window.text_style();
             style.font_family = super::skin::FONT_FAMILY.into();
+            style.font_features = clock_digits();
             let measure = |s: &str| -> f32 {
                 if s.is_empty() {
                     return 0.0;
@@ -1471,6 +1472,7 @@ impl Render for RightIsland {
                 let tl = if win11 { super::skin::CLOCK_LINE_H } else { plan::CLOCK_TIME_LINE };
                 let ds = if win11 { super::skin::CLOCK_TEXT_SIZE } else { plan::CLOCK_DATE_SIZE };
                 let dl = if win11 { super::skin::CLOCK_LINE_H } else { plan::CLOCK_DATE_LINE };
+                let d = d.when(win11, |d| d.font_features(clock_digits()));
                 d.child(div().text_size(px(ts * k)).line_height(px(tl * k)).text_right().child(self.lines.time.clone()))
                     .when(!self.lines.date.is_empty(), |d| {
                         d.child(div().text_size(px(ds * k)).line_height(px(dl * k)).text_right().text_color(if win11 { pal.text().hsla() } else { pal.text_secondary().hsla() }).child(self.lines.date.clone()))
@@ -1514,7 +1516,7 @@ impl Render for RightIsland {
                                 .child(if code.is_empty() {
                                     Icon::new(L::Languages).size(px(16.0 * k)).text_color(pal.text().hsla()).into_any_element()
                                 } else {
-                                    div().text_size(px(12.0 * k)).line_height(px(16.0 * k)).font_weight(gpui::FontWeight::MEDIUM).child(SharedString::from(code)).into_any_element()
+                                    div().text_size(px(12.0 * k)).line_height(px(16.0 * k)).mt(px(-0.8 * k)).child(SharedString::from(code)).into_any_element()
                                 })
                                 .into_any_element()
                         }
@@ -1584,31 +1586,24 @@ impl Render for RightIsland {
                         .hover(move |s| s.bg(sys_hover))
                         .active(move |s| s.bg(sys_pressed))
                         .when_some(net_part, |d, part| {
-                            // Use Windows 11's 4-level mapping (ConnectionProfile::GetSignalBars 0..=5 -> 4 bars lights at 4/5).
-                            let win11_net_icon = match super::sysstate::network(cx) {
-                                Some(n) if matches!(n.reach, rf_win::sysstatus::network::Reach::Local | rf_win::sysstatus::network::Reach::SignIn) => network_icon,
-                                Some(n) => match n.link {
-                                    rf_win::sysstatus::network::Link::WiFi { bars, .. } => match rf_win::sysstatus::network::win11_wifi_steps(bars) {
-                                        0 => L::WifiZero,
-                                        1 => L::WifiLow,
-                                        2 => L::WifiHigh,
-                                        _ => L::Wifi,
-                                    },
-                                    _ => network_icon,
-                                },
-                                None => network_icon,
-                            };
-                            let partial_wifi = matches!(win11_net_icon, L::WifiZero | L::WifiLow | L::WifiHigh);
-                            let glyph = px(16.5 * k);
-                            let net_el: AnyElement = if partial_wifi {
-                                div()
-                                    .relative()
-                                    .size(glyph)
-                                    .child(Icon::new(L::Wifi).size(glyph).text_color(pal.text().hsla().opacity(0.32)))
-                                    .child(div().absolute().top_0().left_0().child(Icon::new(win11_net_icon).size(glyph).text_color(pal.text().hsla())))
-                                    .into_any_element()
-                            } else {
-                                Icon::new(win11_net_icon).size(glyph).text_color(pal.text().hsla()).into_any_element()
+                            use rf_win::sysstatus::network::{Link, Reach, win11_wifi_steps};
+                            let fg = pal.text().hsla();
+                            let wifi = super::sysstate::network(cx).filter(|n| !matches!(n.reach, Reach::Local | Reach::SignIn)).and_then(|n| match n.link {
+                                Link::WiFi { bars, .. } => Some(bars),
+                                _ => None,
+                            });
+                            let net_el: AnyElement = match wifi {
+                                // (Windows' four steps, the rest of the fan faint)
+                                Some(bars) => {
+                                    let lit = match win11_wifi_steps(bars) {
+                                        0 => "\u{E872}",
+                                        1 => "\u{E873}",
+                                        2 => "\u{E874}",
+                                        _ => "\u{E701}",
+                                    };
+                                    win11_symbol(lit, "\u{E701}", fg, k)
+                                }
+                                None => Icon::new(network_icon).size(px(16.5 * k)).text_color(fg).into_any_element(),
                             };
                             d.child(part.child(net_el))
                         })
@@ -1617,13 +1612,13 @@ impl Render for RightIsland {
                             let vol_el: AnyElement = match super::sysstate::audio(cx) {
                                 Some(a) if a.available && !a.muted => {
                                     let pct = (a.volume * 100.0).round() as u32;
-                                    let active_waves: u8 = match pct {
-                                        0 => 0,
-                                        1..=32 => 1,
-                                        33..=65 => 2,
-                                        _ => 3,
+                                    let lit = match pct {
+                                        0 => "\u{E992}",
+                                        1..=32 => "\u{E993}",
+                                        33..=65 => "\u{E994}",
+                                        _ => "\u{E995}",
                                     };
-                                    win11_volume_canvas(active_waves, fg, k)
+                                    win11_symbol(lit, "\u{E995}", fg, k)
                                 }
                                 _ => Icon::new(volume_icon).size(px(16.0 * k)).text_color(fg).into_any_element(),
                             };
@@ -1797,173 +1792,86 @@ fn classify_home_hit(hit: usize, visible_tray: usize, has_chevron: bool, buttons
     }
 }
 
-/// Windows 11 taskbar speaker icon: outlined cone + 3 concentric sound waves, dimming waves above `active_waves`.
-fn win11_volume_canvas(active_waves: u8, fg: Hsla, k: f32) -> AnyElement {
-    let dim = fg.opacity(0.28);
-    let w = 18.0 * k;
-    let h = 16.0 * k;
-    canvas(
-        |_, _, _| (),
-        move |bounds, _, window, _| {
-            let ox = f32::from(bounds.origin.x);
-            let oy = f32::from(bounds.origin.y);
-            let p = |x: f32, y: f32| point(px(ox + x * k), px(oy + y * k));
-
-            // Outlined speaker cone (matches Segoe Fluent E767 proportions).
-            let mut cone = PathBuilder::stroke(px(1.25 * k));
-            cone.move_to(p(1.5, 6.0));
-            cone.line_to(p(3.8, 6.0));
-            cone.line_to(p(7.5, 2.8));
-            cone.line_to(p(7.5, 13.2));
-            cone.line_to(p(3.8, 10.0));
-            cone.line_to(p(1.5, 10.0));
-            cone.close();
-            if let Ok(path) = cone.build() {
-                window.paint_path(path, fg);
-            }
-
-            // Three concentric arcs anchored near the cone's centre (7.5, 8.0).
-            let radii = [2.6_f32, 5.2_f32, 7.8_f32];
-            let half_angles = [0.68_f32, 0.72_f32, 0.72_f32];
-            for (i, (&r, &ha)) in radii.iter().zip(half_angles.iter()).enumerate() {
-                let mut arc = PathBuilder::stroke(px(1.2 * k));
-                let steps = 10;
-                for s in 0..=steps {
-                    let a = -ha + (2.0 * ha) * (s as f32 / steps as f32);
-                    let pt = p(7.6 + r * a.cos(), 8.0 + r * a.sin());
-                    if s == 0 {
-                        arc.move_to(pt);
-                    } else {
-                        arc.line_to(pt);
-                    }
-                }
-                if let Ok(path) = arc.build() {
-                    window.paint_path(path, if (i as u8) < active_waves { fg } else { dim });
-                }
-            }
-        },
-    )
-    .w(px(w))
-    .h(px(h))
-    .flex_shrink_0()
-    .into_any_element()
+/// Digits of one width, as the taskbar's clock has them (the letters stand as the font spaces them).
+fn clock_digits() -> gpui::FontFeatures {
+    gpui::FontFeatures::new([(gpui::FontFeatureTag::expect_valid(*b"tnum"), 1)])
 }
 
-/// Windows 11 taskbar battery icon: 16.8 × 10.4 dip body (2 px narrower than before), right terminal cap,
-/// grey-green fill (#9FD89F) while charging, and a white bolt breaking the top edge with a transparent cutout gap.
+/// One of the taskbar's own symbols (Windows' symbol font, 16 dip): the full one faint behind the part that is lit.
+fn win11_symbol(lit: &'static str, full: &'static str, fg: Hsla, k: f32) -> AnyElement {
+    let size = px(super::skin::SYSTEM_ICON_SIZE * k);
+    let glyph = |g: &'static str, c: Hsla| div().absolute().top_0().left_0().text_color(c).child(crate::icons::windows_theme_glyph(g, size));
+    div()
+        .relative()
+        .size(size)
+        .flex_shrink_0()
+        .when(lit != full, |d| d.child(glyph(full, fg.opacity(0.2))))
+        .child(glyph(lit, fg))
+        .into_any_element()
+}
+
+/// The taskbar's battery as Windows 11 draws it (measured at 125 % on build 26300): a 20 x 10.4 body with its cap, the charge in it,
+/// and while it is plugged in a bolt that stands in a gap of the top edge and of the charge.
 fn win11_battery_canvas(pct: f32, plugged: bool, fill_rgb: u32, outline: Hsla, k: f32) -> AnyElement {
-    let w = 20.0 * k;
-    let h = 16.0 * k;
     let fill_color: Hsla = gpui::rgb(fill_rgb).into();
     canvas(
         |_, _, _| (),
         move |bounds, _, window, _| {
-            let ox = f32::from(bounds.origin.x);
-            let oy = f32::from(bounds.origin.y);
+            let (ox, oy) = (f32::from(bounds.origin.x), f32::from(bounds.origin.y));
             let p = |x: f32, y: f32| point(px(ox + x * k), px(oy + y * k));
-
-            let bx = 0.8_f32;
-            let by = 3.2_f32;
-            let bw = 16.8_f32;
-            let bh = 10.4_f32;
-            let r = 2.0_f32;
-            let sw = 1.2_f32;
-
-            // Inner fill (split around the bolt notch when charging so the gap stays truly transparent).
-            let pad = 1.8_f32;
-            let max_iw = bw - 2.0 * pad;
-            let iw = (max_iw * pct).max(1.8);
-            let ix0 = bx + pad;
-            let iy0 = by + pad;
-            let ih = bh - 2.0 * pad;
-            if plugged {
-                let notch_l = 7.4_f32;
-                let notch_r = 11.1_f32;
-                let notch_b = by + 6.4_f32;
-                let fill_r = ix0 + iw;
-                let mut f = PathBuilder::fill();
-                f.move_to(p(ix0, iy0));
-                if fill_r > notch_l {
-                    f.line_to(p(notch_l, iy0));
-                    f.line_to(p(notch_l, notch_b.min(iy0 + ih)));
-                    if fill_r > notch_r {
-                        f.line_to(p(notch_r, notch_b.min(iy0 + ih)));
-                        f.line_to(p(notch_r, iy0));
-                        f.line_to(p(fill_r, iy0));
-                    } else {
-                        f.line_to(p(fill_r, notch_b.min(iy0 + ih)));
-                    }
-                } else {
-                    f.line_to(p(fill_r, iy0));
-                }
-                f.line_to(p(fill_r, iy0 + ih));
-                f.line_to(p(ix0, iy0 + ih));
-                f.close();
-                if let Ok(path) = f.build() {
-                    window.paint_path(path, fill_color);
-                }
-            } else {
-                window.paint_quad(gpui::fill(
-                    Bounds::new(p(ix0, iy0), size(px(iw * k), px(ih * k))),
-                    fill_color,
-                ).corner_radii(px(0.8 * k)));
+            // the middle of the outline's line: 1.2 wide around a body of 18.8 x 10.4 that starts 2.8 down
+            let (l, t, r, b) = (0.6_f32, 3.4_f32, 18.2_f32, 12.6_f32);
+            let c = 2.2_f32;
+            let gap = plugged.then_some((6.4_f32, 12.8_f32));
+            let mut edge = PathBuilder::stroke(px(1.2 * k));
+            edge.move_to(p(gap.map_or((l + r) / 2.0, |g| g.1), t));
+            edge.line_to(p(r - c, t));
+            edge.curve_to(p(r, t + c), p(r, t));
+            edge.line_to(p(r, b - c));
+            edge.curve_to(p(r - c, b), p(r, b));
+            edge.line_to(p(l + c, b));
+            edge.curve_to(p(l, b - c), p(l, b));
+            edge.line_to(p(l, t + c));
+            edge.curve_to(p(l + c, t), p(l, t));
+            edge.line_to(p(gap.map_or((l + r) / 2.0, |g| g.0), t));
+            if let Ok(path) = edge.build() {
+                window.paint_path(path, outline);
             }
-
-            // Body outline (broken at the top edge when charging to leave a clean gap around the bolt).
-            if plugged {
-                let mut border = PathBuilder::stroke(px(sw * k));
-                border.move_to(p(7.1, by));
-                border.line_to(p(bx + r, by));
-                border.line_to(p(bx + 0.3, by + 0.6));
-                border.line_to(p(bx, by + r));
-                border.line_to(p(bx, by + bh - r));
-                border.line_to(p(bx + 0.3, by + bh - 0.6));
-                border.line_to(p(bx + r, by + bh));
-                border.line_to(p(bx + bw - r, by + bh));
-                border.line_to(p(bx + bw - 0.3, by + bh - 0.6));
-                border.line_to(p(bx + bw, by + bh - r));
-                border.line_to(p(bx + bw, by + r));
-                border.line_to(p(bx + bw - 0.3, by + 0.6));
-                border.line_to(p(bx + bw - r, by));
-                border.line_to(p(11.3, by));
-                if let Ok(path) = border.build() {
-                    window.paint_path(path, outline);
-                }
-            } else {
-                window.paint_quad(gpui::outline(
-                    Bounds::new(p(bx, by), size(px(bw * k), px(bh * k))),
-                    outline,
-                    gpui::BorderStyle::Solid,
-                ).corner_radii(px(r * k)).border_widths(px(sw * k)));
-            }
-
-            // Terminal cap on the right.
             window.paint_quad(
-                gpui::fill(
-                    Bounds::new(p(bx + bw + 0.5, by + 3.0), size(px(1.5 * k), px(4.4 * k))),
-                    outline,
-                )
-                .corner_radii(gpui::Corners { top_left: px(0.0), top_right: px(0.8 * k), bottom_right: px(0.8 * k), bottom_left: px(0.0) }),
+                gpui::fill(Bounds::new(p(18.8, 5.6), size(px(1.2 * k), px(4.8 * k))), outline)
+                    .corner_radii(gpui::Corners { top_left: px(0.0), top_right: px(1.2 * k), bottom_right: px(1.2 * k), bottom_left: px(0.0) }),
             );
-
-            // White charging bolt rising above the top edge inside the transparent gap.
+            // the charge, with the notch the bolt's point stands in
+            let (x0, y0, y1) = (1.9_f32, 5.1_f32, 10.9_f32);
+            let x1 = x0 + (15.0 * pct).max(1.6);
+            let mut level = PathBuilder::fill();
+            level.move_to(p(x0, y0));
             if plugged {
+                const NOTCH: [(f32, f32); 4] = [(6.4, 5.1), (8.1, 8.8), (10.4, 8.8), (12.4, 5.1)];
+                for (x, y) in NOTCH.into_iter().filter(|n| n.0 < x1) {
+                    level.line_to(p(x, y));
+                }
+            }
+            level.line_to(p(x1, y0));
+            level.line_to(p(x1, y1));
+            level.line_to(p(x0, y1));
+            level.close();
+            if let Ok(path) = level.build() {
+                window.paint_path(path, fill_color);
+            }
+            if plugged {
+                const BOLT: [(f32, f32); 6] = [(10.4, 0.0), (7.2, 4.6), (9.1, 4.6), (9.0, 8.0), (12.0, 3.4), (10.3, 3.4)];
+                let pts: Vec<Point<Pixels>> = BOLT.iter().map(|&(x, y)| p(x, y)).collect();
                 let mut bolt = PathBuilder::fill();
-                bolt.move_to(p(9.9, 0.8));
-                bolt.line_to(p(8.2, 4.3));
-                bolt.line_to(p(9.4, 4.3));
-                bolt.line_to(p(8.7, 8.6));
-                bolt.line_to(p(10.8, 3.8));
-                bolt.line_to(p(9.6, 3.8));
-                bolt.close();
+                bolt.add_polygon(&pts, true);
                 if let Ok(path) = bolt.build() {
                     window.paint_path(path, outline);
                 }
             }
         },
     )
-    .w(px(w))
-    .h(px(h))
+    .w(px(20.0 * k))
+    .h(px(16.0 * k))
     .flex_shrink_0()
     .into_any_element()
 }

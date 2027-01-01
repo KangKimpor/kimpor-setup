@@ -86,6 +86,8 @@ pub struct Win11TaskbarSettings {
     pub badges: bool,
     /// `Explorer\Advanced` -> `TaskbarFlashing` (default true).
     pub flashing: bool,
+    /// `Explorer\Advanced` -> `ShowNotificationIcon` (the bell beside the clock: 1 shown, missing hidden, as on build 26300).
+    pub bell: bool,
     /// `Themes\Personalize` -> `SystemUsesLightTheme` (0 dark, else light).
     pub dark: bool,
     /// `Themes\Personalize` -> `EnableTransparency` (0 off, else on).
@@ -109,6 +111,7 @@ impl Default for Win11TaskbarSettings {
             show_desktop: true,
             badges: true,
             flashing: true,
+            bell: false,
             dark: false,
             transparency: true,
             accent_on_taskbar: false,
@@ -147,6 +150,7 @@ pub fn parse(
         show_desktop: show_desktop != Some(0),
         badges: badges != Some(0),
         flashing: flashing != Some(0),
+        bell: false,
         dark: crate::accent::dark_from_value(system_light_theme),
         transparency: crate::accent::transparency_from_value(enable_transparency),
         accent_on_taskbar: color_prevalence == Some(1),
@@ -180,6 +184,7 @@ pub fn read_live() -> Win11TaskbarSettings {
         read_u32(KEY_PERSONALIZE, "ColorPrevalence"),
         read_u32(KEY_DEV_SETTINGS, "TaskbarEndTask"),
     );
+    s.bell = read_u32(KEY_ADVANCED, "ShowNotificationIcon") == Some(1);
     s.high_contrast = read_high_contrast();
     s
 }

@@ -33,7 +33,8 @@ impl Look {
         } else {
             ThemePalette::light()
         };
-        Look { pal, dark, accent: theme.accent, on_accent: theme.accent_text }
+        let (accent, on_accent) = if super::skin::win11() { super::skin::flyout_accent(dark) } else { (theme.accent, theme.accent_text) };
+        Look { pal, dark, accent, on_accent }
     }
 }
 

@@ -81,6 +81,11 @@ pub(crate) fn show_desktop_strip() -> bool {
     os_settings().show_desktop
 }
 
+/// Whether the notification bell has its place beside the clock (`ShowNotificationIcon`; Windows shows it only when asked to).
+pub(crate) fn show_bell() -> bool {
+    os_settings().bell
+}
+
 /// Whether notification badges on taskbar icons are enabled (`TaskbarBadges`).
 pub(crate) fn show_badges() -> bool {
     os_settings().badges
@@ -168,12 +173,12 @@ pub const PLATE_RADIUS: f32 = 4.0;
 pub const ICON_SIZE: f32 = 24.0;
 /// Start logo size (23 × 23 dip measured on build 26300).
 pub const START_LOGO_SIZE: f32 = 23.0;
-/// Running indicator line under the icon: top y = 40, bottom y = 43 (5 dip from bottom of 48 dip bar).
+/// Running indicator line under the icon: from y = 40 to y = 43 of the 48 dip bar.
 pub const INDICATOR_INACTIVE_W: f32 = 6.0;
 pub const INDICATOR_ACTIVE_W: f32 = 16.0;
 pub const INDICATOR_H: f32 = 3.0;
 pub const INDICATOR_RADIUS: f32 = 1.5;
-pub const INDICATOR_BOTTOM: f32 = 4.2;
+pub const INDICATOR_TOP: f32 = 40.0;
 
 /// Search pill width on the Windows 11 taskbar when shown as a field.
 pub const SEARCH_FIELD_W: f32 = 216.0;
@@ -195,9 +200,9 @@ pub const LANG_BTN_W: f32 = 44.0;
 /// A symbol that stands on its own beside the clock (safe removal, Windows Security, an input method's mode).
 pub const SINGLE_BTN_W: f32 = 32.0;
 pub const BELL_BTN_W: f32 = 36.0;
-pub const CLOCK_PAD_LEFT: f32 = 4.0;
+pub const CLOCK_PAD_LEFT: f32 = 8.0;
 /// Right edge of clock text ends 19 dip from the screen's edge (7 dip before the 12 dip show-desktop strip).
-pub const CLOCK_PAD_RIGHT_WITH_STRIP: f32 = 7.0;
+pub const CLOCK_PAD_RIGHT_WITH_STRIP: f32 = 6.2;
 pub const CLOCK_PAD_RIGHT_NO_STRIP: f32 = 12.0;
 pub const CLOCK_TEXT_SIZE: f32 = 12.0;
 pub const CLOCK_LINE_H: f32 = 16.0;
@@ -303,11 +308,11 @@ pub fn plate_attention(dark: bool) -> Tint {
 
 /// Primary and secondary foreground text/icon colours.
 pub fn text(dark: bool) -> Tint {
-    if dark { Tint::new(0xFFFFFF, 0.94) } else { Tint::new(0x000000, 0.895) }
+    if dark { Tint::new(0xFFFFFF, 1.0) } else { Tint::new(0x000000, 0.895) }
 }
 
 pub fn text_secondary(dark: bool) -> Tint {
-    if dark { Tint::new(0xFFFFFF, 0.72) } else { Tint::new(0x000000, 0.61) }
+    if dark { Tint::new(0xFFFFFF, 0.786) } else { Tint::new(0x000000, 0.61) }
 }
 
 /// Running indicator line size: 6 × 3 inactive, 16 × 3 active.
@@ -333,6 +338,13 @@ pub fn running_indicator_color(dark: bool, active: bool, accent: u32) -> Tint {
     } else {
         Tint::new(0x747474, 1.0)
     }
+}
+
+/// The accent a flyout fills its buttons, sliders and today with, and the colour on it: Windows' light 2 under black on dark, dark 1
+/// under white on light.
+pub fn flyout_accent(dark: bool) -> (gpui::Hsla, gpui::Hsla) {
+    let fill = running_indicator_color(dark, true, rf_win::accent::color()).hsla();
+    (fill, if dark { gpui::black() } else { gpui::white() })
 }
 
 /// Flyout surface fill: opaque system colour in High Contrast, transparent when Windows 11 Acrylic GPU glass is active, solid panel colour otherwise.

@@ -1467,6 +1467,8 @@ impl CcView {
         let (hover, pressed) = (look.pal.hover_fill().hsla(), look.pal.pressed_fill().hsla());
         let glyph = if lit { look.on_accent } else { look.pal.text().hsla() };
         let ring = if lit { look.on_accent } else { look.pal.ring() };
+        // Windows 11: a square with small corners, seen only under the pointer
+        let win11 = super::skin::win11();
         div()
             .id(id)
             .size(px(size))
@@ -1474,14 +1476,14 @@ impl CcView {
             .flex()
             .items_center()
             .justify_center()
-            .rounded_full()
+            .map(|d| if win11 { d.rounded(px(4.)) } else { d.rounded_full() })
             .border_2()
             .border_color(transparent_black())
             .cursor_pointer()
             .when_some(focus, |d, f| d.track_focus(f).focus_visible(move |s| s.border_color(ring)))
             .when_some(tip, |d, tip| d.tooltip(move |_, cx| rf_ui::tooltip::label(tip, cx)))
             .when(lit, |d| d.bg(look.accent))
-            .when(!lit, |d| d.bg(look.pal.field_fill().hsla()).hover(move |s| s.bg(hover)).active(move |s| s.bg(pressed)))
+            .when(!lit, |d| d.when(!win11, |d| d.bg(look.pal.field_fill().hsla())).hover(move |s| s.bg(hover)).active(move |s| s.bg(pressed)))
             .child(Icon::new(icon).size(px(size * 0.45)).text_color(glyph))
     }
 
@@ -1832,7 +1834,7 @@ impl CcView {
                 .flex()
                 .items_center()
                 .justify_center()
-                .rounded_full()
+                .map(|d| if super::skin::win11() { d.rounded(px(4.)) } else { d.rounded_full() })
                 .border_2()
                 .border_color(transparent_black())
                 // (a button that cannot be pressed is not a keyboard stop either)
@@ -1910,7 +1912,8 @@ impl CcView {
         let bounds = Rc::new(Cell::new(Bounds::<Pixels>::default()));
         let probe = bounds.clone();
         let (b_down, b_drag) = (bounds.clone(), bounds);
-        let (track, lane) = crate::liquid::slider_parts(which + 40, group.clone(), &look.theme, width - 2.0 * crate::liquid::SL_BORDER, frac, dragging);
+        let inner_w = width - 2.0 * crate::liquid::SL_BORDER;
+        let (track, lane) = if super::skin::win11() { win11_slider_parts(&look.theme, group.clone(), inner_w, frac, dragging) } else { crate::liquid::slider_parts(which + 40, group.clone(), &look.theme, inner_w, frac, dragging) };
         let focus = self.stop("cc-slider", which, cx);
         let ring = look.pal.ring();
         div()
@@ -2720,6 +2723,41 @@ impl CcView {
     }
 }
 
+/// The track and the thumb of a slider as Windows 11 draws them: a 4 px line, and a 20 px disc with an accent dot in it that grows
+/// under the pointer and shrinks while it is held.
+fn win11_slider_parts(p: &ThemePalette, group: SharedString, inner_w: f32, frac: f32, held: bool) -> (AnyElement, AnyElement) {
+    use crate::liquid::{SL_BORDER, SL_BOX_H, SL_REST_W, SL_TRACK_H, slider_layout};
+    const THUMB: f32 = 20.0;
+    let inner_h = SL_BOX_H - 2.0 * SL_BORDER;
+    let at = slider_layout(inner_w, frac);
+    let track = div()
+        .absolute()
+        .left(px(at.track_x))
+        .top(px((inner_h - SL_TRACK_H) / 2.0))
+        .w(px(at.track_w))
+        .h(px(SL_TRACK_H))
+        .rounded_full()
+        .bg(if p.dark { hsla(0., 0., 1., 0.54) } else { hsla(0., 0., 0., 0.45) })
+        .child(div().h_full().w(px(at.fill_w)).rounded_full().bg(p.accent))
+        .into_any_element();
+    let dot = |size: f32| (px(size), px((THUMB - 2.0 - size) / 2.0));
+    let (rest, over) = (dot(if held { 10.0 } else { 12.0 }), dot(if held { 10.0 } else { 14.0 }));
+    let thumb = div()
+        .absolute()
+        .left(px(at.thumb_x + (SL_REST_W - THUMB) / 2.0))
+        .top(px((inner_h - THUMB) / 2.0))
+        .size(px(THUMB))
+        .rounded_full()
+        .border_1()
+        .border_color(if p.dark { hsla(0., 0., 1., 0.09) } else { hsla(0., 0., 0., 0.06) })
+        .bg(gpui::rgb(if p.dark { 0x454545 } else { 0xFFFFFF }))
+        .child(
+            div().absolute().left(rest.1).top(rest.1).size(rest.0).rounded_full().bg(p.accent).group_hover(group, move |s| s.left(over.1).top(over.1).size(over.0)),
+        )
+        .into_any_element();
+    (track, thumb)
+}
+
 /// The colours of one frame.
 struct Look {
     pal: Palette,
@@ -2756,13 +2794,16 @@ impl Render for CcView {
         let pal = super::panel::palette(cx);
         let dark = pal.mix < 0.5;
         // the app's own palette for the tone: its accent (lifted on dark, as everywhere in the app) and the text colour that goes on it
-        let theme = if super::look::follows_app_theme() {
+        let mut theme = if super::look::follows_app_theme() {
             super::look::app_theme(dark)
         } else if dark {
             ThemePalette::dark()
         } else {
             ThemePalette::light()
         };
+        if super::skin::win11() {
+            (theme.accent, theme.accent_text) = super::skin::flyout_accent(dark);
+        }
         let look = Look { pal, theme, accent: theme.accent, on_accent: theme.accent_text };
         let words = Words::current();
         // The island's glass is growing into this panel (the setting "Paneller adalardan büyüyerek açılsın"): the motion decides what is

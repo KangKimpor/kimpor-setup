@@ -231,6 +231,9 @@ pub fn pin_matches(pin: &PinnedApp, group: &str, tasks: &[Task]) -> bool {
     {
         return true;
     }
+    if super::layout::win11() && is_browser_profile(group) {
+        return false;
+    }
     // A browser's installed site (a Chrome, Edge or Brave web app) is an app of its own, run by the browser's program: its windows are
     // not the browser's, and the browser's windows are not its. Only its own id matches it (issue 150: a web app's window went to the
     // browser's pin, and a closed web app's pin took the browser's windows).
@@ -279,6 +282,13 @@ pub fn pin_matches(pin: &PinnedApp, group: &str, tasks: &[Task]) -> bool {
 /// taskbar tab id with `:taskbartab` in it.
 pub fn is_web_app(aumid: &str) -> bool {
     aumid.contains("._crx_") || aumid.contains(":taskbartab")
+}
+
+/// Whether an AppUserModelID (lower case) is a Chromium browser's window of another profile (`Chrome.UserData.Profile1`). Windows'
+/// taskbar gives such a window a button of its own beside the browser's pin, so the Windows 11 look does too; the macOS look keeps
+/// all windows of a program on one icon.
+fn is_browser_profile(aumid: &str) -> bool {
+    aumid.contains(".userdata.") && !is_web_app(aumid)
 }
 
 /// Whether the text is a UUID in its plain hyphenated form.
@@ -636,6 +646,16 @@ pub fn keep_order(seen: &mut Vec<String>, groups: Vec<(String, Vec<Task>)>) -> V
     groups
 }
 
+/// The running groups in the order their programs were started, for the dock's first look at them: the task list comes in Z order, and
+/// Windows' taskbar shows what was opened first first. A program that cannot be asked stays behind the others.
+pub fn by_start(groups: &mut [(String, Vec<Task>)]) {
+    by_time(groups, crate::appvolume::created_at);
+}
+
+fn by_time(groups: &mut [(String, Vec<Task>)], created: impl Fn(u32) -> u64) {
+    groups.sort_by_cached_key(|(_, tasks)| tasks.iter().map(|t| created(t.pid)).filter(|&t| t != 0).min().unwrap_or(u64::MAX));
+}
+
 /// The `hover` slots of an item list: one per item, icons for apps and places, a separator for the line.
 pub fn slots(items: &[DockItem]) -> Vec<super::hover::Slot> {
     items.iter().map(|i| if matches!(i, DockItem::Separator) { super::hover::Slot::Separator } else { super::hover::Slot::Icon }).collect()
@@ -700,6 +720,13 @@ mod shape_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Windows gives a browser window of another profile a button of its own; an installed site is not a profile.
+    #[test]
+    fn a_browser_window_of_another_profile_is_told_from_the_browser() {
+        assert!(is_browser_profile("chrome.userdata.profile1") && is_browser_profile("msedge.userdata.profile2"));
+        assert!(!is_browser_profile("chrome") && !is_browser_profile("chrome._crx_abc.userdata.profile1"));
+    }
 
     /// Issue 887: Windows keeps a picture for each state of the bin, and they are not the same one.
     #[test]
@@ -815,6 +842,15 @@ mod tests {
 
     fn app_of(key: &str, launch: Option<Launch>, icon: IconSource) -> DockApp {
         DockApp { key: key.into(), name: "x".into(), pinned: false, launch, icon, windows: vec![1], active: false }
+    }
+
+    #[test]
+    fn the_first_look_puts_what_was_started_first_first() {
+        let (mut a, mut b, mut c) = (notepad(), discord(), terminal());
+        (a.1[0].pid, b.1[0].pid, c.1[0].pid) = (1, 2, 3);
+        let mut groups = vec![a, b, c];
+        by_time(&mut groups, |pid| [0, 0, 20, 10][pid as usize]);
+        assert_eq!(keys(&groups), keys(&[terminal(), discord(), notepad()]), "the one that says nothing is last");
     }
 
     #[test]

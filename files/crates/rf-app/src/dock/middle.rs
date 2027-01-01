@@ -456,6 +456,10 @@ impl MiddleIsland {
         self.last_groups.clone_from(&groups);
         self.last_foreground = foreground;
         // (the task list comes in Z order; the island's order must not follow the clicks)
+        let mut groups = groups;
+        if self.seen_order.is_empty() {
+            model::by_start(&mut groups);
+        }
         let groups = model::keep_order(&mut self.seen_order, groups);
         let eff_owned;
         let (pins_left, pins_main_only) = match cx.try_global::<Settings>() {
@@ -1937,7 +1941,7 @@ impl MiddleIsland {
                         .when(show_border, |d| {
                             d.border_1()
                                 .border_color(active_border)
-                                .child(div().absolute().top(px(0.0)).left(px(skin::PLATE_RADIUS)).right(px(skin::PLATE_RADIUS)).h(px(1.0)).bg(active_border_top))
+                                .child(div().absolute().top(px(-1.0)).left(px(skin::PLATE_RADIUS)).right(px(skin::PLATE_RADIUS)).h(px(1.0)).bg(active_border_top))
                         })
                         .when(!wants && !pressed && !(in_front && running), |d| d.hover(move |s| s.bg(hover_bg)))
                         .when(animate, |d| d)
@@ -1961,7 +1965,7 @@ impl MiddleIsland {
                     d.child(
                         div()
                             .absolute()
-                            .bottom(px(skin::INDICATOR_BOTTOM - cell_top))
+                            .top(px(skin::INDICATOR_TOP - cell_top))
                             .left(px((skin::CELL_SIZE - ind_w) / 2.0))
                             .w(px(ind_w))
                             .h(px(ind_h))
