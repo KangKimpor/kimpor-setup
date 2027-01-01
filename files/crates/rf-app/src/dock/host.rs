@@ -2150,8 +2150,14 @@ fn start_windows(setup: Vec<Setup>, dark: bool) {
     }
 }
 
-/// Opens the three windows of a dock. The home dock gets the weather source; a secondary one has no weather. False when no island could
-/// be opened.
+/// A replacement Windows 11 bar is ready for handoff only when all three required islands opened
+/// (Start/left, apps/middle, tray/clock/right) — never a lone clock or partial bar.
+pub(crate) fn bar_ready(has_left: bool, has_middle: bool, has_right: bool) -> bool {
+    has_left && has_middle && has_right
+}
+
+/// Opens the three windows of a dock. The home dock gets the weather source; a secondary one has no weather.
+/// Returns whether all required islands opened for the Windows 11 bar, or any island for the floating look.
 fn make_islands(dock: &mut Dock, geo: &Geo, scale: f32, lines: &rf_win::dock::clock::ClockLines, city: &str, locate: bool, cx: &mut App) -> bool {
     let mon = dock.id;
     let content = dock.content;
@@ -3339,10 +3345,13 @@ fn stop_win11_bar(cx: &mut App) {
     super::thin::shutdown(cx);
     super::lang_hint::shutdown(cx);
     super::tray_strip::shutdown(cx);
+    super::notif_state::shutdown(cx);
+    super::sysstate::shutdown(cx);
     super::panel::shutdown(cx);
     rf_win::dock::system::watch_all_monitors(false);
     let mut docks = if let Some(host) = host_mut(cx) {
         host.secondary_watch = None;
+        host.autohide_watch = None;
         host.tone_watch = None;
         std::mem::take(&mut host.docks)
     } else {
@@ -3476,6 +3485,20 @@ fn start_win11_bar(cx: &mut App) {
     home.geo = Some(geo);
     let (city, locate) = (prefs.city.clone(), prefs.location);
     let opened = make_islands(&mut home, &geo, scale, &lines, &city, locate, cx);
+    let ready = bar_ready(home.left.is_some(), home.middle.is_some(), home.right.is_some());
+    if !opened || !ready {
+        log::error!(
+            "shell: could not open all Windows 11 bar islands (left={}, middle={}, right={}); keeping existing bar",
+            home.left.is_some(),
+            home.middle.is_some(),
+            home.right.is_some(),
+        );
+        close_windows(&mut home, cx);
+        if let Some(host) = host_mut(cx) {
+            host.docks[0] = home;
+        }
+        return;
+    }
     let panel_left = home.left.clone();
     let sys_right = home.right.clone();
     let tray_right = home.right.clone();
@@ -3485,10 +3508,6 @@ fn start_win11_bar(cx: &mut App) {
     if let Some(host) = host_mut(cx) {
         host.docks[0] = home;
         host.clock_width = plan::clock_width(&lines);
-    }
-    if !opened {
-        log::error!("shell: could not open Windows 11 bar islands");
-        return;
     }
     WIN11_BAR_SHOWN.store(true, std::sync::atomic::Ordering::Relaxed);
     cx.refresh_windows();
@@ -3543,8 +3562,12 @@ fn sync_shell_bar(cx: &mut App) {
         }
         SessionBar::Win11 => {
             start_win11_bar(cx);
-            crate::shell::managed_dock::stop();
-            BAR_HEALTHY.store(WIN11_BAR_SHOWN.load(std::sync::atomic::Ordering::Relaxed), std::sync::atomic::Ordering::Relaxed);
+            let ready = WIN11_BAR_SHOWN.load(std::sync::atomic::Ordering::Relaxed);
+            // Keep the managed macOS Dock running until all required Windows 11 bar islands are ready.
+            if ready {
+                crate::shell::managed_dock::stop();
+            }
+            BAR_HEALTHY.store(ready, std::sync::atomic::Ordering::Relaxed);
         }
     }
 }
@@ -3577,9 +3600,12 @@ pub fn shutdown(cx: &mut App) {
     super::thin::shutdown(cx);
     super::lang_hint::shutdown(cx);
     super::tray_strip::shutdown(cx);
+    super::notif_state::shutdown(cx);
+    super::sysstate::shutdown(cx);
     super::panel::shutdown(cx);
     rf_win::dock::system::watch_all_monitors(false);
     host.secondary_watch = None;
+    host.autohide_watch = None;
     host.tone_watch = None;
     for dock in &mut host.docks {
         close_windows(dock, cx);
@@ -4870,5 +4896,15 @@ mod tests {
         assert_eq!(tone_watch_action(true, false), ToneWatchAct::Start, "starts when turned on");
         assert_eq!(tone_watch_action(true, true), ToneWatchAct::Keep, "keeps running while on");
         assert_eq!(tone_watch_action(false, true), ToneWatchAct::StopAndRevert, "stops and reverts when turned off");
+    }
+
+    #[test]
+    fn bar_ready_requires_all_three_islands_for_handoff() {
+        assert!(super::bar_ready(true, true, true));
+        assert!(!super::bar_ready(false, false, true), "a lone clock island must not stop the managed Dock");
+        assert!(!super::bar_ready(true, false, true), "missing apps island must not stop the managed Dock");
+        assert!(!super::bar_ready(true, true, false), "missing tray/clock island must not stop the managed Dock");
+        assert!(!super::bar_ready(false, true, true), "missing Start/left island must not stop the managed Dock");
+        assert!(!super::bar_ready(false, false, false));
     }
 }
