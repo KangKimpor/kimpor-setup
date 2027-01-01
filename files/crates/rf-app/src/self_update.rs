@@ -16,8 +16,8 @@ use sha2::{Digest as _, Sha256};
 
 use crate::installer::{State, newer_than_waiting, set, version};
 
-/// The public repository that has the downloads and nothing else.
-const DOWNLOADS: &str = "https://github.com/KangKimpor/kimpors-files-downloads/releases";
+/// The releases of the program's own public repository.
+pub(crate) const DOWNLOADS: &str = "https://github.com/KangKimpor/kimpor-setup/releases";
 const PROGRAM: &str = "kimporfiles.exe";
 const FEED: &str = "latest.json";
 const WAITING: &str = "waiting.json";
@@ -470,9 +470,9 @@ mod tests {
     }
 
     #[test]
-    fn the_program_only_comes_from_the_downloads_repository() {
-        assert_eq!(feed_url(None), "https://github.com/KangKimpor/kimpors-files-downloads/releases/latest/download/latest.json");
-        assert_eq!(program_url(None, "0.4.0"), "https://github.com/KangKimpor/kimpors-files-downloads/releases/download/v0.4.0/kimporfiles.exe");
+    fn the_program_only_comes_from_its_own_repository() {
+        assert_eq!(feed_url(None), "https://github.com/KangKimpor/kimpor-setup/releases/latest/download/latest.json");
+        assert_eq!(program_url(None, "0.4.0"), "https://github.com/KangKimpor/kimpor-setup/releases/download/v0.4.0/kimporfiles.exe");
     }
 
     #[test]
