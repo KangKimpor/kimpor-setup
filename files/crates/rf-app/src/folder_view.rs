@@ -12235,7 +12235,7 @@ impl FolderView {
                 .group("col-cell")
                 .relative()
                 .h_full()
-                .when(explorer_hdr, |d| d.pl(px(8.)).pr_2().pt(px(4.)).gap_1())
+                .when(explorer_hdr, |d| d.pl(px(8.)).pr_2().pt(px(2.)).gap_1())
                 .when(!explorer_hdr, |d| d.px_2().gap_2())
                 .items_center()
                 // Square, so the hover fills the cell to its edges.
@@ -12275,7 +12275,7 @@ impl FolderView {
         };
         h_flex()
             .group("col-hdr")
-            .h(if finder { rf_ui::tokens::finder::FILE_ROW } else { px(if explorer_hdr { 26. } else { 30. }) })
+            .h(if finder { rf_ui::tokens::finder::FILE_ROW } else { px(if explorer_hdr { 28. } else { 30. }) })
             .pl(px(if finder { 20. + 10. } else { 10. }))
             .pr(px(if finder { 20. + 10. } else { 10. } + self.gutter()))
             .overflow_hidden()
