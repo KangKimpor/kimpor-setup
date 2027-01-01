@@ -349,9 +349,11 @@ impl NotifView {
         self.closing = true;
         cx.background_executor()
             .spawn(async move {
-                // A program that is running comes to the front instead of being started again: started again, Chrome opened a new
-                // tab for every notification clicked (Discord, 2026-12-14). The notification's own action (the page it is about) is
-                // the program's to run, and Windows offers no way to run it from another program's list.
+                // First try the toast's own activation (protocol URI, COM CustomActivator, or packaged launch args).
+                if rf_win::toasts::activate::activate_toast(id, &app.id) {
+                    return;
+                }
+                // Fall back to focusing an already-running window of the program, else launching it.
                 let groups = rf_win::dock::identity::running_groups();
                 if let Some(hwnd) = window_of(&groups, &app.id) {
                     rf_win::dock::launch::activate(hwnd);

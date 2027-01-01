@@ -2398,7 +2398,34 @@ fn decode_file_uri_arg(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+/// Strips Explorer's `/e` / `/e,` switch so `/e,<folder>`, `/e, <folder>`, and `/e,/select,<file>` open in Files.
+fn explorer_e_arg(args: &[String]) -> Option<Vec<String>> {
+    let first = args.first()?;
+    let lower = first.to_ascii_lowercase();
+    if lower == "/e" || lower == "/e," || lower == "-e" || lower == "-e," {
+        return Some(args[1..].to_vec());
+    }
+    if lower.starts_with("/e,") || lower.starts_with("-e,") {
+        let rest = first[3..].trim().trim_matches('"').to_string();
+        let mut out = Vec::with_capacity(args.len());
+        if !rest.is_empty() {
+            out.push(rest);
+        }
+        out.extend(args[1..].iter().cloned());
+        return Some(out);
+    }
+    None
+}
+
 fn select_arg(args: &[String]) -> Option<String> {
+    let stripped;
+    let args = match explorer_e_arg(args) {
+        Some(rest) => {
+            stripped = rest;
+            &stripped
+        }
+        None => args,
+    };
     let clean = |s: &str| Some(decode_file_uri_arg(s.trim().trim_matches('"'))).filter(|s| !s.is_empty());
     let first = args.first()?;
     let lower = first.to_ascii_lowercase();
@@ -2460,6 +2487,16 @@ mod select_arg_tests {
         assert_eq!(sel(&["--select"]), None, "no path");
         assert_eq!(sel(&[r"C:\work"]), None, "a folder alone is not a selection");
         assert_eq!(sel(&[]), None);
+        assert_eq!(sel(&[r"/e,/select,C:\work\a b.txt"]), want);
+        assert_eq!(sel(&["/e,", r"/select,C:\work\a b.txt"]), want);
+        assert_eq!(
+            super::explorer_e_arg(&[r"/e,C:\work".to_string()]),
+            Some(vec![r"C:\work".to_string()])
+        );
+        assert_eq!(
+            super::explorer_e_arg(&["/e,".to_string(), r"C:\work".to_string()]),
+            Some(vec![r"C:\work".to_string()])
+        );
     }
 }
 
@@ -2805,9 +2842,19 @@ pub fn main() {
     // (callers also write `/select, <file>`: the path then comes as the next argument)
     // (and `--select <file>`, issue 848: the same for scripts and agents that do not know Explorer's form)
     let all_args = std::env::args().skip(1).collect::<Vec<_>>();
-    let dashed_select = all_args.first().is_some_and(|a| a.eq_ignore_ascii_case("--select") || a.to_ascii_lowercase().starts_with("--select="));
+    let e_stripped = explorer_e_arg(&all_args);
+    let effective_args = e_stripped.as_deref().unwrap_or(&all_args);
+    let arg = if e_stripped.is_some() {
+        effective_args
+            .first()
+            .map(|a| decode_file_uri_arg(a.trim().trim_matches('"')))
+            .filter(|a| !a.is_empty())
+    } else {
+        arg
+    };
+    let dashed_select = effective_args.first().is_some_and(|a| a.eq_ignore_ascii_case("--select") || a.to_ascii_lowercase().starts_with("--select="));
     let mut select = {
-        select_arg(&all_args)
+        select_arg(effective_args)
             // bounded like the folder check below: an offline share must not hold the window
             .filter(|file| {
                 PathBuf::from(file)
@@ -2868,7 +2915,7 @@ pub fn main() {
             let archive = !cloud && !shell_namespace && archive_view::is_browsable(std::path::Path::new(&arg));
             if is_dir == Some(false) && !archive {
                 #[cfg(windows)]
-                {
+                if rf_win::shell_switch::explorer_is_shell() {
                     // Explorer opens folders through the verb we took over: what we just handed it may
                     // come straight back. Never ping-pong; a path is then shown here (with its error).
                     rf_win::handover::trace("main: not a folder for us (or a namespace we do not list): to Explorer unless it just came from there");
@@ -2888,6 +2935,8 @@ pub fn main() {
                         let _ = std::process::Command::new("explorer.exe").arg(&arg).spawn();
                         return;
                     }
+                } else {
+                    log::info!("main: Explorer is not the shell; keeping {arg} in Kimpor's Files");
                 }
                 if shell_namespace {
                     return;

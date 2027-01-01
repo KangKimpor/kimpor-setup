@@ -185,7 +185,7 @@ pub fn quit_all(cx: &mut App) {
     #[cfg(windows)]
     if crate::hyperdrive::mount::defer(crate::hyperdrive::mount::End::Quit, cx) { return; }
     QUITTING.store(true, Ordering::Relaxed);
-    if rf_win::engine_guard::shell_present() {
+    if rf_win::shell_switch::explorer_is_shell() {
         crate::dock::control::stop_now();
     }
     // (sent here and now, not from a thread of its own: this process is about to end). Not when DirectLook has work of its own, the
