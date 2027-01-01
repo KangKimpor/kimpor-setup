@@ -142,6 +142,11 @@ pub fn type_name_for_ext(ext: &str) -> Option<String> {
     if ext.is_empty() {
         return None;
     }
+    use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx, CoUninitialize};
+    let com = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE).is_ok() };
+    struct Guard(bool);
+    impl Drop for Guard { fn drop(&mut self) { if self.0 { unsafe { CoUninitialize() }; } } }
+    let _guard = Guard(com);
     let dummy = wide(format!("file.{ext}"));
     let mut info = SHFILEINFOW::default();
     let ok = unsafe {
