@@ -3179,13 +3179,13 @@ fn show_failover_notice(reason: String, cx: &mut App) {
     let opened = cx.open_window(options, |_, cx| {
         cx.new(|_| FailoverNotice { title, body, bg, border, fg, muted })
     });
-    if let Ok(handle) = opened {
-        cx.spawn(async move |cx| {
+    cx.spawn(async move |cx| {
+        if let Ok(handle) = opened.await {
             cx.background_executor().timer(Duration::from_secs(10)).await;
             let _ = handle.update(cx, |_, window, _| window.remove_window());
-        })
-        .detach();
-    }
+        }
+    })
+    .detach();
 }
 
 struct FailoverNotice {

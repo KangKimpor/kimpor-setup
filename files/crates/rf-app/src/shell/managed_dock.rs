@@ -509,18 +509,18 @@ pub fn start(
         trigger_failover("could not create stop event for managed Dock".to_string());
         return;
     };
-    let gen = Arc::new(Generation {
+    let generation = Arc::new(Generation {
         stop: Arc::new(AtomicBool::new(false)),
         stop_event: Arc::new(stop_event),
         outbox: Arc::new(Mutex::new(None)),
     });
-    *CURRENT_GEN.lock().unwrap_or_else(|e| e.into_inner()) = Some(gen.clone());
+    *CURRENT_GEN.lock().unwrap_or_else(|e| e.into_inner()) = Some(generation.clone());
     READY.store(false, Ordering::Relaxed);
     *LAST_WINDOWS.lock().unwrap_or_else(|e| e.into_inner()) = Vec::new();
 
     let spawned = std::thread::Builder::new()
         .name("rf-managed-dock".into())
-        .spawn(move || supervise(gen, tray, dark, custom_pipe_base));
+        .spawn(move || supervise(generation, tray, dark, custom_pipe_base));
     if let Err(e) = spawned {
         trigger_failover(format!("could not spawn managed Dock supervisor: {e}"));
     }
@@ -528,19 +528,19 @@ pub fn start(
 
 /// Signals the managed Dock supervisor to stop and returns immediately (never joins on UI thread).
 pub fn stop() {
-    if let Some(gen) = CURRENT_GEN.lock().unwrap_or_else(|e| e.into_inner()).take() {
-        gen.stop.store(true, Ordering::Relaxed);
-        if let Some(outbox) = gen.outbox.lock().unwrap_or_else(|e| e.into_inner()).take() {
+    if let Some(generation) = CURRENT_GEN.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        generation.stop.store(true, Ordering::Relaxed);
+        if let Some(outbox) = generation.outbox.lock().unwrap_or_else(|e| e.into_inner()).take() {
             outbox.request_quit();
         }
-        gen.stop_event.signal();
+        generation.stop_event.signal();
     }
     READY.store(false, Ordering::Relaxed);
     rf_win::trayhost::win::set_shell_bands_and_notify(Vec::new());
 }
 
-fn trigger_ready(gen: &Arc<Generation>) {
-    if gen.stop.load(Ordering::Relaxed) {
+fn trigger_ready(generation: &Arc<Generation>) {
+    if generation.stop.load(Ordering::Relaxed) {
         return;
     }
     READY.store(true, Ordering::Relaxed);
@@ -554,9 +554,9 @@ fn trigger_ready(gen: &Arc<Generation>) {
 fn trigger_failover(reason: String) {
     FAILED_OVER.store(true, Ordering::Relaxed);
     READY.store(false, Ordering::Relaxed);
-    if let Some(gen) = CURRENT_GEN.lock().unwrap_or_else(|e| e.into_inner()).take() {
-        gen.stop.store(true, Ordering::Relaxed);
-        gen.stop_event.signal();
+    if let Some(generation) = CURRENT_GEN.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        generation.stop.store(true, Ordering::Relaxed);
+        generation.stop_event.signal();
     }
     rf_win::trayhost::win::set_shell_bands_and_notify(Vec::new());
     log::error!("managed dock: failing over to Windows 11 bar for this session: {reason}");
@@ -568,7 +568,7 @@ fn trigger_failover(reason: String) {
 }
 
 fn supervise(
-    gen: Arc<Generation>,
+    generation: Arc<Generation>,
     tray: Option<(TrayView, Receiver<TrayEvent>)>,
     dark: bool,
     custom_pipe_base: Option<String>,
@@ -577,7 +577,7 @@ fn supervise(
     let tray_view = tray.as_ref().map(|(v, _)| v.clone());
 
     if let Some((view, _events)) = tray {
-        let gen_tray = gen.clone();
+        let gen_tray = generation.clone();
         let _ = std::thread::Builder::new().name("rf-managed-dock-tray".into()).spawn(move || {
             let mut last_gen = view.generation();
             let mut last_icons: std::collections::HashMap<u64, TrayIconMsg> = view
@@ -636,7 +636,7 @@ fn supervise(
     }
 
     {
-        let gen_win = gen.clone();
+        let gen_win = generation.clone();
         let _ = std::thread::Builder::new().name("rf-managed-dock-win".into()).spawn(move || {
             let mut last = Vec::new();
             while !gen_win.stop.load(Ordering::Relaxed) {
@@ -654,7 +654,7 @@ fn supervise(
         });
     }
 
-    while !gen.stop.load(Ordering::Relaxed) {
+    while !generation.stop.load(Ordering::Relaxed) {
         let seq = SEQ.fetch_add(1, Ordering::Relaxed);
         let pipe_base = custom_pipe_base
             .clone()
@@ -662,22 +662,22 @@ fn supervise(
             .unwrap_or_else(|| pipe_base_for(std::process::id(), seq));
 
         let outbox = Arc::new(Outbox::new());
-        *gen.outbox.lock().unwrap_or_else(|e| e.into_inner()) = Some(outbox.clone());
+        *generation.outbox.lock().unwrap_or_else(|e| e.into_inner()) = Some(outbox.clone());
 
-        let reason = match run_once(&pipe_base, &gen, &outbox, tray_view.as_ref(), dark) {
+        let reason = match run_once(&pipe_base, &generation, &outbox, tray_view.as_ref(), dark) {
             Ok(()) => "managed Dock exited".to_string(),
             Err(e) => format!("managed Dock failed: {e}"),
         };
         outbox.request_quit();
         {
-            let mut slot = gen.outbox.lock().unwrap_or_else(|e| e.into_inner());
+            let mut slot = generation.outbox.lock().unwrap_or_else(|e| e.into_inner());
             if slot.as_ref().is_some_and(|o| Arc::ptr_eq(o, &outbox)) {
                 *slot = None;
             }
         }
         READY.store(false, Ordering::Relaxed);
         rf_win::trayhost::win::set_shell_bands_and_notify(Vec::new());
-        if gen.stop.load(Ordering::Relaxed) {
+        if generation.stop.load(Ordering::Relaxed) {
             return;
         }
         log::warn!("managed dock: {reason}");
@@ -698,7 +698,7 @@ fn supervise(
 
 fn run_once(
     pipe_base: &str,
-    gen: &Arc<Generation>,
+    generation: &Arc<Generation>,
     outbox: &Arc<Outbox>,
     tray_view: Option<&TrayView>,
     dark: bool,
@@ -744,11 +744,11 @@ fn run_once(
 
     let result = (|| -> Result<(), String> {
         let connect_deadline = Instant::now() + CONNECT_TIMEOUT;
-        h2d.accept_client(child_pid, child_raw, &gen.stop_event, connect_deadline)?;
-        d2h.accept_client(child_pid, child_raw, &gen.stop_event, connect_deadline)?;
+        h2d.accept_client(child_pid, child_raw, &generation.stop_event, connect_deadline)?;
+        d2h.accept_client(child_pid, child_raw, &generation.stop_event, connect_deadline)?;
 
         let hello_deadline = Instant::now() + HELLO_TIMEOUT;
-        match d2h.read_dock_msg(child_raw, &gen.stop_event, hello_deadline)? {
+        match d2h.read_dock_msg(child_raw, &generation.stop_event, hello_deadline)? {
             DockMsg::Hello { version, pid } => {
                 proto::check_version(version).map_err(|e| format!("hello version: {e}"))?;
                 if pid != child_pid {
@@ -769,8 +769,8 @@ fn run_once(
         outbox.set_windows(current_windows());
         outbox.mark_handshake_done();
 
-        let writer_stop = gen.stop.clone();
-        let writer_stop_ev = gen.stop_event.clone();
+        let writer_stop = generation.stop.clone();
+        let writer_stop_ev = generation.stop_event.clone();
         let writer_outbox = outbox.clone();
         let writer_child = child_raw.0 as isize;
         let writer_thread = std::thread::Builder::new()
@@ -795,7 +795,7 @@ fn run_once(
         let mut last_alive = Instant::now();
 
         let read_err = loop {
-            if gen.stop.load(Ordering::Relaxed) {
+            if generation.stop.load(Ordering::Relaxed) {
                 break None;
             }
             let deadline = if ready_seen {
@@ -810,7 +810,7 @@ fn run_once(
                     format!("managed Dock did not become ready within {} s", READY_TIMEOUT.as_secs())
                 });
             }
-            match d2h.read_dock_msg(child_raw, &gen.stop_event, deadline) {
+            match d2h.read_dock_msg(child_raw, &generation.stop_event, deadline) {
                 Ok(DockMsg::Ready { version }) => {
                     if let Err(e) = proto::check_version(version) {
                         break Some(format!("bad Ready version: {e}"));
@@ -818,7 +818,7 @@ fn run_once(
                     ready_seen = true;
                     last_alive = Instant::now();
                     log::info!("managed dock: ready");
-                    trigger_ready(gen);
+                    trigger_ready(generation);
                 }
                 Ok(DockMsg::Alive) => {
                     last_alive = Instant::now();
@@ -866,14 +866,14 @@ fn run_once(
                 }
                 Ok(DockMsg::Hello { .. }) => {}
                 Err(e) => {
-                    break if gen.stop.load(Ordering::Relaxed) { None } else { Some(e) };
+                    break if generation.stop.load(Ordering::Relaxed) { None } else { Some(e) };
                 }
             }
         };
 
         outbox.request_quit();
         // End/kill the child before joining the writer so a blocked WriteFile unblocks at once.
-        if gen.stop.load(Ordering::Relaxed) {
+        if generation.stop.load(Ordering::Relaxed) {
             wait_or_kill(&mut child, Duration::from_secs(2));
         } else {
             wait_or_kill(&mut child, Duration::from_millis(400));

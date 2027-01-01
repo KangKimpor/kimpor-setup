@@ -38,7 +38,7 @@ static SYS_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new
 /// Starts following the sound, network, and battery. Holds the island weakly and retires prior
 /// watchers when called again (e.g. after switching bar looks) (#25).
 pub fn start(right: Entity<RightIsland>, cx: &mut App) {
-    let gen = SYS_GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    let generation = SYS_GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
     let weak_poll = right.downgrade();
     let weak_ev = right.downgrade();
     let (tx, mut rx) = futures::channel::mpsc::unbounded::<Event>();
@@ -65,12 +65,12 @@ pub fn start(right: Entity<RightIsland>, cx: &mut App) {
         cx.spawn(async move |cx| {
             loop {
                 cx.background_executor().timer(std::time::Duration::from_secs(30)).await;
-                if SYS_GEN.load(std::sync::atomic::Ordering::Relaxed) != gen {
+                if SYS_GEN.load(std::sync::atomic::Ordering::Relaxed) != generation {
                     break;
                 }
                 let now = cx.background_executor().spawn(async { rf_win::sysstatus::power::read() }).await;
                 let keep = cx.update(|cx| {
-                    if SYS_GEN.load(std::sync::atomic::Ordering::Relaxed) != gen {
+                    if SYS_GEN.load(std::sync::atomic::Ordering::Relaxed) != generation {
                         return false;
                     }
                     let Some(right) = weak_poll.upgrade() else {
@@ -92,11 +92,11 @@ pub fn start(right: Entity<RightIsland>, cx: &mut App) {
     }
     cx.spawn(async move |cx| {
         while let Some(ev) = rx.next().await {
-            if SYS_GEN.load(std::sync::atomic::Ordering::Relaxed) != gen {
+            if SYS_GEN.load(std::sync::atomic::Ordering::Relaxed) != generation {
                 break;
             }
             let keep = cx.update(|cx| {
-                if SYS_GEN.load(std::sync::atomic::Ordering::Relaxed) != gen {
+                if SYS_GEN.load(std::sync::atomic::Ordering::Relaxed) != generation {
                     return false;
                 }
                 let Some(right) = weak_ev.upgrade() else {

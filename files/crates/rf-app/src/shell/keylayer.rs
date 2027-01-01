@@ -521,7 +521,8 @@ fn open_standalone_sys_menu(cx: &mut App) -> bool {
         ..Default::default()
     };
     let dark = cx.try_global::<crate::dock::look::Env>().is_some_and(|e| e.dark);
-    cx.open_window(options, |_, cx| cx.new(|_| StandaloneSysMenu { dark })).is_ok()
+    cx.open_window(options, |_, cx| cx.new(|_| StandaloneSysMenu { dark })).detach();
+    true
 }
 
 struct StandaloneSysMenu {

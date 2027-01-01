@@ -103,7 +103,7 @@ pub fn start(cx: &mut App) {
     cx.spawn(async move |cx| {
         use futures::StreamExt as _;
         while wa_rx.next().await.is_some() {
-            let _ = cx.update(sync_work_area);
+            let _ = cx.update(|cx| sync_work_area(cx));
         }
     })
     .detach();
