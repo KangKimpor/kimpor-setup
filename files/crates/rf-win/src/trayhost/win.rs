@@ -471,49 +471,6 @@ impl DeferredQueue {
     }
 }
 
-#[cfg(test)]
-mod deferred_send_tests {
-    use super::*;
-
-    #[test]
-    fn copydata_bytes_are_copied_safely_and_ordered() {
-        let payload = vec![1u8, 2, 3, 4];
-        let cds = COPYDATASTRUCT { dwData: 42, cbData: payload.len() as u32, lpData: payload.as_ptr() as *mut c_void };
-        let captured = DeferredSend::capture(0x100, Raw { msg: WM_COPYDATA, wparam: 0x200, lparam: &cds as *const _ as isize }, 500).unwrap();
-        assert_eq!(captured.copydata, Some((42, vec![1, 2, 3, 4])));
-        assert_eq!(captured.timeout_ms, 500);
-        assert_eq!(captured.sender_hwnd, 0x200);
-
-        let empty = COPYDATASTRUCT { dwData: 1, cbData: 0, lpData: std::ptr::null_mut() };
-        assert_eq!(copy_copydata_bytes(&empty), Some(Vec::new()));
-        let too_big = COPYDATASTRUCT { dwData: 1, cbData: (MAX_DEFERRED_COPYDATA_BYTES + 1) as u32, lpData: payload.as_ptr() as *mut c_void };
-        assert_eq!(copy_copydata_bytes(&too_big), None);
-    }
-
-    #[test]
-    fn stopping_the_queue_discards_waiting_messages() {
-        fn noop(_job: DeferredSend) {}
-        let q = DeferredQueue::new(noop);
-        // Reserve and stop before pushing: waiting messages are discarded and never delivered.
-        assert!(q.reserve(0x10));
-        assert!(q.has_waiting_for(0x10));
-        q.stop();
-        assert!(!q.has_waiting_for(0x10));
-        assert!(!q.reserve(0x10));
-        q.push_all(vec![DeferredSend {
-            target: 1,
-            sender_hwnd: 0x10,
-            msg: WM_COPYDATA,
-            wparam: 0x10,
-            lparam: 0,
-            copydata: Some((1, vec![9, 9])),
-            copied_icons: Vec::new(),
-            timeout_ms: 100,
-        }]);
-        assert_eq!(q.state.lock().discarded, 1);
-    }
-}
-
 // ---------------------------------------------------------------- the owner of an icon
 
 pub struct Win32Owners;
@@ -1422,6 +1379,49 @@ fn ready_explorer_tray(core: &Core) -> Option<isize> {
     prop.push(0);
     let has_taskband = unsafe { !GetPropW(hwnd_of(hwnd), PCWSTR(prop.as_ptr())).0.is_null() };
     has_taskband.then_some(hwnd)
+}
+
+#[cfg(test)]
+mod deferred_send_tests {
+    use super::*;
+
+    #[test]
+    fn copydata_bytes_are_copied_safely_and_ordered() {
+        let payload = vec![1u8, 2, 3, 4];
+        let cds = COPYDATASTRUCT { dwData: 42, cbData: payload.len() as u32, lpData: payload.as_ptr() as *mut c_void };
+        let captured = DeferredSend::capture(0x100, Raw { msg: WM_COPYDATA, wparam: 0x200, lparam: &cds as *const _ as isize }, 500).unwrap();
+        assert_eq!(captured.copydata, Some((42, vec![1, 2, 3, 4])));
+        assert_eq!(captured.timeout_ms, 500);
+        assert_eq!(captured.sender_hwnd, 0x200);
+
+        let empty = COPYDATASTRUCT { dwData: 1, cbData: 0, lpData: std::ptr::null_mut() };
+        assert_eq!(copy_copydata_bytes(&empty), Some(Vec::new()));
+        let too_big = COPYDATASTRUCT { dwData: 1, cbData: (MAX_DEFERRED_COPYDATA_BYTES + 1) as u32, lpData: payload.as_ptr() as *mut c_void };
+        assert_eq!(copy_copydata_bytes(&too_big), None);
+    }
+
+    #[test]
+    fn stopping_the_queue_discards_waiting_messages() {
+        fn noop(_job: DeferredSend) {}
+        let q = DeferredQueue::new(noop);
+        // Reserve and stop before pushing: waiting messages are discarded and never delivered.
+        assert!(q.reserve(0x10));
+        assert!(q.has_waiting_for(0x10));
+        q.stop();
+        assert!(!q.has_waiting_for(0x10));
+        assert!(!q.reserve(0x10));
+        q.push_all(vec![DeferredSend {
+            target: 1,
+            sender_hwnd: 0x10,
+            msg: WM_COPYDATA,
+            wparam: 0x10,
+            lparam: 0,
+            copydata: Some((1, vec![9, 9])),
+            copied_icons: Vec::new(),
+            timeout_ms: 100,
+        }]);
+        assert_eq!(q.state.lock().discarded, 1);
+    }
 }
 
 #[cfg(test)]

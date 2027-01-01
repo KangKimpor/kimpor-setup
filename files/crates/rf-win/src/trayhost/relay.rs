@@ -424,6 +424,9 @@ mod tests {
         let sender = std::sync::Arc::new(OrderSender { waiting: Mutex::new(HashSet::new()), log: Mutex::new(Vec::new()), discarded: Mutex::new(0) });
         let finder = FakeFinder { windows: Arc::new(PMutex::new(vec![win(200, 1234, Some("explorer.exe"))])), lookups: Arc::new(AtomicUsize::new(0)) };
         let r = RelayCore::new(finder, SharedSender(sender.clone()), me());
+        // Resolve the initial target once so the discard check below measures `invalidate()` alone.
+        assert_eq!(r.target(), Some(200));
+        *sender.discarded.lock() = 0;
         // First message (Add) arrives while a WaitScope is active -> waits.
         {
             let _nested = WaitScope::enter();
