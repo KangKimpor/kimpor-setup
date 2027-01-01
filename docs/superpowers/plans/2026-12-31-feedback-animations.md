@@ -21,5 +21,14 @@
 On Linux (the upstream code has a Linux version; four small fill-ins outside the project made this one build): the interface tests, and the
 real window for tabs in the row and in the column, Details, icon view, presses in light and dark, and animations off.
 
-Still to try on Windows: Escape while a tab is dragged, a tab dragged into another window, the pill under the pointer beside the gap, the
-Columns view, the Explorer look, right-to-left, and how smooth it is on a real graphics card.
+## Tried on Windows on 2027-01-01
+
+With the real pointer: tabs in the row, the column and right-to-left, Escape during a drag, leaving the row, a tab dragged into another
+window (shown there, Escape, dropped), and the tab under the pointer beside its gap. Columns, Icons and Details when files come, go and
+change their names, and the same with animations off.
+
+- The path tip after a drop is no fault: a tab gives way once the pointer is past the middle of its neighbour, so after a drop short of
+  that the pointer rests on the neighbour, whose tip comes as always.
+- Found and fixed, in 0.3.0 too: after a drop the tab that came to stand where the drag began looked hovered until the pointer moved.
+
+Not tried: the Explorer look (no switch for it in Settings).

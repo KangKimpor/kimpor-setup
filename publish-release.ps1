@@ -28,11 +28,13 @@ if ([DateTimeOffset]::FromUnixTimeSeconds([long]$commit) -gt [DateTimeOffset](Ge
 }
 
 $list = Join-Path $PSScriptRoot 'target\bundle\latest.json'
-[ordered]@{
+$feed = [ordered]@{
     version = $version
     sha256  = (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash.ToLowerInvariant()
     size    = (Get-Item -LiteralPath $exe).Length
-} | ConvertTo-Json | Set-Content -LiteralPath $list -Encoding utf8NoBOM
+} | ConvertTo-Json
+# (not Set-Content: the PowerShell that comes with Windows has no UTF-8 without a mark at the start)
+[IO.File]::WriteAllText($list, $feed)
 Get-Content -LiteralPath $list
 if ($DryRun) { return }
 

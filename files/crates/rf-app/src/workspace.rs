@@ -7006,6 +7006,8 @@ impl Workspace {
             // (one closed shape over glass too: a selected tab open at its bottom looked cut off where nothing under the strip
             // continued it, the owner, 2026-12-25, as issue 168 said of the plain one)
             let tab_h = if finder_tabs { FINDER_TAB_H } else { 28. };
+            let strip_bottom = px((row_h - (tab_h + 2.)).max(0.));
+            let reach_strip = reach_top && strip_bottom > px(0.);
             let drag = TabDrag {
                 ix: i,
                 title: shown.clone(),
@@ -7088,7 +7090,9 @@ impl Workspace {
                             .text_color(p.text_secondary)
                             // the reach strip above the tab shares this group so hovering the top edge fills the tab too (issue 4216)
                             .hover(|s| s.bg(tab_paint.hover_bg))
-                            .group_hover("tab", |s| s.bg(tab_paint.hover_bg))
+                            // (only with that strip there: without a group around the tab its last known hover counts, which a drag
+                            // does not keep up to date, and the tab that came to stand in its place looked hovered)
+                            .when(reach_strip, |d| d.group_hover("tab", |s| s.bg(tab_paint.hover_bg)))
                     })
                     // rendered inside the tab rather than as a sibling so scroll_to_item and tab_widths keep a 1:1 index
                     .when_some(tab_paint.divider, |d, (thickness, color)| {
@@ -7270,8 +7274,7 @@ impl Workspace {
             };
             // (the strip above the tab: a press there is a press on the tab; the tab's own presses never reach it, it stops them or
             // they are below the strip's line)
-            let strip_bottom = px((row_h - (tab_h + 2.)).max(0.));
-            tabs = if reach_top && strip_bottom > px(0.) {
+            tabs = if reach_strip {
                 tabs.child(
                     v_flex()
                         .id(("tab-reach", i))
