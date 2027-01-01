@@ -31,6 +31,8 @@ static THEME_DARK: Mutex<Option<bool>> = Mutex::new(None);
 static LAST_RECTS: Mutex<Vec<IconRectMsg>> = Mutex::new(Vec::new());
 static LAST_BANDS: Mutex<Vec<BandMsg>> = Mutex::new(Vec::new());
 static KEY_QUEUE: Mutex<Vec<KeyAction>> = Mutex::new(Vec::new());
+static LAST_ALIVE: Mutex<Option<Instant>> = Mutex::new(None);
+const ALIVE_INTERVAL: Duration = Duration::from_secs(2);
 
 /// True when running under the Kimpor's Files shell host (`--managed <pipe>`).
 pub fn active() -> bool {
@@ -145,7 +147,22 @@ fn send(msg: DockMsg) {
 }
 
 pub fn send_ready() {
+    *LAST_ALIVE.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
     send(DockMsg::Ready { version: PROTOCOL_VERSION });
+}
+
+/// Called from the Dock's interface thread loop so the shell host knows the UI thread is responsive.
+pub fn beat() {
+    if !active() {
+        return;
+    }
+    let now = Instant::now();
+    let mut last = LAST_ALIVE.lock().unwrap_or_else(|e| e.into_inner());
+    if last.is_none_or(|t| now.saturating_duration_since(t) >= ALIVE_INTERVAL) {
+        *last = Some(now);
+        drop(last);
+        send(DockMsg::Alive);
+    }
 }
 
 pub fn send_icon_click(id: u64, kind: TrayClickKind, x: i32, y: i32) {

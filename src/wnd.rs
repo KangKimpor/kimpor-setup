@@ -5,7 +5,7 @@
 
 use std::cell::RefCell;
 use std::collections::VecDeque;
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 use std::sync::atomic::{AtomicIsize, AtomicU32, Ordering::Relaxed};
 use windows::core::{w, Result, PCWSTR};
 use windows::Win32::Foundation::*;
@@ -116,8 +116,9 @@ static MAIN: AtomicIsize = AtomicIsize::new(0);
 static SHELL_MSG: AtomicU32 = AtomicU32::new(0);
 static TASKBAR_MSG: AtomicU32 = AtomicU32::new(0);
 
+static QUEUE: Mutex<VecDeque<Event>> = Mutex::new(VecDeque::new());
+
 thread_local! {
-    static QUEUE: RefCell<VecDeque<Event>> = const { RefCell::new(VecDeque::new()) };
     static TRACKING: RefCell<Vec<isize>> = const { RefCell::new(Vec::new()) };
 }
 
@@ -177,19 +178,18 @@ pub fn main_title() -> PCWSTR {
 }
 
 pub fn push(e: Event) {
-    QUEUE.with_borrow_mut(|q| {
-        // Fold bursts of mouse moves into the latest one.
-        if let (Event::Move(a, ..), Some(Event::Move(b, ..))) = (&e, q.back()) {
-            if a == b {
-                q.pop_back();
-            }
+    let mut q = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+    // Fold bursts of mouse moves into the latest one.
+    if let (Event::Move(a, ..), Some(Event::Move(b, ..))) = (&e, q.back()) {
+        if a == b {
+            q.pop_back();
         }
-        q.push_back(e);
-    });
+    }
+    q.push_back(e);
 }
 
 pub fn pop() -> Option<Event> {
-    QUEUE.with_borrow_mut(|q| q.pop_front())
+    QUEUE.lock().unwrap_or_else(|e| e.into_inner()).pop_front()
 }
 
 /// Wakes the main loop from any thread.
@@ -499,5 +499,16 @@ mod tests {
             window_names(Some(r"C:\tmp\test-dock"), Some("CustomClass"), Some("CustomTitle")),
             ("CustomClass".into(), "CustomTitle".into())
         );
+    }
+
+    #[test]
+    fn events_pushed_from_another_thread_reach_the_main_loop() {
+        while pop().is_some() {}
+        std::thread::spawn(|| {
+            push(Event::SettingsChanged);
+        })
+        .join()
+        .unwrap();
+        assert_eq!(pop(), Some(Event::SettingsChanged));
     }
 }

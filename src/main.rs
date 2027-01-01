@@ -134,16 +134,40 @@ fn check_autostart_handoff() -> bool {
         apps::files_support::AutostartAction::Exit => true,
         apps::files_support::AutostartAction::StartFilesDock => {
             if let Some(files_exe) = apps::files() {
-                let _ = std::process::Command::new(files_exe)
+                match std::process::Command::new(&files_exe)
                     .arg("--dock")
                     .stdin(std::process::Stdio::null())
                     .stdout(std::process::Stdio::null())
                     .stderr(std::process::Stdio::null())
-                    .spawn();
-                true
+                    .spawn()
+                {
+                    Ok(_) => true,
+                    Err(e) => {
+                        log_autostart_fallback(&format!(
+                            "could not start Kimpor's Files ({}): {e}; starting macOS Dock instead",
+                            files_exe.display()
+                        ));
+                        false
+                    }
+                }
             } else {
+                log_autostart_fallback("Kimpor's Files executable not found; starting macOS Dock instead");
                 false
             }
+        }
+    }
+}
+
+fn log_autostart_fallback(msg: &str) {
+    let dir = std::env::var_os("KIMPOR_CONFIG_DIR")
+        .filter(|v| !v.is_empty())
+        .map(std::path::PathBuf::from)
+        .or_else(|| std::env::var_os("APPDATA").map(|d| std::path::PathBuf::from(d).join("KimporsDock")));
+    if let Some(dir) = dir {
+        let _ = std::fs::create_dir_all(&dir);
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("autostart.log")) {
+            use std::io::Write;
+            let _ = writeln!(f, "{msg}");
         }
     }
 }
@@ -193,6 +217,7 @@ fn main_loop() -> windows::core::Result<()> {
         for action in managed::pop_key_actions() {
             app.handle_managed_key(action);
         }
+        managed::beat();
         let now = Instant::now();
         // After a pause, start with one nominal frame rather than a leap.
         let dt = if animating { (now - last).as_secs_f32().min(0.05) } else { 1.0 / 120.0 };

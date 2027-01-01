@@ -179,6 +179,20 @@ pub enum DockMsg {
     IconRects { rects: Vec<IconRectMsg> },
     Bands { bands: Vec<BandMsg> },
     OpenFiles { uri: String },
+    /// Periodic life sign sent from the managed Dock's interface thread.
+    Alive,
+}
+
+/// Cuts `s` to at most `max_bytes` bytes without splitting a UTF-8 character.
+pub fn truncate_utf8(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
 }
 
 // ---------------------------------------------------------------- encoding helpers
@@ -211,10 +225,19 @@ impl Writer {
         self.0.extend_from_slice(&v.to_le_bytes());
     }
     fn str(&mut self, s: &str) {
+        let cut = truncate_utf8(s, MAX_STR_LEN);
+        let b = cut.as_bytes();
+        self.u32(b.len() as u32);
+        self.0.extend_from_slice(b);
+    }
+    fn str_exact(&mut self, s: &str) -> Result<(), ProtoError> {
         let b = s.as_bytes();
-        let n = b.len().min(MAX_STR_LEN);
-        self.u32(n as u32);
-        self.0.extend_from_slice(&b[..n]);
+        if b.len() > MAX_STR_LEN {
+            return Err(ProtoError::TooManyItems { what: "action string bytes", count: b.len() });
+        }
+        self.u32(b.len() as u32);
+        self.0.extend_from_slice(b);
+        Ok(())
     }
     fn pixels(&mut self, b: &[u8]) -> Result<(), ProtoError> {
         if b.len() > MAX_PIXELS_LEN {
@@ -531,9 +554,10 @@ impl DockMsg {
             }
             DockMsg::OpenFiles { uri } => {
                 let mut w = Writer::new(6);
-                w.str(uri);
+                w.str_exact(uri)?;
                 w.finish()
             }
+            DockMsg::Alive => Writer::new(7).finish(),
         }
     }
 
@@ -596,6 +620,7 @@ impl DockMsg {
                 DockMsg::Bands { bands }
             }
             6 => DockMsg::OpenFiles { uri: r.str()? },
+            7 => DockMsg::Alive,
             other => return Err(ProtoError::UnknownTag(other)),
         };
         r.finish()?;
@@ -727,6 +752,7 @@ mod tests {
                 ],
             },
             DockMsg::OpenFiles { uri: "shell:MyComputerFolder".into() },
+            DockMsg::Alive,
         ];
         let mut wire = Vec::new();
         for msg in &messages {
@@ -754,5 +780,20 @@ mod tests {
         assert!(matches!(read_frame(&mut io::Cursor::new(huge)), Err(ProtoError::FrameTooLarge(_))));
         assert!(matches!(read_frame(&mut io::Cursor::new(vec![0, 0, 0, 0])), Err(ProtoError::EmptyFrame)));
         assert!(matches!(read_frame(&mut io::Cursor::new(vec![5, 0, 0, 0, 1, 2])), Err(ProtoError::UnexpectedEof)));
+    }
+
+    #[test]
+    fn utf8_truncation_respects_char_boundaries_and_long_actions_are_refused() {
+        let emoji = "a😀b"; // 1 + 4 + 1 bytes
+        assert_eq!(truncate_utf8(emoji, 1), "a");
+        assert_eq!(truncate_utf8(emoji, 2), "a");
+        assert_eq!(truncate_utf8(emoji, 4), "a");
+        assert_eq!(truncate_utf8(emoji, 5), "a😀");
+        assert_eq!(truncate_utf8(emoji, 6), emoji);
+        let too_long = "x".repeat(MAX_STR_LEN + 1);
+        assert!(matches!(
+            DockMsg::OpenFiles { uri: too_long }.encode(),
+            Err(ProtoError::TooManyItems { .. })
+        ));
     }
 }
