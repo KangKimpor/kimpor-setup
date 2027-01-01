@@ -194,8 +194,9 @@ fn fact(label: &'static str, value: impl Into<SharedString>, p: &Palette) -> Div
 }
 
 fn button(id: impl Into<ElementId>, label: &'static str, glyph: L, p: &Palette) -> Stateful<Div> {
+    let r = if crate::settings::windows_file_explorer_theme() { theme::explorer_radius() } else { theme::RADIUS_SM };
     h_flex().id(id).role(Role::Button).aria_label(label).gap_1().h(px(25.)).px_2().items_center()
-        .rounded(theme::RADIUS_SM).border_1().border_color(p.border).text_xs().cursor_pointer()
+        .rounded(r).border_1().border_color(p.border).text_xs().cursor_pointer()
         .hover(|style| style.bg(p.hover)).active(|style| style.bg(p.pressed))
         .child(Icon::new(glyph).size(icon::XS)).child(label)
 }
@@ -295,11 +296,12 @@ impl Render for DetailsPane {
             (t!("Değiştirilme tarihi"), facts.map_or(entry.modified_ms, |facts| facts.modified)),
             (t!("Erişim tarihi"), facts.map_or(0, |facts| facts.accessed)),
         ];
+        let badge_r = if crate::settings::windows_file_explorer_theme() { theme::explorer_radius() } else { theme::RADIUS_SM };
         let attr_badges = [
             (attr::READONLY, t!("Salt okunur")), (attr::HIDDEN, t!("Gizli")),
             (attr::SYSTEM, t!("Sistem")), (attr::ARCHIVE, t!("Arşiv")),
-        ].into_iter().filter(|(mask, _)| attrs & mask != 0).map(|(_, label)| {
-            div().px_2().py_0p5().rounded(theme::RADIUS_SM).bg(p.selection).text_xs().child(label)
+        ].into_iter().filter(|(mask, _)| attrs & mask != 0).map(move |(_, label)| {
+            div().px_2().py_0p5().rounded(badge_r).bg(p.selection).text_xs().child(label)
         });
         let contents = facts.and_then(|facts| facts.contents);
         let mut actions = h_flex().flex_wrap().gap_1();

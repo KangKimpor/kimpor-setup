@@ -9918,7 +9918,7 @@ impl Workspace {
                             } else {
                                 crate::toolbar_layout::Look::Icon
                             };
-                            let details = self.picker.is_none().then(|| toggle("cb-details", L::Info, t!("Ayrıntılar bölmesi  (Alt+Shift+P)"), self.details_open, true,
+                            let details = self.picker.is_none().then(|| toggle("cb-details", L::Info, if windows_theme { t!("Ayrıntılar") } else { t!("Ayrıntılar bölmesi  (Alt+Shift+P)") }, self.details_open, true,
                                 details_look, cx, Self::toggle_details_pane));
                             h_flex().gap_0p5().child(sep()).children(preview).children(details).into_any_element()
                         }),
@@ -15974,7 +15974,7 @@ impl Render for Workspace {
                 if finder_chrome {
                     if self.tabs_vertical { finder::TOOLBAR } else { finder::TAB_BAR + finder::TOOLBAR }
                 } else {
-                    theme::titlebar_h() + px(if windows_theme { 60. } else { theme::address_row_h(false) - 4. })
+                    theme::titlebar_h() + px(theme::address_row_h(windows_theme) - if windows_theme { 0. } else { 4. })
                 },
                 cx,
             ))

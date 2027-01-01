@@ -12237,7 +12237,7 @@ impl FolderView {
             .child(
                 col("h-name", t!("Ad"), SortKey::Name, self.name_fixed(cx).map(px), false, cx)
                     .when(self.name_fixed(cx).is_none(), |d| d.min_w(px(180.)))
-                    .when(cx.global::<crate::settings::Settings>().windows_file_explorer_theme, |d| d.pl(px(38.)))
+                    .when(cx.global::<crate::settings::Settings>().windows_file_explorer_theme, |d| d.pl(px(44.)))
                     .when(finder, |d| d.pl(px(20. + 9.)))
                     .relative()
                     .when(filters, |d| d.child(self.column_filter_button(ColFilterKind::Name, p, cx)))
@@ -12694,7 +12694,8 @@ impl FolderView {
             };
             // Folder sizes: every visible one with Settings → "Calculate folder sizes", otherwise
             // only those clicked ("Boyutu hesapla"); measured in the background.
-            let dir_path = (show_size && measurable && self.entries[ei as usize].is_dir()).then(|| self.path_of(ei)).flatten();
+            let is_this_pc = self.location().is_this_pc();
+            let dir_path = (show_size && measurable && !is_this_pc && self.entries[ei as usize].is_dir()).then(|| self.path_of(ei)).flatten();
             let dir_size: Option<String> = dir_path.clone().and_then(|p| {
                 if folder_sizes {
                     self.folder_size(p, cx).shown(on_disk, size_step)
@@ -12714,7 +12715,17 @@ impl FolderView {
             // (hidden, a cloud file not on this PC, or cut: issue 201)
             let dim = e.is_hidden() || e.is_cloud_placeholder() || (crate::cut_marks::any() && self.path_of(ei).is_some_and(|p| crate::cut_marks::is_cut(&p)));
             let name: SharedString = crate::rtl::display_text(&self.row_label(e, ext, renamed.as_ref())).into();
-            let picture = row_icons.render(&self.images, self.parent_of(ei), e, Some(ei as usize), cx);
+            let shell_drive_icon = (!finder && is_this_pc)
+                .then(|| {
+                    let parsing = self.shell_items.get(ei as usize)?.parsing.clone();
+                    let side = f32::from(row_icons.side) as u32;
+                    self.images.update(cx, |images, cx| images.shell_icon_ui(&parsing, side, cx))
+                })
+                .flatten();
+            let picture = match shell_drive_icon {
+                Some(im) => img(im).size(row_icons.side).flex_shrink_0().into_any_element(),
+                None => row_icons.render(&self.images, self.parent_of(ei), e, Some(ei as usize), cx),
+            };
             let overlay = self.overlay_of(ei, row_icons.side, cx);
             let e = &self.entries[ei as usize];
             let git_state = self.git.as_ref().and_then(|g| rf_win::git::state_for_child(g, self.parent_of(ei)?, &e.name));
