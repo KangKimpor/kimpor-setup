@@ -6908,7 +6908,7 @@ impl Workspace {
             let named_pin = pinned && custom.is_some();
             let title = custom.clone().unwrap_or(title);
             let tab_dir = location.path().map(Path::to_path_buf);
-            let shell_tab_icon = if finder_tabs { None } else { self.tab_folder_icon(&location, windows_icons, cx) };
+            let shell_tab_icon = if finder_tabs { None } else if windows_theme && matches!(&location, Location::Home) { self.images.update(cx, |images, cx| images.shell_icon_ui("::{f874310e-b6b7-47dc-bc84-b9e6b38f5903}", 16, cx)) } else { self.tab_folder_icon(&location, windows_icons, cx) };
             let windows_home_tab = windows_icons && matches!(&location, Location::Home);
             let term_dir = (tab_terminal && !windows_theme).then(|| tab_terminal_dir(&location)).flatten().filter(|_| !pinned);
             // A path on a tab is shortened from the front by hand (issue 3323): the text layout only cuts at the end, which hid
@@ -9327,7 +9327,7 @@ impl Workspace {
                             ),
                     )
                     .child(self.nav_button("up", L::ArrowUp, nav_px, can_up, p, cx, |this, window, cx| this.nav_history(window, cx, |v, cx| v.up(cx))))
-                    .child(self.nav_button("refresh", L::RotateCw, nav_px, true, p, cx, |this, _, cx| this.with_tab(cx, |v, cx| v.refresh(cx)))),
+                    .child(self.nav_button("refresh", L::RotateCw, nav_px, true, p, cx, |this, _, cx| { this.sidebar_overlays_asked.clear(); this.with_tab(cx, |v, cx| v.refresh(cx)); })),
             )
             .child(
                 h_flex()
@@ -9572,6 +9572,8 @@ impl Workspace {
                         .id(id)
                         .role(Role::Button)
                         .aria_label(name)
+                        .aria_selected(selected)
+                        .when(selected, |d| d.bg(p.hover))
                         .h(px(43.))
                         .w(px(89.))
                         .mr(px(10.))
@@ -10396,7 +10398,10 @@ impl Workspace {
                     if matches!(loc, Location::Path(_) | Location::Search { .. } | Location::Shell { .. }) || loc.is_this_pc() {
                         Icon::new(L::Monitor).size(px(16.)).text_color(p.text_secondary).into_any_element()
                     } else {
-                        crate::icons::windows_home_icon(icon::SM)
+                        self.images
+                            .update(cx, |images, cx| images.shell_icon_ui("::{f874310e-b6b7-47dc-bc84-b9e6b38f5903}", 16, cx))
+                            .map(|im| img(im).size(icon::SM).into_any_element())
+                            .unwrap_or_else(|| crate::icons::windows_home_icon(icon::SM))
                     }
                 } else {
                     Icon::new(L::House).size(icon::SM).text_color(p.text_secondary).into_any_element()
@@ -11321,6 +11326,7 @@ impl Workspace {
                     self.sidebar_overlays_asked.insert(p.clone());
                 }
                 cx.spawn(async move |this, cx| {
+                    let asked = todo.clone();
                     let found = cx
                         .background_spawn(async move {
                             let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -11339,14 +11345,22 @@ impl Workspace {
                             out
                         })
                         .await;
-                    if !found.is_empty() {
-                        let _ = this.update(cx, |ws, cx| {
-                            for (path, idx) in found {
-                                ws.sidebar_overlays.insert(path, idx);
+                    let _ = this.update(cx, |ws, cx| {
+                        let mut changed = false;
+                        for path in &asked {
+                            if !found.iter().any(|(p, _)| p == path) && ws.sidebar_overlays.remove(path).is_some() {
+                                changed = true;
                             }
+                        }
+                        for (path, idx) in found {
+                            if ws.sidebar_overlays.insert(path, idx) != Some(idx) {
+                                changed = true;
+                            }
+                        }
+                        if changed {
                             cx.notify();
-                        });
-                    }
+                        }
+                    });
                 })
                 .detach();
             }
