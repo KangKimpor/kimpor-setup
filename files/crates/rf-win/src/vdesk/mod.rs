@@ -104,7 +104,7 @@ pub struct VdeskCore<O: WindowOps> {
     pub unresolved: HashMap<isize, (u32, Instant)>,
     /// Last pictures captured just before hiding (memory only, max 40).
     pub pictures: PictureStore,
-    /// Set once a capture helper times out; no new captures run until cleared.
+    /// Set once a capture ran out of time; no other runs until that one has come back (`WindowOps::capture_free`).
     capture_stuck: bool,
 }
 
@@ -365,6 +365,8 @@ impl<O: WindowOps> VdeskCore<O> {
     /// Captures last pictures of `hwnds` (MRU first) within one shared 80 ms budget before hiding.
     /// Never blocks a switch if the budget runs out or a helper hangs.
     fn capture_before_hide(&mut self, from_desktop: u64, hwnds: &[isize]) {
+        // (a window that was only slow once must not end the pictures for the whole session)
+        self.capture_stuck &= !self.ops.capture_free();
         if hwnds.is_empty() || self.capture_stuck || self.stop_flag.load(Ordering::Acquire) {
             return;
         }
@@ -1205,6 +1207,8 @@ mod tests {
         cap_delay_ms: u64,
         /// Window whose capture times out (marks capture helper stuck).
         cap_timeout: HashSet<isize>,
+        /// The capture that timed out has come back.
+        cap_free: bool,
         /// Window that gets hidden while its capture is finishing (must be discarded).
         cap_hide_during: HashSet<isize>,
         foreground: isize,
@@ -1241,6 +1245,7 @@ mod tests {
         fn last_enabled_popup(&self, h: isize) -> isize { h }
         fn is_foreground(&self, h: isize) -> bool { self.0.borrow().foreground == h }
         fn is_hung(&self, h: isize) -> bool { self.0.borrow().hung_app.contains(&h) }
+        fn capture_free(&self) -> bool { self.0.borrow().cap_free }
         fn capture_picture(&mut self, h: isize, budget: Duration) -> CaptureOutcome {
             let mut w = self.0.borrow_mut();
             w.calls.push(format!("cap:{h}"));
@@ -1578,6 +1583,12 @@ mod tests {
         core.switch_to(1);
         core.switch_to(d2);
         assert!(w.borrow().calls.iter().all(|c| !c.starts_with("cap:")), "no captures while stuck");
+        // The slow window answered at last: pictures are taken again.
+        w.borrow_mut().cap_free = true;
+        w.borrow_mut().cap_timeout.clear();
+        core.switch_to(1);
+        core.switch_to(d2);
+        assert!(w.borrow().calls.iter().any(|c| c.starts_with("cap:")), "captures again once the slow one came back");
         // Stop/restore completes cleanly and clears pictures.
         core.restore_all();
         assert!(core.pictures.is_empty());

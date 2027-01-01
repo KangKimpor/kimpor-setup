@@ -116,6 +116,16 @@ pub fn shrink_bgra(src: &[u8], w: u32, h: u32, max_w: u32) -> (u32, u32, Vec<u8>
     (nw, nh, out)
 }
 
+/// The part of a `w` wide BGRA picture inside `cut` (left, top, right, bottom; within the picture), without its frame around it.
+fn cropped(src: &[u8], w: usize, cut: (usize, usize, usize, usize)) -> Vec<u8> {
+    let (l, t, r, b) = cut;
+    let mut out = Vec::with_capacity((r - l) * (b - t) * 4);
+    for y in t..b {
+        out.extend_from_slice(&src[(y * w + l) * 4..(y * w + r) * 4]);
+    }
+    out
+}
+
 /// Helper flag ensuring at most one stuck `PrintWindow` thread exists at a time.
 static HELPER_STUCK: AtomicBool = AtomicBool::new(false);
 
@@ -159,6 +169,7 @@ pub fn capture_bounded(hwnd: isize, budget: Duration) -> CaptureOutcome {
 /// Never logs window titles, paths, or pixel contents.
 fn capture_win32(hwnd: isize) -> Option<KeptPicture> {
     use windows::Win32::Foundation::{HWND, RECT};
+    use windows::Win32::Graphics::Dwm::{DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute};
     use windows::Win32::Graphics::Gdi::{
         BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleBitmap, CreateCompatibleDC, DIB_RGB_COLORS,
         DeleteDC, DeleteObject, GetDIBits, GetWindowDC, ReleaseDC, SelectObject,
@@ -230,6 +241,17 @@ fn capture_win32(hwnd: isize) -> Option<KeptPicture> {
         if !has_content {
             return None;
         }
+        // (a window's rectangle has an invisible border to drag it by, which is black in the picture)
+        let mut seen = RECT::default();
+        let visible = DwmGetWindowAttribute(h, DWMWA_EXTENDED_FRAME_BOUNDS, std::ptr::from_mut(&mut seen).cast(), size_of::<RECT>() as u32).is_ok();
+        let (l, t) = ((seen.left - r.left).max(0), (seen.top - r.top).max(0));
+        let (rt, b) = ((seen.right - r.left).min(w), (seen.bottom - r.top).min(ht));
+        let (w, ht) = if visible && rt > l && b > t {
+            raw = cropped(&raw, w as usize, (l as usize, t as usize, rt as usize, b as usize));
+            (rt - l, b - t)
+        } else {
+            (w, ht)
+        };
         let (sw, sh, bgra) = shrink_bgra(&raw, w as u32, ht as u32, MAX_WIDTH);
         if sw == 0 || sh == 0 {
             return None;
@@ -257,6 +279,14 @@ mod tests {
         let (w2, h2, out2) = shrink_bgra(&small, 320, 200, MAX_WIDTH);
         assert_eq!((w2, h2), (320, 200));
         assert_eq!(out2.len(), 320 * 200 * 4);
+    }
+
+    #[test]
+    fn the_invisible_border_is_cut_off() {
+        // 4 x 3, each pixel its own number; the border is one pixel left, right and below
+        let src: Vec<u8> = (0..12u8).flat_map(|n| [n; 4]).collect();
+        let want: Vec<u8> = [1u8, 2, 5, 6].into_iter().flat_map(|n| [n; 4]).collect();
+        assert_eq!(cropped(&src, 4, (1, 0, 3, 2)), want);
     }
 
     #[test]

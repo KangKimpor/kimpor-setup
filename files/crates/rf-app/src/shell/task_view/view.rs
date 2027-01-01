@@ -90,7 +90,7 @@ pub struct TaskView {
     window_desktops: HashMap<isize, Option<u64>>,
     hidden_hwnds: HashSet<isize>,
     mru: HashMap<u64, Vec<isize>>,
-    kept_pictures: HashMap<isize, Arc<RenderImage>>,
+    kept_pictures: HashMap<isize, DrawnPicture>,
     layout: MonitorLayout,
     thumbs: Option<ThumbSet<Dwm>>,
     pictures: Vec<Picture>,
@@ -149,10 +149,20 @@ fn kept_to_render_image(p: &rf_win::vdesk::KeptPicture) -> Option<Arc<RenderImag
     Some(Arc::new(RenderImage::new(vec![image::Frame::new(buf)])))
 }
 
-fn load_kept_pictures() -> HashMap<isize, Arc<RenderImage>> {
+/// A kept picture as it is drawn, with the pixels it was made from.
+type DrawnPicture = (Arc<[u8]>, Arc<RenderImage>);
+
+/// The kept pictures, ready to draw. One that `had` already holds is taken from there: a new image goes to the graphics card again and
+/// stays there until the window closes.
+fn load_kept_pictures(had: &HashMap<isize, DrawnPicture>) -> HashMap<isize, DrawnPicture> {
     vdesk::pictures()
         .into_iter()
-        .filter_map(|(h, pic)| kept_to_render_image(&pic).map(|img| (h, img)))
+        .filter_map(|(h, pic)| {
+            if let Some(same) = had.get(&h).filter(|(from, _)| Arc::ptr_eq(from, &pic.bgra)) {
+                return Some((h, same.clone()));
+            }
+            kept_to_render_image(&pic).map(|img| (h, (pic.bgra, img)))
+        })
         .collect()
 }
 
@@ -240,7 +250,7 @@ impl TaskView {
         let window_desktops: HashMap<isize, Option<u64>> = snap.window_desktops.into_iter().collect();
         let hidden_hwnds: HashSet<isize> = snap.hidden.into_iter().collect();
         let mru: HashMap<u64, Vec<isize>> = snap.mru.into_iter().collect();
-        let kept_pictures = if preview_only { HashMap::new() } else { load_kept_pictures() };
+        let kept_pictures = if preview_only { HashMap::new() } else { load_kept_pictures(&HashMap::new()) };
         let shown_windows = filter_for_desktop(&all_windows, &window_desktops, snap.current);
         let sizes: Vec<Option<(i32, i32)>> = shown_windows.iter().map(|e| e.source_size).collect();
         let layout = layout::plan(monitor_rect.width(), monitor_rect.height(), scale, &sizes, snap.desktops.len(), primary);
@@ -506,7 +516,7 @@ impl TaskView {
         self.window_desktops = snap.window_desktops.into_iter().collect();
         self.hidden_hwnds = snap.hidden.into_iter().collect();
         self.mru = snap.mru.into_iter().collect();
-        self.kept_pictures = load_kept_pictures();
+        self.kept_pictures = load_kept_pictures(&self.kept_pictures);
         self.relayout(cx);
     }
 
@@ -1009,7 +1019,7 @@ impl Render for TaskView {
                         if let Some(img) = entry.preview_picture.clone() {
                             body.child(gpui::img(img).size_full().object_fit(ObjectFit::Contain))
                         } else if self.hidden_hwnds.contains(&hwnd) {
-                            if let Some(img) = self.kept_pictures.get(&hwnd).cloned() {
+                            if let Some((_, img)) = self.kept_pictures.get(&hwnd).cloned() {
                                 body.child(gpui::img(img).size_full().object_fit(ObjectFit::Contain))
                             } else {
                                 body.when_some(icon.clone(), |d, img| d.child(gpui::img(img).size(px(48.0))))
@@ -1193,7 +1203,7 @@ impl Render for TaskView {
                                             let rel_w = boxr.width().max(8);
                                             let rel_h = boxr.height().max(8);
                                             if let Some(img) = e.preview_picture.clone().or_else(|| {
-                                                self.hidden_hwnds.contains(&e.item.hwnd).then(|| self.kept_pictures.get(&e.item.hwnd).cloned()).flatten()
+                                                self.hidden_hwnds.contains(&e.item.hwnd).then(|| self.kept_pictures.get(&e.item.hwnd).map(|(_, img)| img.clone())).flatten()
                                             }) {
                                                 tb = tb.child(
                                                     div()

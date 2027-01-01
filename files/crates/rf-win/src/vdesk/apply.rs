@@ -35,6 +35,10 @@ pub trait WindowOps {
     fn capture_picture(&mut self, _hwnd: isize, _budget: Duration) -> super::pictures::CaptureOutcome {
         super::pictures::CaptureOutcome::None
     }
+    /// Whether a capture that ran out of time has come back by now.
+    fn capture_free(&self) -> bool {
+        false
+    }
     /// Excludes shell/Dock/desktop windows, hosted child windows, hidden helpers, and app-cloaked windows.
     fn is_managed(&self, hwnd: isize) -> bool;
     /// False for windows a normal-integrity host cannot reliably hide and show again (e.g. elevated apps).
@@ -274,6 +278,10 @@ impl WindowOps for Win32Ops {
 
     fn capture_picture(&mut self, hwnd: isize, budget: Duration) -> super::pictures::CaptureOutcome {
         super::pictures::capture_bounded(hwnd, budget)
+    }
+
+    fn capture_free(&self) -> bool {
+        !super::pictures::is_helper_stuck()
     }
 
     fn is_managed(&self, hwnd: isize) -> bool {
