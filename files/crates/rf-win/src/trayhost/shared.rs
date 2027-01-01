@@ -6,6 +6,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Receiver, Sender, TrySendError, bounded};
 use parking_lot::Mutex;
@@ -100,6 +101,9 @@ pub struct Shared {
     generation: AtomicU64,
     /// Beaten by the host thread's tick; a watcher on another thread reads it (`stall`).
     beat: AtomicU64,
+    /// When the host thread last called `beat` (monotonic ms since `started`).
+    started: Instant,
+    last_beat_ms: AtomicU64,
     pub counters: Counters,
     events: Sender<TrayEvent>,
 }
@@ -111,6 +115,8 @@ impl Shared {
             state: Mutex::new(State { model: TrayModel::new(), rects: HashMap::new(), seen_keys: HashSet::new(), fallback_rect: None }),
             generation: AtomicU64::new(0),
             beat: AtomicU64::new(0),
+            started: Instant::now(),
+            last_beat_ms: AtomicU64::new(0),
             counters: Counters::default(),
             events: tx,
         };
@@ -124,12 +130,24 @@ impl Shared {
 
     /// One beat of the host thread's tick.
     pub(crate) fn beat(&self) {
+        let now_ms = self.started.elapsed().as_millis() as u64;
+        self.last_beat_ms.store(now_ms, Ordering::Relaxed);
         self.beat.fetch_add(1, Ordering::Relaxed);
     }
 
     /// How many times the host thread has ticked.
     pub fn heartbeat(&self) -> u64 {
         self.beat.load(Ordering::Relaxed)
+    }
+
+    /// Time elapsed since the tray host thread last ticked (`None` if it has never ticked yet).
+    pub fn beat_age(&self) -> Option<Duration> {
+        if self.beat.load(Ordering::Relaxed) == 0 {
+            return None;
+        }
+        let now_ms = self.started.elapsed().as_millis() as u64;
+        let last = self.last_beat_ms.load(Ordering::Relaxed);
+        Some(Duration::from_millis(now_ms.saturating_sub(last)))
     }
 
     pub(crate) fn publish(&self, g: u64, events: &[TrayEvent]) {

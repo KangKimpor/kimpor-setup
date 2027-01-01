@@ -619,7 +619,7 @@ impl TrayWindow for Win32Window {
 }
 
 const CHILD_CLASS_W: PCWSTR = w!("TrayNotifyWnd");
-const BAND_CLASS_W: PCWSTR = w!("RustyfilesTaskband");
+const BAND_CLASS_W: PCWSTR = w!("KimporsTaskband");
 /// "TaskbandHWND" in UTF-16, without its NUL.
 const TASKBAND_W: &[u16] = &[84, 97, 115, 107, 98, 97, 110, 100, 72, 87, 78, 68];
 
@@ -1058,6 +1058,85 @@ fn ready_explorer_tray(core: &Core) -> Option<isize> {
     has_taskband.then_some(hwnd)
 }
 
+/// The window code's half of `appbar_server` (issue 4468): the primary monitor's band, and the write into a request's shared block.
+struct Win32AppBar;
+
+impl super::appbar_server::AppBarServer for Win32AppBar {
+    fn band(&self) -> Option<(u32, crate::tray_wire::Rect)> {
+        use windows::Win32::Foundation::POINT;
+        use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint};
+        let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+        // SAFETY: a monitor handle Windows just gave, and an info block of the size it says.
+        unsafe {
+            let mon = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
+            if !GetMonitorInfoW(mon, &mut info).as_bool() {
+                return None;
+            }
+        }
+        let r = |r: RECT| crate::tray_wire::Rect { left: r.left, top: r.top, right: r.right, bottom: r.bottom };
+        super::appbar_server::band_of(r(info.rcMonitor), r(info.rcWork))
+    }
+
+    fn write(&self, req: &crate::tray_wire::appbar::AppBarRequest, edge: u32, rect: crate::tray_wire::Rect) -> bool {
+        use windows::Win32::UI::Shell::{SHLockShared, SHUnlockShared};
+        // SAFETY: the handle and the process id come with the request; `SHLockShared` checks them and gives null for a bad pair. The
+        // block is at least the `APPBARDATA` shell32 allocated for the answer, and is released before this returns.
+        unsafe {
+            let p = SHLockShared(HANDLE(req.shared_memory as isize as *mut c_void), req.source_pid);
+            if p.is_null() {
+                return false;
+            }
+            let abd = std::slice::from_raw_parts_mut(p as *mut u8, crate::tray_wire::appbar::ABD_LEN);
+            let written = crate::tray_wire::appbar::write_reply(abd, edge, rect);
+            let _ = SHUnlockShared(p);
+            written
+        }
+    }
+
+    fn monitors(&self) -> Vec<super::appbar_server::MonitorRect> {
+        crate::dock::monitors::displays()
+            .into_iter()
+            .map(|d| super::appbar_server::MonitorRect {
+                name: d.name,
+                rect: crate::tray_wire::Rect { left: d.info.rect.left, top: d.info.rect.top, right: d.info.rect.right, bottom: d.info.rect.bottom },
+                primary: d.primary,
+            })
+            .collect()
+    }
+
+    fn is_window(&self, hwnd: isize) -> bool {
+        hwnd != 0 && unsafe { IsWindow(Some(hwnd_of(hwnd))).as_bool() }
+    }
+
+    fn notify(&self, callbacks: &[super::appbar_server::AppBarCallback]) {
+        for cb in callbacks {
+            if cb.hwnd != 0 && cb.msg != 0 {
+                unsafe {
+                    let _ = PostMessageW(Some(hwnd_of(cb.hwnd)), cb.msg, WPARAM(cb.wparam), LPARAM(cb.lparam));
+                }
+            }
+        }
+    }
+}
+
+/// Delivers any pending `ABN_*` callbacks to registered appbar windows (called by the shell host).
+pub fn notify_appbar_callbacks(callbacks: &[super::appbar_server::AppBarCallback]) {
+    use super::appbar_server::AppBarServer;
+    Win32AppBar.notify(callbacks);
+}
+
+/// Updates the managed macOS Dock's reserved bands and posts `ABN_POSCHANGED` to registered appbars.
+pub fn set_shell_bands_and_notify(bands: Vec<super::appbar_server::ReservedBand>) {
+    let cbs = super::appbar_server::set_shell_bands(bands);
+    notify_appbar_callbacks(&cbs);
+}
+
+/// Notifies registered appbars that a full-screen window entered or left the foreground.
+pub fn notify_appbar_fullscreen(active: bool) {
+    let cbs = super::appbar_server::fullscreen_changed(active);
+    notify_appbar_callbacks(&cbs);
+}
+
 #[cfg(test)]
 mod gdi_tests {
     //! Reads pictures through GDI from icons made here. No window, no message, nothing of the shell.
@@ -1195,42 +1274,6 @@ mod gdi_tests {
         assert_eq!(String::from_utf16_lossy(&buf[..len]), "rustyfiles_test_non_marc_atom");
         unsafe {
             GlobalDeleteAtom(atom);
-        }
-    }
-}
-
-/// The window code's half of `appbar_server` (issue 4468): the primary monitor's band, and the write into a request's shared block.
-struct Win32AppBar;
-
-impl super::appbar_server::AppBarServer for Win32AppBar {
-    fn band(&self) -> Option<(u32, crate::tray_wire::Rect)> {
-        use windows::Win32::Foundation::POINT;
-        use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint};
-        let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
-        // SAFETY: a monitor handle Windows just gave, and an info block of the size it says.
-        unsafe {
-            let mon = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
-            if !GetMonitorInfoW(mon, &mut info).as_bool() {
-                return None;
-            }
-        }
-        let r = |r: RECT| crate::tray_wire::Rect { left: r.left, top: r.top, right: r.right, bottom: r.bottom };
-        super::appbar_server::band_of(r(info.rcMonitor), r(info.rcWork))
-    }
-
-    fn write(&self, req: &crate::tray_wire::appbar::AppBarRequest, edge: u32, rect: crate::tray_wire::Rect) -> bool {
-        use windows::Win32::UI::Shell::{SHLockShared, SHUnlockShared};
-        // SAFETY: the handle and the process id come with the request; `SHLockShared` checks them and gives null for a bad pair. The
-        // block is at least the `APPBARDATA` shell32 allocated for the answer, and is released before this returns.
-        unsafe {
-            let p = SHLockShared(HANDLE(req.shared_memory as isize as *mut c_void), req.source_pid);
-            if p.is_null() {
-                return false;
-            }
-            let abd = std::slice::from_raw_parts_mut(p as *mut u8, crate::tray_wire::appbar::ABD_LEN);
-            let written = crate::tray_wire::appbar::write_reply(abd, edge, rect);
-            let _ = SHUnlockShared(p);
-            written
         }
     }
 }

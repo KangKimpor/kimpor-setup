@@ -234,7 +234,7 @@ fn run(tx: Sender<u16>, ready: Sender<Result<isize, String>>) {
                 return;
             }
         };
-        let class = w!("RustyfilesShellHook");
+        let class = w!("KimporsShellHook");
         let wc = WNDCLASSEXW { cbSize: size_of::<WNDCLASSEXW>() as u32, lpfnWndProc: Some(wndproc), hInstance: hinst.into(), lpszClassName: class, ..Default::default() };
         RegisterClassExW(&wc);
         let state = Box::into_raw(Box::new(State { since: Instant::now(), explorer_expected: explorer_expected(crate::shell_switch::current().as_deref()), tx, message: shell_hook_message(), hinst: hinst.into(), taskman: None, taskman_warned: false }));
