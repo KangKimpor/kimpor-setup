@@ -286,6 +286,17 @@ impl Switch {
     }
 }
 
+fn next_chosen_after_remove(chosen: usize, removed: usize, remaining: usize) -> usize {
+    if remaining == 0 {
+        return 0;
+    }
+    if removed < chosen {
+        chosen - 1
+    } else {
+        chosen.min(remaining - 1)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -309,16 +320,5 @@ mod tests {
         assert_eq!(next_chosen_after_remove(2, 0, 2), 1);
         // Removing a later window leaves selection unchanged.
         assert_eq!(next_chosen_after_remove(0, 2, 2), 0);
-    }
-}
-
-fn next_chosen_after_remove(chosen: usize, removed: usize, remaining: usize) -> usize {
-    if remaining == 0 {
-        return 0;
-    }
-    if removed < chosen {
-        chosen - 1
-    } else {
-        chosen.min(remaining - 1)
     }
 }
