@@ -353,6 +353,8 @@ pub const EN: &[(&str, &str)] = &[
     ("Sayfa", "Pages"),
     ("Yazar", "Author"),
     ("Geri Dönüşüm Kutusu", "Recycle Bin"),
+    ("Kenar çubuğunu göster/gizle", "Toggle sidebar"),
+    ("Önizleme bölmesi", "Preview pane"),
     ("Liste değişti. Öğeleri yeniden seçin.", "The list changed. Select the items again."),
     ("Geri Dönüşüm Kutusu'nun tamamı okunamadı", "Some Recycle Bin items could not be read"),
     ("Geri yükle", "Restore"),

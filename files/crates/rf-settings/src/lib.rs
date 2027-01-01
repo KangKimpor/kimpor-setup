@@ -3713,7 +3713,7 @@ pub enum FileRead {
 }
 
 pub const DEFAULT_SIDEBAR_WIDTH: f32 = 220.;
-pub const DEFAULT_EXPLORER_SIDEBAR_WIDTH: f32 = 366.;
+pub const DEFAULT_EXPLORER_SIDEBAR_WIDTH: f32 = 197.;
 
 impl Settings {
     /// What a hovered Dock icon does: `dock_magnify`, but in Performance mode a plate where it would grow. That mode turns the Dock's

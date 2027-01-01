@@ -523,13 +523,18 @@ fn finder_datetime(ms: i64) -> String {
     finder_datetime_at(ms, chrono::Local::now())
 }
 
-/// List view date formatting: Finder format when in Finder mode and the user left Date format at its default.
+/// List view date formatting: Finder format when in Finder mode and the user left Date format at its default;
+/// Windows local date/time in Explorer look (e.g. `1/1/2027 2:46 PM`, never `"29 min ago"`).
 fn item_datetime(ms: i64, finder: bool, date_format: rf_settings::DatePref) -> String {
-    if finder && date_format == rf_settings::DatePref::Application {
-        finder_datetime(ms)
-    } else {
-        format::datetime(ms)
+    if date_format == rf_settings::DatePref::Application {
+        if finder {
+            return finder_datetime(ms);
+        }
+        if crate::settings::windows_file_explorer_theme() {
+            return format::datetime_full(ms);
+        }
     }
+    format::datetime(ms)
 }
 
 /// List view kind label: `"Folder"` for folders in Finder mode, otherwise the usual type label.
@@ -11826,19 +11831,23 @@ impl FolderView {
         self.col_live.unwrap_or_else(|| {
             let c = self.col_prefs(cx);
             let (a, b, g) = (c.widths, c.extra_widths, c.git_widths);
+            if cx.global::<crate::settings::Settings>().windows_file_explorer_theme && self.col_dragged == 0 {
+                // Measured native Windows 11 File Explorer column widths (180, 150, 100 px at 125% = 144, 120, 80 DIP).
+                return [144., f32::from(a[1]), 120., 80., f32::from(b[0]), f32::from(b[1]), f32::from(b[2]), f32::from(g[0]), f32::from(g[1]), f32::from(g[2]), f32::from(g[3]), f32::from(c.modified_age_width), f32::from(c.duration_width)];
+            }
             self.auto_cols
                 .apply([a[0], a[1], a[2], a[3], b[0], b[1], b[2], g[0], g[1], g[2], g[3], c.modified_age_width, c.duration_width].map(f32::from))
         })
     }
 
-    /// The Name column is about a third of the list by default in the Explorer look; otherwise the other columns leave the spare room.
+    /// The Name column is 272 DIP (340 px at 125%) by default in the Windows 11 Explorer look; otherwise the other columns leave the spare room.
     fn name_fixed(&self, cx: &App) -> Option<f32> {
         let w = self.name_live.or_else(|| {
             let w = self.col_prefs(cx).name_width;
             if w > 0 {
                 Some(f32::from(w))
             } else if cx.global::<crate::settings::Settings>().windows_file_explorer_theme {
-                Some((f32::from(self.content_width) * 0.33).clamp(180., 480.))
+                Some(264.)
             } else {
                 None
             }
@@ -12103,7 +12112,8 @@ impl FolderView {
         let drawn = self.drawn_widths(cx);
         let (w, cut) = (drawn.cols, drawn.cut);
         let search = self.is_search();
-        let filters = cx.global::<crate::settings::Settings>().column_header_filters;
+        let explorer_hdr = cx.global::<crate::settings::Settings>().windows_file_explorer_theme;
+        let filters = !explorer_hdr && cx.global::<crate::settings::Settings>().column_header_filters;
         // The drag handle on a column's RIGHT edge sizes that column and moves the ones after it, as in Explorer (issue 135: "Dragging
         // will adjust the width of the left column, while moving the ones to the right together. Double-clicking will auto adjust the
         // left column width"). The Name column has one too (`NAME_COL`).
@@ -12181,9 +12191,10 @@ impl FolderView {
             let active = place.is_some();
             let mut d = h_flex()
                 .id(id)
+                .relative()
                 .h_full()
-                .when(cx.global::<crate::settings::Settings>().windows_file_explorer_theme, |d| d.pl(px(4.)).pr_2().gap_1())
-                .when(!cx.global::<crate::settings::Settings>().windows_file_explorer_theme, |d| d.px_2().gap_2())
+                .when(explorer_hdr, |d| d.pl(px(8.)).pr_2().gap_1())
+                .when(!explorer_hdr, |d| d.px_2().gap_2())
                 .items_center()
                 // Square, so the hover fills the cell to its edges.
                 .cursor_pointer()
@@ -12192,7 +12203,20 @@ impl FolderView {
                 .when(right, |d| d.justify_end())
                 .overflow_hidden()
                 .child(div().min_w_0().whitespace_nowrap().overflow_hidden().text_ellipsis().child(label))
-                .when_some(place, |d, place| d.child(self.sort_mark(place, p)))
+                .when_some(place.filter(|_| explorer_hdr), |d, place| {
+                    let arrow = if place.1 == SortDir::Asc { L::ChevronUp } else { L::ChevronDown };
+                    d.child(
+                        div()
+                            .absolute()
+                            .top(px(1.))
+                            .left_0()
+                            .right_0()
+                            .flex()
+                            .justify_center()
+                            .child(Icon::new(arrow).size(px(10.)).text_color(p.text_secondary)),
+                    )
+                })
+                .when_some(place.filter(|_| !explorer_hdr), |d, place| d.child(self.sort_mark(place, p)))
                 // (Shift: one more column in the sort, or flips the direction of one that is)
                 .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
                     if ev.modifiers().shift { this.set_sort_added(key, cx) } else { this.set_sort(key, cx) }
@@ -12205,13 +12229,12 @@ impl FolderView {
         };
         h_flex()
             .group("col-hdr")
-            .h(if finder { rf_ui::tokens::finder::FILE_ROW } else { px(if cx.global::<crate::settings::Settings>().windows_file_explorer_theme { 32. } else { 30. }) })
+            .h(if finder { rf_ui::tokens::finder::FILE_ROW } else { px(if explorer_hdr { 26. } else { 30. }) })
             .pl(px(if finder { 20. + 10. } else { 10. }))
             .pr(px(if finder { 20. + 10. } else { 10. } + self.gutter()))
             .overflow_hidden()
             .map(|d| if finder { d.text_size(rf_ui::tokens::finder::LABEL) } else { d.text_xs() })
-            .border_b_1()
-            .border_color(if finder { p.finder_edge() } else { p.divider })
+            .when(!explorer_hdr, |d| d.border_b_1().border_color(if finder { p.finder_edge() } else { p.divider }))
             .on_drag_move(cx.listener(|this, e: &DragMoveEvent<ColumnResize>, _, cx| {
                 let Some((ix, sx, sw)) = this.col_drag else { return };
                 let dx = crate::rtl::widened(sx, f32::from(e.event.position.x), gpui::layout_rtl());
@@ -12237,7 +12260,7 @@ impl FolderView {
             .child(
                 col("h-name", t!("Ad"), SortKey::Name, self.name_fixed(cx).map(px), false, cx)
                     .when(self.name_fixed(cx).is_none(), |d| d.min_w(px(180.)))
-                    .when(cx.global::<crate::settings::Settings>().windows_file_explorer_theme, |d| d.pl(px(44.)))
+                    .when(cx.global::<crate::settings::Settings>().windows_file_explorer_theme, |d| d.pl(px(23.)))
                     .when(finder, |d| d.pl(px(20. + 9.)))
                     .relative()
                     .when(filters, |d| d.child(self.column_filter_button(ColFilterKind::Name, p, cx)))
@@ -12288,7 +12311,7 @@ impl FolderView {
                     cells.push((ColKey::Kind, c.child(handle(if search { LOCATION_COL } else { 2 }, cx))));
                 }
                 if vis.size {
-                    let right = !cx.global::<crate::settings::Settings>().windows_file_explorer_theme;
+                    let right = !explorer_hdr;
                     let c = col("h-size", t!("Boyut"), SortKey::Size, Some(px(w[3])), right, cx)
                         .when(filters, |d| d.child(self.column_filter_button(ColFilterKind::Size, p, cx)));
                     cells.push((ColKey::Size, c.relative().child(handle(3, cx))));
@@ -13021,7 +13044,7 @@ impl FolderView {
                             Some(w) => d.w(px(w)).flex_shrink_0(),
                             None => d.flex_1().min_w(px(180.)),
                         })
-                        .when(cx.global::<crate::settings::Settings>().windows_file_explorer_theme, |d| d.pl(px(22.)).pr_2().gap_1p5())
+                        .when(cx.global::<crate::settings::Settings>().windows_file_explorer_theme, |d| d.pl(px(11.)).pr_2().gap_1p5())
                         .when(!cx.global::<crate::settings::Settings>().windows_file_explorer_theme && !finder, |d| d.px_2().gap_2())
                         .when(finder, |d| d.pr_2().gap(px(9.)))
                         .items_center()
@@ -13138,9 +13161,12 @@ impl FolderView {
                     )));
                     if show_size {
                     let cell = div().w(px(cw[3])).flex_shrink_0().px_2().flex().justify_end().whitespace_nowrap().overflow_hidden();
+                    let explorer_empty = !finder && crate::settings::windows_file_explorer_theme();
                     let cell = match calc_link {
                         // Finder look: show "--" for unmeasured folders; "Calculate size" stays in the context menu.
                         Some(_) if finder => cell.text_color(row_sec).text_ellipsis().child(Self::held_text("--", cx)),
+                        // Windows 11 File Explorer leaves unmeasured folder sizes blank.
+                        Some(_) if explorer_empty => cell,
                         // "Boyutu hesapla": measures just this folder (doesn't select the row)
                         Some(dir) => cell.child(
                             div()
@@ -16513,8 +16539,8 @@ const DEFAULT_GRID_SIZE: u8 = 2;
 pub(crate) const ROW_SIZES: [f32; 5] = [22., 30., 36., 44., 52.];
 /// The same with "Compact items" on (Explorer's compact view: its rows are 22 px at the default size).
 const COMPACT_ROW_SIZES: [f32; 5] = [20., 22., 28., 34., 42.];
-/// The same with File Explorer's measures (`explorer_metrics`): its Details rows are 28 px apart at 100 % (Windows 11, classic look).
-const EXPLORER_ROW_SIZES: [f32; 5] = [22., 28., 34., 42., 50.];
+/// The same with File Explorer's measures (`explorer_metrics`): measured native Windows 11 rows are 37 px apart at 125% (~30 DIP).
+const EXPLORER_ROW_SIZES: [f32; 5] = [22., 30., 36., 42., 50.];
 /// What "Compact items" takes off a tile's height: the picture's 4 px frame, the 4 px gap under it and 4 of the cell's 8 px padding.
 const COMPACT_TILE_SAVE: f32 = 12.;
 /// A line of the List layout, and the same with compact spacing (8 px less, as a Details row of the middle size).

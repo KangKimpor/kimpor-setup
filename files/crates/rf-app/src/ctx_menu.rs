@@ -1433,7 +1433,8 @@ impl FolderView {
                 // Explorer's "See more" has only what its bar has no room for. (The bar hidden: all of them.)
                 let st = cx.global::<crate::settings::Settings>();
                 let left_out = |key: &str| more_left_out(st, key);
-                let keyed: Vec<(&str, Item)> = vec![
+                let explorer_more = st.windows_file_explorer_theme;
+                let mut keyed: Vec<(&str, Item)> = vec![
                     ("undo", Item::action(
                         undo_text(undo),
                         icon(L::Undo2),
@@ -1488,6 +1489,42 @@ impl FolderView {
                     // (closing the window leaves rustyfiles running with background mode or the Dock: issue 410)
                     (MORE_EXIT, Item::action(t!("Çıkış"), icon(L::LogOut), |_, cx| cx.defer(crate::background::quit_all))),
                 ];
+                // Keep commands removed from the Windows 11 chrome reachable under "...".
+                if explorer_more {
+                    let insert_at = keyed.len().saturating_sub(2);
+                    keyed.splice(insert_at..insert_at, [
+                        ("", Item::Separator),
+                        ("", Item::action(
+                            t!("Kenar çubuğunu göster/gizle"),
+                            icon(L::PanelLeft),
+                            |w, cx| w.dispatch_action(Box::new(crate::actions::ToggleSidebar), cx),
+                        )),
+                        ("", Item::action(
+                            t!("Filtrele"),
+                            icon(L::ListFilter),
+                            |w, cx| w.dispatch_action(Box::new(crate::actions::ToggleFilter), cx),
+                        )),
+                        ("", Item::action(
+                            t!("Önizleme bölmesi"),
+                            icon(L::PanelRight),
+                            |w, cx| w.dispatch_action(Box::new(crate::actions::TogglePreview), cx),
+                        )),
+                        ("", Item::action(
+                            t!("İşlemler"),
+                            icon(L::Activity),
+                            |w, cx| {
+                                let owner = w.window_handle();
+                                let ops = cx.global::<crate::status_center::OpsGlobal>().0.clone();
+                                ops.update(cx, |ops, cx| ops.toggle(owner, cx));
+                            },
+                        )),
+                        ("", Item::action(
+                            t!("Geri Dönüşüm Kutusu"),
+                            icon(L::Trash),
+                            act(&me, |v, _, cx| v.navigate(Location::RecycleBin, cx)),
+                        )),
+                    ]);
+                }
                 crate::fluent_menu::without_stray_separators(keyed.into_iter().filter(|(k, _)| k.is_empty() || !left_out(k)).map(|(_, it)| it).collect())
             }
             BarMenu::Sort => {

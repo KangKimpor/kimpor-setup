@@ -300,7 +300,7 @@ impl RenderOnce for ExplorerTitleBar {
             .items_start()
             .bg(background).text_color(text);
         let drag = h_flex().id("bar").h_full().flex_1().min_w_0().items_end()
-            .pl(window_drag_inset(gpui::px(8.), window.is_fullscreen(), rem))
+            .pl(window_drag_inset(gpui::px(6.), window.is_fullscreen(), rem))
             .window_control_area(WindowControlArea::Drag);
         if let Some(layout) = layout {
             bar = bar.children(buttons(layout.left));

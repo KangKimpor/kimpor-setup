@@ -495,33 +495,28 @@ pub fn light_explorer_uses_material() -> bool {
     !crate::settings::solid_backdrop()
 }
 
-/// Applies Windows 11 24H2 File Explorer palette colours (Mica translucent layers when material is active,
-/// neutral opaque surfaces when Solid is chosen). Never affects the macOS Finder look.
+/// Applies Windows 11 24H2 File Explorer palette colours, measured from this PC's native File Explorer
+/// (`NATIVE-FILES.md`). Never affects the macOS Finder look.
 fn apply_explorer(p: &mut Palette, window_active: bool, material: bool) {
     if p.dark {
-        if material {
-            p.window_bg = hexa(0x202020, 0.62);
+        if material && window_active {
+            p.window_bg = hexa(0x202020, 0.90);
             p.titlebar_bg = hexa(0x202020, 0.0);
-            p.tab_active = hex(0x2C2C2C);
-            p.address_bg = hex(0x2C2C2C);
-            p.toolbar_bg = hexa(0x202020, 0.85);
-            p.sidebar_bg = hexa(0x1C1C1C, 0.55);
-            p.content_bg = hexa(0x191919, 0.92);
         } else {
             p.window_bg = hex(0x202020);
-            p.titlebar_bg = if window_active { hex(0x202020) } else { hex(0x242424) };
-            p.tab_active = hex(0x2C2C2C);
-            p.address_bg = hex(0x2C2C2C);
-            p.toolbar_bg = hex(0x202020);
-            p.sidebar_bg = hex(0x1C1C1C);
-            p.content_bg = hex(0x191919);
+            p.titlebar_bg = hex(0x202020);
         }
+        p.tab_active = hex(0x2C2C2C);
+        p.address_bg = hex(0x2C2C2C);
+        p.toolbar_bg = hex(0x191919);
+        p.sidebar_bg = hex(0x191919);
+        p.content_bg = hex(0x191919);
         p.card_bg = hex(0x2C2C2C);
-        p.bar_bg = p.address_bg;
+        p.bar_bg = hex(0x1C1C1C);
         p.tile_bg = hexa(0xFFFFFF, 0.05);
         p.tile_hover = hexa(0xFFFFFF, 0.08);
         p.border = hexa(0xFFFFFF, 0.08);
-        p.divider = hexa(0xFFFFFF, 0.08);
+        p.divider = hex(0x2C2C2C);
         p.hover = hexa(0xFFFFFF, 0.06);
         p.pressed = hexa(0xFFFFFF, 0.09);
         p.selection = hexa(0xFFFFFF, 0.085);
@@ -548,7 +543,7 @@ fn apply_explorer(p: &mut Palette, window_active: bool, material: bool) {
         p.content_bg = hex(0xFFFFFF);
     }
     p.card_bg = hex(0xFBFBFB);
-    p.bar_bg = p.address_bg;
+    p.bar_bg = hex(0xF3F3F3);
     p.tile_bg = hexa(0xFFFFFF, 0.72);
     p.tile_hover = hexa(0x000000, 0.04);
     p.border = hexa(0x000000, 0.06);
@@ -919,25 +914,53 @@ pub fn explorer_radius() -> Pixels {
     px(4.)
 }
 
-/// The height of the command bar's buttons: 32, or 28 in a bar of 36 (Settings › "Command bar height").
+/// Exact measured Windows 11 File Explorer field fill (`rgb(56,56,56)` dark).
+pub fn explorer_field_bg(p: &Palette) -> Hsla {
+    if p.dark { hex(0x383838) } else { hex(0xFFFFFF) }
+}
+
+/// Subtle Windows 11 field border so the `#383838` address/search boxes match native Explorer.
+pub fn explorer_field_border(p: &Palette) -> Hsla {
+    if p.dark { hexa(0xFFFFFF, 0.04) } else { hexa(0x000000, 0.06) }
+}
+
+/// Exact measured line under the command bar (`rgb(58,58,58)` dark).
+pub fn explorer_cmd_border(p: &Palette) -> Hsla {
+    if p.dark { hex(0x3A3A3A) } else { hexa(0x000000, 0.08) }
+}
+
+/// Disabled icon colour in the Windows 11 command bar (dark grey-blue).
+pub fn explorer_disabled_icon(p: &Palette) -> Hsla {
+    if p.dark { hex(0x636A73) } else { hexa(0x000000, 0.36) }
+}
+
+/// Exact measured Windows 11 Details pane preview box fill (`rgb(34,34,34)` dark).
+pub fn explorer_details_preview_bg(p: &Palette) -> Hsla {
+    if p.dark { hex(0x222222) } else { hex(0xF3F3F3) }
+}
+
+/// Exact measured Windows 11 command bar height: `46 DIP` (~58 px at 125%).
 pub fn command_button_px() -> f32 {
     if crate::settings::command_bar_height() == 36 { 28. } else { 32. }
 }
 
-/// The command bar's row (`explorer`: as in [`address_row_h`]), unless Settings › "Command bar height" sets it. In the Explorer
-/// look its 32 px buttons have 8 px above and below (it was 58, 13 px a side, more room than the buttons need).
 pub fn command_bar_h(explorer: bool) -> f32 {
     // Settings › "Command bar height" (issue 693)
     if let h @ 1.. = crate::settings::command_bar_height() {
         return f32::from(h);
     }
     if explorer {
-        48.
+        47.
     } else if crate::settings::compact_window() {
         36.
     } else {
         40.
     }
+}
+
+/// Exact measured Windows 11 status bar height: `26 DIP` (~32 px at 125%).
+pub fn explorer_status_bar_h() -> Pixels {
+    px(26.)
 }
 
 #[cfg(test)]

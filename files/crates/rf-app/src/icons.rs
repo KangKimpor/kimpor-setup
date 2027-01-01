@@ -137,11 +137,102 @@ impl RowIcons {
 pub fn windows_home_icon(size: Pixels) -> AnyElement {
     #[cfg(target_os = "windows")]
     {
+        if crate::settings::windows_file_explorer_theme() {
+            return explorer_svg_icon(ExplorerSvg::Home, size, false);
+        }
         windows_theme_glyph("\u{E80F}", size)
     }
     #[cfg(not(target_os = "windows"))]
     {
         Icon::new(L::House).size(size).into_any_element()
+    }
+}
+
+/// Crisp two-tone / coloured Windows 11 File Explorer icons (rasterized once per size and theme).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ExplorerSvg {
+    Home,
+    Gallery,
+    PinFilled,
+    Sort,
+    View,
+    Details,
+}
+
+fn explorer_svg_bytes(kind: ExplorerSvg, dark: bool) -> &'static [u8] {
+    match (kind, dark) {
+        (ExplorerSvg::Home, _) => br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">
+<path d="M12 3.2L3 10.6v9.2c0 .7.5 1.2 1.2 1.2h5.3v-6h5v6h5.3c.7 0 1.2-.5 1.2-1.2v-9.2L12 3.2z" fill="#F2C8A0"/>
+<path d="M9.5 15h5v6h-5z" fill="#B5723E"/>
+<path d="M12 2.2L2 10.4l1.3 1.5L12 4.8l8.7 7.1L22 10.4 12 2.2z" fill="#3B82C4"/>
+</svg>"##,
+        (ExplorerSvg::Gallery, _) => br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">
+<rect x="2.5" y="4.5" width="19" height="15" rx="2.2" fill="#2A7CE0"/>
+<circle cx="8" cy="9.5" r="1.8" fill="#FFD166"/>
+<path d="M4.5 17.5l5.2-5.4 3.4 3.3 3-2.6 3.4 4.7z" fill="#7CC5FF"/>
+</svg>"##,
+        (ExplorerSvg::PinFilled, true) => br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">
+<g transform="rotate(42 12 12)">
+<path d="M8.5 3.5h7v1.8l-1.5 1.4v4.8l2 2.2v1.6H8v-1.6l2-2.2V6.7L8.5 5.3V3.5z" fill="#9A9A9A"/>
+<path d="M11.1 15.3h1.8v5.5l-.9 1.2-.9-1.2v-5.5z" fill="#9A9A9A"/>
+</g>
+</svg>"##,
+        (ExplorerSvg::PinFilled, false) => br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">
+<g transform="rotate(42 12 12)">
+<path d="M8.5 3.5h7v1.8l-1.5 1.4v4.8l2 2.2v1.6H8v-1.6l2-2.2V6.7L8.5 5.3V3.5z" fill="#6E6E6E"/>
+<path d="M11.1 15.3h1.8v5.5l-.9 1.2-.9-1.2v-5.5z" fill="#6E6E6E"/>
+</g>
+</svg>"##,
+        (ExplorerSvg::Sort, true) => br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" fill="none" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+<path d="M6.5 16V4M6.5 4L3.5 7M6.5 4L9.5 7" stroke="#FFFFFF"/>
+<path d="M13.5 4v12M13.5 16l-3-3M13.5 16l3-3" stroke="#60CDFF"/>
+</svg>"##,
+        (ExplorerSvg::Sort, false) => br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" fill="none" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+<path d="M6.5 16V4M6.5 4L3.5 7M6.5 4L9.5 7" stroke="#1A1A1A"/>
+<path d="M13.5 4v12M13.5 16l-3-3M13.5 16l3-3" stroke="#0067C0"/>
+</svg>"##,
+        (ExplorerSvg::View, true) => br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" fill="none" stroke-width="1.5" stroke-linecap="round">
+<path d="M3 5h14M3 10h14M3 15h14" stroke="#FFFFFF"/>
+<path d="M3 5h4.5M3 10h4.5M3 15h4.5" stroke="#60CDFF" stroke-width="2"/>
+</svg>"##,
+        (ExplorerSvg::View, false) => br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" fill="none" stroke-width="1.5" stroke-linecap="round">
+<path d="M3 5h14M3 10h14M3 15h14" stroke="#1A1A1A"/>
+<path d="M3 5h4.5M3 10h4.5M3 15h4.5" stroke="#0067C0" stroke-width="2"/>
+</svg>"##,
+        (ExplorerSvg::Details, true) => br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" fill="none">
+<rect x="2.2" y="3.5" width="15.6" height="13" rx="1.8" stroke="#FFFFFF" stroke-width="1.35"/>
+<rect x="11.5" y="4.2" width="5.6" height="11.6" rx="0.8" fill="#60CDFF" fill-opacity="0.35"/>
+<path d="M11.5 3.5v13" stroke="#FFFFFF" stroke-width="1.25"/>
+<path d="M13.2 8h2.4M13.2 11h2.4" stroke="#60CDFF" stroke-width="1.3" stroke-linecap="round"/>
+</svg>"##,
+        (ExplorerSvg::Details, false) => br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" fill="none">
+<rect x="2.2" y="3.5" width="15.6" height="13" rx="1.8" stroke="#1A1A1A" stroke-width="1.35"/>
+<rect x="11.5" y="4.2" width="5.6" height="11.6" rx="0.8" fill="#0067C0" fill-opacity="0.28"/>
+<path d="M11.5 3.5v13" stroke="#1A1A1A" stroke-width="1.25"/>
+<path d="M13.2 8h2.4M13.2 11h2.4" stroke="#0067C0" stroke-width="1.3" stroke-linecap="round"/>
+</svg>"##,
+    }
+}
+
+pub fn explorer_svg_icon(kind: ExplorerSvg, size: Pixels, dark: bool) -> AnyElement {
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex, OnceLock};
+    let size_px = (f32::from(size) * crate::image_cache::ui_scale()).round().max(1.0) as u32;
+    static CACHE: OnceLock<Mutex<HashMap<(ExplorerSvg, bool, u32), Option<Arc<gpui::RenderImage>>>>> = OnceLock::new();
+    let map_lock = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let hit = {
+        let mut map = map_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(im) = map.get(&(kind, dark, size_px)) {
+            im.clone()
+        } else {
+            let im = crate::brand::svg_bytes_image(explorer_svg_bytes(kind, dark), size_px);
+            map.insert((kind, dark, size_px), im.clone());
+            im
+        }
+    };
+    match hit {
+        Some(im) => img(im).size(size).flex_shrink_0().object_fit(gpui::ObjectFit::Contain).into_any_element(),
+        None => div().size(size).flex_shrink_0().into_any_element(),
     }
 }
 

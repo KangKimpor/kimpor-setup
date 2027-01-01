@@ -1041,12 +1041,12 @@ struct ToolbarChrome {
 fn toolbar_chrome(available_width: f32, explorer_look: bool, has_settings_button: bool) -> ToolbarChrome {
     let nav_count = 4. + if has_settings_button { 1. } else { 0. };
     let gap_count = nav_count + 1.;
-    let full_gap_px = if explorer_look { 4. } else { 4. };
+    let full_gap_px = if explorer_look { 16. } else { 4. };
     let full_required_w = 16. + nav_count * 32. + STATUS_CENTER_BUTTON_W + gap_count * full_gap_px + 8. + 160.;
     if available_width >= full_required_w {
         ToolbarChrome {
             compact: false,
-            pad_x_px: 8.,
+            pad_x_px: if explorer_look { 9. } else { 8. },
             gap_px: full_gap_px,
             nav_button_px: 32.,
             mode_button_px: toolbar::MODE,
@@ -6806,12 +6806,12 @@ impl Workspace {
         let dual_tab_titles = cx.global::<crate::settings::Settings>().dual_pane_tab_titles;
         // Settings > Dual pane > "Other pane's folder when pointing at a dual-pane tab"
         let pane_card_on = cx.global::<crate::settings::Settings>().dual_pane_tab_card;
+        let windows_theme = cx.global::<crate::settings::Settings>().windows_file_explorer_theme;
         let close_buttons = cx.global::<crate::settings::Settings>().tab_close_buttons;
-        let title_centered = !finder_tabs && cx.global::<crate::settings::Settings>().tab_title_centered;
+        let title_centered = !finder_tabs && !windows_theme && cx.global::<crate::settings::Settings>().tab_title_centered;
         // (the paddings and gaps of a tab grow with the text size, its icon and buttons do not)
         let rem_k = f32::from(window.rem_size()) / 16.;
         let mut tab_claimed = false;
-        let windows_theme = cx.global::<crate::settings::Settings>().windows_file_explorer_theme;
         // Windows' pictures on the tabs whenever the sidebar shows them, so a tab matches its folder there (issue 1211)
         let windows_icons = windows_theme || cx.global::<crate::settings::Settings>().sidebar_windows_icons;
         // (the tab bar has the keyboard in Tab's round: the tab its Left and Right came to wears a ring)
@@ -6907,7 +6907,7 @@ impl Workspace {
             let tab_dir = location.path().map(Path::to_path_buf);
             let shell_tab_icon = if finder_tabs { None } else { self.tab_folder_icon(&location, windows_icons, cx) };
             let windows_home_tab = windows_icons && matches!(&location, Location::Home);
-            let term_dir = tab_terminal.then(|| tab_terminal_dir(&location)).flatten().filter(|_| !pinned);
+            let term_dir = (tab_terminal && !windows_theme).then(|| tab_terminal_dir(&location)).flatten().filter(|_| !pinned);
             // A path on a tab is shortened from the front by hand (issue 3323): the text layout only cuts at the end, which hid
             // the folder the tab is in and left tabs under one parent reading the same.
             let outer_w = if finder_tabs {
@@ -6965,7 +6965,10 @@ impl Workspace {
                 };
                 let name = window.text_system().layout_line(measured.as_str(), name_px, &[name_style.to_run(measured.len())], None).width;
                 let close = if close_buttons { 0. } else { TAB_CLOSE_W };
-                (f32::from(name) + TAB_CHROME_W - close + end_room + if term_dir.is_some() { TAB_TERMINAL_W } else { 0. }).clamp(TAB_MIN_W, TAB_MAX_W)
+                (f32::from(name) + TAB_CHROME_W - close + end_room + if term_dir.is_some() { TAB_TERMINAL_W } else { 0. }).clamp(TAB_MIN_W, if windows_theme { 238. } else { TAB_MAX_W })
+            } else if windows_theme {
+                let n = self.tabs.len().saturating_sub(pinned_n).max(1) as f32;
+                ((tab_strip_w - pinned_total).max(0.) / n - control_margin).clamp(TAB_MIN_W, 238.)
             } else {
                 tab_w
             };
@@ -7034,8 +7037,8 @@ impl Workspace {
                     // tab actions button on its left, issue 168: "the tabs should have some more space to the top, so the icons ... align")
                     .h(px(tab_h))
                     .w(px(tab_w))
-                    .pl_3()
-                    .pr(px(4. + end_room))
+                    .when(windows_theme, |d| d.pl(px(8.)).pr(px(4. + end_room)).text_size(px(12.)))
+                    .when(!windows_theme, |d| d.pl_3().pr(px(4. + end_room)).text_sm())
                     .gap_2()
                     .items_center()
                     .when(pinned && !named_pin, |d| d.px(px(0.)).justify_center())
@@ -7046,7 +7049,6 @@ impl Workspace {
                     // looked cut off. Over glass the selected tab is the engine's lens, whose shape is drawn standing on the strip.
                     .when(windows_theme, |d| d.rounded_tl(px(8.)).rounded_tr(px(8.)).mb(px(0.)))
                     .when(!windows_theme, |d| d.rounded(px(7.)).mb(px(2.)))
-                    .text_sm()
                     .when(finder_tabs, |d| {
                         let g = finder_tab_geometry(tab_w, finder_show_icon, close_buttons && !pinned);
                         d.relative()
@@ -7207,7 +7209,8 @@ impl Workspace {
                     .when(close_buttons && !pinned, |d| {
                         let close = div()
                             .id(("tab-close", i))
-                            .size(px(if finder_tabs { FINDER_TAB_CLOSE_W } else { 20. }))
+                            .when(windows_theme, |d| d.w(px(32.)).h(px(24.)))
+                            .when(!windows_theme, |d| d.size(px(if finder_tabs { FINDER_TAB_CLOSE_W } else { 20. })))
                             .when(finder_tabs, |d| d.ml(px(FINDER_TAB_CLOSE_GAP)))
                             .flex_shrink_0()
                             .flex()
@@ -7343,7 +7346,8 @@ impl Workspace {
             .flex_shrink_0()
             .ml(px(control_margin))
             .tooltip(|_, cx| rf_ui::tooltip::label(t!("Yeni sekme  (Ctrl+T) · sağ tık: tüm sekmeler"), cx))
-            .size(px(TITLEBAR_NEW_TAB_SIZE))
+            .when(windows_theme, |d| d.w(px(32.)).h(px(24.)))
+            .when(!windows_theme, |d| d.size(px(TITLEBAR_NEW_TAB_SIZE)))
             // (level with the tabs and the tab actions button in both looks: issue 168)
             .mb(px(if windows_theme { 4. } else { 2. }))
             .when(finder_tabs, |d| d.size(px(FINDER_TAB_PLUS_SIZE)).rounded_full().mb(px(0.)).ml(px(FINDER_TAB_PLUS_GAP))
@@ -7471,8 +7475,9 @@ impl Workspace {
         let (tabs, new_tab): (Option<AnyElement>, Option<AnyElement>) = if vertical_tabs {
             (None, None)
         } else {
-            let strip_start = tab_strip_start_x(fullscreen, rem, session_label_width, control_margin);
-            let tab_strip_w = titlebar_tabs_width(self.viewport_w, session_label_width, control_margin, reserved);
+            let lead_delta = if windows_theme { TITLEBAR_LEAD } else { 0. };
+            let strip_start = tab_strip_start_x(fullscreen, rem, session_label_width, control_margin) - lead_delta;
+            let tab_strip_w = titlebar_tabs_width(self.viewport_w, session_label_width, control_margin, reserved) + lead_delta;
             let (tabs, plus) = self.render_top_tab_strip(p, tab_strip_w, control_margin, window, cx);
             self.tab_strip_start_x = strip_start;
             self.tab_strip_end_x = tab_strip_end_x(strip_start, control_margin, tab_strip_w, &self.tab_widths);
@@ -7486,29 +7491,31 @@ impl Workspace {
                     .min_w_0()
                     .overflow_hidden()
                     .items_end()
-                    .child(
-                        // sidebar toggle in the corner (Files has the pane button here, no app name)
-                        // centered over the Back button below (title bar pads 12 px, the nav row 8 px)
-                        h_flex().flex_shrink_0().w(px(TITLEBAR_LEAD)).h_full().items_end().child(
-                            div()
-                                .id("tab-actions")
-                                .role(Role::Button)
-                                .aria_label(t!("Sekme eylemleri"))
-                                .ml(px(-2.))
-                                .mb(px(if windows_theme { 4. } else { 2. }))
-                                .size(px(28.))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .rounded(if windows_theme { theme::explorer_radius() } else { px(7.) })
-                                .text_color(p.text_secondary)
-                                .hover(|s| s.bg(p.hover))
-                                .when(!popups_open, |d| d.tooltip(|_, cx| rf_ui::tooltip::label(t!("Sekme eylemleri"), cx)))
-                                .child(Icon::new(if self.compact.is_some() { L::PictureInPicture2 } else { L::PanelLeft }).size(icon::MD))
-                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                                .on_click(cx.listener(|this, _, window, cx| this.tab_actions_menu(window, cx))),
-                        ),
-                    )
+                    .when(!windows_theme, |d| {
+                        d.child(
+                            // sidebar toggle in the corner (Files has the pane button here, no app name)
+                            // centered over the Back button below (title bar pads 12 px, the nav row 8 px)
+                            h_flex().flex_shrink_0().w(px(TITLEBAR_LEAD)).h_full().items_end().child(
+                                div()
+                                    .id("tab-actions")
+                                    .role(Role::Button)
+                                    .aria_label(t!("Sekme eylemleri"))
+                                    .ml(px(-2.))
+                                    .mb(px(2.))
+                                    .size(px(28.))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .rounded(px(7.))
+                                    .text_color(p.text_secondary)
+                                    .hover(|s| s.bg(p.hover))
+                                    .when(!popups_open, |d| d.tooltip(|_, cx| rf_ui::tooltip::label(t!("Sekme eylemleri"), cx)))
+                                    .child(Icon::new(if self.compact.is_some() { L::PictureInPicture2 } else { L::PanelLeft }).size(icon::MD))
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                    .on_click(cx.listener(|this, _, window, cx| this.tab_actions_menu(window, cx))),
+                            ),
+                        )
+                    })
                     .children(session_label)
                     .children(tabs)
                     .children(new_tab)
@@ -7697,7 +7704,7 @@ impl Workspace {
         let close_buttons = cx.global::<crate::settings::Settings>().tab_close_buttons;
         let inactive_tab_style = cx.global::<crate::settings::Settings>().inactive_tab_style;
         let tab_count = self.tabs.len();
-        let term_dir = tab_terminal.then(|| tab_terminal_dir(&location)).flatten().filter(|_| !pinned);
+        let term_dir = (tab_terminal && !windows_theme).then(|| tab_terminal_dir(&location)).flatten().filter(|_| !pinned);
         // The same front shortening as the strip at the top (issue 3323), in the room this row leaves for its title.
         let chrome_w = 8. + 14. + 8. + 8. + 8. + if term_dir.is_some() { TAB_TERMINAL_W } else { 0. } + if close_buttons && !pinned { TAB_CLOSE_W } else { 0. };
         let path_w = (width - chrome_w).max(0.);
@@ -9129,7 +9136,7 @@ impl Workspace {
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         };
         let explorer_search_box = explorer_look && !finder_mode && !chrome.compact && available_width >= 640.;
-        let explorer_search_w = if available_width >= 1040. { 248. } else { 176. };
+        let explorer_search_w = if available_width >= 1040. { 279. } else { 176. };
         let omnibar = h_flex()
             .id("omnibar")
             // a press anywhere else (the title bar, the toolbar, the tabs: they take no focus) ends the address's editing, as Explorer's does
@@ -9147,18 +9154,18 @@ impl Workspace {
             .when(!searching || explorer_search_box, |d| d.aria_description(loc.path().map(|p| p.display().to_string()).unwrap_or_else(|| crate::i18n::td(&loc.title()).to_string())))
             .flex_1()
             .min_w(px(if finder_mode { 0. } else { chrome.omnibar_min_w_px }))
-            .h(px(32.))
-            .mx(px(if finder_mode { 0. } else { chrome.omnibar_margin_x_px }))
+            .h(px(if explorer_look && !finder_mode { 34. } else { 32. }))
+            .mx(px(if finder_mode || explorer_look { 0. } else { chrome.omnibar_margin_x_px }))
             .pl(px(if chrome.compact { 6. } else { 8. }))
             .pr_1()
             .gap_1()
             .items_center()
             .rounded(if finder_mode && searching { px(99.) } else if finder_mode { px(8.) } else if explorer_look { theme::explorer_radius() } else { theme::RADIUS })
             .bg({
-                let base = if finder_mode { p.finder_control() } else { p.address_bar_fill() };
+                let base = if finder_mode { p.finder_control() } else if explorer_look { theme::explorer_field_bg(p) } else { p.address_bar_fill() };
                 if !finder_mode && cx.global::<crate::settings::Settings>().accent_address_bar { theme::wash(base, p.accent, theme::accent_wash_amount(p)) } else { base }
             })
-            .when(!finder_mode, |d| d.border_1().border_color(if if explorer_search_box { self.editing_address } else { focused } { p.ring() } else { p.border }))
+            .when(!finder_mode, |d| d.border_1().border_color(if if explorer_search_box { self.editing_address } else { focused } { p.ring() } else if explorer_look { theme::explorer_field_border(p) } else { p.border }))
             .relative()
             // the New Year's frost (seasonal.rs)
             .when(crate::seasonal::on(cx), |d| d.child(crate::seasonal::frost(f32::from(theme::RADIUS), p.dark)))
@@ -9238,15 +9245,15 @@ impl Workspace {
                 .aria_label(accessible_name(t!("Ara  (Ctrl+F)")))
                 .w(px(explorer_search_w))
                 .flex_shrink_0()
-                .h(px(32.))
-                .pl(px(10.))
-                .pr_1()
+                .h(px(35.))
+                .pl(px(11.))
+                .pr(px(10.))
                 .gap_1()
                 .items_center()
                 .rounded(theme::explorer_radius())
-                .bg(p.address_bar_fill())
+                .bg(theme::explorer_field_bg(p))
                 .border_1()
-                .border_color(if searching { p.ring() } else { p.border })
+                .border_color(if searching { p.ring() } else { theme::explorer_field_border(p) })
                 .relative()
                 .cursor_text()
                 .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
@@ -9259,17 +9266,17 @@ impl Workspace {
                         this.search_history_key(ev, cx);
                     }
                 }))
-                .child(div().flex_1().min_w_0().overflow_hidden().text_sm().child(if searching {
+                .child(div().flex_1().min_w_0().overflow_hidden().text_size(px(14.)).child(if searching {
                     crate::text_menu::input(&self.search).appearance(false).clear_button(crate::t!("Temizle")).into_any_element()
                 } else {
                     div()
                         .truncate()
-                        .text_color(p.text_tertiary)
+                        .text_color(p.text_secondary)
                         .child(active_query.clone().unwrap_or_else(|| placeholder.into()))
                         .into_any_element()
                 }))
                 .children(searching.then(|| self.render_search_history(p, cx)).flatten())
-                .child(mode_btn("explorer-search-btn", L::Search, searching, t!("Ara  (Ctrl+F)"), cx, |this, window, cx| this.enter_search(window, cx)))
+                .child(div().flex_shrink_0().child(Icon::new(L::Search).size(px(14.)).text_color(p.text_secondary)))
                 .on_click(cx.listener(|this, _, window, cx| {
                     if !this.search_mode {
                         this.enter_search(window, cx);
@@ -9306,9 +9313,17 @@ impl Workspace {
             )
             .child(self.nav_button("up", L::ArrowUp, nav_px, can_up, p, cx, |this, window, cx| this.nav_history(window, cx, |v, cx| v.up(cx))))
             .child(self.nav_button("refresh", L::RotateCw, nav_px, true, p, cx, |this, _, cx| this.with_tab(cx, |v, cx| v.refresh(cx))))
-            .child(omnibar)
-            .children(search_box)
-            .child(crate::status_center::render_button(&self.ops, p, cx))
+            .child(
+                h_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .items_center()
+                    .when(explorer_look, |d| d.gap(px(8.)))
+                    .when(!explorer_look, |d| d.gap(px(chrome.gap_px)))
+                    .child(omnibar)
+                    .children(search_box),
+            )
+            .when(!explorer_look, |d| d.child(crate::status_center::render_button(&self.ops, p, cx)))
             // Settings as a button of its own (in place of the sidebar's row, when asked for): beside the Status Center, in the row
             // that every page has. On the command bar it was gone wherever the bar is not drawn (Home, the Recycle Bin, Settings
             // itself) and with the bar switched off, and the sidebar's row was gone too (issue 399).
@@ -9456,6 +9471,15 @@ impl Workspace {
         // (Windows' own pictures in the Explorer look, and in the other one when asked for: issue 382)
         let windows_icons = windows_theme || cx.global::<crate::settings::Settings>().toolbar_windows_icons;
         let toolbar_icon = |icon: L| {
+            if windows_theme {
+                match icon {
+                    L::CirclePlus => return Icon::new(L::CirclePlus).size(px(16.)).into_any_element(),
+                    L::ArrowUpDown => return crate::icons::explorer_svg_icon(crate::icons::ExplorerSvg::Sort, px(16.), p.dark),
+                    L::LayoutGrid => return crate::icons::explorer_svg_icon(crate::icons::ExplorerSvg::View, px(16.), p.dark),
+                    L::Info => return crate::icons::explorer_svg_icon(crate::icons::ExplorerSvg::Details, px(16.), p.dark),
+                    _ => {}
+                }
+            }
             #[cfg(target_os = "windows")]
             if windows_icons {
                 if let Some(glyph) = crate::icons::windows_theme_icon_glyph(icon) {
@@ -9476,18 +9500,20 @@ impl Workspace {
         let cmd = |id: &'static str, icon: L, tip: &'static str, enabled: bool, look: crate::toolbar_layout::Look, cx: &mut Context<Self>, run: fn(&mut Self, &mut Window, &mut Context<Self>)| {
             // (the word is the tooltip's, without its key: "Kes  (Ctrl+X)" is "Kes")
             let word = look.word_shown(false).then(|| crate::i18n::t_tip(tip).split("  ").next().unwrap_or_default().to_string());
+            let disabled_color = if windows_theme { theme::explorer_disabled_icon(p) } else { p.text_tertiary };
             div()
                 .id(id)
                 .role(Role::Button)
                 .aria_label(accessible_name(&crate::i18n::t_tip(tip)))
-                .h(px(theme::command_button_px()))
-                .when(word.is_none(), |d| d.w(command_width).justify_center())
+                .when(windows_theme && word.is_none(), |d| d.h(px(43.)).w(px(40.)).mr(px(4.)).justify_center())
+                .when(!windows_theme || word.is_some(), |d| d.h(px(theme::command_button_px())))
+                .when(!windows_theme && word.is_none(), |d| d.w(command_width).justify_center())
                 .when(word.is_some(), |d| d.px_2().gap_1p5().text_sm())
                 .flex_shrink_0()
                 .flex()
                 .items_center()
                 .rounded(if windows_theme { theme::explorer_radius() } else { theme::RADIUS_SM })
-                .text_color(if enabled { p.text } else { p.text_tertiary })
+                .text_color(if enabled { p.text } else { disabled_color })
                 .tooltip(move |_, cx| crate::preview::clear_of_preview(rf_ui::tooltip::text(crate::i18n::t_tip(tip), cx), cx))
                 .when(enabled, |d| {
                     d.hover(|s| s.bg(p.hover))
@@ -9511,10 +9537,35 @@ impl Workspace {
             let name = button_name(tip);
             let icon = look.icon().then(|| toolbar_icon(icon));
             let button = toggles.button(id, name, selected, enabled, icon, cx.listener(move |this, _, window, cx| run(this, window, cx)))
-                .h(px(theme::command_button_px()))
+                .h(px(if windows_theme && id == "cb-details" { 43. } else { theme::command_button_px() }))
+                .when(windows_theme && id == "cb-details", |d| d.w(px(89.)).justify_center().rounded(theme::explorer_radius()))
                 .when(!popups_open, |d| d.tooltip(move |_, cx| crate::preview::clear_of_preview(rf_ui::tooltip::label(tip, cx), cx)));
             if look.word_shown(false) {
-                rf_ui::toggle::labelled(button, name, if enabled { p.text } else { p.text_tertiary }, rem)
+                if windows_theme && id == "cb-details" {
+                    let details_icon = crate::icons::explorer_svg_icon(crate::icons::ExplorerSvg::Details, px(16.), p.dark);
+                    h_flex()
+                        .id(id)
+                        .role(Role::Button)
+                        .aria_label(name)
+                        .h(px(43.))
+                        .w(px(89.))
+                        .mr(px(10.))
+                        .gap_1p5()
+                        .flex_shrink_0()
+                        .items_center()
+                        .justify_center()
+                        .rounded(theme::explorer_radius())
+                        .text_size(px(12.))
+                        .text_color(if enabled { p.text } else { theme::explorer_disabled_icon(p) })
+                        .hover(|s| s.bg(p.hover))
+                        .active(|s| s.bg(p.pressed))
+                        .when(!popups_open, |d| d.tooltip(move |_, cx| crate::preview::clear_of_preview(rf_ui::tooltip::label(tip, cx), cx)))
+                        .child(details_icon)
+                        .child(div().whitespace_nowrap().child(name))
+                        .on_click(cx.listener(move |this, _, window, cx| run(this, window, cx)))
+                } else {
+                    rf_ui::toggle::labelled(button, name, if enabled { p.text } else { p.text_tertiary }, rem)
+                }
             } else {
                 button.w(command_width)
             }
@@ -9530,19 +9581,26 @@ impl Workspace {
                 .relative()
                 .role(Role::Button)
                 .aria_label(accessible_name(crate::i18n::t(tip)))
-                .h(px(theme::command_button_px()))
-                .px_2()
-                .gap_1()
+                .when(windows_theme, |d| {
+                    let d = d.h(px(43.)).justify_center().text_size(px(12.));
+                    match id {
+                        "cb-new" => d.w(px(88.)).gap_1p5().font_weight(FontWeight::MEDIUM),
+                        "cb-sort" => d.w(px(86.)).gap_1p5(),
+                        "cb-view" => d.w(px(90.)).gap_1p5(),
+                        "cb-more" => d.w(px(48.)),
+                        _ => d.px_2().gap_1(),
+                    }
+                })
+                .when(!windows_theme, |d| d.h(px(theme::command_button_px())).px_2().gap_1().text_sm())
                 .flex_shrink_0()
                 .items_center()
                 .rounded(if windows_theme { theme::explorer_radius() } else { theme::RADIUS_SM })
-                .text_sm()
-                .text_color(if enabled { p.text } else { p.text_tertiary })
+                .text_color(if enabled { p.text } else if windows_theme { theme::explorer_disabled_icon(p) } else { p.text_tertiary })
                 .when(!popups_open, |d| d.tooltip(move |_, cx| crate::preview::clear_of_preview(rf_ui::tooltip::label(crate::i18n::t(tip), cx), cx)))
                 .when(look.icon(), |d| d.child(div().flex().when(accent_icons && enabled, |d| d.text_color(p.accent)).child(toolbar_icon(icon))))
                 .children(label.map(|l| div().whitespace_nowrap().child(l)))
                 // (Explorer's "See more" has no arrow, issue 229; nor with Windows' pictures in the other look, issue 403)
-                .when(!(windows_icons && id == "cb-more"), |d| d.child(div().text_color(p.text_secondary).child(toolbar_icon(L::ChevronDown))))
+                .when(!(windows_icons && id == "cb-more"), |d| d.child(div().text_color(p.text_secondary).child(if windows_theme { Icon::new(L::ChevronDown).size(px(10.)).into_any_element() } else { toolbar_icon(L::ChevronDown) })))
                 .when(enabled, |d| {
                     d.hover(|s| s.bg(p.hover)).active(|s| s.bg(p.pressed)).on_click(cx.listener(move |this, _ev: &ClickEvent, window, cx| {
                         let menu = which(this, cx);
@@ -9798,9 +9856,9 @@ impl Workspace {
             .when(windows_theme, |d| d.px_1().gap_0p5())
             .when(!windows_theme, |d| d.px_3().gap_1())
             .items_center()
-            .when(windows_theme && !bookmarks_above, |d| d.border_t_1())
+            .when(windows_theme && !bookmarks_above, |d| d.border_t_1().border_color(theme::explorer_cmd_border(p)))
             .border_b_1()
-            .border_color(bar_border)
+            .border_color(if windows_theme { theme::explorer_cmd_border(p) } else { bar_border })
             // the bookmarks bar's own menu: with the bar hidden there is no place of its own left to bring it back from (issue 4065)
             .when(self.picker.is_none(), |d| {
                 d.on_mouse_down(MouseButton::Right, cx.listener(|this, ev: &MouseDownEvent, window, cx| this.bookmarks_bar_menu(None, ev.position, window, cx)))
@@ -9911,7 +9969,7 @@ impl Workspace {
                         }),
                         // (the line before it stays with it, wherever it stands)
                         "preview" => (on("preview") || self.picker.is_none()).then(|| {
-                            let preview = on("preview").then(|| toggle("cb-preview", L::PanelRight, t!("Önizleme bölmesi  (Alt+P)"), preview_open, true,
+                            let preview = (!windows_theme && on("preview")).then(|| toggle("cb-preview", L::PanelRight, t!("Önizleme bölmesi  (Alt+P)"), preview_open, true,
                                 crate::toolbar_layout::Look::Icon, cx, |this, _, cx| this.toggle_preview(cx)));
                             let details_look = if windows_theme && self.viewport_w >= 860. {
                                 crate::toolbar_layout::Look::Both
@@ -9920,7 +9978,7 @@ impl Workspace {
                             };
                             let details = self.picker.is_none().then(|| toggle("cb-details", L::Info, if windows_theme { t!("Ayrıntılar") } else { t!("Ayrıntılar bölmesi  (Alt+Shift+P)") }, self.details_open, true,
                                 details_look, cx, Self::toggle_details_pane));
-                            h_flex().gap_0p5().child(sep()).children(preview).children(details).into_any_element()
+                            h_flex().gap_0p5().when(!windows_theme, |d| d.child(sep())).children(preview).children(details).into_any_element()
                         }),
                         _ => None,
                     };
@@ -10006,9 +10064,9 @@ impl Workspace {
             .when(windows_theme, |d| d.px_1().gap_0p5())
             .when(!windows_theme, |d| d.px_3().gap_1())
             .items_center()
-            .when(windows_theme && !bookmarks_above, |d| d.border_t_1())
+            .when(windows_theme && !bookmarks_above, |d| d.border_t_1().border_color(theme::explorer_cmd_border(p)))
             .border_b_1()
-            .border_color(bar_border)
+            .border_color(if windows_theme { theme::explorer_cmd_border(p) } else { bar_border })
             .child(
                 cmd("rb-restore", L::Undo2, "Geri yükle", can_act)
                     .when(can_act, |b| b.on_click(cx.listener(|this, _, _, cx| {
@@ -10290,7 +10348,11 @@ impl Workspace {
                 .rounded(theme::RADIUS_SM)
                 .hover(|s| s.bg(p.hover))
                 .child(if windows_theme {
-                    crate::icons::windows_home_icon(icon::SM)
+                    if matches!(loc, Location::Path(_) | Location::Search { .. } | Location::Shell { .. }) || loc.is_this_pc() {
+                        Icon::new(L::Monitor).size(px(14.)).text_color(p.text_secondary).into_any_element()
+                    } else {
+                        crate::icons::windows_home_icon(icon::SM)
+                    }
                 } else {
                     Icon::new(L::House).size(icon::SM).text_color(p.text_secondary).into_any_element()
                 })
@@ -10391,8 +10453,9 @@ impl Workspace {
                     .cursor_pointer()
                     .whitespace_nowrap()
                     .when(finder_bar && last, |d| d.min_w_0().truncate().text_color(p.text).font_weight(FontWeight::MEDIUM))
-                    .when(!finder_bar && last, |d| d.font_weight(if windows_theme { FontWeight::MEDIUM } else { FontWeight::SEMIBOLD }))
-                    .when(!last, |d| d.text_color(p.text_secondary))
+                    .when(!finder_bar && windows_theme, |d| d.text_size(px(14.)).text_color(p.text))
+                    .when(!finder_bar && !windows_theme && last, |d| d.font_weight(FontWeight::SEMIBOLD))
+                    .when(!last && !windows_theme, |d| d.text_color(p.text_secondary))
                     .hover(move |s| s.bg(part_hover).text_color(p.text)).active(move |s| s.bg(part_pressed))
                     // (the name itself must be able to shrink: as a bare text child it kept its full width and was cut without "…")
                     .child(div().when(finder_bar && last, |d| d.min_w_0().truncate()).child(crate::rtl::display_text(&label)))
@@ -10761,7 +10824,7 @@ impl Workspace {
         // the sidebar's own text size as a scale (1 when it follows the window's), for the text and the pin button beside it
         let text_scale = if text_percent == 0 { 1. } else { f32::from(text_percent.clamp(75, 125)) / 100. };
         // (Explorer's measures: its navigation pane's rows 32 px apart; Finder's sleek 30 px rows; 8 px less in a compact sidebar)
-        let row_h = sidebar_row_height(if metrics && !rail { 32. } else if windows_theme || rail { 36. } else if finder { f32::from(finder::SIDEBAR_ROW) } else { 30. }, compact, medium, extra_compact);
+        let row_h = sidebar_row_height(if (metrics || windows_theme) && !rail { 32. } else if rail { 36. } else if finder { f32::from(finder::SIDEBAR_ROW) } else { 30. }, compact, medium, extra_compact);
         let pin_target = if pin_indicator && !rail && windows_theme && (target.path().is_some() || matches!(target, Location::RecycleBin)) {
             Some(target.clone())
         } else {
@@ -10790,11 +10853,13 @@ impl Workspace {
         // Windows' own pictures: the Explorer look's, or the other look's with its switch on (issue 1211)
         let windows_icons = windows_theme || cx.global::<crate::settings::Settings>().sidebar_windows_icons;
         let windows_home = windows_icons && matches!(&target, Location::Home);
+        let windows_gallery = windows_theme && matches!(&target, Location::Gallery);
         let recycle_icon_watch = windows_icons && matches!(&target, Location::RecycleBin);
         let shell_icon = if finder { None } else if windows_icons {
             let icon_px = icon_px as u32;
             match &target {
                 Location::Home => None,
+                Location::Gallery if windows_gallery => None,
                 Location::RecycleBin => {
                     let state = crate::places::recycle_icon_state(self.places.read(cx).recycle_full);
                     self.images.update(cx, |images, cx| {
@@ -10841,7 +10906,7 @@ impl Workspace {
             // A row of the scrolling sidebar never shrinks: squeezed to its least height, a drive's second line ran into the next row.
             .flex_shrink_0()
             .min_h(px(row_h))
-            .when(windows_theme, |d| d.pl(if rail { px(8.) } else { px(14.) }).pr(if pin_at_edge { px(pin_gap) } else { px(8.) }))
+            .when(windows_theme, |d| d.pl(if rail { px(8.) } else { px(28.) }).pr(if pin_at_edge { px(pin_gap) } else { px(8.) }))
             .when(!windows_theme, |d| d.px(if rail { px(8.) } else { px(10.) }))
             .when(from_rail, |d| d.pl(px(rail_peek_icon_pad(windows_theme, icon_px, crate::settings::text_rem()))))
             .when(!compact && !medium, |d| d.py_1())
@@ -10883,6 +10948,7 @@ impl Workspace {
                         None => match shell_icon {
                             Some(image) => img(image).size(px(icon_px)).into_any_element(),
                             None if windows_home => crate::icons::windows_home_icon(px(icon_px)),
+                            None if windows_gallery => crate::icons::explorer_svg_icon(crate::icons::ExplorerSvg::Gallery, px(icon_px), p.dark),
                             None if finder && matches!(&target, Location::Tag(_)) => div()
                                 .size(px(icon_px))
                                 .flex()
@@ -10947,12 +11013,15 @@ impl Workspace {
                                 crate::settings::update(cx, |s| s.sidebar_recycle_place = crate::settings::SidebarRecyclePlace::Bottom);
                             }
                         }))
-                        .child(
+                        .child(if windows_theme {
+                            crate::icons::explorer_svg_icon(crate::icons::ExplorerSvg::PinFilled, px(pin_icon.min(14.)), p.dark)
+                        } else {
                             Icon::new(L::Pin)
                                 .size(px(pin_icon))
                                 .text_color(p.text_tertiary)
-                                .rotate(radians(-0.35)),
-                        ),
+                                .rotate(radians(-0.35))
+                                .into_any_element()
+                        }),
                 )
             })
             .when_some(eject_letter, |d, letter| {
@@ -11378,7 +11447,7 @@ impl Workspace {
             ));
         }
         if !rail && explorer_look {
-            head = head.child(div().mx_2().mt(px(if extra_compact { 4. } else { 8. })).mb(below_divider).h(px(1.)).flex_shrink_0().bg(section_divider));
+            head = head.child(div().mx_2().mt(px(if extra_compact { 4. } else { 14. })).mb(below_divider).h(px(1.)).flex_shrink_0().bg(section_divider));
         }
         // Dropping folders on the header pins them at the end of the list (the way in while nothing is pinned yet); between the pins a
         // line shows where a dropped folder goes (`pin_insert`), so the header no longer turns into a "drop here to pin" row while
@@ -11397,30 +11466,32 @@ impl Workspace {
         let pinned = if pins_folded { Vec::new() } else { pinned };
         let first_pin = pinned.first().map(|f| f.path.clone());
         let none_pinned = first_pin.is_none();
-        head = head.child(
-            div()
-                .id("sb-pin-header")
-                .flex_shrink_0()
-                .rounded(theme::RADIUS_SM)
-                .child(pin_header)
-                // with pins, a line over the first one says where the folders go; with none, the heading itself lights up
-                .drag_over::<ExternalPaths>(move |s, _, _, _| if none_pinned { s.bg(drop_bg) } else { s })
-                .on_drag_move::<ExternalPaths>(cx.listener(move |this, ev: &DragMoveEvent<ExternalPaths>, _, cx| {
-                    let over = ev.bounds.contains(&ev.event.position) && this.drag_has_dir(ev, cx);
-                    if over {
-                        gpui_platform_windows::dnd_hint::set(gpui_platform_windows::dnd_hint::LINK);
-                    }
-                    let want = if over { first_pin.clone() } else { None };
-                    if this.pin_header_drop != want {
-                        this.pin_header_drop = want;
-                        cx.notify();
-                    }
-                }))
-                .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| match this.pin_header_drop.take() {
-                    Some(first) => this.pin_dropped_at(paths, &first, false, cx),
-                    None => this.pin_dropped(paths, cx),
-                })),
-        );
+        head = head.when(!explorer_look, |d| {
+            d.child(
+                div()
+                    .id("sb-pin-header")
+                    .flex_shrink_0()
+                    .rounded(theme::RADIUS_SM)
+                    .child(pin_header)
+                    // with pins, a line over the first one says where the folders go; with none, the heading itself lights up
+                    .drag_over::<ExternalPaths>(move |s, _, _, _| if none_pinned { s.bg(drop_bg) } else { s })
+                    .on_drag_move::<ExternalPaths>(cx.listener(move |this, ev: &DragMoveEvent<ExternalPaths>, _, cx| {
+                        let over = ev.bounds.contains(&ev.event.position) && this.drag_has_dir(ev, cx);
+                        if over {
+                            gpui_platform_windows::dnd_hint::set(gpui_platform_windows::dnd_hint::LINK);
+                        }
+                        let want = if over { first_pin.clone() } else { None };
+                        if this.pin_header_drop != want {
+                            this.pin_header_drop = want;
+                            cx.notify();
+                        }
+                    }))
+                    .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| match this.pin_header_drop.take() {
+                        Some(first) => this.pin_dropped_at(paths, &first, false, cx),
+                        None => this.pin_dropped(paths, cx),
+                    })),
+            )
+        });
         let accent = p.accent;
         let (hd_top, recycle_place, recycle_shown, recycle_position) = {
             let s = cx.global::<crate::settings::Settings>();
@@ -12089,7 +12160,7 @@ impl Workspace {
             // (the Explorer look: the line runs the sidebar's whole width, under the scrollbar's track too; inset, it stopped 8 px short
             // of the track's right edge and left a notch in the corner, issue 229)
             // HyperDownload and the Recycle Bin at the bottom, under a line, with the same insets as Settings below them
-            .when(!bottom.is_empty(), |d| {
+            .when(!explorer_look && !bottom.is_empty(), |d| {
                 d.when(!finder, |d| d.child(div().when(!explorer_look, |d| d.mx_2()).h(px(1.)).when(explorer_look, |d| d.flex_shrink_0()).bg(p.divider)))
                     .child(
                         v_flex()
@@ -12100,8 +12171,8 @@ impl Workspace {
                             .children(bottom),
                     )
             })
-            // (not while Settings is the command bar's button: issue 295; and never in the Finder-look Open/Save picker)
-            .when(if finder { self.picker.is_none() } else { !settings_on_bar }, |d| {
+            // (not while Settings is the command bar's button: issue 295; and never in the Finder-look Open/Save picker or Explorer look)
+            .when(if finder { self.picker.is_none() } else { !explorer_look && !settings_on_bar }, |d| {
                 d.when(!finder, |d| d.child(div().when(!explorer_look, |d| d.mx_2()).h(px(1.)).when(explorer_look, |d| d.flex_shrink_0()).bg(p.divider)))
                     // (in the Explorer look with the list's own insets, so that its row lines up with the places above it: 8 px in at
                     // the left, it stood 6 px right of them and ran past their right edge; on the rail, 2 px a side like the list there)
@@ -12238,8 +12309,12 @@ impl Workspace {
         let mut left = h_flex().gap_3();
         let mut busy = false;
         let mut has_dur = false;
+        let explorer_status = !finder_footer && cx.global::<crate::settings::Settings>().windows_file_explorer_theme;
         if in_folder {
             left = left.child(crate::i18n::items(count));
+            if explorer_status {
+                left = left.child(div().w(px(1.)).h(px(12.)).bg(p.text_tertiary));
+            }
             if sel > 0 {
                 let (s, dur_shown) = format_selection_status(sel, sel_size, has_dir, sel_dur);
                 has_dur = dur_shown;
@@ -12281,7 +12356,7 @@ impl Workspace {
         }
         let prefs = cx.global::<crate::settings::Settings>();
         let perf = prefs.show_perf_info;
-        let free = prefs.statusbar_free_space.then(|| {
+        let free = (!explorer_status && prefs.statusbar_free_space).then(|| {
             let path = tab.location().path()?;
             cached_local_drive(path, &self.places.read(cx).drives).map(|drive| {
                 if finder_footer { t!("{size} kullanılabilir").replace("{size}", &format::size(drive.free)) } else { free_space_text(drive.free) }
@@ -12291,13 +12366,33 @@ impl Workspace {
             let colors = p.toggle_colors(p.text_secondary);
             let explorer = prefs.windows_file_explorer_theme;
             let button = |id, name: &'static str, glyph, selected, action: Box<dyn Action>| {
-                colors.button(id, name, selected, true, Some(Icon::new(glyph).size(icon::XS).into_any_element()),
-                    move |_, window, cx| window.dispatch_action(action.boxed_clone(), cx))
-                    .size(px(22.))
-                    .when(explorer, |d| d.rounded(theme::explorer_radius()))
-                    .tooltip(move |_, cx| rf_ui::tooltip::label(name, cx))
+                if explorer {
+                    div()
+                        .id(id)
+                        .role(Role::Button)
+                        .aria_label(name)
+                        .size(px(26.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(theme::explorer_radius())
+                        .cursor_pointer()
+                        .text_color(if selected { p.text } else { p.text_secondary })
+                        .when(selected, |d| d.bg(theme::explorer_field_bg(p)))
+                        .hover(|s| s.bg(p.hover))
+                        .tooltip(move |_, cx| rf_ui::tooltip::label(name, cx))
+                        .child(Icon::new(glyph).size(px(14.)))
+                        .on_click(move |_, window, cx| window.dispatch_action(action.boxed_clone(), cx))
+                        .into_any_element()
+                } else {
+                    colors.button(id, name, selected, true, Some(Icon::new(glyph).size(icon::XS).into_any_element()),
+                        move |_, window, cx| window.dispatch_action(action.boxed_clone(), cx))
+                        .size(px(22.))
+                        .tooltip(move |_, cx| rf_ui::tooltip::label(name, cx))
+                        .into_any_element()
+                }
             };
-            h_flex().gap_0p5().flex_shrink_0()
+            h_flex().when(explorer, |d| d.gap_0()).when(!explorer, |d| d.gap_0p5()).flex_shrink_0()
                 .child(button("status-view-details", t!("Ayrıntılar"), L::List, tab.view_mode == ViewMode::Details, Box::new(ViewDetails)))
                 .child(button("status-view-grid", t!("Büyük önizleme resimleri"), L::LayoutGrid,
                     tab.view_mode == ViewMode::Grid && tab.grid_style == GridStyle::Tiles, Box::new(ViewGrid)))
@@ -12317,13 +12412,13 @@ impl Workspace {
             crate::transfer_view::strip(&self.ops, p, rf_core::transfer::strip_room(bar_w - right_controls, held), window, cx)
         });
         h_flex()
-            .h(if finder_footer { finder::FOOTER_ROW } else { px(28.) })
+            .h(if finder_footer { finder::FOOTER_ROW } else if explorer_status { theme::explorer_status_bar_h() } else { px(28.) })
+            .when(explorer_status, |d| d.bg(p.bar_bg))
             .flex_shrink_0()
-            .px(if finder_footer { px(20.) } else { px(12.) })
+            .when(explorer_status, |d| d.pl(px(12.)).pr(px(9.))).when(!explorer_status, |d| d.px(if finder_footer { px(20.) } else { px(12.) }))
             .items_center()
             .justify_between()
-            .border_t_1()
-            .border_color(if finder_footer { p.finder_edge() } else { p.divider })
+            .when(!explorer_status, |d| d.border_t_1().border_color(if finder_footer { p.finder_edge() } else { p.divider }))
             .map(|d| if finder_footer { d.text_size(finder::LABEL).gap_2() } else { d.text_xs() })
             .text_color(p.text_secondary)
             .when(show_status, |d| d.child(left))
@@ -15263,7 +15358,7 @@ impl Render for Workspace {
             main_row_width,
         );
         let details_shown = self.details_open && !compact && (shows_files || matches!(self.active_tab().read(cx).location(), Location::Home));
-        let details_width = if details_shown { (main_row_width * 0.42).min(288.) } else { 0. };
+        let details_width = if details_shown { (main_row_width * 0.42).min(if windows_theme { 301. } else { 288. }) } else { 0. };
         let shelf_w = shelf_width(self.shelf_open, main_row_width, right_preview_width + details_width);
         let shelf = shelf_w.map(|width| {
             div()
