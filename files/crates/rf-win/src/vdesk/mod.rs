@@ -22,6 +22,7 @@
 pub mod apply;
 pub mod journal;
 pub mod model;
+pub mod pictures;
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -32,6 +33,7 @@ use std::time::{Duration, Instant};
 
 use apply::{VERIFY_BUDGET, VERIFY_STEP, Win32Ops, WindowOps};
 use model::{Desktop, DesktopModel, ReshowAction, SwitchPlan};
+pub use pictures::{CAPTURE_BUDGET, CaptureOutcome, KeptPicture, PictureStore};
 
 /// Registered window message name that `kimpors-dock.exe` posts to the host's `Shell_TrayWnd`.
 pub const TOGGLE_TASK_VIEW_MSG_NAME: &str = "Kimpors.ToggleTaskView";
@@ -51,6 +53,8 @@ pub struct Snapshot {
     pub desktops: Vec<Desktop>,
     pub window_desktops: Vec<(isize, Option<u64>)>,
     pub hidden: Vec<isize>,
+    /// Most-recently-used window handles per desktop (front first).
+    pub mru: Vec<(u64, Vec<isize>)>,
 }
 
 impl Default for Snapshot {
@@ -61,6 +65,7 @@ impl Default for Snapshot {
             desktops: vec![Desktop { id: 1, name: "Desktop 1".to_string() }],
             window_desktops: Vec::new(),
             hidden: Vec::new(),
+            mru: Vec::new(),
         }
     }
 }
@@ -97,6 +102,10 @@ pub struct VdeskCore<O: WindowOps> {
     in_flight: HashMap<isize, (bool, Instant)>,
     /// Windows that could not be shown yet: `(retry_attempt, next_try_at)` (H8).
     pub unresolved: HashMap<isize, (u32, Instant)>,
+    /// Last pictures captured just before hiding (memory only, max 40).
+    pub pictures: PictureStore,
+    /// Set once a capture helper times out; no new captures run until cleared.
+    capture_stuck: bool,
 }
 
 impl<O: WindowOps> VdeskCore<O> {
@@ -107,6 +116,8 @@ impl<O: WindowOps> VdeskCore<O> {
             stop_flag,
             in_flight: HashMap::new(),
             unresolved: HashMap::new(),
+            pictures: PictureStore::new(),
+            capture_stuck: false,
         }
     }
 
@@ -351,6 +362,45 @@ impl<O: WindowOps> VdeskCore<O> {
         }
     }
 
+    /// Captures last pictures of `hwnds` (MRU first) within one shared 80 ms budget before hiding.
+    /// Never blocks a switch if the budget runs out or a helper hangs.
+    fn capture_before_hide(&mut self, from_desktop: u64, hwnds: &[isize]) {
+        if hwnds.is_empty() || self.capture_stuck || self.stop_flag.load(Ordering::Acquire) {
+            return;
+        }
+        let mru = self.model.mru_on(from_desktop);
+        let mut ordered = hwnds.to_vec();
+        ordered.sort_by_key(|h| mru.iter().position(|x| x == h).unwrap_or(usize::MAX));
+        let deadline = self.ops.now() + CAPTURE_BUDGET;
+        for h in ordered {
+            if self.stop_flag.load(Ordering::Acquire) {
+                return;
+            }
+            let now = self.ops.now();
+            if now >= deadline {
+                return;
+            }
+            // Skip hung, minimized, already-hidden, or gone windows.
+            if !self.ops.exists(h) || !self.ops.is_visible(h) || self.ops.is_minimized(h) || self.ops.is_hung(h) {
+                continue;
+            }
+            let rem = deadline.saturating_duration_since(now);
+            match self.ops.capture_picture(h, rem) {
+                CaptureOutcome::Picture(pic) => {
+                    // Throw away a finished picture if its window was already hidden meanwhile.
+                    if !self.model.is_hidden_by_us(h) && self.ops.is_visible(h) && !self.ops.is_minimized(h) {
+                        self.pictures.insert(h, pic);
+                    }
+                }
+                CaptureOutcome::TimedOut => {
+                    self.capture_stuck = true;
+                    return;
+                }
+                CaptureOutcome::None => {}
+            }
+        }
+    }
+
     fn apply_switch_plan(&mut self, plan: SwitchPlan, activate_override: Option<isize>) -> SwitchNotice {
         let from_idx = self.model.desktops().iter().position(|d| d.id == plan.from).unwrap_or(0);
         let to_idx = self.model.desktops().iter().position(|d| d.id == plan.to).unwrap_or(0);
@@ -359,7 +409,6 @@ impl<O: WindowOps> VdeskCore<O> {
         // Retry any unresolved windows at every switch (H8).
         self.retry_unresolved(true);
         self.show_windows(&plan.to_show);
-        self.hide_windows(&plan.to_hide);
 
         // M3: activate target ONLY after its desktop's windows have been shown.
         match activate_override.or(plan.activate) {
@@ -369,6 +418,11 @@ impl<O: WindowOps> VdeskCore<O> {
             }
             _ => self.ops.activate_desktop(),
         }
+
+        // Capture last pictures of outgoing windows (MRU first, 80 ms shared budget) just before hiding.
+        self.capture_before_hide(plan.from, &plan.to_hide);
+        self.hide_windows(&plan.to_hide);
+
         SwitchNotice {
             from: plan.from,
             to: plan.to,
@@ -508,6 +562,7 @@ impl<O: WindowOps> VdeskCore<O> {
                 }
                 self.in_flight.remove(&h);
                 self.unresolved.remove(&h);
+                self.pictures.remove(h);
                 self.model.untrack_window(h);
                 None
             }
@@ -571,6 +626,7 @@ impl<O: WindowOps> VdeskCore<O> {
         }
         let mut seen = self.show_windows(&to_show).len();
         seen += journal::recover(&mut |_| {}).shown;
+        self.pictures.clear();
         seen
     }
 
@@ -580,12 +636,14 @@ impl<O: WindowOps> VdeskCore<O> {
             .windows()
             .map(|w| (w.hwnd, if w.unhideable && !w.hidden_by_us { None } else { w.desktop }))
             .collect();
+        let mru = self.model.desktops().iter().map(|d| (d.id, self.model.mru_on(d.id))).collect();
         Snapshot {
             active,
             current: self.model.current(),
             desktops: self.model.desktops().to_vec(),
             window_desktops,
             hidden: self.model.hidden_hwnds(),
+            mru,
         }
     }
 }
@@ -622,6 +680,7 @@ struct Handle {
 static WORKER: Mutex<Option<Handle>> = Mutex::new(None);
 static WORKER_ALIVE: AtomicBool = AtomicBool::new(false);
 static SNAPSHOT: OnceLock<RwLock<Snapshot>> = OnceLock::new();
+static PICTURES: OnceLock<RwLock<HashMap<isize, KeptPicture>>> = OnceLock::new();
 static ON_SWITCH: Mutex<Option<SwitchCallback>> = Mutex::new(None);
 static ON_CHANGE: Mutex<Vec<ChangeCallback>> = Mutex::new(Vec::new());
 
@@ -630,6 +689,7 @@ impl Drop for WorkerGuard {
     fn drop(&mut self) {
         WORKER_ALIVE.store(false, Ordering::Release);
         publish_snapshot(Snapshot::default());
+        publish_pictures(HashMap::new());
         // M5: best-effort recovery if the worker exits or unwinds unexpectedly.
         let _ = journal::recover(&mut |s| log::warn!("{s}"));
     }
@@ -639,10 +699,28 @@ fn snap_lock() -> &'static RwLock<Snapshot> {
     SNAPSHOT.get_or_init(|| RwLock::new(Snapshot::default()))
 }
 
+fn pic_lock() -> &'static RwLock<HashMap<isize, KeptPicture>> {
+    PICTURES.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
 fn publish_snapshot(s: Snapshot) {
     if let Ok(mut g) = snap_lock().write() {
         *g = s;
     }
+}
+
+fn publish_pictures(p: HashMap<isize, KeptPicture>) {
+    if let Ok(mut g) = pic_lock().write() {
+        *g = p;
+    }
+}
+
+pub fn pictures() -> HashMap<isize, KeptPicture> {
+    pic_lock().read().map(|g| g.clone()).unwrap_or_default()
+}
+
+pub fn picture_of(hwnd: isize) -> Option<KeptPicture> {
+    pic_lock().read().ok().and_then(|g| g.get(&hwnd).cloned())
 }
 
 fn send_cmd(cmd: Cmd) -> bool {
@@ -842,10 +920,12 @@ pub fn start(_config_dir: &Path) {
                     log::info!("vdesk: restored {n} hidden window(s) on stop");
                 }
                 publish_snapshot(Snapshot::default());
+                publish_pictures(HashMap::new());
                 let _ = done.send(());
                 return;
             }
             if dirty {
+                publish_pictures(core.pictures.snapshot());
                 publish_snapshot(core.snapshot(true));
                 if notice.is_some() {
                     emit_switch(notice);
@@ -856,6 +936,7 @@ pub fn start(_config_dir: &Path) {
         }
         let _ = core.restore_all();
         publish_snapshot(Snapshot::default());
+        publish_pictures(HashMap::new());
     });
     if let Err(e) = spawned {
         WORKER_ALIVE.store(false, Ordering::Release);
@@ -881,6 +962,7 @@ pub fn stop() {
         let _ = done_rx.recv_timeout(Duration::from_secs(4));
     }
     publish_snapshot(Snapshot::default());
+    publish_pictures(HashMap::new());
     emit_change();
 }
 
@@ -1118,6 +1200,13 @@ mod tests {
         refuse_hide: HashSet<isize>,
         refuse_show: HashSet<isize>,
         hung_hide: HashSet<isize>,
+        hung_app: HashSet<isize>,
+        /// Simulated capture delay per window (ms) advancing the fake clock.
+        cap_delay_ms: u64,
+        /// Window whose capture times out (marks capture helper stuck).
+        cap_timeout: HashSet<isize>,
+        /// Window that gets hidden while its capture is finishing (must be discarded).
+        cap_hide_during: HashSet<isize>,
         foreground: isize,
         calls: Vec<String>,
         stop_on_hide_count: Option<(usize, Arc<AtomicBool>)>,
@@ -1151,6 +1240,22 @@ mod tests {
         fn owner_of(&self, h: isize) -> Option<isize> { self.0.borrow().owners.get(&h).copied() }
         fn last_enabled_popup(&self, h: isize) -> isize { h }
         fn is_foreground(&self, h: isize) -> bool { self.0.borrow().foreground == h }
+        fn is_hung(&self, h: isize) -> bool { self.0.borrow().hung_app.contains(&h) }
+        fn capture_picture(&mut self, h: isize, budget: Duration) -> CaptureOutcome {
+            let mut w = self.0.borrow_mut();
+            w.calls.push(format!("cap:{h}"));
+            if w.cap_timeout.contains(&h) {
+                w.now = Some(w.now.unwrap_or_else(Instant::now) + budget);
+                return CaptureOutcome::TimedOut;
+            }
+            if w.cap_delay_ms > 0 {
+                w.now = Some(w.now.unwrap_or_else(Instant::now) + Duration::from_millis(w.cap_delay_ms));
+            }
+            if w.cap_hide_during.contains(&h) {
+                w.visible.remove(&h);
+            }
+            CaptureOutcome::Picture(KeptPicture { width: 4, height: 4, bgra: Arc::from(vec![42u8; 64]) })
+        }
         fn is_managed(&self, h: isize) -> bool { self.exists(h) }
         fn can_hide(&self, h: isize) -> bool {
             let w = self.0.borrow();
@@ -1438,5 +1543,96 @@ mod tests {
         core.close_desktop(d2);
         assert!(w.borrow().visible.contains(&2));
         assert!(w.borrow().marks.is_empty());
+    }
+
+    #[test]
+    fn budget_over_still_hides_every_window() {
+        let w = Rc::new(RefCell::new(World { now: Some(Instant::now()), cap_delay_ms: 50, ..Default::default() }));
+        for h in 1..=5 {
+            w.borrow_mut().windows.insert(h);
+            w.borrow_mut().visible.insert(h);
+        }
+        let (mut core, _) = new_core(w.clone());
+        core.adopt_existing();
+        core.new_desktop_and_switch();
+        // 50 ms each with 80 ms shared budget -> at most 2 captures run, ALL 5 windows hidden.
+        assert!(w.borrow().visible.is_empty(), "every outgoing window must still be hidden");
+        assert_eq!(w.borrow().calls.iter().filter(|c| c.starts_with("cap:")).count(), 2);
+        assert_eq!(core.pictures.len(), 2);
+    }
+
+    #[test]
+    fn stuck_capture_does_not_delay_next_switch_or_stop() {
+        let w = Rc::new(RefCell::new(World { now: Some(Instant::now()), ..Default::default() }));
+        w.borrow_mut().windows.extend([1, 2]);
+        w.borrow_mut().visible.extend([1, 2]);
+        w.borrow_mut().cap_timeout.insert(1);
+        let (mut core, _) = new_core(w.clone());
+        core.adopt_existing();
+        let d2 = core.new_desktop_and_switch().to;
+        assert!(w.borrow().visible.is_empty(), "all windows still hidden after capture timeout");
+        assert!(core.capture_stuck);
+
+        // Next switch must NOT attempt any capture at all.
+        w.borrow_mut().calls.clear();
+        core.switch_to(1);
+        core.switch_to(d2);
+        assert!(w.borrow().calls.iter().all(|c| !c.starts_with("cap:")), "no captures while stuck");
+        // Stop/restore completes cleanly and clears pictures.
+        core.restore_all();
+        assert!(core.pictures.is_empty());
+    }
+
+    #[test]
+    fn finished_picture_of_already_hidden_window_is_thrown_away() {
+        let w = Rc::new(RefCell::new(World { now: Some(Instant::now()), ..Default::default() }));
+        w.borrow_mut().windows.insert(10);
+        w.borrow_mut().visible.insert(10);
+        w.borrow_mut().cap_hide_during.insert(10);
+        let (mut core, _) = new_core(w.clone());
+        core.adopt_existing();
+        core.new_desktop_and_switch();
+        assert!(core.pictures.get(10).is_none(), "picture finished after hide must be discarded");
+    }
+
+    #[test]
+    fn pictures_removed_on_destroy_and_on_stop() {
+        let w = Rc::new(RefCell::new(World { now: Some(Instant::now()), ..Default::default() }));
+        w.borrow_mut().windows.extend([10, 20]);
+        w.borrow_mut().visible.extend([10, 20]);
+        let (mut core, _) = new_core(w.clone());
+        core.adopt_existing();
+        core.new_desktop_and_switch();
+        assert_eq!(core.pictures.len(), 2);
+
+        w.borrow_mut().windows.remove(&10);
+        core.on_event(WinEvent::Destroyed(10));
+        assert!(core.pictures.get(10).is_none());
+        assert!(core.pictures.get(20).is_some());
+
+        core.restore_all();
+        assert!(core.pictures.is_empty());
+    }
+
+    #[test]
+    fn capture_skips_hung_and_minimized_and_runs_after_activate_before_hide() {
+        let w = Rc::new(RefCell::new(World { now: Some(Instant::now()), ..Default::default() }));
+        w.borrow_mut().windows.extend([10, 11, 12]);
+        w.borrow_mut().visible.extend([10, 11, 12]);
+        w.borrow_mut().hung_app.insert(11);
+        w.borrow_mut().min.insert(12);
+        let (mut core, _) = new_core(w.clone());
+        core.adopt_existing();
+        core.new_desktop_and_switch();
+
+        let wb = w.borrow();
+        let act_pos = wb.calls.iter().position(|c| c == "activate-desktop").unwrap();
+        let cap_pos = wb.calls.iter().position(|c| c == "cap:10").unwrap();
+        let hide_pos = wb.calls.iter().position(|c| c == "hide:10").unwrap();
+        assert!(act_pos < cap_pos && cap_pos < hide_pos, "order: activate -> capture -> hide: {:?}", wb.calls);
+        assert!(wb.calls.iter().all(|c| c != "cap:11" && c != "cap:12"));
+        assert!(core.pictures.get(10).is_some());
+        assert!(core.pictures.get(11).is_none());
+        assert!(core.pictures.get(12).is_none());
     }
 }

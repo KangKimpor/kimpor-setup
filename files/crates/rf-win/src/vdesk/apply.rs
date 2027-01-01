@@ -27,6 +27,14 @@ pub trait WindowOps {
     /// Last enabled visible popup for activation (never activates a disabled owner behind a modal dialog).
     fn last_enabled_popup(&self, hwnd: isize) -> isize;
     fn is_foreground(&self, hwnd: isize) -> bool;
+    /// True when Windows reports this window is not answering messages (`IsHungAppWindow`).
+    fn is_hung(&self, _hwnd: isize) -> bool {
+        false
+    }
+    /// Captures a bounded downscaled picture before hiding (helper thread, never blocks worker).
+    fn capture_picture(&mut self, _hwnd: isize, _budget: Duration) -> super::pictures::CaptureOutcome {
+        super::pictures::CaptureOutcome::None
+    }
     /// Excludes shell/Dock/desktop windows, hosted child windows, hidden helpers, and app-cloaked windows.
     fn is_managed(&self, hwnd: isize) -> bool;
     /// False for windows a normal-integrity host cannot reliably hide and show again (e.g. elevated apps).
@@ -257,6 +265,15 @@ impl WindowOps for Win32Ops {
     fn is_foreground(&self, hwnd: isize) -> bool {
         use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
         hwnd != 0 && unsafe { GetForegroundWindow().0 as isize } == hwnd
+    }
+
+    fn is_hung(&self, hwnd: isize) -> bool {
+        use windows::Win32::UI::WindowsAndMessaging::IsHungAppWindow;
+        hwnd != 0 && unsafe { IsHungAppWindow(hwnd_of(hwnd)).as_bool() }
+    }
+
+    fn capture_picture(&mut self, hwnd: isize, budget: Duration) -> super::pictures::CaptureOutcome {
+        super::pictures::capture_bounded(hwnd, budget)
     }
 
     fn is_managed(&self, hwnd: isize) -> bool {

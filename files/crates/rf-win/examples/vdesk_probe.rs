@@ -129,11 +129,20 @@ fn run_helper(out_file: &str) {
         });
         let w_hung = hrx.recv().unwrap();
 
-        let text = format!(
-            "{} {} {} {} {} {} {} {}",
+        // 10 extra plain windows to measure real switch time (capture + hide within 80 ms budget).
+        let mut extras = Vec::new();
+        for i in 0..10 {
+            let h = CreateWindowExW(Default::default(), class, w!("Extra"), WS_OVERLAPPEDWINDOW | WS_VISIBLE, 80 + i * 24, 80 + i * 18, 320, 220, None, None, Some(hinst.into()), None).unwrap();
+            let _ = ShowWindow(h, SW_SHOWNORMAL);
+            extras.push(h.0 as isize);
+        }
+
+        let mut parts = vec![
             w_norm.0 as isize, w_max.0 as isize, w_min.0 as isize, w_dlg.0 as isize,
             w_hung, w_refuse.0 as isize, w_refuse_dlg.0 as isize, w_tray.0 as isize,
-        );
+        ];
+        parts.extend(extras);
+        let text = parts.iter().map(|v| v.to_string()).collect::<Vec<_>>().join(" ");
         let tmp = format!("{out_file}.tmp");
         std::fs::write(&tmp, text).unwrap();
         std::fs::rename(&tmp, out_file).unwrap();
@@ -200,10 +209,11 @@ fn main() {
         assert!(wait_for(|| out_file_clone.exists(), Duration::from_secs(5)), "helper did not write hwnds");
         let line = std::fs::read_to_string(&out_file_clone).unwrap();
         let hwnds: Vec<isize> = line.split_whitespace().map(|s| s.parse().unwrap()).collect();
-        assert_eq!(hwnds.len(), 8, "expected 8 test windows, got {line:?}");
+        assert_eq!(hwnds.len(), 18, "expected 18 test windows, got {line:?}");
         let [w_norm, w_max, w_min, w_dlg, w_hung, w_refuse, w_refuse_dlg] =
             [hwnds[0], hwnds[1], hwnds[2], hwnds[3], hwnds[4], hwnds[5], hwnds[6]];
         let w_tray = hwnds[7];
+        let _extras = &hwnds[8..18];
         let is_vis = |h: isize| unsafe { IsWindowVisible(HWND(h as *mut c_void)).as_bool() };
         let is_min = |h: isize| unsafe { IsIconic(HWND(h as *mut c_void)).as_bool() };
         let is_max = |h: isize| unsafe { IsZoomed(HWND(h as *mut c_void)).as_bool() };
@@ -217,7 +227,10 @@ fn main() {
         let mut core = VdeskCore::new(Win32Ops, stop);
         core.adopt_existing();
         core.model.mark_family_unhideable(w_hung);
+        let t_sw = Instant::now();
         core.new_desktop_and_switch();
+        let switch_ms = t_sw.elapsed().as_millis();
+        println!("switch with 10 extra windows (+ norm/max/min/dlg/refuse/tray): {switch_ms} ms, captured={}", core.pictures.len());
         assert!(wait_for(|| !is_vis(w_norm) && !is_vis(w_max) && !is_vis(w_min) && !is_vis(w_dlg), Duration::from_secs(2)));
         assert!(!has_mark(w_tray), "a window its program keeps hidden is not ours to mark");
         assert!(is_vis(w_refuse), "refusing owner must stay visible");

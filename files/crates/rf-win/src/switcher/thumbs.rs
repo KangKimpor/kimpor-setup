@@ -478,4 +478,22 @@ mod tests {
         set.move_in(1, moved);
         assert!(log.borrow().calls.iter().any(|c| c.starts_with("place ")), "index 1 must move its own thumbnail");
     }
+
+    #[test]
+    fn hidden_window_zero_source_keeps_alignment_without_register() {
+        let log = Rc::new(RefCell::new(Log::default()));
+        let mut set = ThumbSet::new(Fake::new(&log), 1);
+        let pics = set.show(&[(0, true, BOX), (0x20, false, BOX)]);
+        assert_eq!(pics[0], Picture::Icon);
+        assert!(matches!(pics[1], Picture::Live(_)));
+        assert_eq!(set.count(), 1);
+        assert!(log.borrow().calls.iter().all(|c| !c.starts_with("register 0x1 0x0")));
+
+        log.borrow_mut().calls.clear();
+        let moved = Rect::from_xywh(10, 20, 100, 80);
+        set.move_in(0, moved);
+        assert!(log.borrow().calls.is_empty());
+        set.move_in(1, moved);
+        assert!(log.borrow().calls.iter().any(|c| c.starts_with("place ")));
+    }
 }
