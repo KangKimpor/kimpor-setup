@@ -643,20 +643,60 @@ fn type_name_cache() -> &'static std::sync::Mutex<std::collections::HashMap<Stri
     CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
 }
 
+/// Collects unique lower-case non-empty file extensions from `entries` without allocating per file.
+#[cfg(any(windows, test))]
+pub fn unique_exts_for_warming(entries: &[Entry]) -> Vec<String> {
+    let mut raw_seen = std::collections::HashSet::new();
+    let mut lower_seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for e in entries {
+        if e.is_dir() || e.ext.is_empty() || !raw_seen.insert(e.ext.as_ref()) {
+            continue;
+        }
+        let key = e.ext.as_ref().to_ascii_lowercase();
+        if lower_seen.insert(key.clone()) {
+            out.push(key);
+        }
+    }
+    out
+}
+
+/// Resolves Windows shell file-type display names for `entries` on a worker thread (never on the UI
+/// thread) and caches them by lower-case extension. Returns `true` if any new name was resolved.
+#[cfg(windows)]
+pub fn warm_type_names_for_entries(entries: &[Entry]) -> bool {
+    if !crate::settings::windows_file_explorer_theme() {
+        return false;
+    }
+    warm_type_names(unique_exts_for_warming(entries))
+}
+
+#[cfg(not(windows))]
+pub fn warm_type_names_for_entries(_entries: &[Entry]) -> bool {
+    false
+}
+
 /// Resolves Windows shell file-type display names for `exts` on a worker thread (never on the UI
 /// thread) and caches them by lower-case extension. Returns `true` if any new name was resolved.
 #[cfg(windows)]
 pub fn warm_type_names(exts: Vec<String>) -> bool {
-    let mut missing = Vec::new();
-    {
-        let cache = type_name_cache().lock().unwrap_or_else(|e| e.into_inner());
-        for ext in exts {
-            let key = ext.to_ascii_lowercase();
-            if !key.is_empty() && !cache.contains_key(&key) && !missing.contains(&key) {
-                missing.push(key);
-            }
+    if !crate::settings::windows_file_explorer_theme() {
+        return false;
+    }
+    // Deduplicate with a HashSet before acquiring the shared cache mutex (H2).
+    let mut unique = std::collections::HashSet::with_capacity(exts.len().min(64));
+    for ext in exts {
+        if !ext.is_empty() {
+            unique.insert(ext.to_ascii_lowercase());
         }
     }
+    if unique.is_empty() {
+        return false;
+    }
+    let missing: Vec<String> = {
+        let cache = type_name_cache().lock().unwrap_or_else(|e| e.into_inner());
+        unique.into_iter().filter(|key| !cache.contains_key(key)).collect()
+    };
     if missing.is_empty() {
         return false;
     }
@@ -693,18 +733,12 @@ pub fn warm_type_names(_exts: Vec<String>) -> bool {
     false
 }
 
-/// [`type_label`] for a folder or for a file's extension (lower case, no dot).
-/// On Windows, returns the shell's registered type name (e.g. `"Adobe Acrobat Document"`) once
-/// cached by [`warm_type_names`], falling back to the built-in label until resolved.
-pub fn type_label_of(dir: bool, ext: &str) -> String {
+fn type_label_with_lookup(dir: bool, ext: &str, use_shell: bool, lookup: impl FnOnce(&str) -> Option<String>) -> String {
     if dir {
         return t!("Dosya klasörü").into();
     }
-    #[cfg(windows)]
-    if !ext.is_empty() {
-        let key = ext.to_ascii_lowercase();
-        let hit = type_name_cache().lock().unwrap_or_else(|e| e.into_inner()).get(&key).cloned();
-        if let Some(Some(name)) = hit {
+    if use_shell && !ext.is_empty() {
+        if let Some(name) = lookup(ext) {
             return name;
         }
     }
@@ -717,6 +751,30 @@ pub fn type_label_of(dir: bool, ext: &str) -> String {
         "zip" => t!("Sıkıştırılmış (zip) klasör").into(),
         ext => format!("{} {}", ext.to_uppercase(), t!("Dosyası")),
     }
+}
+
+/// [`type_label`] for a folder or for a file's extension (lower case, no dot).
+/// In the Windows 11 look on Windows, returns the shell's registered type name (e.g. `"Adobe Acrobat Document"`)
+/// once cached by [`warm_type_names`], falling back to the built-in label until resolved.
+/// In the macOS look, always returns the built-in label.
+pub fn type_label_of(dir: bool, ext: &str) -> String {
+    #[cfg(windows)]
+    let use_shell = crate::settings::windows_file_explorer_theme();
+    #[cfg(not(windows))]
+    let use_shell = false;
+    type_label_with_lookup(dir, ext, use_shell, |ext| {
+        #[cfg(windows)]
+        {
+            let key = ext.to_ascii_lowercase();
+            let hit = type_name_cache().lock().unwrap_or_else(|e| e.into_inner()).get(&key).cloned();
+            return hit.flatten();
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = ext;
+            None
+        }
+    })
 }
 
 #[cfg(test)]
@@ -775,5 +833,28 @@ mod category_tests {
     fn ts_is_code_by_extension() {
         assert_eq!(category_for_ext("ts"), Category::Code);
         assert_eq!(category_for_ext("m2ts"), Category::Video);
+    }
+
+    #[test]
+    fn macos_look_keeps_builtin_type_labels_and_windows_look_uses_shell_names() {
+        let lookup = |ext: &str| (ext == "txt").then(|| "Windows Text Document".to_string());
+        assert_eq!(super::type_label_with_lookup(false, "txt", false, lookup), crate::t!("Metin Belgesi"));
+        assert_eq!(super::type_label_with_lookup(false, "txt", true, lookup), "Windows Text Document");
+        assert_eq!(super::type_label_with_lookup(false, "xyz", true, lookup), format!("XYZ {}", crate::t!("Dosyası")));
+    }
+
+    #[test]
+    fn deduplicates_fifty_thousand_entries_quickly() {
+        use rf_core::{Entry, EntryKind};
+        let exts = ["txt", "TXT", "pdf", "png", "rs", "toml", "json", "zip", "docx", "xlsx"];
+        let entries: Vec<Entry> = (0..50_000)
+            .map(|i| Entry::new(&format!("file_{i}.{}", exts[i % exts.len()]), EntryKind::File, 1, 0, 0, 0))
+            .collect();
+        let start = std::time::Instant::now();
+        let unique = super::unique_exts_for_warming(&entries);
+        let elapsed = start.elapsed();
+        eprintln!("unique_exts_for_warming(50_000) took {elapsed:?} -> {} exts", unique.len());
+        assert_eq!(unique.len(), 9, "TXT and txt collapse into one lower-case key");
+        assert!(elapsed.as_secs() < 2, "took too long: {elapsed:?}");
     }
 }

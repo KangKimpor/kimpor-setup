@@ -2892,6 +2892,7 @@ impl FolderView {
             (folder_order(s, false), s.folders_follow_sort)
         };
         let mut mixed_seen = cx.global::<crate::settings::Settings>().folders_first_by_name_only;
+        let mut explorer_seen = cx.global::<crate::settings::Settings>().windows_file_explorer_theme;
         #[cfg(windows)]
         let mut cloud_enabled = cx.global::<crate::settings::Settings>().hyperdrive_enabled;
         cx.observe_global::<crate::settings::Settings>(move |this, cx| {
@@ -2900,6 +2901,17 @@ impl FolderView {
                 let on = cx.global::<crate::settings::Settings>().hyperdrive_enabled;
                 if std::mem::replace(&mut cloud_enabled, on) != on && this.location().cloud_address().is_some() {
                     this.load(cx);
+                }
+            }
+            let explorer_now = cx.global::<crate::settings::Settings>().windows_file_explorer_theme;
+            if std::mem::replace(&mut explorer_seen, explorer_now) != explorer_now {
+                this.auto_key = None;
+                this.auto_cols.w[2] = None;
+                if this.group == GroupBy::Type {
+                    this.refresh_type_groups(cx);
+                }
+                if explorer_now {
+                    this.warm_type_names(cx);
                 }
             }
             let s = cx.global::<crate::settings::Settings>();
@@ -4297,27 +4309,24 @@ impl FolderView {
     }
 
     /// Resolves Windows shell display names for file extensions in this listing off the UI thread.
+    /// Only runs in the Windows 11 look so the macOS look keeps its own type labels.
     fn warm_type_names(&self, cx: &mut Context<Self>) {
         #[cfg(windows)]
         {
-            let exts: Vec<String> = self
-                .entries
-                .iter()
-                .filter(|e| !e.is_dir() && !e.ext.is_empty())
-                .map(|e| e.ext.as_ref().to_ascii_lowercase())
-                .collect();
-            if exts.is_empty() {
+            if !cx.global::<crate::settings::Settings>().windows_file_explorer_theme || self.entries.is_empty() {
                 return;
             }
+            // Only bump the Arc refcount on the UI thread; deduplication happens on the worker (H2).
+            let entries = Arc::clone(&self.entries);
             cx.spawn(async move |this, cx| {
-                let changed = cx.background_spawn(async move { icons::warm_type_names(exts) }).await;
+                let changed = cx.background_spawn(async move { icons::warm_type_names_for_entries(&entries) }).await;
                 if changed {
                     let _ = this.update(cx, |v, cx| {
                         // Invalidate auto-measured Type width and refresh group headings if grouped by Type (M1).
                         v.auto_key = None;
                         v.auto_cols.w[2] = None;
                         if v.group == GroupBy::Type {
-                            v.rebuild_visible();
+                            v.refresh_type_groups(cx);
                         }
                         cx.notify();
                     });
@@ -4327,6 +4336,40 @@ impl FolderView {
         }
         #[cfg(not(windows))]
         let _ = cx;
+    }
+
+    /// Rebuilds Type groups synchronously for small listings and off the UI thread for large ones (H2).
+    fn refresh_type_groups(&mut self, cx: &mut Context<Self>) {
+        const SYNC_TYPE_GROUP_LIMIT: usize = 5_000;
+        if self.entries.len() <= SYNC_TYPE_GROUP_LIMIT {
+            self.rebuild_visible();
+            return;
+        }
+        let entries = Arc::clone(&self.entries);
+        let generation = self.entries_gen;
+        let sort = self.sort;
+        let sort_then = self.sort_then;
+        let narrow = self.narrow();
+        let finder_dates = finder_dates_default();
+        let sorted = self.sorted_cache.as_ref().and_then(|(s, g, v)| (*s == sort && *g == generation && v.len() == entries.len()).then(|| Arc::clone(v)));
+        let ranks = if sorted.is_none() { self.sortx_ranks() } else { None };
+        cx.spawn(async move |this, cx| {
+            let view = cx
+                .background_spawn(async move {
+                    match sorted {
+                        Some(sorted) => view_from_sorted_mode(&entries, sorted, &narrow, sort, sort_then, GroupBy::Type, None, finder_dates),
+                        None => compute_view_ranked_mode(&entries, &narrow, sort, sort_then, GroupBy::Type, None, ranks.as_deref().map(|r| r.as_slice()), finder_dates),
+                    }
+                })
+                .await;
+            let _ = this.update(cx, |v, cx| {
+                if v.entries_gen == generation && v.group == GroupBy::Type && v.sort == sort && v.sort_then == sort_then {
+                    v.install_view(view);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     fn ask_overlays(&mut self, cx: &mut Context<Self>) {
