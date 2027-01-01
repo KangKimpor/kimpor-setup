@@ -1491,39 +1491,10 @@ impl FolderView {
                 ];
                 // Keep commands removed from the Windows 11 chrome reachable under "...".
                 if explorer_more {
+                    let in_picker = crate::workspace::is_picker_window(window, cx);
+                    let can_filter = crate::workspace::can_sort_or_filter(self.location());
                     let insert_at = keyed.len().saturating_sub(2);
-                    keyed.splice(insert_at..insert_at, [
-                        ("", Item::Separator),
-                        ("", Item::action(
-                            t!("Kenar çubuğunu göster/gizle"),
-                            icon(L::PanelLeft),
-                            |w, cx| w.dispatch_action(Box::new(crate::actions::ToggleSidebar), cx),
-                        )),
-                        ("", Item::action(
-                            t!("Filtrele"),
-                            icon(L::ListFilter),
-                            |w, cx| w.dispatch_action(Box::new(crate::actions::ToggleFilter), cx),
-                        )),
-                        ("", Item::action(
-                            t!("Önizleme bölmesi"),
-                            icon(L::PanelRight),
-                            |w, cx| w.dispatch_action(Box::new(crate::actions::TogglePreview), cx),
-                        )),
-                        ("", Item::action(
-                            t!("İşlemler"),
-                            icon(L::Activity),
-                            |w, cx| {
-                                let owner = w.window_handle();
-                                let ops = cx.global::<crate::status_center::OpsGlobal>().0.clone();
-                                ops.update(cx, |ops, cx| ops.toggle(owner, cx));
-                            },
-                        )),
-                        ("", Item::action(
-                            t!("Geri Dönüşüm Kutusu"),
-                            icon(L::Trash),
-                            act(&me, |v, _, cx| v.navigate(Location::RecycleBin, cx)),
-                        )),
-                    ]);
+                    keyed.splice(insert_at..insert_at, explorer_more_items(in_picker, can_filter));
                 }
                 crate::fluent_menu::without_stray_separators(keyed.into_iter().filter(|(k, _)| k.is_empty() || !left_out(k)).map(|(_, it)| it).collect())
             }
@@ -3412,6 +3383,47 @@ pub const MORE_EXIT: &str = "more-exit";
 /// key, `MORE_EXIT`.
 pub const MORE_HIDE_PREFIX: &str = "more:";
 
+/// Commands moved out of the Windows 11 chrome into the `...` menu.
+/// Recycle Bin goes through `GoRecycleBin` (respecting picker guards and the separate-tab preference)
+/// and is omitted—along with Operations—inside Open/Save pickers.
+fn explorer_more_items(in_picker: bool, can_filter: bool) -> Vec<(&'static str, Item)> {
+    let mut items = vec![
+        ("", Item::Separator),
+        ("", Item::action(
+            t!("Kenar çubuğunu göster/gizle"),
+            icon(L::PanelLeft),
+            |w, cx| w.dispatch_action(Box::new(crate::actions::ToggleSidebar), cx),
+        )),
+        ("", Item::action(
+            t!("Filtrele"),
+            icon(L::ListFilter),
+            |w, cx| w.dispatch_action(Box::new(crate::actions::ToggleFilter), cx),
+        ).enabled(can_filter)),
+        ("", Item::action(
+            t!("Önizleme bölmesi"),
+            icon(L::PanelRight),
+            |w, cx| w.dispatch_action(Box::new(crate::actions::TogglePreview), cx),
+        )),
+    ];
+    if !in_picker {
+        items.push(("", Item::action(
+            t!("İşlemler"),
+            icon(L::Activity),
+            |w, cx| {
+                let owner = w.window_handle();
+                let ops = cx.global::<crate::status_center::OpsGlobal>().0.clone();
+                ops.update(cx, |ops, cx| ops.toggle(owner, cx));
+            },
+        )));
+        items.push(("", Item::action(
+            t!("Geri Dönüşüm Kutusu"),
+            icon(L::Trash),
+            |w, cx| w.dispatch_action(Box::new(crate::actions::GoRecycleBin), cx),
+        )));
+    }
+    items
+}
+
 /// Whether the More menu leaves the command `key` out: a command that stands on the toolbar as a button of its own is not asked for
 /// there a second time (issue 402), as Explorer's "See more" has only what its bar has no room for (the bar hidden: all of them);
 /// Exit, when it is turned off (issue 443).
@@ -3515,6 +3527,29 @@ mod more_tests {
         inherit_twin_mnemonics(&mut packaged, &classic);
         assert_eq!(packaged[0].mnemonic_char(), Some('e'));
         assert_eq!(packaged[1].mnemonic_char(), Some('n'), "existing mnemonic is kept");
+    }
+
+    #[test]
+    fn explorer_more_omits_recycle_bin_and_operations_in_pickers() {
+        let labels = |items: Vec<(&'static str, crate::fluent_menu::Item)>| -> Vec<String> {
+            items.into_iter().filter_map(|(_, it)| match it {
+                crate::fluent_menu::Item::Action { label, .. } => Some(label.to_string()),
+                _ => None,
+            }).collect()
+        };
+        let main = labels(super::explorer_more_items(false, true));
+        assert!(main.iter().any(|l| l == crate::i18n::t("Geri Dönüşüm Kutusu")));
+        assert!(main.iter().any(|l| l == crate::i18n::t("İşlemler")));
+
+        let picker = labels(super::explorer_more_items(true, true));
+        assert!(!picker.iter().any(|l| l == crate::i18n::t("Geri Dönüşüm Kutusu")));
+        assert!(!picker.iter().any(|l| l == crate::i18n::t("İşlemler")));
+
+        let filter_disabled = super::explorer_more_items(false, false).into_iter().find_map(|(_, it)| match it {
+            crate::fluent_menu::Item::Action { label, enabled, .. } if label == crate::i18n::t("Filtrele") => Some(enabled),
+            _ => None,
+        });
+        assert_eq!(filter_disabled, Some(false));
     }
 }
 

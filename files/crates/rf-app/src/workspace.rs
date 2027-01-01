@@ -1434,6 +1434,11 @@ pub(crate) fn show_dialog(title: &'static str, form: impl rf_ui::dialog::Form, w
 struct PickerWindows(std::collections::HashSet<WindowId>);
 impl Global for PickerWindows {}
 
+/// Whether `window` hosts another program's Open/Save picker dialog.
+pub(crate) fn is_picker_window(window: &Window, cx: &App) -> bool {
+    cx.try_global::<PickerWindows>().is_some_and(|p| p.0.contains(&window.window_handle().window_id()))
+}
+
 #[derive(Clone)]
 struct MainPlacement {
     bounds: [f32; 5],
