@@ -610,9 +610,6 @@ pub fn answer_from_sender(server: &dyn AppBarServer, req: &AppBarRequest, sender
                             return None;
                         }
                         let more = reg.commit_set_pos(hwnd, edge, granted, mon_name);
-                        if !more.is_empty() {
-                            work_changed = true;
-                        }
                         work_changed = true;
                         cbs.extend(more);
                         Some(1)

@@ -617,11 +617,13 @@ mod tests {
 
     #[test]
     fn resizes_managed_icons_from_stored_source_pixels() {
+        // Use upsert_managed (not replace_managed) so parallel tests checking window == 77 keep their icons.
         let rgba = vec![255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 255];
-        replace_managed(vec![crate::managed::proto::TrayIconMsg {
-            id: 42,
+        let test_id = u64::MAX - 42;
+        upsert_managed(crate::managed::proto::TrayIconMsg {
+            id: test_id,
             guid: 0,
-            uid: 1,
+            uid: 99999,
             owner_exe: "app.exe".into(),
             width: 2,
             height: 2,
@@ -629,14 +631,16 @@ mod tests {
             tip: "Test".into(),
             visible: true,
             version: 4,
-        }]);
+        });
+        let prev_size = SIZE.load(Relaxed);
         resize_managed(24);
-        let len_24 = ICONS.lock().unwrap().iter().find(|i| i.id == 1).map(|i| i.px.len());
+        let len_24 = ICONS.lock().unwrap().iter().find(|i| i.window == 0 && i.id == 99999).map(|i| i.px.len());
         resize_managed(40);
-        let len_40 = ICONS.lock().unwrap().iter().find(|i| i.id == 1).map(|i| i.px.len());
+        let len_40 = ICONS.lock().unwrap().iter().find(|i| i.window == 0 && i.id == 99999).map(|i| i.px.len());
+        SIZE.store(prev_size, Relaxed);
         assert_eq!(len_24, Some(24 * 24 * 4));
         assert_eq!(len_40, Some(40 * 40 * 4));
-        remove_managed(42);
-        assert!(MANAGED_SRC.lock().unwrap().iter().all(|(id, ..)| *id != 42));
+        remove_managed(test_id);
+        assert!(MANAGED_SRC.lock().unwrap().iter().all(|(id, ..)| *id != test_id));
     }
 }

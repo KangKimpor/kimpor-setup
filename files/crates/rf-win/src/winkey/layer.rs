@@ -339,6 +339,7 @@ impl KeyLayer {
                             || (win_key && self.shared.panel_on(c)) =>
                     {
                         // Swallow a chord only if its action actually entered the queue (#12).
+                        let panel = matches!(c, super::machine::Combo::InputPanel(_));
                         let queued = if panel {
                             self.shared.try_post_with_mask(Posted::WinCombo(c), !self.combo_masked)
                         } else {
