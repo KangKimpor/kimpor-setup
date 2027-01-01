@@ -83,15 +83,23 @@ pub fn show_after_capture(view: View, still_wanted: impl FnOnce() -> bool) -> Re
     }
 }
 
-/// Win+Space with no Explorer: asks the window in front to switch to the next keyboard layout, as Windows 10's own input
-/// switcher (part of Explorer) does. False when no window is in front. Posted, not sent: a program that hangs holds nothing up.
-///
-/// Some programs keep the message and never switch (REAPER, issue 8190). When the layout is still the same a moment later, a standard
-/// control of the same thread is asked: its window procedure is Windows' own, and the layout belongs to the whole thread.
+/// Picks the layout right after `current` in `list` (wrapping around), returning `None` when fewer than 2 layouts exist
+/// or the next layout cannot be told apart from `current`.
+fn next_layout(current: isize, list: &[isize]) -> Option<isize> {
+    if list.len() < 2 {
+        return None;
+    }
+    let idx = list.iter().position(|&h| h == current)?;
+    let next = list[(idx + 1) % list.len()];
+    (next != current).then_some(next)
+}
+
+/// Win+Space with no Explorer: asks the window in front to switch to the next keyboard layout, picking the exact target HKL
+/// once so a delayed retry never asks for "next" twice (issue 8190).
 pub fn next_keyboard_layout() -> bool {
     use std::sync::atomic::{AtomicU64, Ordering};
     use windows::Win32::System::SystemInformation::GetTickCount64;
-    use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyboardLayout, GetKeyboardLayoutList};
+    use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyboardLayout, GetKeyboardLayoutList, HKL};
     use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
     static LAST: AtomicU64 = AtomicU64::new(0);
     unsafe {
@@ -101,12 +109,22 @@ pub fn next_keyboard_layout() -> bool {
         }
         let (target, thread) = foreground_target(front);
         let before = GetKeyboardLayout(thread).0 as isize;
-        let now = GetTickCount64();
-        let since_last = now.saturating_sub(LAST.swap(now, Ordering::Relaxed));
-        if !ask_next_layout(target) {
+        let count = GetKeyboardLayoutList(None);
+        if count < 2 {
             return false;
         }
-        if may_look_again(before, GetKeyboardLayoutList(None), since_last) {
+        let mut raw = vec![HKL::default(); count as usize];
+        let got = GetKeyboardLayoutList(Some(&mut raw));
+        let layouts: Vec<isize> = raw[..got.max(0) as usize].iter().map(|h| h.0 as isize).collect();
+        let Some(chosen) = next_layout(before, &layouts) else {
+            return false;
+        };
+        let now = GetTickCount64();
+        let since_last = now.saturating_sub(LAST.swap(now, Ordering::Relaxed));
+        if !ask_layout(target, chosen) {
+            return false;
+        }
+        if may_look_again(before, layouts.len() as i32, since_last) {
             let front = front.0 as isize;
             let target = target.0 as isize;
             let _ = std::thread::Builder::new().name("rf-layout".into()).spawn(move || {
@@ -117,14 +135,14 @@ pub fn next_keyboard_layout() -> bool {
                     return;
                 }
                 if target != front && answers(front) {
-                    ask_next_layout(front);
+                    ask_layout(front, chosen);
                     return;
                 }
                 if !answers(target) {
                     return;
                 }
                 if let Some(control) = standard_control_of(thread) {
-                    ask_next_layout(control);
+                    ask_layout(control, chosen);
                 }
             });
         }
@@ -156,12 +174,10 @@ fn may_look_again(before: isize, layouts: i32, since_last_ms: u64) -> bool {
     before != 0 && layouts > 1 && since_last_ms > 2 * LAYOUT_LOOK_MS
 }
 
-fn ask_next_layout(hwnd: HWND) -> bool {
+fn ask_layout(hwnd: HWND, hkl: isize) -> bool {
     use windows::Win32::Foundation::{LPARAM, WPARAM};
     use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_INPUTLANGCHANGEREQUEST};
-    const INPUTLANGCHANGE_FORWARD: usize = 0x0002;
-    const HKL_NEXT: isize = 1;
-    unsafe { PostMessageW(Some(hwnd), WM_INPUTLANGCHANGEREQUEST, WPARAM(INPUTLANGCHANGE_FORWARD), LPARAM(HKL_NEXT)).is_ok() }
+    unsafe { PostMessageW(Some(hwnd), WM_INPUTLANGCHANGEREQUEST, WPARAM(0), LPARAM(hkl)).is_ok() }
 }
 
 fn answers(hwnd: HWND) -> bool {
@@ -209,6 +225,15 @@ fn standard_control_of(thread: u32) -> Option<HWND> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn next_layout_picks_the_same_exact_hkl_and_wraps() {
+        assert_eq!(next_layout(1, &[]), None);
+        assert_eq!(next_layout(1, &[1]), None);
+        assert_eq!(next_layout(1, &[1, 2, 3]), Some(2));
+        assert_eq!(next_layout(3, &[1, 2, 3]), Some(1));
+        assert_eq!(next_layout(9, &[1, 2, 3]), None);
+    }
 
     #[test]
     fn the_layout_is_looked_at_again_only_when_that_says_something() {

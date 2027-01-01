@@ -327,7 +327,8 @@ pub fn ensure_taskman_if_missing() {
         return;
     }
     let Some((_, get_taskman)) = taskman_calls() else { return };
-    let shell_missing = unsafe { windows::Win32::UI::WindowsAndMessaging::GetShellWindow().0.is_null() };
+    // Use `shell_now()` rather than raw `GetShellWindow().is_null()` so a hidden `ShellAppRuntime.exe` shell window does not block reclaiming.
+    let shell_missing = super::appcmd::shell_now() == super::appcmd::Shell::Nobody;
     let taskman_missing = unsafe { get_taskman().0.is_null() };
     if should_reclaim_taskman(true, shell_missing, taskman_missing) && !TASKMAN_RECLAIM_QUEUED.swap(true, Ordering::AcqRel) {
         use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
@@ -343,14 +344,14 @@ pub fn ensure_taskman_if_missing() {
 /// windows that already fell back to bottom-left title bars on a one-shot background thread. Does nothing while Explorer is awaited;
 /// the 2 s shell watch asks again.
 unsafe fn ensure_taskman(state: &mut State, reclaim: bool) {
-    use windows::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, GetShellWindow, IsWindow, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP};
+    use windows::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, IsWindow, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP};
     use windows::core::w;
     if waits_for_explorer(state.explorer_expected, state.since.elapsed()) {
         return;
     }
     let Some((set_taskman, get_taskman)) = taskman_calls() else { return };
+    let shell_missing = super::appcmd::shell_now() == super::appcmd::Shell::Nobody;
     unsafe {
-        let shell_missing = GetShellWindow().0.is_null();
         let taskman_missing = get_taskman().0.is_null();
         let existing_valid = state.taskman.is_some_and(|h| IsWindow(Some(h)).as_bool());
         if !existing_valid {
