@@ -11866,8 +11866,9 @@ impl FolderView {
             let c = self.col_prefs(cx);
             let (a, b, g) = (c.widths, c.extra_widths, c.git_widths);
             if cx.global::<crate::settings::Settings>().windows_file_explorer_theme && self.col_dragged == 0 {
-                // Measured native Windows 11 File Explorer column widths (180, 150, 100 px at 125% = 144, 120, 80 DIP).
-                return [144., f32::from(a[1]), 120., 80., f32::from(b[0]), f32::from(b[1]), f32::from(b[2]), f32::from(g[0]), f32::from(g[1]), f32::from(g[2]), f32::from(g[3]), f32::from(c.modified_age_width), f32::from(c.duration_width)];
+                // Measured native Windows 11 File Explorer defaults (144, 120, 80 DIP) only for columns
+                // the user has not resized and saved (M4).
+                return explorer_default_widths([a[0], a[1], a[2], a[3], b[0], b[1], b[2], g[0], g[1], g[2], g[3], c.modified_age_width, c.duration_width].map(f32::from));
             }
             self.auto_cols
                 .apply([a[0], a[1], a[2], a[3], b[0], b[1], b[2], g[0], g[1], g[2], g[3], c.modified_age_width, c.duration_width].map(f32::from))
@@ -20283,6 +20284,15 @@ mod search_narrow_tests {
     }
 }
 
+/// Measured native Windows 11 File Explorer defaults (180, 150, 100 px at 125% = 144, 120, 80 DIP)
+/// for columns still at their automatic stock width; user-saved widths stay untouched on restart (M4).
+fn explorer_default_widths(mut stored: [f32; 13]) -> [f32; 13] {
+    if auto_cols::automatic(0, stored[0]) { stored[0] = 144.; }
+    if auto_cols::automatic(2, stored[2]) { stored[2] = 120.; }
+    if auto_cols::automatic(3, stored[3]) { stored[3] = 80.; }
+    stored
+}
+
 #[cfg(test)]
 mod explorer_d_code_tests {
     use std::borrow::Cow;
@@ -20301,6 +20311,21 @@ mod explorer_d_code_tests {
         assert_eq!(a, b);
         assert_eq!(table.groups.len(), 1);
         assert_eq!(table.groups[0].1.as_ref(), "JPEG File");
+    }
+
+    #[test]
+    fn explorer_column_defaults_do_not_overwrite_saved_user_widths() {
+        let stock = super::auto_cols::STOCK_W;
+        let mut stored = [stock[0], stock[1], stock[2], stock[3], stock[4], stock[5], stock[6], 120., 120., 120., 120., 110., 90.];
+        let defaults = super::explorer_default_widths(stored);
+        assert_eq!((defaults[0], defaults[2], defaults[3]), (144., 120., 80.));
+
+        // Saved custom widths (different from stock) survive restart even with col_dragged == 0.
+        stored[0] = 210.;
+        stored[2] = 185.;
+        stored[3] = 115.;
+        let kept = super::explorer_default_widths(stored);
+        assert_eq!((kept[0], kept[2], kept[3]), (210., 185., 115.));
     }
 }
 
