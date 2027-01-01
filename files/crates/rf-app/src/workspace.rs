@@ -10939,7 +10939,7 @@ impl Workspace {
             // A row of the scrolling sidebar never shrinks: squeezed to its least height, a drive's second line ran into the next row.
             .flex_shrink_0()
             .min_h(px(row_h))
-            .when(windows_theme, |d| d.pl(if rail { px(8.) } else { px(33.) }).pr(if pin_at_edge { px(pin_gap) } else { px(8.) }))
+            .when(windows_theme, |d| d.pl(if rail { px(8.) } else { px(33.) }).pr(if pin_at_edge { px(0.) } else { px(8.) }))
             .when(!windows_theme, |d| d.px(if rail { px(8.) } else { px(10.) }))
             .when(from_rail, |d| d.pl(px(rail_peek_icon_pad(windows_theme, icon_px, crate::settings::text_rem()))))
             .when(!compact && !medium, |d| d.py_1())
@@ -11480,7 +11480,7 @@ impl Workspace {
             .track_scroll(&sidebar_scroll)
             // (the rail keeps no room for the scrollbar: on a strip 56 px wide those 20 px and the 8 on the right put the icons, the
             // drives' letters and the dividers off its middle, as in the Open / Save dialog, which starts on the rail)
-            .when(explorer_look && !rail, |d| d.pl(px(2.)).pr_2().pt(px(7.)).pb_2().scrollbar_width(px(bar_room)))
+            .when(explorer_look && !rail, |d| d.pl(px(2.)).pr(px(14.)).pt(px(7.)).pb_2().scrollbar_width(px(bar_room)))
             .when(explorer_look && rail, |d| d.px(px(2.)).py_2())
             .when(!explorer_look, |d| d.px(px(if finder { 10. } else { 8. })).when(finder, |d| d.py_0()).when(!finder, |d| d.py_1()))
             .on_drag_move::<ExternalPaths>(cx.listener(|this, ev: &DragMoveEvent<ExternalPaths>, _, cx| {
@@ -11532,7 +11532,7 @@ impl Workspace {
             ));
         }
         if !rail && explorer_look {
-            head = head.child(div().mx_2().mt(px(if extra_compact { 4. } else { 14. })).mb(below_divider).h(px(1.)).flex_shrink_0().bg(section_divider));
+            head = head.child(div().ml(px(15.6)).mr(px(4.)).mt(px(if extra_compact { 4. } else { 14. })).mb(below_divider).h(px(1.)).flex_shrink_0().bg(section_divider));
         }
         // Dropping folders on the header pins them at the end of the list (the way in while nothing is pinned yet); between the pins a
         // line shows where a dropped folder goes (`pin_insert`), so the header no longer turns into a "drop here to pin" row while
@@ -11726,7 +11726,7 @@ impl Workspace {
         // (not on the rail: there every section after the pins starts with a line of its own, its heading, and this one made two
         // lines between the pins and the drives; Discord thread 1583420830069690378, the Open / Save dialog's sidebar)
         if explorer_look && !pins_apart && !rail {
-            head = head.child(div().mx_2().mt(px(if extra_compact { 4. } else { 8. })).mb(below_divider).h(px(1.)).flex_shrink_0().bg(section_divider));
+            head = head.child(div().ml(px(15.6)).mr(px(4.)).mt(px(if extra_compact { 4. } else { 8. })).mb(below_divider).h(px(1.)).flex_shrink_0().bg(section_divider));
         }
         let pins_top = if pins_apart {
             Some(

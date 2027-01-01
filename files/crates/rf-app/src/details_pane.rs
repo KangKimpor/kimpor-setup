@@ -350,11 +350,11 @@ impl Render for DetailsPane {
                             .child(leading),
                     )
                     .child(
-                        v_flex().px(px(20.)).pt(px(26.)).pb(px(16.)).gap(px(14.))
+                        v_flex().pl(px(21.6)).pr(px(20.8)).pt(px(25.)).pb(px(16.)).gap(px(14.))
                             .child(div().text_size(px(16.)).font_weight(FontWeight::SEMIBOLD).child(heading))
                             .child(if entry.is_dir() && item_count.is_some() {
                                 h_flex()
-                                    .py(px(14.)).px(px(14.))
+                                    .py(px(14.)).px(px(12.))
                                     .gap(px(12.))
                                     .items_center()
                                     .rounded(theme::explorer_radius())

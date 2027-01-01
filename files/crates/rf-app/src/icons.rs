@@ -183,8 +183,8 @@ fn explorer_svg_bytes(kind: ExplorerSvg, dark: bool) -> &'static [u8] {
 </svg>"##,
         (ExplorerSvg::PinFilled, true) => br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">
 <g transform="rotate(45 12 12)">
-<path d="M8 2.8h8v2l-1.6 1.5v5.2l2.3 2.5v1.8H7.3v-1.8l2.3-2.5V6.3L8 4.8v-2z" fill="#9AA4AA"/>
-<path d="M11 15.8h2v5.4l-1 1.4-1-1.4v-5.4z" fill="#9AA4AA"/>
+<path d="M8 2.8h8v2l-1.6 1.5v5.2l2.3 2.5v1.8H7.3v-1.8l2.3-2.5V6.3L8 4.8v-2z" fill="#95A0A6"/>
+<path d="M11 15.8h2v5.4l-1 1.4-1-1.4v-5.4z" fill="#95A0A6"/>
 </g>
 </svg>"##,
         (ExplorerSvg::PinFilled, false) => br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">
