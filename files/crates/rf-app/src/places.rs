@@ -1356,7 +1356,7 @@ fn seed_quick_access_if_unset(cx: &mut Context<Places>) {
             .background_spawn(async move {
                 let entries = rf_win::quick_access::pinned_entries().ok()?;
                 if explorer {
-                    let mut folders = Vec::new();
+                    let mut folders: Vec<PathBuf> = Vec::new();
                     let mut recycle_pos = None;
                     for entry in entries {
                         match entry {

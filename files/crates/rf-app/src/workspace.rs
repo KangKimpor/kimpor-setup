@@ -12316,9 +12316,9 @@ impl Workspace {
                         .justify_center()
                         .cursor_pointer()
                         .when(selected, |d| {
-                            d.bg(if p.dark { rgb(0x4D4D4D).into() } else { rgb(0xDCDCDC).into() })
+                            d.bg(rgb(if p.dark { 0x4D4D4D } else { 0xDCDCDC }))
                                 .border_1()
-                                .border_color(if p.dark { rgb(0x636363).into() } else { rgb(0x8A8A8A).into() })
+                                .border_color(rgb(if p.dark { 0x636363 } else { 0x8A8A8A }))
                         })
                         .hover(|s| s.bg(p.hover))
                         .tooltip(move |_, cx| rf_ui::tooltip::label(name, cx))
