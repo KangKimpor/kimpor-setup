@@ -9553,7 +9553,7 @@ pub(crate) fn update_card(p: &Palette) -> AnyElement {
         State::Failed(e) => format!("{} {e}", t!("Denetlenemedi:")),
     };
     let control = match state {
-        State::NotInstalled => button("upd-web", p, t!("Sürümler sayfası"), |_, _| open_url(RELEASES_URL)),
+        State::NotInstalled => button("upd-web", p, t!("Sürümler sayfası"), |_, _| open_url(crate::self_update::DOWNLOADS)),
         // (the app's own page in the Store, Store ID 9N240DPGLG00: its updates are offered there)
         State::Store => h_flex()
             .gap_2()
@@ -9716,8 +9716,6 @@ fn query_value(v: &str) -> String {
     }
     out
 }
-#[allow(dead_code)]
-const RELEASES_URL: &str = "https://github.com/KangKimpor/kimpors-files-downloads/releases";
 
 /// Formats a unix timestamp as "30 Dec 2026" for the About page.
 pub(crate) fn about_build_date(raw: &str) -> String {
