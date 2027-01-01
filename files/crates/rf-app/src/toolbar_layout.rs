@@ -27,11 +27,11 @@ pub const DEFAULT: [&str; 34] = [
     "viewdetails", "viewlist", "viewcards", "viewgrid", "viewphotos", "viewcolumns", "more",
 ];
 
-/// The left group in the Windows File Explorer look (Sort and View stand in it there, Properties at its end).
-pub const DEFAULT_EXPLORER: [&str; 37] = [
+/// The left group in the Windows 11 File Explorer look (New | Cut Copy Paste Rename Share Delete | Sort View More; Details sits on the far right).
+pub const DEFAULT_EXPLORER: [&str; 36] = [
     "new", "newfolder", SEP, "cut", "copy", "paste", "rename", "share", "ferry", "delete", "edit", "terminal", "terminaladmin", "hidden", "extensions", "dual", "shelf", "refresh", "undo",
     "redo", "selectall", "selectnone", "invertsel", "selectsame", "compress", "extract",
-    "viewdetails", "viewlist", "viewcards", "viewgrid", "viewphotos", "viewcolumns", SEP, "sort", "view", "more", "props",
+    "viewdetails", "viewlist", "viewcards", "viewgrid", "viewphotos", "viewcolumns", SEP, "sort", "view", "more",
 ];
 
 fn default_of(explorer: bool) -> &'static [&'static str] {

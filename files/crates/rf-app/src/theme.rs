@@ -326,22 +326,22 @@ impl Palette {
             p.apply_finder(crate::settings::materials_available() && rf_win::accent::transparency_enabled() && window.is_window_active());
         }
         // Windows File Explorer mode follows Windows' own system accent when no custom override is set.
-        if explorer_look && rf_win::accent::override_color().is_none()
-            && let Some(a) = system_accent()
-        {
-            let col = if p.dark { a.light2() } else { a.dark1() };
-            p.accent = hex(col);
-            p.accent_text = if p.dark { hexa(0x000000, 0.90) } else { hex(0xFFFFFF) };
-            p.selection_border = hexa(col, 0.55);
-            p.selection = if p.dark { hexa(0xFFFFFF, 0.085) } else { hexa(0x000000, 0.06) };
-        }
-        // with Explorer's measures, its black text (the classic File Explorer draws names in black, not 1A1A1A)
-        if explorer_look && !p.dark && crate::settings::explorer_metrics() {
-            p.text = hex(0x000000);
-        }
-        if explorer_look && !p.dark {
+        if explorer_look && !p.black {
             let material = light_explorer_uses_material();
-            apply_explorer_light(&mut p, window.is_window_active(), material);
+            apply_explorer(&mut p, window.is_window_active(), material);
+            if rf_win::accent::override_color().is_none()
+                && let Some(a) = system_accent()
+            {
+                let col = if p.dark { a.light2() } else { a.dark1() };
+                p.accent = hex(col);
+                p.accent_text = if p.dark { hexa(0x000000, 0.90) } else { hex(0xFFFFFF) };
+                p.selection_border = hexa(col, 0.55);
+                p.selection = if p.dark { hexa(0xFFFFFF, 0.085) } else { hexa(0x000000, 0.06) };
+            }
+            // Classic sharp black text only when solid Explorer mode asks for it.
+            if !p.dark && crate::settings::explorer_metrics() && !material {
+                p.text = hex(0x000000);
+            }
         }
         if crate::settings::solid_backdrop() {
             // "Solid" material: Windows 11's plain window color instead of Mica. The Black theme stays pure black:
@@ -496,31 +496,78 @@ pub fn light_explorer_uses_material() -> bool {
     !crate::settings::solid_backdrop()
 }
 
-/// Applies the light Windows File Explorer look palette overrides.
-///
-/// With a backdrop material (`material`), the titlebar, address bar, toolbar, sidebar, content pane and active tab keep the light
-/// palette's translucent fills so the chosen material shows continuously across the window just as in the dark theme (issue 390).
-/// Without materials, or when "Solid" is chosen, Explorer's opaque light colours stay.
+/// Applies Windows 11 24H2 File Explorer palette colours (Mica translucent layers when material is active,
+/// neutral opaque surfaces when Solid is chosen). Never affects the macOS Finder look.
+fn apply_explorer(p: &mut Palette, window_active: bool, material: bool) {
+    if p.dark {
+        if material {
+            p.window_bg = hexa(0x202020, 0.62);
+            p.titlebar_bg = hexa(0x202020, 0.0);
+            p.tab_active = hex(0x2C2C2C);
+            p.address_bg = hex(0x2C2C2C);
+            p.toolbar_bg = hexa(0x202020, 0.85);
+            p.sidebar_bg = hexa(0x1C1C1C, 0.55);
+            p.content_bg = hexa(0x191919, 0.92);
+        } else {
+            p.window_bg = hex(0x202020);
+            p.titlebar_bg = if window_active { hex(0x202020) } else { hex(0x242424) };
+            p.tab_active = hex(0x2C2C2C);
+            p.address_bg = hex(0x2C2C2C);
+            p.toolbar_bg = hex(0x202020);
+            p.sidebar_bg = hex(0x1C1C1C);
+            p.content_bg = hex(0x191919);
+        }
+        p.card_bg = hex(0x2C2C2C);
+        p.bar_bg = p.address_bg;
+        p.tile_bg = hexa(0xFFFFFF, 0.05);
+        p.tile_hover = hexa(0xFFFFFF, 0.08);
+        p.border = hexa(0xFFFFFF, 0.08);
+        p.divider = hexa(0xFFFFFF, 0.08);
+        p.hover = hexa(0xFFFFFF, 0.06);
+        p.pressed = hexa(0xFFFFFF, 0.09);
+        p.selection = hexa(0xFFFFFF, 0.085);
+        p.text = hexa(0xFFFFFF, 1.0);
+        p.text_secondary = hexa(0xFFFFFF, 0.78);
+        p.text_tertiary = hexa(0xFFFFFF, 0.54);
+        return;
+    }
+    if material {
+        p.window_bg = hexa(0xE8EEF3, 0.50);
+        p.titlebar_bg = hexa(0xE8EEF3, 0.0);
+        p.tab_active = hex(0xF7F9FC);
+        p.address_bg = hex(0xF7F9FC);
+        p.toolbar_bg = hexa(0xFFFFFF, 0.88);
+        p.sidebar_bg = hexa(0xF3F3F3, 0.55);
+        p.content_bg = hexa(0xFFFFFF, 0.96);
+    } else {
+        p.window_bg = hex(0xF3F3F3);
+        p.titlebar_bg = if window_active { hex(0xE8E8E8) } else { hex(0xF3F3F3) };
+        p.tab_active = hex(0xFBFBFB);
+        p.address_bg = hex(0xFBFBFB);
+        p.toolbar_bg = hex(0xFFFFFF);
+        p.sidebar_bg = hex(0xF3F3F3);
+        p.content_bg = hex(0xFFFFFF);
+    }
+    p.card_bg = hex(0xFBFBFB);
+    p.bar_bg = p.address_bg;
+    p.tile_bg = hexa(0xFFFFFF, 0.72);
+    p.tile_hover = hexa(0x000000, 0.04);
+    p.border = hexa(0x000000, 0.06);
+    p.divider = hexa(0x000000, 0.06);
+    p.hover = hexa(0x000000, 0.04);
+    p.pressed = hexa(0x000000, 0.06);
+    p.selection = hexa(0x000000, 0.06);
+    p.text = hexa(0x000000, 0.90);
+    p.text_secondary = hexa(0x000000, 0.61);
+    p.text_tertiary = hexa(0x000000, 0.45);
+}
+
+#[cfg(test)]
 fn apply_explorer_light(p: &mut Palette, window_active: bool, material: bool) {
     if p.dark {
         return;
     }
-    if material {
-        let light = Palette::light();
-        p.titlebar_bg = light.titlebar_bg;
-        p.sidebar_bg = light.sidebar_bg;
-        p.content_bg = light.content_bg;
-        p.address_bg = light.address_bg;
-        p.toolbar_bg = light.toolbar_bg;
-        p.tab_active = light.tab_active;
-        return;
-    }
-    p.titlebar_bg = if window_active { hex(0xCCDEEC) } else { hex(0xE8E8E8) };
-    p.sidebar_bg = hex(0xFFFFFF);
-    p.content_bg = hex(0xFFFFFF);
-    p.address_bg = hex(0xF0F5F9);
-    p.toolbar_bg = hex(0xFCFDFF);
-    p.tab_active = if window_active { hex(0xF0F5F9) } else { hex(0xF8F8F8) };
+    apply_explorer(p, window_active, material);
 }
 
 /// The material a window asks Windows for: the wanted one where Windows has materials, none where it has not (`rf_win::osver`,
@@ -619,6 +666,17 @@ impl Palette {
             surface: Surface::Window { background: self.titlebar_bg, text: self.text, hover: self.hover, pressed: self.pressed },
             labels: caption_labels(),
             height,
+            content: content.into_any_element(),
+        }
+    }
+
+    pub(crate) fn explorer_title_bar(&self, height: Pixels, button_width: Pixels, button_height: Pixels, content: impl IntoElement) -> rf_ui::title_bar::ExplorerTitleBar {
+        rf_ui::title_bar::ExplorerTitleBar {
+            surface: Surface::Window { background: self.titlebar_bg, text: self.text, hover: self.hover, pressed: self.pressed },
+            labels: caption_labels(),
+            height,
+            button_width,
+            button_height,
             content: content.into_any_element(),
         }
     }
@@ -795,13 +853,13 @@ pub fn selection_pill(p: &Palette) -> Div {
 /// look cut, not like separate lines (they were rounded pills 4 px apart).
 pub fn selection_pill_joined(p: &Palette, above: bool, below: bool) -> Div {
     let (top, bottom) = pill_insets(above, below);
-    let r = px(1.25);
+    let r = px(1.5);
     div()
         .absolute()
         .left(px(1.))
         .top(px(top))
         .bottom(px(bottom))
-        .w(px(2.5))
+        .w(px(3.))
         .when(!above, |d| d.rounded_tl(r).rounded_tr(r))
         .when(!below, |d| d.rounded_bl(r).rounded_br(r))
         .bg(p.accent)
@@ -841,15 +899,20 @@ pub fn titlebar_h() -> Pixels {
     if crate::settings::compact_window() { rf_ui::tokens::caption::COMPACT_HEIGHT } else { TITLEBAR_H }
 }
 
-/// The address bar's row (`explorer`: the Windows File Explorer look, which keeps its own).
+/// The address bar's row (`explorer`: Windows 11 24H2 File Explorer uses 48 px).
 pub fn address_row_h(explorer: bool) -> f32 {
     if explorer {
-        60.
+        48.
     } else if crate::settings::compact_window() {
         38.
     } else {
         44.
     }
+}
+
+/// Control corner radius for the Windows 11 look (4 px) vs the shared radius (6 px).
+pub fn explorer_radius() -> Pixels {
+    px(4.)
 }
 
 /// The height of the command bar's buttons: 32, or 28 in a bar of 36 (Settings › "Command bar height").

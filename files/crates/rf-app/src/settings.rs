@@ -278,9 +278,12 @@ pub(crate) fn refresh_interface_font(cx: &mut App) -> SharedString {
         crate::ui_font::prepare(&f, cx);
         f.into()
     } else if explorer_font {
-        // with Explorer's measures, its typeface too: the classic File Explorer writes in Segoe UI, not in Windows 11's Segoe UI
-        // Variable (other shapes, side by side)
-        "Segoe UI".into()
+        // Windows 11 24H2 File Explorer uses Segoe UI Variable Text (Segoe UI on Windows 10).
+        #[cfg(windows)]
+        let face = if rf_win::osver::build() >= 22000 { "Segoe UI Variable Text" } else { "Segoe UI" };
+        #[cfg(not(windows))]
+        let face = "Segoe UI";
+        face.into()
     } else {
         rf_ui::theme::system_font(cx)
     };
