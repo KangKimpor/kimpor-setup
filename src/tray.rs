@@ -49,6 +49,8 @@ const OURS: [u128; 4] = [0x7820AE73_23E3_4229_82C1_E41CB67D5B9C, 0x7820AE74_23E3
 
 static ICONS: Mutex<Vec<Icon>> = Mutex::new(vec![]);
 static MANAGED_IDS: Mutex<Vec<(u32, u64)>> = Mutex::new(vec![]);
+/// Original RGBA source pixels for managed icons so size/DPI changes re-render cleanly (#18).
+static MANAGED_SRC: Mutex<Vec<(u64, u32, u32, Vec<u8>)>> = Mutex::new(vec![]);
 static MANAGED_NEXT_KEY: AtomicU32 = AtomicU32::new(100_000);
 static WINDOW: AtomicIsize = AtomicIsize::new(0);
 /// The thread it all happens on, and its number.
@@ -161,18 +163,29 @@ pub fn replace_managed(icons: Vec<crate::managed::proto::TrayIconMsg>) {
     let size = SIZE.load(Relaxed).max(16) as usize;
     let mut next_map = Vec::with_capacity(icons.len());
     let mut next_icons = Vec::with_capacity(icons.len());
+    let mut next_src = Vec::with_capacity(icons.len());
     for m in icons {
         let id = m.id;
+        next_src.push((id, m.width, m.height, m.rgba.clone()));
         let icon = icon_from_managed(m, size);
         next_map.push((icon.key, id));
         next_icons.push(icon);
     }
+    *MANAGED_SRC.lock().unwrap_or_else(|e| e.into_inner()) = next_src;
     *MANAGED_IDS.lock().unwrap_or_else(|e| e.into_inner()) = next_map;
     *ICONS.lock().unwrap_or_else(|e| e.into_inner()) = next_icons;
 }
 
 pub fn upsert_managed(m: crate::managed::proto::TrayIconMsg) {
     let size = SIZE.load(Relaxed).max(16) as usize;
+    {
+        let mut srcs = MANAGED_SRC.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(slot) = srcs.iter_mut().find(|(id, ..)| *id == m.id) {
+            *slot = (m.id, m.width, m.height, m.rgba.clone());
+        } else {
+            srcs.push((m.id, m.width, m.height, m.rgba.clone()));
+        }
+    }
     let icon = icon_from_managed(m, size);
     let mut all = ICONS.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(slot) = all.iter_mut().find(|i| i.key == icon.key) {
@@ -183,6 +196,7 @@ pub fn upsert_managed(m: crate::managed::proto::TrayIconMsg) {
 }
 
 pub fn remove_managed(id: u64) {
+    MANAGED_SRC.lock().unwrap_or_else(|e| e.into_inner()).retain(|(sid, ..)| *sid != id);
     let removed_key = {
         let mut map = MANAGED_IDS.lock().unwrap_or_else(|e| e.into_inner());
         let pos = map.iter().position(|(_, mid)| *mid == id);
@@ -193,11 +207,30 @@ pub fn remove_managed(id: u64) {
     }
 }
 
+/// Re-renders all managed icons from their stored source RGBA pixels at `size` x `size` (#18).
+pub fn resize_managed(size: usize) {
+    let size = size.max(16);
+    SIZE.store(size as u32, Relaxed);
+    let srcs = MANAGED_SRC.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let map = MANAGED_IDS.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let mut all = ICONS.lock().unwrap_or_else(|e| e.into_inner());
+    for (id, w, h, rgba) in srcs {
+        if let Some((key, _)) = map.iter().find(|(_, mid)| *mid == id) {
+            if let Some(icon) = all.iter_mut().find(|i| i.key == *key) {
+                let (px, plain) = crate::managed::rgba_to_premul_bgra_sized(&rgba, w, h, size);
+                icon.px = px;
+                icon.plain = plain;
+            }
+        }
+    }
+}
+
 pub fn start(size: u32) {
-    SIZE.store(size, Relaxed);
     if crate::managed::active() {
+        resize_managed(size as usize);
         return;
     }
+    SIZE.store(size, Relaxed);
     let mut thread = THREAD.lock().unwrap_or_else(|e| e.into_inner());
     if cfg!(feature = "snapshot") || thread.as_ref().is_some_and(|t| !t.0.is_finished()) {
         return;
@@ -580,5 +613,30 @@ mod tests {
         assert!(!note(&word(NIM_DELETE, 77, 1, NIF_MESSAGE)));
         assert!(!note(&[1, 2, 3]) && !note(&[0; 40]) && place(&[0; 8]).is_none());
         assert!(note(&word(NIM_DELETE, 77, 2, NIF_MESSAGE)) && count() == 0);
+    }
+
+    #[test]
+    fn resizes_managed_icons_from_stored_source_pixels() {
+        let rgba = vec![255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 255];
+        replace_managed(vec![crate::managed::proto::TrayIconMsg {
+            id: 42,
+            guid: 0,
+            uid: 1,
+            owner_exe: "app.exe".into(),
+            width: 2,
+            height: 2,
+            rgba,
+            tip: "Test".into(),
+            visible: true,
+            version: 4,
+        }]);
+        resize_managed(24);
+        let len_24 = ICONS.lock().unwrap().iter().find(|i| i.id == 1).map(|i| i.px.len());
+        resize_managed(40);
+        let len_40 = ICONS.lock().unwrap().iter().find(|i| i.id == 1).map(|i| i.px.len());
+        assert_eq!(len_24, Some(24 * 24 * 4));
+        assert_eq!(len_40, Some(40 * 40 * 4));
+        remove_managed(42);
+        assert!(MANAGED_SRC.lock().unwrap().iter().all(|(id, ..)| *id != 42));
     }
 }
