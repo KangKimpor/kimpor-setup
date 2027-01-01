@@ -194,8 +194,9 @@ fn fact(label: &'static str, value: impl Into<SharedString>, p: &Palette) -> Div
 }
 
 fn button(id: impl Into<ElementId>, label: &'static str, glyph: L, p: &Palette) -> Stateful<Div> {
+    let r = if crate::settings::windows_file_explorer_theme() { theme::explorer_radius() } else { theme::RADIUS_SM };
     h_flex().id(id).role(Role::Button).aria_label(label).gap_1().h(px(25.)).px_2().items_center()
-        .rounded(theme::RADIUS_SM).border_1().border_color(p.border).text_xs().cursor_pointer()
+        .rounded(r).border_1().border_color(p.border).text_xs().cursor_pointer()
         .hover(|style| style.bg(p.hover)).active(|style| style.bg(p.pressed))
         .child(Icon::new(glyph).size(icon::XS)).child(label)
 }
@@ -256,15 +257,24 @@ fn tags(path: &Path, p: &Palette, cx: &App) -> Option<Div> {
 impl Render for DetailsPane {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = Palette::for_window(window);
+        let explorer = cx.global::<crate::settings::Settings>().windows_file_explorer_theme;
         let title = t!("Ayrıntılar");
-        let root = v_flex().h_full().w_full().min_h_0().text_color(p.text).child(
-            h_flex().h(px(36.)).flex_shrink_0().px_3().justify_between().items_center().border_b_1().border_color(p.divider)
-                .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child(title))
-                .child(div().id("details-close").role(Role::Button).aria_label(t!("Ayrıntılar bölmesini kapat"))
-                    .p_1().rounded(theme::RADIUS_SM).cursor_pointer().hover(|style| style.bg(p.hover))
-                    .child(Icon::new(L::X).size(icon::SM).text_color(p.text_secondary))
-                    .on_click(|_, window, cx| window.dispatch_action(Box::new(crate::actions::ToggleDetailsPane), cx))),
-        );
+        let root = v_flex()
+            .h_full()
+            .w_full()
+            .min_h_0()
+            .when(explorer, |d| d.bg(p.content_bg))
+            .text_color(p.text)
+            .when(!explorer, |d| {
+                d.child(
+                    h_flex().h(px(36.)).flex_shrink_0().px_3().justify_between().items_center().border_b_1().border_color(p.divider)
+                        .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child(title))
+                        .child(div().id("details-close").role(Role::Button).aria_label(t!("Ayrıntılar bölmesini kapat"))
+                            .p_1().rounded(theme::RADIUS_SM).cursor_pointer().hover(|style| style.bg(p.hover))
+                            .child(Icon::new(L::X).size(icon::SM).text_color(p.text_secondary))
+                            .on_click(|_, window, cx| window.dispatch_action(Box::new(crate::actions::ToggleDetailsPane), cx))),
+                )
+            });
         let Some(target) = &self.target else {
             return root.child(div().p_3().text_sm().text_color(p.text_secondary).child(t!("Ayrıntıları görmek için bir öğe seçin.")));
         };
@@ -273,13 +283,14 @@ impl Render for DetailsPane {
         // A filesystem path is also a shell parsing name. The cache asks its worker for the
         // picture or large icon, without querying thumbnail providers on the UI thread.
         // (the Finder look: a folder without a picture of its own is the folder of the icon view)
-        let plain_folder = !cx.global::<crate::settings::Settings>().windows_file_explorer_theme
+        let plain_folder = !explorer
             && path.parent().is_some_and(|dir| self.images.update(cx, |images, cx| images.plain_finder_folder(dir, entry, cx)));
         let image = (*local && !plain_folder).then(|| self.images.update(cx, |images, cx| {
             images.shell_icon_ui(&path.to_string_lossy(), 128, cx)
         })).flatten();
+        let icon_h = if explorer { px(96.) } else { px(108.) };
         let leading = match image {
-            Some(image) => img(image).w_full().h(px(108.)).object_fit(ObjectFit::Contain).into_any_element(),
+            Some(image) => img(image).w_full().h(icon_h).object_fit(ObjectFit::Contain).into_any_element(),
             None if plain_folder => icons::finder_folder(96., window.scale_factor()),
             None => Icon::new(icons::icon_for(icons::category(entry))).size(px(64.)).text_color(p.accent).into_any_element(),
         };
@@ -295,11 +306,12 @@ impl Render for DetailsPane {
             (t!("Değiştirilme tarihi"), facts.map_or(entry.modified_ms, |facts| facts.modified)),
             (t!("Erişim tarihi"), facts.map_or(0, |facts| facts.accessed)),
         ];
+        let badge_r = if explorer { theme::explorer_radius() } else { theme::RADIUS_SM };
         let attr_badges = [
             (attr::READONLY, t!("Salt okunur")), (attr::HIDDEN, t!("Gizli")),
             (attr::SYSTEM, t!("Sistem")), (attr::ARCHIVE, t!("Arşiv")),
-        ].into_iter().filter(|(mask, _)| attrs & mask != 0).map(|(_, label)| {
-            div().px_2().py_0p5().rounded(theme::RADIUS_SM).bg(p.selection).text_xs().child(label)
+        ].into_iter().filter(|(mask, _)| attrs & mask != 0).map(move |(_, label)| {
+            div().px_2().py_0p5().rounded(badge_r).bg(p.selection).text_xs().child(label)
         });
         let contents = facts.and_then(|facts| facts.contents);
         let mut actions = h_flex().flex_wrap().gap_1();
@@ -318,6 +330,91 @@ impl Render for DetailsPane {
                         rf_win::sta::run(move |_| { let _ = rf_win::shell::open_with(&path); });
                     }));
             }
+        }
+        if explorer {
+            let heading = match (entry.is_dir(), item_count) {
+                (true, Some(n)) => format!("{} ({})", entry.shown(), crate::i18n::items(*n)),
+                _ => entry.shown().to_owned(),
+            };
+            return root.child(
+                v_flex().id("details-content").flex_1().min_h_0().overflow_y_scroll().track_scroll(&self.scroll)
+                    .child(
+                        div()
+                            .w_full()
+                            .h(px(221.))
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .bg(theme::explorer_details_preview_bg(&p))
+                            .child(leading),
+                    )
+                    .child(
+                        v_flex().pl(px(21.6)).pr(px(20.8)).pt(px(25.)).pb(px(16.)).gap(px(14.))
+                            .child(div().text_size(px(16.4)).font_weight(FontWeight::SEMIBOLD).child(heading))
+                            .child(if entry.is_dir() && item_count.is_some() {
+                                h_flex()
+                                    .py(px(13.)).px(px(12.))
+                                    .gap(px(10.4))
+                                    .items_center()
+                                    .rounded(theme::explorer_radius())
+                                    .bg(p.content_bg)
+                                    .border_1()
+                                    .border_color(if p.dark { rgb(0x333333).into() } else { p.border })
+                                    .child(
+                                        div()
+                                            .size(px(18.))
+                                            .flex_shrink_0()
+                                            .rounded_full()
+                                            .bg(p.text_secondary)
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .text_size(px(11.))
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(p.content_bg)
+                                            .child("i"),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .text_size(px(14.))
+                                            .line_height(px(20.))
+                                            .text_color(p.text)
+                                            .child(t!("Daha fazla bilgi almak ve bulut içeriğinizi paylaşmak için tek bir dosya seçin.")),
+                                    )
+                                    .into_any_element()
+                            } else {
+                                v_flex()
+                                    .p(px(14.))
+                                    .gap(px(10.))
+                                    .rounded(theme::explorer_radius())
+                                    .bg(p.content_bg)
+                                    .border_1()
+                                    .border_color(p.border)
+                                    .text_size(px(12.))
+                                    .child(fact(t!("Tür"), type_name, &p))
+                                    .children(size.map(|size| fact(t!("Boyut"), format::size(size), &p)))
+                                    .children(contents.map(|(items, folders)| {
+                                        let summary = t!("{folders} klasör, {files} dosya")
+                                            .replace("{folders}", &folders.to_string()).replace("{files}", &(items - folders).to_string());
+                                        fact(t!("İçerik"), summary, &p)
+                                    }).or_else(|| item_count.map(|n| fact(t!("İçerik"), crate::i18n::items(n), &p))))
+                                    .children(volume.as_ref().map(|(name, fs, free)| {
+                                        let size = super::free_space_text(*free);
+                                        let value = if fs.is_empty() { format!("{name} · {size}") } else { format!("{name} · {fs} · {size}") };
+                                        fact(t!("Birim"), value, &p)
+                                    }))
+                                    .children(timestamps.into_iter().filter(|(_, time)| *time != 0).map(|(label, time)| fact(label, format::datetime_full(time), &p)))
+                                    .child(fact(t!("Yol"), path_label, &p))
+                                    .when(*local, |d| d.child(h_flex().flex_wrap().gap_1().child(button("details-copy-path", t!("Yolu kopyala"), L::Copy, &p)
+                                        .on_click(move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(copy.clone()))))).child(actions))
+                                    .into_any_element()
+                            })
+                            .when(*local && !(entry.is_dir() && item_count.is_some()), |d| d.children(tags(path, &p, cx))),
+                    ),
+            );
         }
         root.child(v_flex().id("details-content").flex_1().min_h_0().p_3().gap_3().overflow_y_scroll()
             .track_scroll(&self.scroll)

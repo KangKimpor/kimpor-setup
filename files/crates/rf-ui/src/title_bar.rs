@@ -268,6 +268,59 @@ impl RenderOnce for FinderTitleBar {
     }
 }
 
+/// Windows 11 File Explorer title bar: `button_width x button_height` caption buttons aligned to the top-right edge
+/// (46 x 32 on Windows 11 24H2) so tabs can sit flush against the bottom edge and merge into the address row below.
+#[derive(IntoElement)]
+pub struct ExplorerTitleBar {
+    pub surface: Surface,
+    pub labels: Labels,
+    pub height: Pixels,
+    pub button_width: Pixels,
+    pub button_height: Pixels,
+    pub content: AnyElement,
+}
+
+impl RenderOnce for ExplorerTitleBar {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let rem = window.rem_size();
+        let (background, text, side) = match self.surface {
+            Surface::Window { background, text, .. } => (background, text, gpui::px(13.)),
+            Surface::Overlay => (caption::OVERLAY, gpui::white(), caption::OVERLAY_ICON),
+        };
+        let layout = layout(window, cx);
+        let mut controls = window.window_controls();
+        controls.minimize &= window.is_minimizable();
+        controls.maximize &= window.is_resizable();
+        let maximized = window.is_maximized();
+        let (bw, bh) = (self.button_width, self.button_height);
+        let buttons = |group| {
+            visible(group, controls).map(move |b| self.surface.button_sized(b, self.labels, maximized, side, bw).h(bh).pb(gpui::px(2.4)))
+        };
+        let mut bar = h_flex().id("title-bar").w_full().flex_shrink_0().h(self.height)
+            .items_start()
+            .bg(background).text_color(text);
+        let drag = h_flex().id("bar").h_full().flex_1().min_w_0().items_end()
+            .pl(window_drag_inset(gpui::px(6.), window.is_fullscreen(), rem))
+            .window_control_area(WindowControlArea::Drag);
+        if let Some(layout) = layout {
+            bar = bar.children(buttons(layout.left));
+        }
+        #[cfg(target_os = "linux")]
+        let drag = if layout.is_some() && controls.window_menu {
+            drag.on_mouse_down(MouseButton::Right, |event, window, _| window.show_window_menu(event.position))
+        } else {
+            drag
+        };
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        let mut bar = movable(bar, window, cx);
+        bar = bar.child(drag.child(self.content));
+        if let Some(layout) = layout {
+            bar = bar.child(h_flex().flex_shrink_0().items_start().children(buttons(layout.right)));
+        }
+        bar
+    }
+}
+
 // Only client-managed moves need a remembered press. A child that took the
 // press must keep its click even if the pointer travels a few pixels.
 #[cfg(any(target_os = "linux", target_os = "macos"))]

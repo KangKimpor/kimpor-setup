@@ -3519,7 +3519,7 @@ fn open_popup(ops: &Entity<Ops>, owner: AnyWindowHandle, cx: &mut App) -> Option
             (w.bounds().origin, w.viewport_size().width, p.dark, theme::popup_display(w, cx), theme::popup(cx, p.liquid, explorer_style))
         })
         .ok()?;
-    let top = theme::titlebar_h() + px(theme::address_row_h(false) - 4.);
+    let top = theme::titlebar_h() + px(theme::address_row_h(explorer_style) - if explorer_style { 0. } else { 4. });
     let x = origin.x + width - px(8. + FLYOUT_W);
     let bounds = Bounds::new(point(x, origin.y + top), size(px(FLYOUT_W), px(120.)));
     let opts = WindowOptions {

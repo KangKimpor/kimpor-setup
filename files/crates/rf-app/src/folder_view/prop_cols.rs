@@ -307,7 +307,7 @@ impl FolderView {
     pub(super) fn props_header_cells(&self, p: &Palette, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let vis = self.props_visible(cx);
         let drawn = self.drawn_widths(cx).props;
-        let accent = p.accent;
+        let ring = p.ring();
         let divider = p.divider;
         let finder = self.finder_mode(cx);
         let mut out = Vec::with_capacity(vis.len());
@@ -337,7 +337,7 @@ impl FolderView {
                     .on_click(cx.listener(move |this, _, _, cx| this.props_header_click(&n2, cx)))
                     // picked up and dropped on another column's header, added (issue 1261) or built in (issue 3781): it takes that one's place
                     .on_drag(ColumnMove(ColPlace::Prop(ix)), |_, _, _, cx| cx.new(|_| ColumnGhost))
-                    .drag_over::<ColumnMove>(move |s, _, _, _| s.border_l_2().border_color(accent))
+                    .drag_over::<ColumnMove>(move |s, _, _, _| s.border_l_2().border_color(ring))
                     .on_drop(cx.listener(move |this, m: &ColumnMove, _, cx| this.move_column(m.0, ColPlace::Prop(ix), cx)))
                     .child(
                         crate::rtl::at_trailing_edge(div().id(("prop-resize", ix)), gpui::layout_rtl())
@@ -459,6 +459,7 @@ impl FolderView {
             })
         };
         div()
+            .when(crate::settings::windows_file_explorer_theme(), |d| d.font_features(gpui::FontFeatures::new([(gpui::FontFeatureTag::expect_valid(*b"tnum"), 1)])))
             .w(px(width))
             .flex_shrink_0()
             .px_2()

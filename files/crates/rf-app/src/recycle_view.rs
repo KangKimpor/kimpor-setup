@@ -1976,6 +1976,7 @@ impl Render for RecycleView {
                             let shell_icon = bin_icon(&images, it, cx);
                             let thumb = bin_thumb(&images, it, cx);
                             let tip = picture_tip(&images, &this.items, i, cx);
+                            let row_r = if finder { theme::RADIUS_SM } else { theme::explorer_radius() };
                             let row = h_flex()
                                 .id(("rb", i))
                                 .group("rbrow")
@@ -1986,8 +1987,8 @@ impl Render for RecycleView {
                                 .px_3()
                                 .gap_2()
                                 .items_center()
-                                .when(!sel || !sel_above, |d| d.rounded_tl(theme::RADIUS_SM).rounded_tr(theme::RADIUS_SM))
-                                .when(!sel || !sel_below, |d| d.rounded_bl(theme::RADIUS_SM).rounded_br(theme::RADIUS_SM))
+                                .when(!sel || !sel_above, |d| d.rounded_tl(row_r).rounded_tr(row_r))
+                                .when(!sel || !sel_below, |d| d.rounded_bl(row_r).rounded_br(row_r))
                                 .text_sm()
                                 .when(sel && finder, |d| d.bg(sel_bg).text_color(sel_fg))
                                 .when(sel && !finder, |d| d.bg(theme::selected_item(&p, cx)).child(theme::selection_pill_joined(&p, sel_above, sel_below)))

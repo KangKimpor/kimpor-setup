@@ -276,9 +276,13 @@ pub(crate) fn refresh_interface_font(cx: &mut App) -> SharedString {
         crate::ui_font::prepare(&f, cx);
         f.into()
     } else if explorer_font {
-        // with Explorer's measures, its typeface too: the classic File Explorer writes in Segoe UI, not in Windows 11's Segoe UI
-        // Variable (other shapes, side by side)
-        "Segoe UI".into()
+        // DirectWrite pixel measurements in GPUI show Segoe UI Variable Small matches native Windows 11
+        // File Explorer much closer than classic Segoe UI (headers 40/41, 96/96, 32/32, 27/28; Documents 77/78).
+        #[cfg(windows)]
+        let face = if rf_win::osver::build() >= 22000 { "Segoe UI Variable Small" } else { "Segoe UI" };
+        #[cfg(not(windows))]
+        let face = "Segoe UI";
+        face.into()
     } else {
         rf_ui::theme::system_font(cx)
     };
@@ -363,7 +367,7 @@ pub fn update(cx: &mut App, f: impl FnOnce(&mut Settings)) {
         apply_window_theme(cx);
     }
     let icon_pack_changed = s.icon_theme != old.icon_theme || s.icon_theme_pack != old.icon_theme_pack || s.theme_folder != old.theme_folder;
-    let theme_changed = s.theme != old.theme;
+    let theme_changed = s.theme != old.theme || s.windows_file_explorer_theme != old.windows_file_explorer_theme;
     std::thread::spawn(move || {
         s.save();
         // after the save, or DirectLook reads the old value (two tray icons once background mode was turned on)

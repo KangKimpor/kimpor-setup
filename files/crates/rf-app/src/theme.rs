@@ -326,21 +326,21 @@ impl Palette {
             p.apply_finder(crate::settings::materials_available() && rf_win::accent::transparency_enabled() && window.is_window_active());
         }
         // Windows File Explorer mode follows Windows' own system accent when no custom override is set.
-        if explorer_look && rf_win::accent::override_color().is_none()
-            && let Some(a) = system_accent()
-        {
-            let col = if p.dark { a.light2() } else { a.dark1() };
-            p.accent = hex(col);
-            p.accent_text = if p.dark { hexa(0x000000, 0.90) } else { hex(0xFFFFFF) };
-            p.selection = if p.dark { hexa(0xFFFFFF, 0.085) } else { hexa(0x000000, 0.06) };
-        }
-        // with Explorer's measures, its black text (the classic File Explorer draws names in black, not 1A1A1A)
-        if explorer_look && !p.dark && crate::settings::explorer_metrics() {
-            p.text = hex(0x000000);
-        }
-        if explorer_look && !p.dark {
+        if explorer_look && !p.black {
             let material = light_explorer_uses_material();
-            apply_explorer_light(&mut p, window.is_window_active(), material);
+            apply_explorer(&mut p, window.is_window_active(), material);
+            if rf_win::accent::override_color().is_none()
+                && let Some(a) = system_accent()
+            {
+                let col = if p.dark { a.light2() } else { a.dark1() };
+                p.accent = hex(col);
+                p.accent_text = if p.dark { hexa(0x000000, 0.90) } else { hex(0xFFFFFF) };
+                p.selection = if p.dark { hexa(0xFFFFFF, 0.085) } else { hexa(0x000000, 0.06) };
+            }
+            // Classic sharp black text only when solid Explorer mode asks for it.
+            if !p.dark && crate::settings::explorer_metrics() && !material {
+                p.text = hex(0x000000);
+            }
         }
         if crate::settings::solid_backdrop() {
             // "Solid" material: Windows 11's plain window color instead of Mica. The Black theme stays pure black:
@@ -495,31 +495,66 @@ pub fn light_explorer_uses_material() -> bool {
     !crate::settings::solid_backdrop()
 }
 
-/// Applies the light Windows File Explorer look palette overrides.
-///
-/// With a backdrop material (`material`), the titlebar, address bar, toolbar, sidebar, content pane and active tab keep the light
-/// palette's translucent fills so the chosen material shows continuously across the window just as in the dark theme (issue 390).
-/// Without materials, or when "Solid" is chosen, Explorer's opaque light colours stay.
-fn apply_explorer_light(p: &mut Palette, window_active: bool, material: bool) {
+/// Applies Windows 11 24H2 File Explorer palette colours, measured from this PC's native File Explorer
+/// (`NATIVE-FILES.md`). Never affects the macOS Finder look.
+fn apply_explorer(p: &mut Palette, window_active: bool, material: bool) {
     if p.dark {
+        if material && window_active {
+            p.window_bg = hexa(0x202020, 0.90);
+            p.titlebar_bg = hexa(0x202020, 0.0);
+        } else {
+            p.window_bg = hex(0x202020);
+            p.titlebar_bg = hex(0x202020);
+        }
+        p.tab_active = hex(0x2C2C2C);
+        p.address_bg = hex(0x2C2C2C);
+        p.toolbar_bg = hex(0x191919);
+        p.sidebar_bg = hex(0x191919);
+        p.content_bg = hex(0x191919);
+        p.card_bg = hex(0x2C2C2C);
+        p.bar_bg = hex(0x1C1C1C);
+        p.tile_bg = hexa(0xFFFFFF, 0.05);
+        p.tile_hover = hexa(0xFFFFFF, 0.08);
+        p.border = hexa(0xFFFFFF, 0.08);
+        p.divider = hex(0x2C2C2C);
+        p.hover = hexa(0xFFFFFF, 0.06);
+        p.pressed = hexa(0xFFFFFF, 0.09);
+        p.selection = hexa(0xFFFFFF, 0.085);
+        p.text = hexa(0xFFFFFF, 1.0);
+        p.text_secondary = hexa(0xFFFFFF, 0.78);
+        p.text_tertiary = hexa(0xFFFFFF, 0.54);
         return;
     }
     if material {
-        let light = Palette::light();
-        p.titlebar_bg = light.titlebar_bg;
-        p.sidebar_bg = light.sidebar_bg;
-        p.content_bg = light.content_bg;
-        p.address_bg = light.address_bg;
-        p.toolbar_bg = light.toolbar_bg;
-        p.tab_active = light.tab_active;
-        return;
+        p.window_bg = hexa(0xE8EEF3, 0.50);
+        p.titlebar_bg = hexa(0xE8EEF3, 0.0);
+        p.tab_active = hex(0xF7F9FC);
+        p.address_bg = hex(0xF7F9FC);
+        p.toolbar_bg = hexa(0xFFFFFF, 0.88);
+        // (as in the dark look, the sidebar and the list share one ground)
+        p.sidebar_bg = hexa(0xFFFFFF, 0.96);
+        p.content_bg = hexa(0xFFFFFF, 0.96);
+    } else {
+        p.window_bg = hex(0xF3F3F3);
+        p.titlebar_bg = if window_active { hex(0xE8E8E8) } else { hex(0xF3F3F3) };
+        p.tab_active = hex(0xFBFBFB);
+        p.address_bg = hex(0xFBFBFB);
+        p.toolbar_bg = hex(0xFFFFFF);
+        p.sidebar_bg = hex(0xFFFFFF);
+        p.content_bg = hex(0xFFFFFF);
     }
-    p.titlebar_bg = if window_active { hex(0xCCDEEC) } else { hex(0xE8E8E8) };
-    p.sidebar_bg = hex(0xFFFFFF);
-    p.content_bg = hex(0xFFFFFF);
-    p.address_bg = hex(0xF0F5F9);
-    p.toolbar_bg = hex(0xFCFDFF);
-    p.tab_active = if window_active { hex(0xF0F5F9) } else { hex(0xF8F8F8) };
+    p.card_bg = hex(0xFBFBFB);
+    p.bar_bg = hex(0xF3F3F3);
+    p.tile_bg = hexa(0xFFFFFF, 0.72);
+    p.tile_hover = hexa(0x000000, 0.04);
+    p.border = hexa(0x000000, 0.06);
+    p.divider = hexa(0x000000, 0.06);
+    p.hover = hexa(0x000000, 0.04);
+    p.pressed = hexa(0x000000, 0.06);
+    p.selection = hexa(0x000000, 0.06);
+    p.text = hexa(0x000000, 0.90);
+    p.text_secondary = hexa(0x000000, 0.61);
+    p.text_tertiary = hexa(0x000000, 0.45);
 }
 
 /// The material a window asks Windows for: the wanted one where Windows has materials, none where it has not (`rf_win::osver`,
@@ -618,6 +653,18 @@ impl Palette {
             surface: Surface::Window { background: self.titlebar_bg, text: self.text, hover: self.hover, pressed: self.pressed },
             labels: caption_labels(),
             height,
+            content: content.into_any_element(),
+        }
+    }
+
+    pub(crate) fn explorer_title_bar(&self, height: Pixels, button_width: Pixels, button_height: Pixels, window_active: bool, content: impl IntoElement) -> rf_ui::title_bar::ExplorerTitleBar {
+        let btn_text = if window_active { self.text } else if self.dark { hex(0x828180) } else { hexa(0x000000, 0.45) };
+        rf_ui::title_bar::ExplorerTitleBar {
+            surface: Surface::Window { background: self.titlebar_bg, text: btn_text, hover: self.hover, pressed: self.pressed },
+            labels: caption_labels(),
+            height,
+            button_width,
+            button_height,
             content: content.into_any_element(),
         }
     }
@@ -800,13 +847,13 @@ pub fn selection_pill(p: &Palette) -> Div {
 /// look cut, not like separate lines (they were rounded pills 4 px apart).
 pub fn selection_pill_joined(p: &Palette, above: bool, below: bool) -> Div {
     let (top, bottom) = pill_insets(above, below);
-    let r = px(1.25);
+    let r = px(1.5);
     div()
         .absolute()
         .left(px(1.))
         .top(px(top))
         .bottom(px(bottom))
-        .w(px(2.5))
+        .w(px(3.))
         .when(!above, |d| d.rounded_tl(r).rounded_tr(r))
         .when(!below, |d| d.rounded_bl(r).rounded_br(r))
         .bg(p.accent)
@@ -846,10 +893,10 @@ pub fn titlebar_h() -> Pixels {
     if crate::settings::compact_window() { rf_ui::tokens::caption::COMPACT_HEIGHT } else { TITLEBAR_H }
 }
 
-/// The address bar's row (`explorer`: the Windows File Explorer look, which keeps its own).
+/// The address bar's row (`explorer`: Windows 11 24H2 File Explorer uses 48 px).
 pub fn address_row_h(explorer: bool) -> f32 {
     if explorer {
-        60.
+        48.
     } else if crate::settings::compact_window() {
         38.
     } else {
@@ -857,20 +904,44 @@ pub fn address_row_h(explorer: bool) -> f32 {
     }
 }
 
-/// The height of the command bar's buttons: 32, or 28 in a bar of 36 (Settings › "Command bar height").
+/// Control corner radius for the Windows 11 look (4 px) vs the shared radius (6 px).
+pub fn explorer_radius() -> Pixels {
+    px(4.)
+}
+
+/// Exact measured Windows 11 File Explorer field fill (`rgb(56,56,56)` dark).
+pub fn explorer_field_bg(p: &Palette) -> Hsla {
+    if p.dark { hex(0x383838) } else { hex(0xFFFFFF) }
+}
+
+/// Exact measured line under the command bar (`rgb(58,58,58)` dark).
+pub fn explorer_cmd_border(p: &Palette) -> Hsla {
+    if p.dark { hex(0x3A3A3A) } else { hexa(0x000000, 0.08) }
+}
+
+/// Disabled icon colour in the Windows 11 command bar (dark grey-blue).
+pub fn explorer_disabled_icon(p: &Palette) -> Hsla {
+    if p.dark { hex(0x636A73) } else { hexa(0x000000, 0.36) }
+}
+
+/// Exact measured Windows 11 Details pane preview box fill (`rgb(34,34,34)` dark).
+pub fn explorer_details_preview_bg(p: &Palette) -> Hsla {
+    if p.dark { hex(0x222222) } else { hex(0xF3F3F3) }
+}
+
+/// Height of a standard command bar button (28 DIP compact, 32 DIP default).
 pub fn command_button_px() -> f32 {
     if crate::settings::command_bar_height() == 36 { 28. } else { 32. }
 }
 
-/// The command bar's row (`explorer`: as in [`address_row_h`]), unless Settings › "Command bar height" sets it. In the Explorer
-/// look its 32 px buttons have 8 px above and below (it was 58, 13 px a side, more room than the buttons need).
+/// Height of the command bar (`47 DIP` in Windows 11 Explorer look).
 pub fn command_bar_h(explorer: bool) -> f32 {
     // Settings › "Command bar height" (issue 693)
     if let h @ 1.. = crate::settings::command_bar_height() {
         return f32::from(h);
     }
     if explorer {
-        48.
+        47.
     } else if crate::settings::compact_window() {
         36.
     } else {
@@ -878,9 +949,14 @@ pub fn command_bar_h(explorer: bool) -> f32 {
     }
 }
 
+/// Exact measured Windows 11 status bar height: `26 DIP` (~32 px at 125%).
+pub fn explorer_status_bar_h() -> Pixels {
+    px(26.)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{Palette, apply_explorer_light, glass_bar_wash, glass_washes, hex, properties_acrylic_for, selected_item_at, solid_window_bg, window_glass_for};
+    use super::{Palette, apply_explorer, glass_bar_wash, glass_washes, hex, properties_acrylic_for, selected_item_at, solid_window_bg, window_glass_for};
 
     #[test]
     fn caption_names_follow_language_changes_in_an_open_window() {
@@ -1051,17 +1127,16 @@ mod tests {
     fn light_explorer_look_keeps_bars_and_tabs_translucent_over_materials() {
         for active in [false, true] {
             let mut p = Palette::light();
-            apply_explorer_light(&mut p, active, true);
+            apply_explorer(&mut p, active, true);
             assert_eq!(p.titlebar_bg.a, 0.0, "active={active}");
-            assert_eq!(p.sidebar_bg.a, 0.0, "active={active}");
-            assert_eq!(p.address_bg.a, 0.0, "active={active}");
-            assert_eq!(p.toolbar_bg.a, 0.0, "active={active}");
+            assert!(p.sidebar_bg.a < 1.0, "active={active}");
+            assert!(p.toolbar_bg.a < 1.0, "active={active}");
             assert!(p.content_bg.a < 1.0, "active={active}");
-            assert!(p.tab_active.a < 1.0, "active={active}");
+            assert_eq!(p.tab_active, p.address_bg, "active tab merges into address row");
         }
         // Solid / no materials: Explorer's opaque light colours stay
         let mut solid_inactive = Palette::light();
-        apply_explorer_light(&mut solid_inactive, false, false);
+        apply_explorer(&mut solid_inactive, false, false);
         assert_eq!(solid_inactive.titlebar_bg.a, 1.0);
         assert_eq!(solid_inactive.address_bg.a, 1.0);
         assert_eq!(solid_inactive.toolbar_bg.a, 1.0);
@@ -1070,9 +1145,9 @@ mod tests {
         assert_eq!(solid_inactive.content_bg.a, 1.0);
 
         let mut solid_active = Palette::light();
-        apply_explorer_light(&mut solid_active, true, false);
+        apply_explorer(&mut solid_active, true, false);
         assert_ne!(solid_active.titlebar_bg, solid_inactive.titlebar_bg);
-        assert_ne!(solid_active.tab_active, solid_inactive.tab_active);
+        assert_eq!(solid_active.tab_active, solid_active.address_bg);
         assert_eq!(solid_active.address_bg.a, 1.0);
     }
 

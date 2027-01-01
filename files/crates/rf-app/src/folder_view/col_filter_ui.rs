@@ -2,6 +2,7 @@
 //! and the strip of the filters in use above the list. The boxes and what they accept are `rf_core::col_filter`'s.
 
 use gpui::*;
+use gpui::prelude::FluentBuilder;
 use rf_core::Entry;
 use rf_core::col_filter::{ColFilterKind, ColumnFilters, DateBucket, NameBucket, SizeBucket, type_key_label};
 use rf_ui::{Icon, IconName as L, h_flex, tokens::icon};
@@ -37,6 +38,7 @@ impl FolderView {
     /// The arrow in a column's header. It is accented while the column filters, and a click on it does not sort.
     pub(super) fn column_filter_button(&self, column: ColFilterKind, p: &Palette, cx: &mut Context<Self>) -> Stateful<Div> {
         let on = self.col_filters.is_active(column);
+        let hover_only = !on && cx.global::<crate::settings::Settings>().windows_file_explorer_theme;
         let (id, label) = match column {
             ColFilterKind::Name => ("filter-name", t!("Ad")),
             ColFilterKind::Date => ("filter-date", t!("Değiştirilme tarihi")),
@@ -55,6 +57,7 @@ impl FolderView {
             .rounded(px(4.))
             .cursor_pointer()
             .hover(|s| s.bg(p.hover))
+            .when(hover_only, |d| d.opacity(0.).group_hover("col-cell", |s| s.opacity(1.)))
             .text_color(if on { p.accent } else { p.text_tertiary })
             .child(Icon::new(if on { L::ListFilter } else { L::ChevronDown }).size(icon::XS))
             // (the header under it must neither sort nor be picked up)

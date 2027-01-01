@@ -25,7 +25,16 @@ pub(crate) fn search(state: &Entity<InputState>, p: &Palette) -> Input {
 
 /// The same box moves between the page and the command bar.
 pub(crate) fn bin_search(state: &Entity<InputState>, p: &Palette) -> Input {
-    search_field(state, p).filled(field::TOOLBAR_HEIGHT, p.finder_control()).rounded(px(14.)).w(px(220.))
+    if crate::settings::windows_file_explorer_theme() {
+        search_field(state, p)
+            .filled(field::TOOLBAR_HEIGHT, p.address_bar_fill())
+            .rounded(crate::theme::explorer_radius())
+            .border_1()
+            .border_color(p.border)
+            .w(px(220.))
+    } else {
+        search_field(state, p).filled(field::TOOLBAR_HEIGHT, p.finder_control()).rounded(px(14.)).w(px(220.))
+    }
 }
 
 pub(crate) fn palette_input(state: &Entity<InputState>, p: &Palette, symbol: L) -> Input {

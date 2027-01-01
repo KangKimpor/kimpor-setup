@@ -27,11 +27,11 @@ pub const DEFAULT: [&str; 34] = [
     "viewdetails", "viewlist", "viewcards", "viewgrid", "viewphotos", "viewcolumns", "more",
 ];
 
-/// The left group in the Windows File Explorer look (Sort and View stand in it there, Properties at its end).
-pub const DEFAULT_EXPLORER: [&str; 37] = [
+/// The left group in the Windows 11 File Explorer look (New | Cut Copy Paste Rename Share Delete | Sort View More; Details sits on the far right).
+pub const DEFAULT_EXPLORER: [&str; 36] = [
     "new", "newfolder", SEP, "cut", "copy", "paste", "rename", "share", "ferry", "delete", "edit", "terminal", "terminaladmin", "hidden", "extensions", "dual", "shelf", "refresh", "undo",
     "redo", "selectall", "selectnone", "invertsel", "selectsame", "compress", "extract",
-    "viewdetails", "viewlist", "viewcards", "viewgrid", "viewphotos", "viewcolumns", SEP, "sort", "view", "more", "props",
+    "viewdetails", "viewlist", "viewcards", "viewgrid", "viewphotos", "viewcolumns", SEP, "sort", "view", "more",
 ];
 
 fn default_of(explorer: bool) -> &'static [&'static str] {
@@ -62,9 +62,9 @@ pub fn order(saved: &[String], explorer: bool) -> Vec<String> {
     out
 }
 
-/// The right group's buttons in the ordinary look and in the Windows File Explorer look (there Sort and View stand in the left group).
+/// The right group's buttons in the ordinary look and in the Windows 11 File Explorer look (only Details stands at the right).
 const RIGHT: [&str; 4] = ["filter", "sort", "view", "preview"];
-const RIGHT_EXPLORER: [&str; 2] = ["filter", "preview"];
+const RIGHT_EXPLORER: [&str; 1] = ["preview"];
 
 /// The right group's order (issue 405: "allow users to arrange the order of the items on the right side"): the saved names this look
 /// has, each once, then the ones the saved list does not name in their default order.
@@ -227,8 +227,8 @@ mod right_order_tests {
         let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
         assert_eq!(right_order(&[], false), s(&["filter", "sort", "view", "preview"]));
         assert_eq!(right_order(&s(&["preview", "filter"]), false), s(&["preview", "filter", "sort", "view"]));
-        // a name the look has not is left out (Sort stands in the left group of the Explorer look)
-        assert_eq!(right_order(&s(&["sort", "preview"]), true), s(&["preview", "filter"]));
+        // a name the look has not is left out (Sort stands in the left group of the Explorer look, Filter is under "...")
+        assert_eq!(right_order(&s(&["sort", "preview"]), true), s(&["preview"]));
     }
 }
 

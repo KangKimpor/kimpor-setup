@@ -1817,8 +1817,9 @@ pub(crate) fn footer(ws: &mut Workspace, s: &Rc<PickSession>, p: &Palette, windo
         let me = cx.entity().downgrade();
         let filters = s.req.filters.clone();
         let sel = s.filter_ix.get();
-        // 36 px like the name field and the buttons beside it
-        div().w(px(240.)).flex_shrink(1.).min_w(px(140.)).child(crate::select_box::select_box_h("pick-filter", p, current, 36., move |_| {
+        // 32 px in Windows 11 look, 36 px otherwise, matching the name field and buttons beside it.
+        let fh = if crate::settings::windows_file_explorer_theme() { 32. } else { 36. };
+        div().w(px(240.)).flex_shrink(1.).min_w(px(140.)).child(crate::select_box::select_box_h("pick-filter", p, current, fh, move |_| {
             filters
                 .iter()
                 .enumerate()
@@ -1833,17 +1834,18 @@ pub(crate) fn footer(ws: &mut Workspace, s: &Rc<PickSession>, p: &Palette, windo
                 .collect()
         }))
     });
+    let btn_r = if crate::settings::windows_file_explorer_theme() { theme::explorer_radius() } else { theme::RADIUS_SM };
     let button = |id: &'static str, label: SharedString, primary: bool| {
         div()
             .id(id)
-            .h(px(36.))
+            .h(px(if crate::settings::windows_file_explorer_theme() { 32. } else { 36. }))
             .min_w(px(104.))
             .px_4()
             .flex()
             .flex_shrink_0()
             .items_center()
             .justify_center()
-            .rounded(theme::RADIUS_SM)
+            .rounded(btn_r)
             .text_sm()
             .cursor_pointer()
             .when(primary, |d| d.bg(p.accent).text_color(p.accent_text).font_weight(FontWeight::SEMIBOLD).hover(|d| d.opacity(0.9)))
@@ -1859,10 +1861,10 @@ pub(crate) fn footer(ws: &mut Workspace, s: &Rc<PickSession>, p: &Palette, windo
     let prefix = div().pl_1().pr_1().text_color(p.text_secondary).child(Icon::new(icon).size(px(15.)));
     let name_row = h_flex()
         .w_full()
-        .h(px(36.))
+        .h(px(if crate::settings::windows_file_explorer_theme() { 32. } else { 36. }))
         .px_2()
         .items_center()
-        .rounded(theme::RADIUS_SM)
+        .rounded(btn_r)
         .bg(p.hover)
         .border_1()
         .border_color(p.border)
@@ -1876,12 +1878,12 @@ pub(crate) fn footer(ws: &mut Workspace, s: &Rc<PickSession>, p: &Palette, windo
         .children(suggestions(s, p, false));
     let quick_jump_btn = div()
         .id("pick-quick-jump")
-        .size(px(36.))
+        .size(px(if crate::settings::windows_file_explorer_theme() { 32. } else { 36. }))
         .flex()
         .flex_shrink_0()
         .items_center()
         .justify_center()
-        .rounded(theme::RADIUS_SM)
+        .rounded(btn_r)
         .cursor_pointer()
         .border_1()
         .border_color(p.border)
@@ -1905,7 +1907,7 @@ pub(crate) fn footer(ws: &mut Workspace, s: &Rc<PickSession>, p: &Palette, windo
             button("pick-ok", ok, true)
                 .relative()
                 .aria_disabled(!can_accept)
-                .when(!can_accept, |d| d.opacity(0.45).cursor_default())
+                .when(!can_accept, |d| d.opacity(if crate::settings::windows_file_explorer_theme() { 0.65 } else { 0.45 }).cursor_default())
                 .child(canvas(move |b, _, _| at.set(Some(b)), |_, _, _, _| {}).absolute().top_0().left_0().size_full())
                 .child(uia_place(s, rf_win::picker_uia::PickerPart::Accept))
                 .when(can_accept, |d| d.on_click(cx.listener(|ws, _, window, cx| accept(ws, window, cx))))

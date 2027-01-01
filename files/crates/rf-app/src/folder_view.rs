@@ -523,13 +523,18 @@ fn finder_datetime(ms: i64) -> String {
     finder_datetime_at(ms, chrono::Local::now())
 }
 
-/// List view date formatting: Finder format when in Finder mode and the user left Date format at its default.
+/// List view date formatting: Finder format when in Finder mode and the user left Date format at its default;
+/// Windows local date/time in Explorer look (e.g. `1/1/2027 2:46 PM`, never `"29 min ago"`).
 fn item_datetime(ms: i64, finder: bool, date_format: rf_settings::DatePref) -> String {
-    if finder && date_format == rf_settings::DatePref::Application {
-        finder_datetime(ms)
-    } else {
-        format::datetime(ms)
+    if date_format == rf_settings::DatePref::Application {
+        if finder {
+            return finder_datetime(ms);
+        }
+        if crate::settings::windows_file_explorer_theme() {
+            return format::datetime_full(ms);
+        }
     }
+    format::datetime(ms)
 }
 
 /// List view kind label: `"Folder"` for folders in Finder mode, otherwise the usual type label.
@@ -1391,6 +1396,25 @@ fn col_places(saved: &[String], props: &[&str]) -> Vec<ColPlace> {
     out
 }
 
+/// What the Details header and rows keep free at their two sides together, the gutter not counted: the rows of the macOS look stand in
+/// from the pane's edges.
+fn row_sides() -> f32 {
+    if finder_dates_default() { 60. } else { 20. }
+}
+
+/// The Type column's width in the macOS look when the list is too narrow for every column: it gives way first (its text ends with "…"),
+/// so that the Size column after it is not cut, and keeps at least `LEAST`. `others` are the other columns after Name, `room` is what
+/// Name leaves for them all.
+fn type_width_in(width: f32, others: f32, room: f32) -> f32 {
+    const LEAST: f32 = 96.;
+    width.min((room - others).max(LEAST))
+}
+
+/// Room left for the non-Name columns in the list, honoring a manually sized Name column.
+fn type_col_room(content_w: f32, sides: f32, gutter: f32, name_fixed: Option<f32>) -> f32 {
+    content_w - sides - 4. - gutter - name_fixed.unwrap_or(180.)
+}
+
 /// `widths` (columns side by side from 0) with the one that `edge` cuts through narrowed to its part before the edge.
 fn cut_at(widths: &[f32], edge: f32) -> Vec<f32> {
     let mut left = 0.;
@@ -1554,6 +1578,17 @@ mod col_order_tests {
         assert_eq!(super::cut_at(&[150., 120., 100.], 270.), vec![150., 120., 100.]);
         assert_eq!(super::cut_at(&[150., 120., 100.], 500.), vec![150., 120., 100.]);
         assert_eq!(super::cut_at(&[], 100.), Vec::<f32>::new());
+        // in the macOS look the Type column gives way before the Size column is cut
+        assert_eq!(super::type_width_in(220., 250., 600.), 220., "everything fits");
+        assert_eq!(super::type_width_in(220., 250., 400.), 150.);
+        assert_eq!(super::type_width_in(220., 250., 300.), 96., "never narrower than its least width");
+        assert_eq!(super::type_width_in(80., 250., 300.), 80., "a narrow one stays as it is");
+        // With a 760 px list (Finder row sides 60, border 4), manually sized Name 300, Modified 160, Type 190, Size 90:
+        // room is 396 (not 516), so Type narrows from 190 to 146 and Size keeps all 90 px.
+        let room = super::type_col_room(760., 60., 0., Some(300.));
+        assert_eq!(room, 396.);
+        assert_eq!(super::type_width_in(190., 160. + 90., room), 146.);
+        assert_eq!(super::type_col_room(760., 60., 0., None), 516., "auto Name still reserves 180");
     }
 }
 /// The Details list's sideways scrollbar thumb in the hand.
@@ -2868,6 +2903,7 @@ impl FolderView {
             (folder_order(s, false), s.folders_follow_sort)
         };
         let mut mixed_seen = cx.global::<crate::settings::Settings>().folders_first_by_name_only;
+        let mut explorer_seen = cx.global::<crate::settings::Settings>().windows_file_explorer_theme;
         #[cfg(windows)]
         let mut cloud_enabled = cx.global::<crate::settings::Settings>().hyperdrive_enabled;
         cx.observe_global::<crate::settings::Settings>(move |this, cx| {
@@ -2876,6 +2912,17 @@ impl FolderView {
                 let on = cx.global::<crate::settings::Settings>().hyperdrive_enabled;
                 if std::mem::replace(&mut cloud_enabled, on) != on && this.location().cloud_address().is_some() {
                     this.load(cx);
+                }
+            }
+            let explorer_now = cx.global::<crate::settings::Settings>().windows_file_explorer_theme;
+            if std::mem::replace(&mut explorer_seen, explorer_now) != explorer_now {
+                this.auto_key = None;
+                this.auto_cols.w[2] = None;
+                if this.group == GroupBy::Type {
+                    this.refresh_type_groups(cx);
+                }
+                if explorer_now {
+                    this.warm_type_names(cx);
                 }
             }
             let s = cx.global::<crate::settings::Settings>();
@@ -4113,6 +4160,7 @@ impl FolderView {
         // (a customised folder's icon may have changed without its time or attributes: ask for those again; a phone's pictures
         // are kept by keys of their own, which this does not move)
         crate::image_cache::refresh_folder_icons();
+        icons::clear_type_name_cache();
         self.item_counts.clear();
         self.item_count_polling = false;
         if let Some(p) = self.location().path() {
@@ -4263,6 +4311,7 @@ impl FolderView {
             let plain = (s.len() >= 2 && s.as_bytes()[1] == b':') || (s.starts_with(r"\\") && !s.starts_with(r"\\?\"));
             plain && !self.is_search() && !crate::nav_touch::may_hold_archive(d)
         }).filter(|_| cx.global::<crate::settings::Settings>().show_overlays);
+        self.warm_type_names(cx);
         if self.overlay_dir.is_none() {
             self.overlays = None;
         }
@@ -4270,7 +4319,70 @@ impl FolderView {
         cx.notify();
     }
 
-    /// Asks for the overlays of the names drawn and not asked yet, a batch at a time, until none are left.
+    /// Resolves Windows shell display names for file extensions in this listing off the UI thread.
+    /// Only runs in the Windows 11 look so the macOS look keeps its own type labels.
+    fn warm_type_names(&self, cx: &mut Context<Self>) {
+        #[cfg(windows)]
+        {
+            if !cx.global::<crate::settings::Settings>().windows_file_explorer_theme || self.entries.is_empty() {
+                return;
+            }
+            // Only bump the Arc refcount on the UI thread; deduplication happens on the worker (H2).
+            let entries = Arc::clone(&self.entries);
+            cx.spawn(async move |this, cx| {
+                let changed = cx.background_spawn(async move { icons::warm_type_names_for_entries(&entries) }).await;
+                if changed {
+                    let _ = this.update(cx, |v, cx| {
+                        // Invalidate auto-measured Type width and refresh group headings if grouped by Type (M1).
+                        v.auto_key = None;
+                        v.auto_cols.w[2] = None;
+                        if v.group == GroupBy::Type {
+                            v.refresh_type_groups(cx);
+                        }
+                        cx.notify();
+                    });
+                }
+            })
+            .detach();
+        }
+        #[cfg(not(windows))]
+        let _ = cx;
+    }
+
+    /// Rebuilds Type groups synchronously for small listings and off the UI thread for large ones (H2).
+    fn refresh_type_groups(&mut self, cx: &mut Context<Self>) {
+        const SYNC_TYPE_GROUP_LIMIT: usize = 5_000;
+        if self.entries.len() <= SYNC_TYPE_GROUP_LIMIT {
+            self.rebuild_visible();
+            return;
+        }
+        let entries = Arc::clone(&self.entries);
+        let generation = self.entries_gen;
+        let sort = self.sort;
+        let sort_then = self.sort_then;
+        let narrow = self.narrow();
+        let finder_dates = finder_dates_default();
+        let sorted = self.sorted_cache.as_ref().and_then(|(s, g, v)| (*s == sort && *g == generation && v.len() == entries.len()).then(|| Arc::clone(v)));
+        let ranks = if sorted.is_none() { self.sortx_ranks() } else { None };
+        cx.spawn(async move |this, cx| {
+            let view = cx
+                .background_spawn(async move {
+                    match sorted {
+                        Some(sorted) => view_from_sorted_mode(&entries, sorted, &narrow, sort, sort_then, GroupBy::Type, None, finder_dates),
+                        None => compute_view_ranked_mode(&entries, &narrow, sort, sort_then, GroupBy::Type, None, ranks.as_deref().map(|r| r.as_slice()), finder_dates),
+                    }
+                })
+                .await;
+            let _ = this.update(cx, |v, cx| {
+                if v.entries_gen == generation && v.group == GroupBy::Type && v.sort == sort && v.sort_then == sort_then {
+                    v.install_view(view);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
     fn ask_overlays(&mut self, cx: &mut Context<Self>) {
         if self._overlay_task.is_some() {
             return;
@@ -10860,7 +10972,13 @@ impl FolderView {
             let free = f32::from(self.content_width) - 150. - 100. - 40. - self.gutter();
             px(location_width_now(self.location_live, self.col_prefs(cx).location_width, (free * 0.45).clamp(160., 460.)))
         } else {
-            px(self.col_widths(cx)[2])
+            let w = self.col_widths(cx);
+            // (a width the user is dragging now, or has dragged, is theirs)
+            if !finder_dates_default() || self.col_live.is_some() || self.col_dragged & (1 << 2) != 0 || self.content_width <= px(0.) {
+                return px(w[2]);
+            }
+            let room = type_col_room(f32::from(self.content_width), row_sides(), self.gutter(), self.name_fixed(cx));
+            px(type_width_in(w[2], self.used_width_but_type(cx), room))
         }
     }
 
@@ -11826,25 +11944,36 @@ impl FolderView {
         self.col_live.unwrap_or_else(|| {
             let c = self.col_prefs(cx);
             let (a, b, g) = (c.widths, c.extra_widths, c.git_widths);
+            if cx.global::<crate::settings::Settings>().windows_file_explorer_theme && self.col_dragged == 0 {
+                // Measured native Windows 11 File Explorer defaults (144, 120, 80 DIP) only for columns
+                // the user has not resized and saved (M4).
+                return explorer_default_widths([a[0], a[1], a[2], a[3], b[0], b[1], b[2], g[0], g[1], g[2], g[3], c.modified_age_width, c.duration_width].map(f32::from));
+            }
             self.auto_cols
                 .apply([a[0], a[1], a[2], a[3], b[0], b[1], b[2], g[0], g[1], g[2], g[3], c.modified_age_width, c.duration_width].map(f32::from))
         })
     }
 
-    /// The Name column is about a third of the list by default in the Explorer look; otherwise the other columns leave the spare room.
+    /// The Name column is 272 DIP (340 px at 125%) by default in the Windows 11 Explorer look; otherwise the other columns leave the spare room.
     fn name_fixed(&self, cx: &App) -> Option<f32> {
         let w = self.name_live.or_else(|| {
             let w = self.col_prefs(cx).name_width;
             if w > 0 {
                 Some(f32::from(w))
             } else if cx.global::<crate::settings::Settings>().windows_file_explorer_theme {
-                Some((f32::from(self.content_width) * 0.33).clamp(180., 480.))
+                let cw = f32::from(self.content_width);
+                // Keep Date, Type, and Size readable inside narrow windows (e.g. --pick with preview open).
+                if cw > 0. && cw < 680. {
+                    Some((cw - 360.).max(120.))
+                } else {
+                    Some(264.)
+                }
             } else {
                 None
             }
         })?;
         // A width saved in a wider pane is capped to this one, as the drag and the fit cap it.
-        let most = f32::from(self.content_width) - 20. - self.gutter() - 60.;
+        let most = f32::from(self.content_width) - row_sides() - self.gutter() - 60.;
         Some(if self.content_width > px(0.) { w.min(most.max(120.)) } else { w })
     }
 
@@ -11876,7 +12005,7 @@ impl FolderView {
         let take = |want: bool, _width: f32| -> bool { want };
         let size = take(c.size, w[3]);
         let modified = take(c.modified, w[0]);
-        let kind = take(c.kind, f32::from(self.type_col_w(cx)));
+        let kind = take(c.kind, w[2]);
         let git = take(c.git && self.git.is_some(), w[5]);
         // (the tag column only where an item has a tag, as the Git column only inside a repository; not in shell folders, issue 1084)
         let tags = take(tags_col_shown(c.tags, self.is_search(), self.location().path().is_some(), self.auto_cols.tags_any), w[4]);
@@ -11897,7 +12026,7 @@ impl FolderView {
     /// column. More than it shows is scrolled to (`h_off`).
     fn sideways_room(&self, cx: &App) -> (f32, f32) {
         let used = self.used_width(cx);
-        let avail = f32::from(self.content_width) - 20. - self.gutter();
+        let avail = f32::from(self.content_width) - row_sides() - self.gutter();
         (used, (avail - self.name_now(cx)).max(0.).min(used))
     }
 
@@ -11981,6 +12110,12 @@ impl FolderView {
 
     /// Width the visible Details columns after Name take together.
     fn used_width(&self, cx: &App) -> f32 {
+        let kind = if self.visible_cols(cx).kind { f32::from(self.type_col_w(cx)) } else { 0. };
+        kind + self.used_width_but_type(cx)
+    }
+
+    /// The same without the Type column (in search results the Location column stands in its place).
+    fn used_width_but_type(&self, cx: &App) -> f32 {
         let vis = self.visible_cols(cx);
         let w = self.col_widths(cx);
         let mut used = 0.;
@@ -11988,9 +12123,6 @@ impl FolderView {
             if on {
                 used += width;
             }
-        }
-        if vis.kind {
-            used += f32::from(self.type_col_w(cx));
         }
         used += self.props_used_width(cx);
         for (i, on) in vis.commit.iter().enumerate() {
@@ -12079,30 +12211,15 @@ impl FolderView {
 
     /// Width the visible Details columns leave unused (what [`Self::visible_cols`] still had free).
     fn spare_width(&self, cx: &App) -> f32 {
-        let vis = self.visible_cols(cx);
-        let w = self.col_widths(cx);
-        let mut used = 0.;
-        for (on, width) in [(vis.modified, w[0]), (vis.modified_age, w[AGE_COL]), (vis.created, w[1]), (vis.size, w[3]), (vis.duration, w[DURATION_COL]), (vis.tags, w[4]), (vis.git, w[5]), (vis.sync, w[6])] {
-            if on {
-                used += width;
-            }
-        }
-        if vis.kind {
-            used += f32::from(self.type_col_w(cx));
-        }
-        used += self.props_used_width(cx);
-        for (i, on) in vis.commit.iter().enumerate() {
-            if *on {
-                used += w[7 + i];
-            }
-        }
-        (f32::from(self.content_width) - self.name_fixed(cx).unwrap_or(180.) - 24. - self.gutter() - used).max(0.)
+        let used = self.used_width(cx);
+        (f32::from(self.content_width) - self.name_fixed(cx).unwrap_or(180.) - row_sides() - 4. - self.gutter() - used).max(0.)
     }
 
     fn render_header(&self, p: &Palette, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let drawn = self.drawn_widths(cx);
         let (w, cut) = (drawn.cols, drawn.cut);
         let search = self.is_search();
+        let explorer_hdr = cx.global::<crate::settings::Settings>().windows_file_explorer_theme;
         let filters = cx.global::<crate::settings::Settings>().column_header_filters;
         // The drag handle on a column's RIGHT edge sizes that column and moves the ones after it, as in Explorer (issue 135: "Dragging
         // will adjust the width of the left column, while moving the ones to the right together. Double-clicking will auto adjust the
@@ -12110,7 +12227,7 @@ impl FolderView {
         // (inside the column, with the line at its edge: the part of a handle that reached into the next column lay under that
         // column's header, which takes the press)
         let finder = self.finder_mode(cx);
-        let divider = p.divider;
+        let divider = if explorer_hdr && p.dark { rgb(0x636363).into() } else { p.divider };
         let handle = |ix: usize, cx: &mut Context<Self>| {
             crate::rtl::at_trailing_edge(div().id(("col-resize", ix)), gpui::layout_rtl())
                 .when(cut == Some(ix), |d| d.invisible())
@@ -12152,7 +12269,7 @@ impl FolderView {
                         } else if ix == LOCATION_COL {
                             f32::from(this.type_col_w(cx))
                         } else {
-                            this.col_widths(cx)[ix]
+                            if ix == 2 { f32::from(this.type_col_w(cx)) } else { this.col_widths(cx)[ix] }
                         };
                         this.drag_room = (name, this.spare_width(cx));
                         this.col_drag = Some((ix, f32::from(ev.position.x), cur));
@@ -12181,18 +12298,43 @@ impl FolderView {
             let active = place.is_some();
             let mut d = h_flex()
                 .id(id)
+                .group("col-cell")
+                .relative()
                 .h_full()
-                .when(cx.global::<crate::settings::Settings>().windows_file_explorer_theme, |d| d.pl(px(4.)).pr_2().gap_1())
-                .when(!cx.global::<crate::settings::Settings>().windows_file_explorer_theme, |d| d.px_2().gap_2())
+                .when(explorer_hdr, |d| d.pl(px(5.6)).pr(px(4.)).pt(px(0.8)).gap_1())
+                .when(!explorer_hdr, |d| d.px_2().gap_2())
                 .items_center()
                 // Square, so the hover fills the cell to its edges.
                 .cursor_pointer()
                 .hover(|s| s.bg(p.hover))
-                .text_color(if active { p.text } else { p.text_secondary })
+                .text_color(if explorer_hdr { if p.dark { rgb(0xDEDEDE).into() } else { p.text_secondary } } else if active { p.text } else { p.text_secondary })
                 .when(right, |d| d.justify_end())
                 .overflow_hidden()
                 .child(div().min_w_0().whitespace_nowrap().overflow_hidden().text_ellipsis().child(label))
-                .when_some(place, |d, place| d.child(self.sort_mark(place, p)))
+                .when_some(place.filter(|_| explorer_hdr), |d, place| {
+                    #[cfg(not(target_os = "windows"))]
+                    let arrow = if place.1 == SortDir::Asc { L::ChevronUp } else { L::ChevronDown };
+                    d.child(
+                        div()
+                            .absolute()
+                            .top(px(-1.))
+                            .left(px(16.))
+                            .right_0()
+                            .flex()
+                            .justify_center()
+                            .child({
+                                #[cfg(target_os = "windows")]
+                                {
+                                    crate::icons::windows_theme_glyph(if place.1 == SortDir::Asc { "\u{E70E}" } else { "\u{E70D}" }, px(8.))
+                                }
+                                #[cfg(not(target_os = "windows"))]
+                                {
+                                    Icon::new(arrow).size(px(9.)).text_color(p.text_secondary).into_any_element()
+                                }
+                            }),
+                    )
+                })
+                .when_some(place.filter(|_| !explorer_hdr), |d, place| d.child(self.sort_mark(place, p)))
                 // (Shift: one more column in the sort, or flips the direction of one that is)
                 .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
                     if ev.modifiers().shift { this.set_sort_added(key, cx) } else { this.set_sort(key, cx) }
@@ -12205,26 +12347,29 @@ impl FolderView {
         };
         h_flex()
             .group("col-hdr")
-            .h(if finder { rf_ui::tokens::finder::FILE_ROW } else { px(if cx.global::<crate::settings::Settings>().windows_file_explorer_theme { 32. } else { 30. }) })
+            .h(if finder { rf_ui::tokens::finder::FILE_ROW } else { px(if explorer_hdr { 27. } else { 30. }) })
             .pl(px(if finder { 20. + 10. } else { 10. }))
             .pr(px(if finder { 20. + 10. } else { 10. } + self.gutter()))
             .overflow_hidden()
             .map(|d| if finder { d.text_size(rf_ui::tokens::finder::LABEL) } else { d.text_xs() })
-            .border_b_1()
-            .border_color(if finder { p.finder_edge() } else { p.divider })
+            .when(!explorer_hdr, |d| d.border_b_1().border_color(if finder { p.finder_edge() } else { p.divider }))
             .on_drag_move(cx.listener(|this, e: &DragMoveEvent<ColumnResize>, _, cx| {
                 let Some((ix, sx, sw)) = this.col_drag else { return };
                 let dx = crate::rtl::widened(sx, f32::from(e.event.position.x), gpui::layout_rtl());
                 // The columns after Name scroll sideways (issues 342, 372): a column may grow past the pane's edge, and the Name column
                 // may take the pane up to a strip of the others. Nothing is hidden any more for being too wide.
                 if ix == NAME_COL {
-                    let most = f32::from(this.content_width) - 20. - this.gutter() - 60.;
+                    let most = f32::from(this.content_width) - row_sides() - this.gutter() - 60.;
                     this.name_live = Some((sw + dx).clamp(120., most.max(120.)).round());
                 } else if ix == LOCATION_COL {
                     this.location_live = Some((sw + dx).clamp(70., 1000.).round());
                     this.col_dragged |= 1 << ix;
                 } else {
                     let mut w = this.col_widths(cx);
+                    if !this.is_search() {
+                        // (as it is shown: it may have given way for the Size column)
+                        w[2] = f32::from(this.type_col_w(cx));
+                    }
                     w[ix] = (sw + dx).clamp(70., 1000.).round();
                     this.col_live = Some(w);
                     this.col_dragged |= 1 << ix;
@@ -12237,7 +12382,7 @@ impl FolderView {
             .child(
                 col("h-name", t!("Ad"), SortKey::Name, self.name_fixed(cx).map(px), false, cx)
                     .when(self.name_fixed(cx).is_none(), |d| d.min_w(px(180.)))
-                    .when(cx.global::<crate::settings::Settings>().windows_file_explorer_theme, |d| d.pl(px(38.)))
+                    .when(cx.global::<crate::settings::Settings>().windows_file_explorer_theme, |d| d.pl(px(22.)))
                     .when(finder, |d| d.pl(px(20. + 9.)))
                     .relative()
                     .when(filters, |d| d.child(self.column_filter_button(ColFilterKind::Name, p, cx)))
@@ -12288,7 +12433,7 @@ impl FolderView {
                     cells.push((ColKey::Kind, c.child(handle(if search { LOCATION_COL } else { 2 }, cx))));
                 }
                 if vis.size {
-                    let right = !cx.global::<crate::settings::Settings>().windows_file_explorer_theme;
+                    let right = !explorer_hdr;
                     let c = col("h-size", t!("Boyut"), SortKey::Size, Some(px(w[3])), right, cx)
                         .when(filters, |d| d.child(self.column_filter_button(ColFilterKind::Size, p, cx)));
                     cells.push((ColKey::Size, c.relative().child(handle(3, cx))));
@@ -12296,13 +12441,13 @@ impl FolderView {
                 if vis.duration {
                     cells.push((ColKey::Duration, plain("h-duration", t!("Süre"), w[DURATION_COL]).child(handle(DURATION_COL, cx))));
                 }
-                let accent = p.accent;
+                let ring = p.ring();
                 let cells: Vec<(ColKey, AnyElement)> = cells
                     .into_iter()
                     .map(|(key, cell)| {
                         let cell = cell
                             .on_drag(ColumnMove(ColPlace::Fixed(key)), |_, _, _, cx| cx.new(|_| ColumnGhost))
-                            .drag_over::<ColumnMove>(move |s, _, _, _| s.border_l_2().border_color(accent))
+                            .drag_over::<ColumnMove>(move |s, _, _, _| s.border_l_2().border_color(ring))
                             .on_drop(cx.listener(move |this, m: &ColumnMove, _, cx| this.move_column(m.0, ColPlace::Fixed(key), cx)));
                         (key, cell.into_any_element())
                     })
@@ -12407,7 +12552,7 @@ impl FolderView {
         let checkbox = if cx.global::<crate::settings::Settings>().show_checkboxes { 24. } else { 0. };
         // the icon + gap 8 + the cell's padding 16, and a little air
         let want = (widest + f32::from(icons::row_icon_side(self.row_h())) + 8. + 16. + checkbox + 12.).round();
-        let most = f32::from(self.content_width) - 20. - self.gutter() - 60.;
+        let most = f32::from(self.content_width) - row_sides() - self.gutter() - 60.;
         let w = want.clamp(120., most.max(120.));
         self.name_live = None;
         self.update_cols(cx, |c| c.name_width = w as u16);
@@ -12694,7 +12839,8 @@ impl FolderView {
             };
             // Folder sizes: every visible one with Settings → "Calculate folder sizes", otherwise
             // only those clicked ("Boyutu hesapla"); measured in the background.
-            let dir_path = (show_size && measurable && self.entries[ei as usize].is_dir()).then(|| self.path_of(ei)).flatten();
+            let is_this_pc = self.location().is_this_pc();
+            let dir_path = (show_size && measurable && !is_this_pc && self.entries[ei as usize].is_dir()).then(|| self.path_of(ei)).flatten();
             let dir_size: Option<String> = dir_path.clone().and_then(|p| {
                 if folder_sizes {
                     self.folder_size(p, cx).shown(on_disk, size_step)
@@ -12714,7 +12860,17 @@ impl FolderView {
             // (hidden, a cloud file not on this PC, or cut: issue 201)
             let dim = e.is_hidden() || e.is_cloud_placeholder() || (crate::cut_marks::any() && self.path_of(ei).is_some_and(|p| crate::cut_marks::is_cut(&p)));
             let name: SharedString = crate::rtl::display_text(&self.row_label(e, ext, renamed.as_ref())).into();
-            let picture = row_icons.render(&self.images, self.parent_of(ei), e, Some(ei as usize), cx);
+            let shell_drive_icon = (!finder && is_this_pc)
+                .then(|| {
+                    let parsing = self.shell_items.get(ei as usize)?.parsing.clone();
+                    let side = f32::from(row_icons.side) as u32;
+                    self.images.update(cx, |images, cx| images.shell_icon_ui(&parsing, side, cx))
+                })
+                .flatten();
+            let picture = match shell_drive_icon {
+                Some(im) => img(im).size(row_icons.side).flex_shrink_0().into_any_element(),
+                None => row_icons.render(&self.images, self.parent_of(ei), e, Some(ei as usize), cx),
+            };
             let overlay = self.overlay_of(ei, row_icons.side, cx);
             let e = &self.entries[ei as usize];
             let git_state = self.git.as_ref().and_then(|g| rf_win::git::state_for_child(g, self.parent_of(ei)?, &e.name));
@@ -12924,11 +13080,11 @@ impl FolderView {
                 // only the ends of a run of selected rows are rounded; the rows between them are square so the fill is one block
                 // (a row that is not selected keeps its rounded hover and stripes)
                 .when(!selected || !sel_above, |d| {
-                    let r = if finder { FINDER_LIST_ROW_RADIUS } else { theme::RADIUS_SM };
+                    let r = if finder { FINDER_LIST_ROW_RADIUS } else if crate::settings::windows_file_explorer_theme() { theme::explorer_radius() } else { theme::RADIUS_SM };
                     d.rounded_tl(r).rounded_tr(r)
                 })
                 .when(!selected || !sel_below, |d| {
-                    let r = if finder { FINDER_LIST_ROW_RADIUS } else { theme::RADIUS_SM };
+                    let r = if finder { FINDER_LIST_ROW_RADIUS } else if crate::settings::windows_file_explorer_theme() { theme::explorer_radius() } else { theme::RADIUS_SM };
                     d.rounded_bl(r).rounded_br(r)
                 })
                 .items_center()
@@ -13010,7 +13166,7 @@ impl FolderView {
                             Some(w) => d.w(px(w)).flex_shrink_0(),
                             None => d.flex_1().min_w(px(180.)),
                         })
-                        .when(cx.global::<crate::settings::Settings>().windows_file_explorer_theme, |d| d.pl(px(22.)).pr_2().gap_1p5())
+                        .when(cx.global::<crate::settings::Settings>().windows_file_explorer_theme, |d| d.pl(px(10.2)).pr_2().gap(px(4.4)))
                         .when(!cx.global::<crate::settings::Settings>().windows_file_explorer_theme && !finder, |d| d.px_2().gap_2())
                         .when(finder, |d| d.pr_2().gap(px(9.)))
                         .items_center()
@@ -13083,11 +13239,13 @@ impl FolderView {
                         let cell = h_flex().w(px(cw[AGE_COL])).flex_shrink_0().px_2().items_center().justify_center().overflow_hidden().children(badge);
                         (ColKey::ModifiedAge, cell.into_any_element())
                     }));
+                    let explorer_cell = !finder && crate::settings::windows_file_explorer_theme();
                     cells.extend(show_date.then(|| (ColKey::Modified, {
                     div()
+                        .when(explorer_cell, |d| d.font_features(gpui::FontFeatures::new([(gpui::FontFeatureTag::expect_valid(*b"tnum"), 1)])).pl(px(5.6)).pr(px(2.)))
+                        .when(!explorer_cell, |d| d.px_2())
                         .w(px(cw[0]))
                         .flex_shrink_0()
-                        .px_2()
                         .flex()
                         .text_color(row_sec)
                         .whitespace_nowrap()
@@ -13098,9 +13256,10 @@ impl FolderView {
                     })));
                     cells.extend(show_created.then(|| (ColKey::Created, {
                     div()
+                        .when(explorer_cell, |d| d.font_features(gpui::FontFeatures::new([(gpui::FontFeatureTag::expect_valid(*b"tnum"), 1)])).pl(px(5.6)).pr(px(2.)))
+                        .when(!explorer_cell, |d| d.px_2())
                         .w(px(cw[1]))
                         .flex_shrink_0()
-                        .px_2()
                         .flex()
                         .text_color(row_sec)
                         .whitespace_nowrap()
@@ -13111,9 +13270,10 @@ impl FolderView {
                     })));
                     cells.extend(show_type.then(|| (ColKey::Kind,
                     div()
+                        .when(explorer_cell, |d| d.pl(px(5.6)).pr(px(2.)))
+                        .when(!explorer_cell, |d| d.px_2())
                         .w(type_w)
                         .flex_shrink_0()
-                        .px_2()
                         .flex()
                         .text_color(row_sec)
                         .whitespace_nowrap()
@@ -13126,10 +13286,16 @@ impl FolderView {
                         .into_any_element(),
                     )));
                     if show_size {
-                    let cell = div().w(px(cw[3])).flex_shrink_0().px_2().flex().justify_end().whitespace_nowrap().overflow_hidden();
+                    let cell = div()
+                        .when(explorer_cell, |d| d.font_features(gpui::FontFeatures::new([(gpui::FontFeatureTag::expect_valid(*b"tnum"), 1)])).pl(px(5.6)).pr(px(8.)))
+                        .when(!explorer_cell, |d| d.px_2())
+                        .w(px(cw[3])).flex_shrink_0().flex().justify_end().whitespace_nowrap().overflow_hidden();
+                    let explorer_empty = !finder && crate::settings::windows_file_explorer_theme();
                     let cell = match calc_link {
                         // Finder look: show "--" for unmeasured folders; "Calculate size" stays in the context menu.
                         Some(_) if finder => cell.text_color(row_sec).text_ellipsis().child(Self::held_text("--", cx)),
+                        // Windows 11 File Explorer leaves unmeasured folder sizes blank.
+                        Some(_) if explorer_empty => cell,
                         // "Boyutu hesapla": measures just this folder (doesn't select the row)
                         Some(dir) => cell.child(
                             div()
@@ -13994,13 +14160,14 @@ impl FolderView {
         });
         let picked = move |kind: u8, i: usize, path: &Path| home_selected.as_deref() == Some(path) && sel_tile.is_none_or(|t| t == (kind, i));
         let finder_home = self.finder_mode(cx);
+        let explorer_home = windows_file_explorer_theme;
         let card = |id: ElementId| {
             v_flex()
                 .id(id)
                 .p_3()
                 .gap_2()
                 .min_w_0()
-                .rounded(if finder_home { rf_ui::tokens::finder::GROUP_RADIUS } else { theme::RADIUS })
+                .rounded(if finder_home { rf_ui::tokens::finder::GROUP_RADIUS } else if explorer_home { theme::explorer_radius() } else { theme::RADIUS })
                 .bg(if finder_home { p.finder_group() } else { p.tile_bg })
                 .when(!finder_home, |d| d.border_1().border_color(p.border))
                 // (cards of one row are as tall as the tallest: what a shorter one holds stays in its middle)
@@ -16501,8 +16668,8 @@ const DEFAULT_GRID_SIZE: u8 = 2;
 pub(crate) const ROW_SIZES: [f32; 5] = [22., 30., 36., 44., 52.];
 /// The same with "Compact items" on (Explorer's compact view: its rows are 22 px at the default size).
 const COMPACT_ROW_SIZES: [f32; 5] = [20., 22., 28., 34., 42.];
-/// The same with File Explorer's measures (`explorer_metrics`): its Details rows are 28 px apart at 100 % (Windows 11, classic look).
-const EXPLORER_ROW_SIZES: [f32; 5] = [22., 28., 34., 42., 50.];
+/// The same with File Explorer's measures (`explorer_metrics`): measured native Windows 11 rows are 37 px apart at 125% (~30 DIP).
+const EXPLORER_ROW_SIZES: [f32; 5] = [22., 30., 36., 42., 50.];
 /// What "Compact items" takes off a tile's height: the picture's 4 px frame, the 4 px gap under it and 4 of the cell's 8 px padding.
 const COMPACT_TILE_SAVE: f32 = 12.;
 /// A line of the List layout, and the same with compact spacing (8 px less, as a Details row of the middle size).
@@ -18740,7 +18907,7 @@ fn file_drop_target(row: Stateful<Div>, target: PathBuf, is_dir: bool, p: &Palet
         return row;
     }
     let finder_drop = !crate::settings::windows_file_explorer_theme() && !crate::settings::compact_window();
-    let (color, border) = if finder_drop { (p.finder_picked(), p.finder_picked()) } else { (p.selection, p.accent) };
+    let (color, border) = if finder_drop { (p.finder_picked(), p.finder_picked()) } else { (p.selection, p.ring()) };
     let hover_target = target.clone();
     let slot = spring.as_ref().map(|v| crate::spring_load::Slot::List(v.entity_id()));
     let drop_spring = spring.clone();
@@ -20196,6 +20363,51 @@ mod search_narrow_tests {
         assert!(super::finder_datetime_at(at(2026, 12, 29, 21, 10).timestamp_millis(), now).ends_with("21:10"));
         let older = super::finder_datetime_at(at(2026, 6, 30, 8, 39).timestamp_millis(), now);
         assert!(older.starts_with("30 ") && older.contains("2026") && older.ends_with("08:39"), "{older}");
+    }
+}
+
+/// Measured native Windows 11 File Explorer defaults (180, 150, 100 px at 125% = 144, 120, 80 DIP)
+/// for columns still at their automatic stock width; user-saved widths stay untouched on restart (M4).
+fn explorer_default_widths(mut stored: [f32; 13]) -> [f32; 13] {
+    if auto_cols::automatic(0, stored[0]) { stored[0] = 144.; }
+    if auto_cols::automatic(2, stored[2]) { stored[2] = 120.; }
+    if auto_cols::automatic(3, stored[3]) { stored[3] = 80.; }
+    stored
+}
+
+#[cfg(test)]
+mod explorer_d_code_tests {
+    use std::borrow::Cow;
+
+    #[test]
+    fn two_extensions_sharing_one_windows_type_name_share_one_group() {
+        let mut table = super::GroupTable {
+            groups: Vec::new(),
+            first_by_rank: Default::default(),
+            by_label: Default::default(),
+            name_ids: Default::default(),
+            type_ids: Default::default(),
+        };
+        let a = table.id(1, false, || Cow::Owned("JPEG File".to_string()));
+        let b = table.id(1, false, || Cow::Owned("JPEG File".to_string()));
+        assert_eq!(a, b);
+        assert_eq!(table.groups.len(), 1);
+        assert_eq!(table.groups[0].1.as_ref(), "JPEG File");
+    }
+
+    #[test]
+    fn explorer_column_defaults_do_not_overwrite_saved_user_widths() {
+        let stock = super::auto_cols::STOCK_W;
+        let mut stored = [stock[0], stock[1], stock[2], stock[3], stock[4], stock[5], stock[6], 120., 120., 120., 120., 110., 90.];
+        let defaults = super::explorer_default_widths(stored);
+        assert_eq!((defaults[0], defaults[2], defaults[3]), (144., 120., 80.));
+
+        // Saved custom widths (different from stock) survive restart even with col_dragged == 0.
+        stored[0] = 210.;
+        stored[2] = 185.;
+        stored[3] = 115.;
+        let kept = super::explorer_default_widths(stored);
+        assert_eq!((kept[0], kept[2], kept[3]), (210., 185., 115.));
     }
 }
 
