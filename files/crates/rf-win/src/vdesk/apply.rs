@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 /// Bounded wait step and total budget when checking `IsWindowVisible` after `ShowWindowAsync`.
-pub const VERIFY_STEP: Duration = Duration::from_millis(25);
+pub const VERIFY_STEP: Duration = Duration::from_millis(10);
 pub const VERIFY_BUDGET: Duration = Duration::from_millis(300);
 /// Delay in recovery to catch asynchronous hide requests that landed late.
 pub const LATE_HIDE_DELAY: Duration = Duration::from_millis(150);
@@ -62,24 +62,6 @@ pub trait WindowOps {
     fn sleep(&mut self, d: Duration);
     fn now(&self) -> Instant {
         Instant::now()
-    }
-}
-
-/// Polls `ops.is_visible(hwnd) == want` with a bounded wait so we never block on hung programs.
-pub fn wait_visible(ops: &mut impl WindowOps, hwnd: isize, want: bool) -> bool {
-    let deadline = ops.now() + VERIFY_BUDGET;
-    loop {
-        if !ops.exists(hwnd) {
-            return true;
-        }
-        if ops.is_visible(hwnd) == want {
-            return true;
-        }
-        if ops.now() >= deadline {
-            return false;
-        }
-        let left = deadline.saturating_duration_since(ops.now());
-        ops.sleep(VERIFY_STEP.min(left));
     }
 }
 

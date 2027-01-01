@@ -95,6 +95,24 @@ const RETRY_BACKOFF_SECS: [u64; 4] = [2, 5, 15, 30];
 /// A program that did not hide its window in time may still do it: Windows calls it hung only after 5 s without an answer.
 const OVERDUE_HIDE: Duration = Duration::from_secs(6);
 
+/// A hide that was asked for, with what the window was like then.
+struct AskedHide {
+    hwnd: isize,
+    minimized: bool,
+    topmost: bool,
+    at: Instant,
+    taken: bool,
+}
+
+/// The hides of one family: all of them are carried out, or none stays.
+struct AskedFamily {
+    fam: isize,
+    asked: Vec<AskedHide>,
+    /// Marked and not asked any more, because one before it failed.
+    rest: Vec<isize>,
+    failed: bool,
+}
+
 /// Orchestrator combining [`DesktopModel`] and [`WindowOps`] using window marks only.
 pub struct VdeskCore<O: WindowOps> {
     pub model: DesktopModel,
@@ -199,7 +217,9 @@ impl<O: WindowOps> VdeskCore<O> {
     /// 2. If any member fails, clear newly-set un-hidden marks for that family, mark the whole family
     ///    unhideable, and hide **none** of them.
     /// 3. Check `stop_flag` before every single `hide_async`.
-    /// 4. If a hide fails or times out, roll back the whole family via queued `show_async`, keeping
+    /// 4. All families are asked without waiting in between and then waited for together: one after the other, a desktop full of
+    ///    windows took half a second to go away.
+    /// 5. If a hide fails or times out, roll back the whole family via queued `show_async`, keeping
     ///    marks and `unresolved` entries on any member not confirmed visible (H8).
     fn hide_windows(&mut self, hwnds: &[isize]) {
         if hwnds.is_empty() || self.stop_flag.load(Ordering::Acquire) {
@@ -216,9 +236,10 @@ impl<O: WindowOps> VdeskCore<O> {
             by_family.entry(fam).or_default().push(h);
         }
 
+        let mut asked: Vec<AskedFamily> = Vec::new();
         for fam in family_order {
             if self.stop_flag.load(Ordering::Acquire) {
-                return;
+                break;
             }
             let mut members = by_family.remove(&fam).unwrap_or_default();
             for m in self.model.family_members(fam) {
@@ -272,54 +293,64 @@ impl<O: WindowOps> VdeskCore<O> {
             }
 
             // Phase 2: hide dialogs before owners, checking `stop_flag` before EACH hide (H6).
-            let mut attempted: Vec<isize> = Vec::new();
-            let mut failed = false;
-            for &h in &prepared {
-                if self.stop_flag.load(Ordering::Acquire) {
-                    failed = true;
-                    break;
+            let mut family = AskedFamily { fam, asked: Vec::new(), rest: Vec::new(), failed: false };
+            for h in prepared {
+                if family.failed || self.stop_flag.load(Ordering::Acquire) || !self.ops.can_hide(h) || self.ops.get_marker(h) != Some(desktop_id) {
+                    family.failed = true;
+                    family.rest.push(h);
+                    continue;
                 }
-                if !self.ops.can_hide(h) || self.ops.get_marker(h) != Some(desktop_id) {
-                    failed = true;
-                    break;
-                }
-                attempted.push(h);
-                let min = self.ops.is_minimized(h);
-                let top = self.ops.is_topmost(h);
+                let (minimized, topmost) = (self.ops.is_minimized(h), self.ops.is_topmost(h));
                 self.mark_in_flight(h, true);
-                let asked = self.ops.now();
+                let at = self.ops.now();
                 let taken = self.ops.hide_async(h);
-                if taken && apply::wait_visible(&mut self.ops, h, false) {
-                    self.model.mark_hidden(h, true, min, top);
-                    self.overdue.remove(&h);
+                family.failed = !taken;
+                family.asked.push(AskedHide { hwnd: h, minimized, topmost, at, taken });
+            }
+            asked.push(family);
+        }
+
+        // Phase 3: wait for all of them together.
+        let deadline = self.ops.now() + VERIFY_BUDGET;
+        while asked.iter().flat_map(|f| &f.asked).any(|a| a.taken && self.ops.exists(a.hwnd) && self.ops.is_visible(a.hwnd)) {
+            let left = deadline.saturating_duration_since(self.ops.now());
+            if left.is_zero() {
+                break;
+            }
+            self.ops.sleep(VERIFY_STEP.min(left));
+        }
+
+        // Phase 4: note what is hidden, and bring back every family that is not hidden as a whole.
+        let mut back: Vec<isize> = Vec::new();
+        for mut family in asked {
+            for a in &family.asked {
+                if a.taken && !(self.ops.exists(a.hwnd) && self.ops.is_visible(a.hwnd)) {
+                    self.model.mark_hidden(a.hwnd, true, a.minimized, a.topmost);
+                    self.overdue.remove(&a.hwnd);
                 } else {
-                    self.in_flight.remove(&h);
-                    if taken {
-                        self.overdue.insert(h, asked);
+                    self.in_flight.remove(&a.hwnd);
+                    if a.taken {
+                        self.overdue.insert(a.hwnd, a.at);
                     }
-                    failed = true;
-                    break;
+                    family.failed = true;
                 }
             }
-
-            if failed {
-                // Roll back the whole family: queue show for every attempted window (and any mark not hidden yet).
-                let unattempted: Vec<isize> = prepared.into_iter().filter(|h| !attempted.contains(h)).collect();
-                for h in unattempted {
-                    if self.ops.is_visible(h) {
-                        self.ops.clear_marker(h);
-                    } else {
-                        attempted.push(h);
-                    }
+            if !family.failed {
+                continue;
+            }
+            back.extend(family.asked.iter().map(|a| a.hwnd));
+            for h in family.rest {
+                if self.ops.is_visible(h) {
+                    self.ops.clear_marker(h);
+                } else {
+                    back.push(h);
                 }
-                if !self.stop_flag.load(Ordering::Acquire) {
-                    let _ = self.model.mark_family_unhideable(fam);
-                }
-                if !attempted.is_empty() {
-                    self.show_windows(&attempted);
-                }
+            }
+            if !self.stop_flag.load(Ordering::Acquire) {
+                let _ = self.model.mark_family_unhideable(family.fam);
             }
         }
+        self.show_windows(&back);
     }
 
     /// Shows `hwnds` (owners before dialogs) using one common deadline.
@@ -1538,6 +1569,41 @@ mod tests {
         assert!(w.borrow().visible.contains(&11));
         assert!(w.borrow().marks.is_empty());
         assert!(w.borrow().calls.iter().any(|c| c.starts_with("show:11:")));
+    }
+
+    #[test]
+    fn slow_windows_are_waited_for_together() {
+        let start = Instant::now();
+        let w = Rc::new(RefCell::new(World { now: Some(start), ..Default::default() }));
+        for h in 1..=10 {
+            let mut b = w.borrow_mut();
+            b.windows.insert(h);
+            b.visible.insert(h);
+            b.hung_hide.insert(h);
+            b.late_hide.insert(h, start + Duration::from_millis(100));
+        }
+        let (mut core, _) = new_core(w.clone());
+        core.adopt_existing();
+        // (a picture of each costs no time here)
+        core.new_desktop_and_switch();
+        assert!(w.borrow().visible.is_empty());
+        assert!((1..=10).all(|h| core.model.is_hidden_by_us(h)) && core.overdue.is_empty());
+        assert!(w.borrow().now.unwrap() - start <= Duration::from_millis(100) + VERIFY_STEP);
+    }
+
+    #[test]
+    fn a_family_that_will_not_hide_comes_back_and_the_others_stay_hidden() {
+        let w = Rc::new(RefCell::new(World { now: Some(Instant::now()), ..Default::default() }));
+        w.borrow_mut().windows.extend([10, 11, 20]);
+        w.borrow_mut().visible.extend([10, 11, 20]);
+        w.borrow_mut().owners.insert(11, 10);
+        w.borrow_mut().hung_hide.insert(10);
+        let (mut core, _) = new_core(w.clone());
+        core.adopt_existing();
+        core.new_desktop_and_switch();
+        assert_eq!(w.borrow().visible, HashSet::from([10, 11]));
+        assert!(core.model.is_hidden_by_us(20) && w.borrow().marks.contains_key(&20));
+        assert!(!core.model.is_hidden_by_us(11));
     }
 
     #[test]
