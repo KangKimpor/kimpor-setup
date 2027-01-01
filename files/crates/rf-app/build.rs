@@ -4,7 +4,16 @@
 ///
 /// Git runs with --no-optional-locks: a plain `git status` rewrites .git/index, and anything
 /// watching it (as this script used to) then rebuilt rf-app on every build.
+///
+/// A debug build says "dev" and asks Git nothing: a commit in ANY worktree touches packed-refs, and each time the whole of rf-app
+/// (minutes) was built again for a stamp nobody reads there.
 fn build_info() {
+    println!("cargo:rerun-if-env-changed=RUSTYFILES_STAMP_BUILD");
+    if std::env::var("OPT_LEVEL").as_deref() == Ok("0") && std::env::var_os("RUSTYFILES_STAMP_BUILD").is_none() {
+        println!("cargo:rustc-env=RUSTYFILES_COMMIT=dev");
+        println!("cargo:rustc-env=RUSTYFILES_BUILT=");
+        return;
+    }
     let git = |args: &[&str]| {
         std::process::Command::new("git")
             .arg("--no-optional-locks")
@@ -24,7 +33,6 @@ fn build_info() {
     };
     println!("cargo:rustc-env=RUSTYFILES_COMMIT={hash}{}", if dirty { "+" } else { "" });
     println!("cargo:rustc-env=RUSTYFILES_BUILT={secs}");
-    println!("cargo:rerun-if-env-changed=RUSTYFILES_STAMP_BUILD");
     // a new commit or a checkout rebuilds the stamp: HEAD, the branch it points at, packed refs
     // (refs live in the common dir when this is a worktree)
     if let Some(dir) = git(&["rev-parse", "--git-dir"]) {
@@ -107,7 +115,6 @@ fn main() {
         println!("cargo:rustc-cfg=kimpor_dialog_embedded");
     }
     println!("cargo:rerun-if-changed=rustyfiles.rc");
-    println!("cargo:rerun-if-changed=directlook.rc");
     println!("cargo:rerun-if-changed=assets/rustyfiles.ico");
     println!("cargo:rerun-if-changed=assets/directlook.ico");
     // each exe gets its own name (Windows shows FileDescription in Open with / Task Manager)
