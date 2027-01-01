@@ -4386,6 +4386,7 @@ pub const EN: &[(&str, &str)] = &[
     ("Bu pencereyi tüm masaüstlerinde göster", "Show this window on all desktops"),
     ("Bu masaüstünde açık pencere yok", "No open windows on this desktop"),
     ("Yeni masaüstü", "New desktop"),
+    ("Görev Görünümü", "Task View"),
 ];
 
 

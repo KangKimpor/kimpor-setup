@@ -82,7 +82,7 @@ pub fn open_ours(cx: &mut App) -> bool {
     if is_open(cx) {
         return true;
     }
-    let listing = rf_win::switcher::list(ComRoute::OwnThread, Options { include_other_desktops: true, ..Default::default() });
+    let listing = rf_win::switcher::list(ComRoute::OwnThread, Options { other_desktops: true, ..Default::default() });
     let mut entries = Vec::with_capacity(listing.items.len());
     for item in listing.items {
         let real_rect = rect_of(item.hwnd);

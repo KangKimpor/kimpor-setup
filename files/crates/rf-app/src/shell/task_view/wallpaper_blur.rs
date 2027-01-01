@@ -8,7 +8,7 @@ use image::imageops::FilterType;
 /// Reads the wallpaper image for `device_rect`, downscales to ~320 px wide, blurs it softly, and
 /// returns a GPUI `RenderImage` (or `None` when no wallpaper file is available -> solid tinted fallback).
 pub fn load_blurred_wallpaper() -> Option<Arc<RenderImage>> {
-    let reg = std::sync::Arc::new(rf_win::desktop::registry::WinRegistry);
+    let reg = std::sync::Arc::new(rf_win::desktop::registry::SystemRegistry);
     let wall = rf_win::desktop::wallpaper::current(reg, &[]);
     let path = wall.monitors.iter().find_map(|m| m.picture.clone())?;
     let bytes = std::fs::read(&path).ok()?;

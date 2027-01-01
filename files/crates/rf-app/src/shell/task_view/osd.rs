@@ -12,7 +12,7 @@ const FADE_MS: u64 = 160;
 
 struct ActiveOsd {
     handle: WindowHandle<OsdView>,
-    gen: u64,
+    serial: u64,
 }
 impl Global for ActiveOsd {}
 
@@ -121,8 +121,8 @@ pub fn show(notice: SwitchNotice, cx: &mut App) {
     }) else {
         return;
     };
-    let gen = GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
-    cx.set_global(ActiveOsd { handle, gen });
+    let serial = GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+    cx.set_global(ActiveOsd { handle, serial });
     let hwnd = handle
         .update(cx, |_, window, _| {
             use raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -144,7 +144,7 @@ pub fn show(notice: SwitchNotice, cx: &mut App) {
         for _ in 0..steps {
             cx.background_executor().timer(Duration::from_millis(if animations { 16 } else { total })).await;
             let alive = cx.update(|cx| {
-                if cx.try_global::<ActiveOsd>().is_some_and(|a| a.gen == gen) {
+                if cx.try_global::<ActiveOsd>().is_some_and(|a| a.serial == serial) {
                     let _ = handle.update(cx, |_, _, cx| cx.notify());
                     true
                 } else {
@@ -156,7 +156,7 @@ pub fn show(notice: SwitchNotice, cx: &mut App) {
             }
         }
         cx.update(|cx| {
-            if cx.try_global::<ActiveOsd>().is_some_and(|a| a.gen == gen) {
+            if cx.try_global::<ActiveOsd>().is_some_and(|a| a.serial == serial) {
                 let _ = handle.update(cx, |v, window, _| {
                     v.closing = true;
                     rf_win::switcher::unmark_shell_window(hwnd);

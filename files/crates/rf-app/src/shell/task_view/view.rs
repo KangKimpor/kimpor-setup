@@ -10,6 +10,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui::*;
+use rf_ui::FluentBuilder as _;
 use rf_ui::IconName as L;
 use rf_win::dock::icons::icon_bgra_chain;
 use rf_win::dock::layout::Rect;
@@ -19,7 +20,7 @@ use rf_win::switcher::thumbs::{Dwm, Picture, ThumbSet};
 use rf_win::vdesk::model::Desktop;
 use rf_win::vdesk::{self, Snapshot};
 
-use super::layout::{self, MonitorLayout, WindowCard};
+use super::layout::{self, MonitorLayout};
 use crate::fluent_menu::{self, Item, Menu, MenuIcon};
 use crate::t;
 
@@ -168,12 +169,14 @@ impl TaskView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-        let hwnd = match window.window_handle().ok().map(|w| w.as_raw()) {
-            Some(RawWindowHandle::Win32(h)) => h.hwnd.get(),
-            _ => 0,
+        let hwnd = {
+            use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+            match window.window_handle().ok().map(|w| w.as_raw()) {
+                Some(RawWindowHandle::Win32(h)) => h.hwnd.get(),
+                _ => 0,
+            }
         };
-        let window_id = window.window_handle().map(|h| h.window_id()).unwrap_or_else(|_| cx.window_handle().window_id());
+        let window_id = Window::window_handle(window).window_id();
 
         let window_desktops: HashMap<isize, Option<u64>> = snap.window_desktops.into_iter().collect();
         let shown_windows = filter_for_desktop(&all_windows, &window_desktops, snap.current);
@@ -185,7 +188,7 @@ impl TaskView {
         for e in &all_windows {
             let key = e.item.icon_key(icon_px);
             if !icons.contains_key(&key)
-                && let Some(bgra) = icon_bgra_chain(&e.item.icon_chain(), icon_px)
+                && let Ok(bgra) = icon_bgra_chain(&e.item.icon_chain(), icon_px)
                 && let Some(img) = to_render_image(bgra)
             {
                 icons.insert(key, img);
@@ -309,12 +312,20 @@ impl TaskView {
 
     fn update_motion_thumbs(&mut self) {
         let progress = self.motion_progress();
+        let moves: Vec<(usize, Rect)> = self
+            .layout
+            .cards
+            .iter()
+            .enumerate()
+            .filter_map(|(i, c)| {
+                let e = self.shown_windows.get(c.index)?;
+                let boxr = layout::lerp_rect(self.local_real_rect(e), c.thumb, progress);
+                Some((i, boxr))
+            })
+            .collect();
         if let Some(thumbs) = &mut self.thumbs {
-            for (i, c) in self.layout.cards.iter().enumerate() {
-                if let Some(e) = self.shown_windows.get(c.index) {
-                    let boxr = layout::lerp_rect(self.local_real_rect(e), c.thumb, progress);
-                    thumbs.move_in(i, boxr);
-                }
+            for (i, boxr) in moves {
+                thumbs.move_in(i, boxr);
             }
         }
     }
@@ -702,6 +713,8 @@ impl Render for TaskView {
 
         let mut root = div()
             .id("task-view")
+            .role(Role::Group)
+            .aria_label(t!("Görev Görünümü"))
             .relative()
             .size_full()
             .track_focus(&self.focus)
@@ -755,10 +768,14 @@ impl Render for TaskView {
             };
             let header_h = c.header.height();
             let card_border = if is_focused || is_hovered { active_edge } else { border_idle };
+            let win_label = if entry.item.title.trim().is_empty() { t!("(adsız)").to_string() } else { entry.item.title.clone() };
+            let win_close_label = format!("{}: {win_label}", t!("Kapat"));
 
             root = root.child(
                 div()
                     .id(("tv-win", c.index))
+                    .role(Role::Button)
+                    .aria_label(win_label.clone())
                     .absolute()
                     .left(lg(card_rect.left))
                     .top(lg(card_rect.top))
@@ -806,6 +823,8 @@ impl Render for TaskView {
                                 d.child(
                                     div()
                                         .id(("tv-win-close", c.index))
+                                        .role(Role::Button)
+                                        .aria_label(win_close_label.clone())
                                         .size(px(20.0))
                                         .rounded(px(4.0))
                                         .flex()
@@ -816,7 +835,8 @@ impl Render for TaskView {
                                             cx.stop_propagation();
                                             this.close_card_window(c.index, cx);
                                         }))
-                                        .child(rf_ui::Icon::new(L::X).xsmall()),
+                                        .on_mouse_up(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                        .child(rf_ui::Icon::new(L::X).size(px(12.0))),
                                 )
                             }),
                     )
@@ -864,10 +884,15 @@ impl Render for TaskView {
                         let border = if is_drop || is_focused || is_current { active_edge } else { border_idle };
                         let can_close = self.desktops.len() > 1 && (is_hovered || is_focused);
                         let did = desk.id;
+                        let desk_label = desk.name.clone();
+                        let desk_rename_label = format!("{}: {}", t!("Yeniden adlandır"), desk.name);
+                        let desk_close_label = format!("{}: {}", t!("Kapat"), desk.name);
 
                         root = root.child(
                             div()
                                 .id(("tv-desk", slot_idx))
+                                .role(Role::Button)
+                                .aria_label(desk_label)
                                 .absolute()
                                 .left(lg(slot.card.left))
                                 .top(lg(slot.card.top))
@@ -928,6 +953,8 @@ impl Render for TaskView {
                                         .child(
                                             div()
                                                 .id(("tv-desk-name", slot_idx))
+                                                .role(Role::Button)
+                                                .aria_label(desk_rename_label)
                                                 .flex_1()
                                                 .truncate()
                                                 .text_size(px(12.0))
@@ -938,12 +965,15 @@ impl Render for TaskView {
                                                     this.renaming = Some((did, desk.name.clone()));
                                                     cx.notify();
                                                 }))
+                                                .on_mouse_up(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                                                 .child(label_text),
                                         )
                                         .when(can_close, |d| {
                                             d.child(
                                                 div()
                                                     .id(("tv-desk-close", slot_idx))
+                                                    .role(Role::Button)
+                                                    .aria_label(desk_close_label)
                                                     .size(px(18.0))
                                                     .rounded(px(4.0))
                                                     .flex()
@@ -954,7 +984,8 @@ impl Render for TaskView {
                                                         cx.stop_propagation();
                                                         this.close_desktop_id(did, cx);
                                                     }))
-                                                    .child(rf_ui::Icon::new(L::X).xsmall()),
+                                                    .on_mouse_up(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                                    .child(rf_ui::Icon::new(L::X).size(px(12.0))),
                                             )
                                         }),
                                 )
@@ -975,6 +1006,8 @@ impl Render for TaskView {
                         root = root.child(
                             div()
                                 .id("tv-new-desk")
+                                .role(Role::Button)
+                                .aria_label(t!("Yeni masaüstü"))
                                 .absolute()
                                 .left(lg(slot.card.left))
                                 .top(lg(slot.card.top))
@@ -1014,7 +1047,7 @@ impl Render for TaskView {
                                         .items_center()
                                         .justify_center()
                                         .text_color(header_fg)
-                                        .child(rf_ui::Icon::new(L::Plus).medium()),
+                                        .child(rf_ui::Icon::new(L::Plus).size(px(22.0))),
                                 ),
                         );
                     }
