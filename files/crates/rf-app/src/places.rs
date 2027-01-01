@@ -818,11 +818,12 @@ impl Places {
             let now_recycle_theme = settings.windows_file_explorer_theme;
             let now_hidden = settings.show_hidden;
             let now_system = settings.show_system_files;
-            if recycle_theme != now_recycle_theme {
+            let theme_changed = recycle_theme != now_recycle_theme;
+            if theme_changed {
                 p.set_recycle_icon_hovered(false, cx);
             }
             recycle_theme = now_recycle_theme;
-            if now != hidden || now_pins != pins || now_libraries != show_libraries || now_hidden != show_hidden || now_system != show_system {
+            if theme_changed || now != hidden || now_pins != pins || now_libraries != show_libraries || now_hidden != show_hidden || now_system != show_system {
                 hidden = now;
                 pins = now_pins;
                 show_libraries = now_libraries;
@@ -1061,9 +1062,7 @@ impl Places {
         // library that is opened some other way is read by its own listing: `Msg::LibrarySave`)
         let want_libraries = cx.try_global::<crate::settings::Settings>().is_some_and(|s| s.show_libraries);
         #[cfg(windows)]
-        if user_pins.is_none() {
-            seed_quick_access_if_unset(cx);
-        }
+        seed_quick_access_if_unset(cx);
         let (show_hidden, show_system) = cx
             .try_global::<crate::settings::Settings>()
             .map_or((false, false), |s| (s.show_hidden, s.show_system_files));
@@ -1365,8 +1364,32 @@ fn collect_explorer_pins(entries: Vec<rf_win::quick_access::QuickAccessPin>) -> 
     (folders, recycle_pos)
 }
 
-fn apply_seeded_pins(s: &mut crate::settings::Settings, merged: Vec<PathBuf>, recycle_pos: Option<usize>) {
-    if s.pinned.is_none() {
+fn should_seed_explorer(
+    explorer: bool,
+    explorer_seeded: bool,
+    current_pins: Option<&[PathBuf]>,
+    macos_auto_saved: Option<&[PathBuf]>,
+) -> bool {
+    if !explorer || explorer_seeded {
+        return false;
+    }
+    current_pins.is_none() || (macos_auto_saved.is_some() && current_pins == macos_auto_saved)
+}
+
+fn can_replace_with_explorer_seed(
+    current_pins: Option<&[PathBuf]>,
+    macos_auto_saved: Option<&[PathBuf]>,
+) -> bool {
+    current_pins.is_none() || (macos_auto_saved.is_some() && current_pins == macos_auto_saved)
+}
+
+fn apply_seeded_pins_with_baseline(
+    s: &mut crate::settings::Settings,
+    merged: Vec<PathBuf>,
+    recycle_pos: Option<usize>,
+    macos_auto_saved: Option<&[PathBuf]>,
+) {
+    if !merged.is_empty() && can_replace_with_explorer_seed(s.pinned.as_deref(), macos_auto_saved) {
         s.pinned = Some(merged);
     }
     if let Some(pos) = recycle_pos {
@@ -1378,26 +1401,59 @@ fn apply_seeded_pins(s: &mut crate::settings::Settings, merged: Vec<PathBuf>, re
     }
 }
 
+fn apply_seeded_pins(s: &mut crate::settings::Settings, merged: Vec<PathBuf>, recycle_pos: Option<usize>) {
+    apply_seeded_pins_with_baseline(s, merged, recycle_pos, None);
+}
+
+#[cfg(windows)]
+fn macos_auto_saved_pins() -> &'static std::sync::Mutex<Option<Vec<PathBuf>>> {
+    static SAVED: std::sync::OnceLock<std::sync::Mutex<Option<Vec<PathBuf>>>> = std::sync::OnceLock::new();
+    SAVED.get_or_init(|| std::sync::Mutex::new(None))
+}
+
 #[cfg(windows)]
 fn seed_quick_access_if_unset(cx: &mut Context<Places>) {
-    static SEEDED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    if SEEDED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+    static MACOS_SEEDED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    static EXPLORER_SEEDED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let (explorer, current_pins) = match cx.try_global::<crate::settings::Settings>() {
+        Some(s) => (s.windows_file_explorer_theme, s.pinned.clone()),
+        None => return,
+    };
+    let macos_auto = macos_auto_saved_pins().lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let do_explorer = should_seed_explorer(
+        explorer,
+        EXPLORER_SEEDED.load(std::sync::atomic::Ordering::Relaxed),
+        current_pins.as_deref(),
+        macos_auto.as_deref(),
+    );
+    let do_macos = !explorer
+        && current_pins.is_none()
+        && !MACOS_SEEDED.load(std::sync::atomic::Ordering::Relaxed);
+    if do_explorer {
+        EXPLORER_SEEDED.store(true, std::sync::atomic::Ordering::Relaxed);
+    } else if do_macos {
+        MACOS_SEEDED.store(true, std::sync::atomic::Ordering::Relaxed);
+    } else {
         return;
     }
-    let explorer = cx.try_global::<crate::settings::Settings>().is_some_and(|s| s.windows_file_explorer_theme);
     cx.spawn(async move |_, cx| {
         let fetched = cx
             .background_spawn(async move {
-                let entries = match rf_win::quick_access::pinned_entries() {
-                    Ok(entries) => entries,
+                let read = match rf_win::quick_access::pinned_entries_checked() {
+                    Ok(read) => read,
                     Err(e) => {
                         log::warn!("places: initial Explorer Quick Access read failed: {e:#}");
                         return None;
                     }
                 };
-                if explorer {
+                if !read.complete {
+                    log::warn!("places: Explorer Quick Access read was incomplete; not persisting");
+                    return None;
+                }
+                let entries = read.entries;
+                if do_explorer {
                     let (folders, recycle_pos) = collect_explorer_pins(entries);
-                    return (!folders.is_empty()).then_some((folders, recycle_pos));
+                    return (!folders.is_empty() || recycle_pos.is_some()).then_some((folders, recycle_pos));
                 }
                 let qa: Vec<PathBuf> = entries
                     .into_iter()
@@ -1413,12 +1469,30 @@ fn seed_quick_access_if_unset(cx: &mut Context<Places>) {
             .await;
         if let Some((merged, recycle_pos)) = fetched {
             let _ = cx.update(|cx| {
-                let still_unset = cx.try_global::<crate::settings::Settings>().is_some_and(|s| s.pinned.is_none());
-                if still_unset {
-                    // Saving Settings refreshes Places and updates Kimpor's Dock Jump List.
-                    crate::settings::update(cx, move |s| {
-                        apply_seeded_pins(s, merged, recycle_pos);
+                let macos_auto = macos_auto_saved_pins().lock().unwrap_or_else(|e| e.into_inner()).clone();
+                if do_explorer {
+                    let should_update = cx.try_global::<crate::settings::Settings>().is_some_and(|s| {
+                        let pins_ok = !merged.is_empty() && can_replace_with_explorer_seed(s.pinned.as_deref(), macos_auto.as_deref());
+                        let recycle_ok = recycle_pos.is_some()
+                            && s.sidebar_recycle_place == crate::settings::SidebarRecyclePlace::Bottom
+                            && s.recycle_pin_position.is_none();
+                        pins_ok || recycle_ok
                     });
+                    if should_update {
+                        let baseline = macos_auto.clone();
+                        crate::settings::update(cx, move |s| {
+                            apply_seeded_pins_with_baseline(s, merged, recycle_pos, baseline.as_deref());
+                        });
+                    }
+                } else {
+                    let still_unset = cx.try_global::<crate::settings::Settings>().is_some_and(|s| s.pinned.is_none());
+                    if still_unset {
+                        *macos_auto_saved_pins().lock().unwrap_or_else(|e| e.into_inner()) = Some(merged.clone());
+                        // Saving Settings refreshes Places and updates Kimpor's Dock Jump List.
+                        crate::settings::update(cx, move |s| {
+                            apply_seeded_pins(s, merged, None);
+                        });
+                    }
                 }
             });
         }
@@ -1503,6 +1577,31 @@ mod quick_access_sync_tests {
         assert_eq!(s.pinned, Some(keep));
         assert_eq!(s.sidebar_recycle_place, crate::settings::SidebarRecyclePlace::Pinned);
         assert_eq!(s.recycle_pin_position, Some(1));
+    }
+
+    #[test]
+    fn switching_from_macos_to_explorer_seeds_only_auto_saved_pins() {
+        let auto = vec![PathBuf::from(r"C:\Auto1"), PathBuf::from(r"C:\Auto2")];
+        let edited = vec![PathBuf::from(r"C:\UserEdited")];
+        assert!(super::should_seed_explorer(true, false, None, None));
+        assert!(super::should_seed_explorer(true, false, Some(&auto), Some(&auto)));
+        assert!(!super::should_seed_explorer(true, false, Some(&edited), Some(&auto)));
+        assert!(!super::should_seed_explorer(false, false, None, None));
+
+        // Recycle-Bin-only result must not replace pins with an empty list.
+        let mut s = crate::settings::Settings::default();
+        s.pinned = Some(auto.clone());
+        super::apply_seeded_pins_with_baseline(&mut s, Vec::new(), Some(0), Some(&auto));
+        assert_eq!(s.pinned, Some(auto.clone()));
+        assert_eq!(s.sidebar_recycle_place, crate::settings::SidebarRecyclePlace::Pinned);
+        assert_eq!(s.recycle_pin_position, Some(0));
+
+        // Explorer seed replaces macOS auto-saved baseline, never user-edited pins.
+        let explorer = vec![PathBuf::from(r"C:\Explorer1")];
+        super::apply_seeded_pins_with_baseline(&mut s, explorer.clone(), None, Some(&auto));
+        assert_eq!(s.pinned, Some(explorer.clone()));
+        super::apply_seeded_pins_with_baseline(&mut s, vec![PathBuf::from(r"C:\Other")], None, Some(&auto));
+        assert_eq!(s.pinned, Some(explorer));
     }
 
     #[test]
