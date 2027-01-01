@@ -711,7 +711,8 @@ mod tests {
             dock_magnify: DockMagnify::Full,
             ..Default::default()
         };
-        assert_eq!(effective_settings(&saved), saved);
+        let got = effective_settings(&saved);
+        assert_eq!(toml::to_string(&got).unwrap(), toml::to_string(&saved).unwrap());
     }
 
     #[test]
