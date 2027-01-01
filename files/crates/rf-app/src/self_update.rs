@@ -255,7 +255,9 @@ fn apply(args: &[String], stop_dock: bool) -> Result<(), String> {
     // before the new one starts: a release that says a wrong version of itself would be applied again at every start
     forget_waiting(&dir);
     let _ = std::fs::remove_file(dir.join(STARTED));
-    if stop_dock {
+    if crate::dock::control::shell_session_owns_the_dock() {
+        restart_the_shell();
+    } else if stop_dock {
         stop_the_dock();
     }
     let helper = Command::new(&old).arg(FINISH_ARG).arg(std::process::id().to_string()).arg(&exe).arg(&r.version).args(args).current_dir(std::env::temp_dir()).spawn();
@@ -266,9 +268,16 @@ fn apply(args: &[String], stop_dock: bool) -> Result<(), String> {
     Ok(())
 }
 
+/// Without Explorer the running shell host is the old program too; its guard starts the one that is there now.
+fn restart_the_shell() {
+    if !rf_win::single_instance::send_to(crate::dock::control::APP, "restart") {
+        log::warn!("update: the shell host could not be told to restart");
+    }
+}
+
 fn stop_the_dock() {
     #[cfg(kimpor_dock_embedded)]
-    if let Err(e) = crate::kimpor_dock::stop() {
+    if let Err(e) = crate::kimpor_dock::stop_for_update() {
         log::warn!("update: the Dock did not quit: {e:#}");
     }
 }
@@ -289,6 +298,12 @@ fn applies_at_start(first: Option<&str>, waiting: &str, dismissed: Option<&str>)
     sign_in || crate::installer::applies_update_at_start(first, false, Some(waiting), dismissed)
 }
 
+/// Whether this process is the shell host its guard just started. Nothing of this session runs yet then, so it may put a waiting update in
+/// place itself, and the guard starts the new one. Everything else in such a session leaves the update to it.
+fn as_shell_host() -> bool {
+    std::env::var_os(rf_win::shellhost::ready::VAR).is_some()
+}
+
 /// The first thing of a start: the helper's work, or an update that waits. Ends the process when it did either.
 pub fn at_start() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -307,6 +322,23 @@ pub fn at_start() {
     }
     let Some(r) = dir().and_then(|d| waiting_in(&d, &version())) else { return };
     let dismissed = crate::settings::Settings::dismissed_update_only();
+    if as_shell_host() {
+        if dismissed.as_deref() != Some(r.version.as_str())
+            && let (Some(dir), Ok(exe)) = (dir(), std::env::current_exe())
+        {
+            // (a new version that cannot be the shell ends in the guard's fall-back: Explorer)
+            let swapped = swap(&exe, &dir.join(PROGRAM), &r.sha256);
+            // applied or not, it is not tried again at every start
+            forget_waiting(&dir);
+            if swapped.is_ok() {
+                std::process::exit(crate::EXIT_RESTART);
+            }
+        }
+        return;
+    }
+    if crate::dock::control::shell_session_owns_the_dock() {
+        return;
+    }
     if !applies_at_start(args.first().map(String::as_str), &r.version, dismissed.as_deref()) || rf_win::single_instance::is_running(&rf_win::single_instance::instance_name()) {
         return;
     }
@@ -362,6 +394,9 @@ fn finish(args: &[String]) {
     // (Windows holds the file of a program that just ended for a moment)
     for _ in 0..20 {
         if undo(&exe, &me).is_ok() {
+            if crate::dock::control::shell_session_owns_the_dock() {
+                restart_the_shell();
+            }
             break;
         }
         std::thread::sleep(Duration::from_millis(250));

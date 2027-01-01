@@ -34,6 +34,11 @@ impl Theme {
         if self.dark { window::DARK } else { window::LIGHT }
     }
 
+    /// The edge of the field that has the keyboard. Never the accent: no blue outlines anywhere in this program.
+    pub fn ring(&self) -> Hsla {
+        Hsla { a: 0.5, ..self.text }
+    }
+
     /// Text selection must remain visible even on a light address bar (issue 726).
     pub fn selection(&self) -> Hsla {
         Hsla { a: if self.dark { window::SELECTION_DARK } else { window::SELECTION_LIGHT }, ..self.accent }

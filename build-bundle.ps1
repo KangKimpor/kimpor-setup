@@ -65,6 +65,7 @@ try {
     # Cargo only reads the Files workspace's .cargo/config.toml from inside it.
     $previousDockBinary = $env:KIMPOR_DOCK_BINARY
     $previousDialogBinary = $env:KIMPOR_DIALOG_BINARY
+    $previousGuardBinary = $env:KIMPOR_GUARD_BINARY
     Push-Location files
     try {
         $env:KIMPOR_DOCK_BINARY = $dockExe
@@ -75,11 +76,15 @@ try {
         } else {
             Remove-Item Env:KIMPOR_DIALOG_BINARY -ErrorAction SilentlyContinue
         }
+        cargo build --locked --profile $profileName --target $Target --target-dir target -p rf-shellguard --bin kimpors-shellguard
+        if ($LASTEXITCODE) { throw 'Shell guard build failed' }
+        $env:KIMPOR_GUARD_BINARY = Join-Path $PSScriptRoot "files\target\$Target\$profileName\kimpors-shellguard.exe"
         cargo build --locked --profile $profileName --target $Target --target-dir target -p rf-app --bin rustyfiles
         if ($LASTEXITCODE) { throw 'Files build failed' }
     } finally {
         $env:KIMPOR_DOCK_BINARY = $previousDockBinary
         $env:KIMPOR_DIALOG_BINARY = $previousDialogBinary
+        $env:KIMPOR_GUARD_BINARY = $previousGuardBinary
         Pop-Location
     }
     New-Item -ItemType Directory -Path $bundleDir -Force | Out-Null

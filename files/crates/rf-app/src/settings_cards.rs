@@ -50,13 +50,13 @@ fn cards_sized(id: &'static str, p: &Palette, cards: Vec<Card>, enabled: bool, p
             let selected = c.selected;
             let tip = c.tip.clone().or_else(|| (c.label.chars().count() > 36).then(|| c.label.clone()));
             let label = c.label.clone();
-            // Outer wrapper adds a 2 px gap (showing the group bg) and a 3 px solid accent ring when chosen.
+            // Outer wrapper adds a 2 px gap (showing the group bg) and a 3 px neutral ring when chosen.
             // Reserving the transparent 3 px border on unselected pictures keeps rows perfectly aligned.
             let ring = div()
                 .p(px(2.))
                 .rounded(px(12.))
                 .border(px(3.))
-                .border_color(if selected { pp.accent } else { transparent_black() })
+                .border_color(if selected { pp.ring() } else { transparent_black() })
                 .child(div().w(px(pw)).h(px(ph)).flex_shrink_0().child(c.preview));
             v_flex()
                 .id((id, i))
@@ -188,6 +188,65 @@ pub(crate) fn theme_preview(p: &Palette, theme: crate::settings::ThemePref) -> A
         ThemePref::Black => h_flex().size_full().child(lines(black, true)),
     };
     frame(light, p.finder_edge()).child(body).into_any_element()
+}
+
+/// macOS or Windows 11, for Files' windows: a sidebar over the full height and round tabs, or a title bar over everything and a command bar.
+fn files_look_preview(p: &Palette, windows: bool) -> AnyElement {
+    let (grey, side) = (p.text_secondary.opacity(0.55), p.text_secondary.opacity(0.18));
+    let mut s = screen(p);
+    if windows {
+        s = s.child(bar(0., 0., THEME_PREVIEW_W, 9., side)).child(bar(4., 2., 20., 7., p.content_bg)).child(bar(0., 18., 18., 30., side));
+        for x in [6., 13., 20., 27.] {
+            s = s.child(bar(x, 12., 4., 4., p.accent));
+        }
+    } else {
+        s = s.child(bar(0., 0., 20., THEME_PREVIEW_H, side)).child(bar(24., 4., 22., 7., side));
+        for x in [54., 60., 66.] {
+            s = s.child(bar(x, 14., 3., 3., grey));
+        }
+    }
+    for y in [24., 31., 38.] {
+        s = s.child(bar(26., y, 36., 3., grey));
+    }
+    s.into_any_element()
+}
+
+/// macOS or Windows 11, for the Dock: a floating shelf with a bar at the top, or the taskbar along the edge.
+fn dock_look_preview(p: &Palette, windows: bool) -> AnyElement {
+    let (grey, shelf) = (p.text_secondary.opacity(0.7), p.text_secondary.opacity(0.25));
+    let s = screen(p);
+    let (mut s, y, size) = if windows {
+        (s.child(bar(0., 38., THEME_PREVIEW_W, 10., shelf)).child(bar(60., 41., 8., 3., grey)), 40.5, 5.)
+    } else {
+        (s.child(bar(0., 0., THEME_PREVIEW_W, 5., shelf)).child(bar(14., 33., 42., 11., shelf)), 35.5, 6.)
+    };
+    for i in 0..4 {
+        s = s.child(bar(20. + i as f32 * 8., y, size, size, if i == 0 { p.accent } else { grey }));
+    }
+    s.into_any_element()
+}
+
+/// The two looks, each with its picture, inside a setting's row.
+fn looks(id: &'static str, p: &Palette, windows: bool, preview: fn(&Palette, bool) -> AnyElement, set: fn(&mut Settings, bool)) -> AnyElement {
+    let list = [(false, "macOS"), (true, "Windows 11")]
+        .into_iter()
+        .map(|(v, label)| Card {
+            label: label.into(),
+            tip: None,
+            preview: preview(p, v),
+            selected: v == windows,
+            pick: Some(Rc::new(move |_, cx: &mut App| settings::update(cx, |s| set(s, v)))),
+        })
+        .collect();
+    cards_sized(id, p, list, true, THEME_PREVIEW_W, THEME_PREVIEW_H, false)
+}
+
+pub(crate) fn files_looks(p: &Palette, windows: bool, set: fn(&mut Settings, bool)) -> AnyElement {
+    looks("files-look", p, windows, files_look_preview, set)
+}
+
+pub(crate) fn dock_looks(p: &Palette, windows: bool, set: fn(&mut Settings, bool)) -> AnyElement {
+    looks("dock-look", p, windows, dock_look_preview, set)
 }
 
 /// Dock style, as `dock_page::style_of` numbers it: three islands, one bar while a window is maximised, always one bar.

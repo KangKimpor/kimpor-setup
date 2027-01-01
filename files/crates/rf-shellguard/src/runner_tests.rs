@@ -11,7 +11,7 @@ use crate::statefile::{ShellStateFile, WorkAreaRec};
 use crate::sys::{HostLaunch, PidWait, StateStore, Sys, Wait};
 
 fn cfg(panic: bool) -> RunConfig {
-    RunConfig { launch: HostLaunch { exe: PathBuf::from("C:\\app\\rustyfiles.exe"), args: vec!["--shell".into()], ready_event: "Local\\ready".into() }, panic }
+    RunConfig { launch: HostLaunch { exe: PathBuf::from("C:\\app\\kimporfiles.exe"), args: vec!["--shell".into()], ready_event: "Local\\ready".into() }, panic }
 }
 
 /// A world whose state file already knows this build, so the self-test does not run.
@@ -54,8 +54,8 @@ fn run_then_escape_returns_to_explorer_in_the_planned_order() {
     assert!(p("hotkey.arm") < p("procs.spawn_host"));
     assert!(p("session.create_shell_ready_event") < p("procs.spawn_host"));
     assert!(p("procs.spawn_host") < p("session.signal_shell_ready"));
-    assert!(p("session.release_identity") < p("registry.delete_shell_value"), "identity goes first");
-    assert!(p("registry.delete_shell_value") < p("procs.start_explorer"), "the value goes before Explorer starts: {calls:?}");
+    assert!(p("session.release_identity") < p("registry.take_shell_value_back"), "identity goes first");
+    assert!(p("registry.take_shell_value_back") < p("procs.start_explorer"), "the value goes before Explorer starts: {calls:?}");
     assert!(p("procs.kill_host") < p("procs.start_explorer"));
     assert!(p("workarea.restore") < p("procs.start_explorer"));
 
@@ -175,8 +175,8 @@ fn a_host_that_exits_zero_on_its_own_is_started_again_and_the_switch_stays_on() 
     let (report, _) = go(&mut w, false);
     assert_eq!(report.outcome, Some(Outcome::FellBack(Reason::Escape)), "only the escape chord ended it");
     assert_eq!(count(&w, "procs.spawn_host"), 2);
-    assert_eq!(count(&w, "registry.delete_shell_value"), 1, "once, in the fall-back at the end");
-    assert!(w.pos("procs.spawn_host").unwrap() < w.pos("registry.delete_shell_value").unwrap());
+    assert_eq!(count(&w, "registry.take_shell_value_back"), 1, "once, in the fall-back at the end");
+    assert!(w.pos("procs.spawn_host").unwrap() < w.pos("registry.take_shell_value_back").unwrap());
 }
 
 #[test]
@@ -326,7 +326,7 @@ fn a_write_of_the_guard_keeps_keys_the_host_added_in_between() {
         fn load(&mut self) -> ShellStateFile {
             self.loads += 1;
             if self.loads == 2 {
-                self.inner.file.set_host_exe("C:\\app\\rustyfiles.exe");
+                self.inner.file.set_host_exe("C:\\app\\kimporfiles.exe");
                 self.inner.file.set_original_work_areas(&[WorkAreaRec { monitor: "A".into(), rect: [0, 0, 10, 10] }]);
             }
             self.inner.load()
@@ -340,7 +340,7 @@ fn a_write_of_the_guard_keeps_keys_the_host_added_in_between() {
     w.hotkey.pressed.push_back(true);
     let mut store = HostAdds { inner: crate::fakes::MemStore::new(w.store.file.clone()), loads: 0 };
     run_with_store(&mut w, &mut store, false);
-    assert_eq!(store.inner.file.host_exe(), Some("C:\\app\\rustyfiles.exe"));
+    assert_eq!(store.inner.file.host_exe(), Some("C:\\app\\kimporfiles.exe"));
     assert_eq!(store.inner.file.original_work_areas().len(), 1);
 }
 
@@ -376,7 +376,7 @@ fn the_self_test_passes_once_and_is_not_repeated_for_the_same_build() {
     assert_eq!(w.store.file.last_known_good_build(), Some("26300.9974"));
 }
 
-// ---- safe mode, shift, panic ---------------------------------------------------------------
+// ---- safe mode, panic ------- ---------------------------------------------------------------
 
 #[test]
 fn safe_mode_starts_explorer_and_leaves_the_value() {
@@ -386,21 +386,10 @@ fn safe_mode_starts_explorer_and_leaves_the_value() {
     let (report, _) = go(&mut w, false);
     assert_eq!(report.outcome, Some(Outcome::FellBack(Reason::SafeMode)));
     assert!(w.registry.shell.is_some(), "the value stays for the next normal sign-in");
-    assert_eq!(count(&w, "registry.delete"), 0);
+    assert_eq!(count(&w, "registry.take"), 0);
     assert_eq!(count(&w, "procs.spawn_host"), 0);
     assert_eq!(count(&w, "procs.start_explorer"), 1);
     assert_eq!(w.store.file.unresolved(), None);
-}
-
-#[test]
-fn shift_at_sign_in_skips_the_shell_once() {
-    let mut w = world();
-    w.session.shift = true;
-    w.procs.explorer_up.extend([false, true]);
-    let (report, _) = go(&mut w, false);
-    assert_eq!(report.outcome, Some(Outcome::FellBack(Reason::UserSkip)));
-    assert!(w.registry.shell.is_some());
-    assert_eq!(count(&w, "procs.start_explorer"), 1);
 }
 
 #[test]
@@ -433,7 +422,7 @@ fn panic_handed_to_a_running_guard_does_nothing_itself() {
     assert_eq!(report, RunReport { outcome: Some(Outcome::Delegated), exit_code: 0 });
     assert!(w.registry.shell.is_some());
     assert_eq!(count(&w, "procs.start_explorer"), 0, "two Explorer starts would open a folder window");
-    assert_eq!(count(&w, "registry.delete"), 0);
+    assert_eq!(count(&w, "registry.take"), 0);
 }
 
 #[test]
@@ -694,7 +683,7 @@ fn duplicate_guard_leaves_the_running_shell_alone_and_arms_no_hotkey() {
     assert_eq!(report, RunReport { outcome: Some(Outcome::AnotherGuard), exit_code: 0 });
     assert_eq!(count(&w, "procs.spawn_host"), 0);
     assert_eq!(count(&w, "hotkey.arm"), 0);
-    assert_eq!(count(&w, "registry.delete_shell_value"), 0);
+    assert_eq!(count(&w, "registry.take_shell_value_back"), 0);
     assert_eq!(count(&w, "procs.start_explorer"), 0);
     assert!(w.registry.shell.is_some());
 
@@ -708,17 +697,13 @@ fn duplicate_guard_leaves_the_running_shell_alone_and_arms_no_hotkey() {
 }
 
 #[test]
-fn host_exiting_with_another_host_code_leaves_switch_and_crash_log_clean() {
+fn the_shell_from_before_ours_comes_back_with_the_fall_back() {
     let mut w = world();
-    w.procs.waits.push_back((100, Wait::HostExited { pid: 101, code: crate::machine::EXIT_ANOTHER_HOST }));
-    let (report, _) = go(&mut w, false);
-    assert_eq!(report, RunReport { outcome: Some(Outcome::AnotherHost), exit_code: 0 });
-    assert_eq!(count(&w, "procs.spawn_host"), 1);
-    assert_eq!(count(&w, "registry.delete_shell_value"), 0);
-    assert_eq!(count(&w, "procs.start_explorer"), 0);
-    assert_eq!(count(&w, "workarea.restore"), 0);
-    assert_eq!(count(&w, "taskbar.show"), 0);
-    assert!(w.registry.shell.is_some());
-    assert!(w.store.file.crashes().is_empty());
-    assert_eq!(w.store.file.fallback_reason(), None);
+    w.store.file.set_previous_shell(Some("other-shell.exe"));
+    w.procs.explorer_up.extend([false, true]);
+    go(&mut w, true);
+    assert_eq!(w.registry.shell.as_deref(), Some("other-shell.exe"));
+    // ... and the user is told why once
+    assert_eq!(w.store.file.take_untold_fallback(), Some(Reason::Panic));
+    assert_eq!(w.store.file.take_untold_fallback(), None);
 }

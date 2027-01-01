@@ -9,7 +9,7 @@ use rf_ui::tokens::icon;
 use rf_ui::{Icon, IconName as L, h_flex, v_flex};
 
 use crate::i18n::{Lang, tx};
-use crate::settings::{self, AnimPref, ClickPref, DeletePref, Settings, StartupPref};
+use crate::settings::{self, AnimPref, ClickPref, DeletePref, DockLook, Settings, StartupPref};
 use crate::settings_nav::Sub;
 use crate::settings_view::{
     REPO_URL, SETTINGS_ROW_RADIUS, about_build_date, about_hero, about_info_row, about_licenses_row, accent_card, button, card, dropdown, hidden_commands_card, launch_window_control, link_row, open_url, section, shell, shortcut_card, sub, sw, switch, update_card,
@@ -193,13 +193,37 @@ fn general(p: &Palette, s: &Settings) -> Vec<AnyElement> {
     ));
 
     #[cfg(all(windows, kimpor_dock_embedded))]
+    let replaced = crate::shell_guard::Status::now();
+    #[cfg(all(windows, kimpor_dock_embedded))]
     out.push(card(
         p,
         L::PanelBottom,
         t!("Kimpor's Dock"),
-        Some(t!("Dock'u şimdi açar ve Kimpor's Files açıldığında başlatır.")),
-        sw("kimpor-dock", p, s.kimpor_dock_enabled, |s, v| s.kimpor_dock_enabled = v),
+        Some(if replaced.running {
+            tx("Windows Gezgini çalışmadığı sürece açık kalır.", "Stays on while Windows Explorer is not running.")
+        } else {
+            t!("Dock'u şimdi açar ve Kimpor's Files açıldığında başlatır.")
+        }),
+        // (the only bar of a session without Explorer)
+        if replaced.running { switch("kimpor-dock", p, true, |_, _| {}) } else { sw("kimpor-dock", p, s.kimpor_dock_enabled, |s, v| s.kimpor_dock_enabled = v) },
     ));
+
+    #[cfg(all(windows, kimpor_dock_embedded))]
+    if crate::shell_guard::path().is_some() {
+        let toggle = switch("replace-explorer", p, replaced.on, crate::shell_guard::toggle);
+        let (line, control) = if replaced.waits_for_sign_out() {
+            let line = if replaced.on {
+                tx("Bir sonraki oturum açışınızda başlar.", "Starts the next time you sign in.")
+            } else {
+                tx("Windows Gezgini bir sonraki oturum açışınızda geri gelir.", "Windows Explorer comes back the next time you sign in.")
+            };
+            let sign_out = button("replace-explorer-sign-out", p, tx("Oturumu kapat", "Sign out now"), |_, cx| crate::shell_guard::sign_out(cx));
+            (line, h_flex().gap(px(10.)).items_center().child(sign_out).child(toggle).into_any_element())
+        } else {
+            (tx("Masaüstü, görev çubuğu ve Başlat da Kimpor's Files'tan gelir.", "Kimpor's Files also provides the desktop, the taskbar and Start."), toggle)
+        };
+        out.push(card(p, L::Monitor, tx("Windows Gezgini'nin yerini al", "Replace Windows Explorer"), Some(line), control));
+    }
 
     // Opening
     out.push(section(p, t!("Açma")));
@@ -260,6 +284,23 @@ fn appearance(p: &Palette, s: &Settings) -> Vec<AnyElement> {
             t!("Tema"),
             None,
             crate::settings_cards::theme_choices(p, s.theme, |s, v| s.theme = v),
+        ),
+        card(
+            p,
+            L::AppWindow,
+            t!("Files görünümü"),
+            None,
+            crate::settings_cards::files_looks(p, s.windows_file_explorer_theme, |s, v| s.windows_file_explorer_theme = v),
+        ),
+        #[cfg(all(windows, kimpor_dock_embedded))]
+        card(
+            p,
+            L::PanelBottom,
+            t!("Dock görünümü"),
+            None,
+            crate::settings_cards::dock_looks(p, s.kimpor_dock_look == DockLook::Windows11, |s, v| {
+                s.kimpor_dock_look = if v { DockLook::Windows11 } else { DockLook::MacOs }
+            }),
         ),
         accent_card(p, s),
         card(

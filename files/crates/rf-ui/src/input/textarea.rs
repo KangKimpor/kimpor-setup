@@ -78,7 +78,7 @@ impl RenderOnce for Textarea {
                 if let Some(border) = border {
                     frame.border_color(border)
                 } else if s.focus.is_focused(window) {
-                    frame.border_color(theme.accent)
+                    frame.border_color(theme.ring())
                 } else {
                     frame.border_color(theme.border).hover(|d| d.border_color(theme.text_secondary))
                 }

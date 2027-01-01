@@ -329,7 +329,13 @@ pub fn hide_names(s: &Settings) -> Vec<String> {
 /// Mutates the global settings, applies side effects, saves in the background and refreshes windows.
 pub fn update(cx: &mut App, f: impl FnOnce(&mut Settings)) {
     let old = cx.global::<Settings>().clone();
-    cx.update_global::<Settings, _>(|s, _| f(s));
+    cx.update_global::<Settings, _>(|s, _| {
+        f(s);
+        // (the Dock's own process keeps what it was started with: as the Windows shell it holds its switch on, `dock::parts::hold_on_as_shell`)
+        if !crate::background::side_process() {
+            s.follow_dock_look();
+        }
+    });
     CHANGES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     #[cfg(windows)]
     if old.hyperdrive_enabled && !cx.global::<Settings>().hyperdrive_enabled
@@ -353,9 +359,7 @@ pub fn update(cx: &mut App, f: impl FnOnce(&mut Settings)) {
         crate::hyperdrive::apply(s.hyperdrive_enabled, cx);
     }
     #[cfg(all(windows, kimpor_dock_embedded))]
-    if s.kimpor_dock_enabled != old.kimpor_dock_enabled && !crate::background::side_process() && !crate::background::one_shot() {
-        crate::kimpor_dock::set_enabled(s.kimpor_dock_enabled);
-    }
+    let dock = (!crate::background::side_process() && !crate::background::one_shot()).then(|| crate::kimpor_dock::change(&old, &s, cx)).flatten();
     s.apply_side_effects();
     if window_changed {
         apply_window_theme(cx);
@@ -368,9 +372,10 @@ pub fn update(cx: &mut App, f: impl FnOnce(&mut Settings)) {
         if directlook_reload {
             crate::look::ipc::send(crate::look::ipc::Msg::Reload, false);
         }
-        // Upstream's dock and desktop cover are disabled in Kimpor's Files: never spawn or sync them from saved settings.
-        if false {
-            crate::dock::control::sync_process(&s);
+        // (after the save: the Dock's process reads the file)
+        #[cfg(all(windows, kimpor_dock_embedded))]
+        if let Some(dock) = dock {
+            dock.start(&s);
         }
     });
     // (Ferry follows its settings: started, stopped, started anew, or shown to others differently)
