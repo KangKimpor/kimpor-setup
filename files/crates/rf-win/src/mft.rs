@@ -362,9 +362,6 @@ pub struct Table {
     pub entries: Vec<Entry>,
     pub links: Vec<Link>,
     pool: String,
-    /// The security descriptor number of each folder (record number, `$Secure` id), for a reader that must leave out what a user
-    /// cannot list (the administrator helper, see `rf_elevate`: it asks one folder of each number for its descriptor).
-    pub dir_security: Vec<(u32, u32)>,
 }
 
 impl Table {
@@ -387,9 +384,6 @@ impl Table {
                 e.size = r.size;
                 e.alloc = r.alloc;
                 e.flags |= Entry::SIZED;
-            }
-            if r.dir && r.security_id != 0 {
-                self.dir_security.push((number, r.security_id));
             }
         } else if r.has_size && e.flags & Entry::SIZED == 0 && e.size == 0 {
             e.size = r.size;
@@ -495,7 +489,7 @@ pub fn read_volume(volume: &str, cancel: &std::sync::atomic::AtomicBool) -> std:
     let cluster = b.bytes_per_cluster as u64;
     // records beyond the table's size are not records yet
     let total = (mft.size / rs as u64) as usize;
-    let mut t = Table { entries: vec![Entry::default(); total], links: Vec::with_capacity(total + total / 8), pool: String::with_capacity(total * 12), dir_security: Vec::new() };
+    let mut t = Table { entries: vec![Entry::default(); total], links: Vec::with_capacity(total + total / 8), pool: String::with_capacity(total * 12) };
     // The disk reads the next piece while the one before is parsed, and a piece is parsed on every core: one thread doing both took
     // 9 s for a C: drive of 5.4 million records, the disk alone can read the table in about two.
     const CHUNK: usize = 16 << 20;

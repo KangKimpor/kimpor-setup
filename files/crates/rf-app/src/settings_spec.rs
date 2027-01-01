@@ -79,7 +79,6 @@ pub(crate) enum Page {
     Updates,
     Backup,
     Performance,
-    Permissions,
     Tools,
     Diagnostics,
     Privacy,
@@ -89,7 +88,7 @@ pub(crate) enum Page {
 
 #[cfg_attr(not(test), allow(dead_code))]
 impl Page {
-    pub(crate) const ALL: [Page; 60] = [
+    pub(crate) const ALL: [Page; 59] = [
         Page::Overview,
         Page::WindowsExplorer, Page::WindowsStartup, Page::WindowsDialogs,
         Page::AppearanceTheme, Page::AppearanceGlass, Page::AppearanceText, Page::AppearanceWindow, Page::AppearanceBars,
@@ -104,7 +103,7 @@ impl Page {
         Page::Shortcuts, Page::ShortcutsGlobal, Page::Mouse, Page::HyperMouse,
         Page::AddonStore, Page::AddonHyperDownload, Page::AddonHyperTask, Page::AddonInalterm, Page::AddonHypersnip,
         Page::AddonHyperdrive, Page::Ferry, Page::Organizer,
-        Page::Language, Page::Updates, Page::Backup, Page::Performance, Page::Permissions, Page::Tools, Page::Diagnostics,
+        Page::Language, Page::Updates, Page::Backup, Page::Performance, Page::Tools, Page::Diagnostics,
         Page::Privacy,
         Page::About, Page::Help,
     ];
@@ -167,7 +166,6 @@ impl Page {
             Page::Updates => "system/updates",
             Page::Backup => "system/backup",
             Page::Performance => "system/performance",
-            Page::Permissions => "system/permissions",
             Page::Tools => "system/tools",
             Page::Diagnostics => "system/diagnostics",
             Page::Privacy => "system/privacy",
@@ -731,8 +729,6 @@ pub(crate) const PLACEMENT: &[Place] = {
     p("dock_leave_win_v", Some(ShortcutsGlobal), Top),
     p("emoji_panel", Some(ShortcutsGlobal), Top),
     p("emoji_panel_stay_open", Some(ShortcutsGlobal), Child),
-    p("usb_stop_hotkey", Some(ShortcutsGlobal), Top),
-    p("usb_stop_hotkey_keys", Some(ShortcutsGlobal), Child),
     p("snip_autosave", Some(ShortcutsGlobal), Top),
     p("snip_sound", Some(ShortcutsGlobal), Top),
     // 1.9 input/mouse

@@ -528,12 +528,6 @@ fn desc_short(text: &str, at: usize) -> String {
     if part.ends_with(['.', '!', '?']) { part.to_string() } else { format!("{part}…") }
 }
 
-/// The settings whose description is a warning that must stay whole (what the switch does to Windows' sign-in or asks the
-/// administrator for).
-fn never_cut(title: &str) -> bool {
-    [t!("Yönetici izni gereken özellikler")].contains(&title)
-}
-
 /// The inline link is part of the same selectable string as the path or
 /// description before it. No punctuation needs quoting, even in a file name.
 fn disclosure(desc: &str, at: usize, open: bool, label: &str) -> (SharedString, usize) {
@@ -632,7 +626,7 @@ fn desc_view(p: &Palette, title: SharedString, desc: SharedString) -> AnyElement
     } else {
         typography::CAPTION.apply(div()).text_color(p.text_secondary).whitespace_normal()
     };
-    if let Some(cut) = desc_cut(&desc).filter(|_| !never_cut(&title)) {
+    if let Some(cut) = desc_cut(&desc) {
         text.child(Description { title, desc, cut, link: p.accent }).into_any_element()
     } else {
         text.child(rf_ui::selection::SelectableText::new(title, desc)).into_any_element()
@@ -977,7 +971,7 @@ const SOURCES: &[(Page, &[Sub])] = &[
     (Page::Actions, &[Sub::Shortcuts, Sub::ShortcutsGlobal]),
     (Page::Files, &[Sub::FilesView, Sub::FilesBehaviour, Sub::AppearanceBars, Sub::FilesDelete, Sub::FilesArchives, Sub::FilesCopy, Sub::FileSearch, Sub::GeneralLanguage, Sub::FilesSizes, Sub::AppearanceSidebar, Sub::Aliases]),
     (Page::Appearance, &[Sub::AppearanceTheme, Sub::AppearanceGlass, Sub::AppearanceText, Sub::AppearanceWindow, Sub::Tabs, Sub::AppearanceBars, Sub::AppearanceSidebar, Sub::FilesView, Sub::FilesPreview, Sub::AppearanceHome]),
-    (Page::Advanced, &[Sub::FilesArchives, Sub::GeneralBackup, Sub::WindowsStartup, Sub::FilesCopy, Sub::FilesDelete, Sub::Performance, Sub::WindowsExplorer, Sub::Admin, Sub::WindowsDialogs, Sub::Diagnostics, Sub::Developer, Sub::Privacy]),
+    (Page::Advanced, &[Sub::FilesArchives, Sub::GeneralBackup, Sub::WindowsStartup, Sub::FilesCopy, Sub::FilesDelete, Sub::Performance, Sub::WindowsExplorer, Sub::WindowsDialogs, Sub::Diagnostics, Sub::Developer, Sub::Privacy]),
     (Page::Look, &[Sub::LookWindow, Sub::LookContent]),
     // (About's update rows went to System › Updates, its help rows to Help and tips: design 1.11 and 1.12, M21)
     (Page::About, &[Sub::About, Sub::Updates, Sub::GeneralStartup]),
@@ -7699,55 +7693,6 @@ mod input_tests {
     }
 }
 
-/// The USB drive's force-stop shortcut (design 1.9.2, M20): its switch heads an expander with the key under it. WHY here: it was the
-/// second shortcut row of HyperSearch's page, though it has nothing to do with search, and its page reset did not reach it.
-fn usb_hotkey_card(p: &Palette, s: &Settings, cx: &mut App) -> AnyElement {
-    let usb_capture = crate::usb_hotkey::CAPTURE_ACTION;
-    let usb_waiting = crate::keymap_editor::capturing(cx).as_deref() == Some(usb_capture);
-    let usb_shown: SharedString = if usb_waiting {
-        t!("Tuşlara basın…").into()
-    } else if s.usb_stop_hotkey_keys.trim().is_empty() {
-        t!("Kısayol seçin").into()
-    } else {
-        crate::keymap_editor::pretty(&s.usb_stop_hotkey_keys).into()
-    };
-    let usb_keys_desc = match crate::usb_hotkey::problem() {
-        Some(rf_win::hotkey::HotkeyError::Taken) if s.usb_stop_hotkey => t!("Bu kısayolu başka bir uygulama kullanıyor (ChatGPT, Gemini, PowerToys…): başka bir kısayol seçin"),
-        Some(rf_win::hotkey::HotkeyError::Invalid) if s.usb_stop_hotkey => t!("Bu kısayol kullanılamıyor: Ctrl, Alt, Shift ya da Win ile bir tuş seçin"),
-        _ => t!("Değiştirmek için tıklayıp yeni tuşlara basın"),
-    };
-    let usb_warn = s.usb_stop_hotkey && crate::usb_hotkey::problem().is_some();
-    let usb_pill = div()
-        .id("usb-keys")
-        .px_3()
-        .py_1()
-        .rounded(px(4.))
-        .border_1()
-        .border_color(if usb_warn { p.danger } else { p.border })
-        .text_sm()
-        .cursor_pointer()
-        .text_color(if usb_waiting { p.accent } else { p.text })
-        .hover(|d| d.bg(p.pressed))
-        .when(usb_waiting, |d| d.bg(p.selection))
-        .child(usb_shown)
-        .on_click(move |_, window, cx| {
-            crate::keymap_editor::start(usb_capture.to_string(), cx);
-            window.refresh();
-        })
-        .into_any_element();
-    toggle_expander(
-        "usb-stop-hotkey",
-        p,
-        L::Usb,
-        t!("USB sürücüyü zorla durdurma ya da yeniden bağlama kısayolu"),
-        Some(t!("Kısayol ilk çıkarılabilir USB sürücüsünü zorla durdurur; durdurulmuş bir sürücü varsa onu yeniden bağlar. Zorla durdurma yönetici yardımcısını ister")),
-        s.usb_stop_hotkey,
-        |s, v| s.usb_stop_hotkey = v,
-        || vec![Kid::of(sub(p, t!("USB sürücüsünü durdurma kısayolu"), Some(usb_keys_desc), usb_pill))],
-        cx,
-    )
-}
-
 /// A system-wide key that a rustyfiles process catches (design 1.0, "works only while rustyfiles runs"): beside Explorer with the
 /// Dock off, that is the window's own process, so with background mode off the row still works while a window is open. It stays
 /// live and says so, with a button that turns background mode on.
@@ -7761,7 +7706,7 @@ fn while_running(p: &Palette, id: &'static str, s: &Settings, row: AnyElement) -
 }
 
 /// Keyboard and mouse › Shortcuts in rustyfiles, and Shortcuts everywhere (design 1.9.1 and 1.9.2, M20). WHY two pages: the keys that
-/// work only in a rustyfiles window were one grid with the system-wide ones (Win+V, Win+., the USB key) beside it, and the
+/// work only in a rustyfiles window were one grid with the system-wide ones (Win+V, Win+.) beside it, and the
 /// system-wide ones were on three pages (General, HyperSearch, the add-ons); people could not see all their shortcuts in one place.
 pub(crate) fn shortcut_card(p: &Palette, cx: &mut App) -> AnyElement {
     let capturing = crate::keymap_editor::capturing(cx);
@@ -7897,7 +7842,6 @@ fn actions(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
         cx,
     );
     v.push(while_running(p, "emoji-panel-background", s, emoji));
-    v.push(usb_hotkey_card(p, s, cx));
     v.extend(crate::snip::settings_cards(p, s));
     v.extend(shell_keys_left(p, s));
     v
@@ -9181,35 +9125,6 @@ fn advanced(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
     // (Explorer's own icon on the taskbar starts Explorer itself, which the switches above may not catch: issue 4618)
     #[cfg(windows)]
     out.push(crate::taskbar_pin::row(p, cx));
-    // The one switch for the jobs that need administrator rights (off by default; crate::admin_helper): Windows asks once when it is
-    // turned on, and again when it is turned off (the helper and its task are removed then). Shown once a feature uses it
-    // (`admin_helper::OFFERED`), or in a debug build, or when it is on already.
-    part_at(out.len(), Sub::Admin);
-    if crate::admin_helper::OFFERED || cfg!(debug_assertions) || crate::admin_helper::ON.load(std::sync::atomic::Ordering::Relaxed) {
-        let on = crate::admin_helper::ON.load(std::sync::atomic::Ordering::Relaxed);
-        let busy = crate::admin_helper::busy();
-        let mut row = div().child(card(
-            p,
-            L::ShieldCheck,
-            t!("Yönetici izni gereken özellikler"),
-            Some(t!("Açınca Windows bir kez yönetici izni sorar; ondan sonra yönetici izni gereken özellikler sormadan çalışır. Kapalıyken rustyfiles hiçbir zaman yönetici izni istemez. Kapatınca yapılan her şey geri alınır.")),
-            switch("admin-helper", p, on, move |window, cx| {
-                if !crate::admin_helper::busy() {
-                    crate::admin_helper::toggle(!on, cx);
-                }
-                window.refresh();
-            }),
-        ));
-        // what the switch does today (one line more for each feature that starts using the helper)
-        row = row.child(
-            div().pl(px(56.)).pr_4().pb_2().text_xs().text_color(p.text_tertiary).child(t!("Şu an: sabit disklerde (HDD) Disk kullanımı, sürücünün dosya tablosunu okuyarak klasörleri tek tek gezmekten çok daha hızlı taranır.")),
-        );
-        let note = if busy { Some(t!("Windows'un izin penceresi bekleniyor…").into()) } else { crate::admin_helper::note() };
-        if let Some(n) = note {
-            row = row.child(div().pl(px(56.)).pr_4().pb_3().text_xs().text_color(p.text_tertiary).child(n));
-        }
-        out.push(row.into_any_element());
-    }
     // Windows Winlogon Shell replacement is removed in Kimpor's Files: Kimpor's Dock owns the shell.
     part_at(out.len(), Sub::FilesArchives);
     out.push(archives);
