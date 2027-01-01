@@ -12301,7 +12301,7 @@ impl FolderView {
                 .group("col-cell")
                 .relative()
                 .h_full()
-                .when(explorer_hdr, |d| d.pl(px(8.)).pr_2().pt(px(2.)).gap_1())
+                .when(explorer_hdr, |d| d.pl(px(5.6)).pr(px(4.)).pt(px(0.8)).gap_1())
                 .when(!explorer_hdr, |d| d.px_2().gap_2())
                 .items_center()
                 // Square, so the hover fills the cell to its edges.
@@ -12317,8 +12317,8 @@ impl FolderView {
                     d.child(
                         div()
                             .absolute()
-                            .top(px(1.))
-                            .left_0()
+                            .top(px(-1.))
+                            .left(px(16.))
                             .right_0()
                             .flex()
                             .justify_center()
@@ -12347,7 +12347,7 @@ impl FolderView {
         };
         h_flex()
             .group("col-hdr")
-            .h(if finder { rf_ui::tokens::finder::FILE_ROW } else { px(if explorer_hdr { 28. } else { 30. }) })
+            .h(if finder { rf_ui::tokens::finder::FILE_ROW } else { px(if explorer_hdr { 27. } else { 30. }) })
             .pl(px(if finder { 20. + 10. } else { 10. }))
             .pr(px(if finder { 20. + 10. } else { 10. } + self.gutter()))
             .overflow_hidden()
@@ -12382,7 +12382,7 @@ impl FolderView {
             .child(
                 col("h-name", t!("Ad"), SortKey::Name, self.name_fixed(cx).map(px), false, cx)
                     .when(self.name_fixed(cx).is_none(), |d| d.min_w(px(180.)))
-                    .when(cx.global::<crate::settings::Settings>().windows_file_explorer_theme, |d| d.pl(px(21.)))
+                    .when(cx.global::<crate::settings::Settings>().windows_file_explorer_theme, |d| d.pl(px(22.)))
                     .when(finder, |d| d.pl(px(20. + 9.)))
                     .relative()
                     .when(filters, |d| d.child(self.column_filter_button(ColFilterKind::Name, p, cx)))
@@ -13166,7 +13166,7 @@ impl FolderView {
                             Some(w) => d.w(px(w)).flex_shrink_0(),
                             None => d.flex_1().min_w(px(180.)),
                         })
-                        .when(cx.global::<crate::settings::Settings>().windows_file_explorer_theme, |d| d.pl(px(11.)).pr_2().gap_1p5())
+                        .when(cx.global::<crate::settings::Settings>().windows_file_explorer_theme, |d| d.pl(px(8.6)).pr_2().gap_1p5())
                         .when(!cx.global::<crate::settings::Settings>().windows_file_explorer_theme && !finder, |d| d.px_2().gap_2())
                         .when(finder, |d| d.pr_2().gap(px(9.)))
                         .items_center()
@@ -13239,12 +13239,13 @@ impl FolderView {
                         let cell = h_flex().w(px(cw[AGE_COL])).flex_shrink_0().px_2().items_center().justify_center().overflow_hidden().children(badge);
                         (ColKey::ModifiedAge, cell.into_any_element())
                     }));
+                    let explorer_cell = !finder && crate::settings::windows_file_explorer_theme();
                     cells.extend(show_date.then(|| (ColKey::Modified, {
                     div()
-                        .when(!finder && crate::settings::windows_file_explorer_theme(), |d| d.font_features(gpui::FontFeatures::new([(gpui::FontFeatureTag::expect_valid(*b"tnum"), 1)])))
+                        .when(explorer_cell, |d| d.font_features(gpui::FontFeatures::new([(gpui::FontFeatureTag::expect_valid(*b"tnum"), 1)])).pl(px(5.6)).pr(px(2.)))
+                        .when(!explorer_cell, |d| d.px_2())
                         .w(px(cw[0]))
                         .flex_shrink_0()
-                        .px_2()
                         .flex()
                         .text_color(row_sec)
                         .whitespace_nowrap()
@@ -13255,10 +13256,10 @@ impl FolderView {
                     })));
                     cells.extend(show_created.then(|| (ColKey::Created, {
                     div()
-                        .when(!finder && crate::settings::windows_file_explorer_theme(), |d| d.font_features(gpui::FontFeatures::new([(gpui::FontFeatureTag::expect_valid(*b"tnum"), 1)])))
+                        .when(explorer_cell, |d| d.font_features(gpui::FontFeatures::new([(gpui::FontFeatureTag::expect_valid(*b"tnum"), 1)])).pl(px(5.6)).pr(px(2.)))
+                        .when(!explorer_cell, |d| d.px_2())
                         .w(px(cw[1]))
                         .flex_shrink_0()
-                        .px_2()
                         .flex()
                         .text_color(row_sec)
                         .whitespace_nowrap()
@@ -13269,9 +13270,10 @@ impl FolderView {
                     })));
                     cells.extend(show_type.then(|| (ColKey::Kind,
                     div()
+                        .when(explorer_cell, |d| d.pl(px(5.6)).pr(px(2.)))
+                        .when(!explorer_cell, |d| d.px_2())
                         .w(type_w)
                         .flex_shrink_0()
-                        .px_2()
                         .flex()
                         .text_color(row_sec)
                         .whitespace_nowrap()
@@ -13284,7 +13286,10 @@ impl FolderView {
                         .into_any_element(),
                     )));
                     if show_size {
-                    let cell = div().when(!finder && crate::settings::windows_file_explorer_theme(), |d| d.font_features(gpui::FontFeatures::new([(gpui::FontFeatureTag::expect_valid(*b"tnum"), 1)]))).w(px(cw[3])).flex_shrink_0().px_2().flex().justify_end().whitespace_nowrap().overflow_hidden();
+                    let cell = div()
+                        .when(explorer_cell, |d| d.font_features(gpui::FontFeatures::new([(gpui::FontFeatureTag::expect_valid(*b"tnum"), 1)])).pl(px(5.6)).pr(px(8.)))
+                        .when(!explorer_cell, |d| d.px_2())
+                        .w(px(cw[3])).flex_shrink_0().flex().justify_end().whitespace_nowrap().overflow_hidden();
                     let explorer_empty = !finder && crate::settings::windows_file_explorer_theme();
                     let cell = match calc_link {
                         // Finder look: show "--" for unmeasured folders; "Calculate size" stays in the context menu.
