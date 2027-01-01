@@ -285,10 +285,9 @@ fn lookup_app_name(aumid: &str) -> String {
     if found.is_empty() {
         let p = std::path::Path::new(aumid.trim());
         if p.is_file()
-            && let Some(info) = crate::pe::info(p)
-            && !info.description.trim().is_empty()
+            && let Some(desc) = crate::pe::info(p).and_then(|info| info.description).filter(|s| !s.trim().is_empty())
         {
-            found = info.description;
+            found = desc;
         }
     }
     if let Ok(mut guard) = cache.lock() {
