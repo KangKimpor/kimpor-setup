@@ -490,7 +490,6 @@ fn run_once(
     let dock_exe: PathBuf = crate::kimpor_dock::dock_executable(&files_exe)
         .map_err(|e| format!("dock_executable: {e}"))?;
 
-    let job = create_kill_on_close_job()?;
     let test_env = dock_profile_env(crate::is_test_profile(), files_config_dir().as_deref(), std::process::id())?;
     let mut cmd = Command::new(&dock_exe);
     cmd.arg("--managed")
@@ -509,9 +508,16 @@ fn run_once(
 
     let mut child = cmd.spawn().map_err(|e| format!("spawn {}: {e}", dock_exe.display()))?;
     let child_pid = child.id();
-    if let Err(e) = assign_to_job(&job, &child) {
-        log::warn!("managed dock: could not assign child to kill-on-close job: {e}");
-    }
+    // Use rf_win::helper::private_job (KILL_ON_JOB_CLOSE | SILENT_BREAKAWAY_OK) so programs
+    // launched from the Dock survive when the Dock ends, and fail start if assignment fails.
+    let job = match rf_win::helper::private_job(&child) {
+        Ok(j) => j,
+        Err(e) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(format!("could not assign managed Dock to job object: {e}"));
+        }
+    };
 
     // Accept the single client on each pipe.
     let h2d_file = accept_single_client(h2d, child_pid, stop)?;
@@ -643,48 +649,7 @@ fn wait_or_kill(child: &mut Child, limit: Duration) {
     let _ = child.wait();
 }
 
-// ---------------------------------------------------------------- Win32 pipe & job object
-
-struct JobHandle(windows::Win32::Foundation::HANDLE);
-impl Drop for JobHandle {
-    fn drop(&mut self) {
-        unsafe {
-            let _ = windows::Win32::Foundation::CloseHandle(self.0);
-        }
-    }
-}
-
-fn create_kill_on_close_job() -> Result<JobHandle, String> {
-    use windows::Win32::System::JobObjects::{
-        CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
-        JobObjectExtendedLimitInformation, SetInformationJobObject,
-    };
-    unsafe {
-        let job = CreateJobObjectW(None, None).map_err(|e| format!("CreateJobObjectW: {e}"))?;
-        let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
-        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-        SetInformationJobObject(
-            job,
-            JobObjectExtendedLimitInformation,
-            (&info as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
-            size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
-        )
-        .map_err(|e| {
-            let _ = windows::Win32::Foundation::CloseHandle(job);
-            format!("SetInformationJobObject: {e}")
-        })?;
-        Ok(JobHandle(job))
-    }
-}
-
-fn assign_to_job(job: &JobHandle, child: &Child) -> Result<(), String> {
-    use windows::Win32::Foundation::HANDLE;
-    use windows::Win32::System::JobObjects::AssignProcessToJobObject;
-    unsafe {
-        AssignProcessToJobObject(job.0, HANDLE(child.as_raw_handle()))
-            .map_err(|e| format!("AssignProcessToJobObject: {e}"))
-    }
-}
+// ---------------------------------------------------------------- Win32 pipe helpers
 
 fn create_private_pipe(name: &str, outbound: bool) -> Result<OwnedHandle, String> {
     use windows::Win32::Foundation::{HANDLE, HLOCAL, LocalFree};

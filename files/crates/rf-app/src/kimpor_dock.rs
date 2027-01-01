@@ -19,9 +19,17 @@ use crate::settings::{DockLook, Settings};
 use crate::t;
 
 const DOCK_EXE: &str = "kimpors-dock.exe";
+#[cfg(kimpor_dock_embedded)]
 const DOCK_BYTES: &[u8] = include_bytes!(env!("KIMPOR_DOCK_BINARY"));
+#[cfg(not(kimpor_dock_embedded))]
+const DOCK_BYTES: &[u8] = &[];
 const WAIT_LIMIT: Duration = Duration::from_secs(15);
 const POLL_INTERVAL: Duration = Duration::from_millis(50);
+
+/// True when the macOS Dock binary is embedded or sitting beside the Files executable.
+pub(crate) fn dock_available(files_exe: &Path) -> bool {
+    !DOCK_BYTES.is_empty() || files_exe.with_file_name(DOCK_EXE).is_file()
+}
 
 /// What the Dock is to be from now on, and who hears whether it worked.
 struct Job {
@@ -238,6 +246,12 @@ fn stop() -> Result<()> {
 
 pub(crate) fn dock_executable(files_exe: &Path) -> Result<PathBuf> {
     let installed = files_exe.with_file_name(DOCK_EXE);
+    if DOCK_BYTES.is_empty() {
+        if installed.is_file() {
+            return Ok(installed);
+        }
+        bail!("Kimpor's Dock is not included in this build");
+    }
     if fs::read(&installed).is_ok_and(|bytes| bytes == DOCK_BYTES) {
         return Ok(installed);
     }
