@@ -32,6 +32,7 @@ pub mod tbctl;
 pub mod tbfakes;
 pub mod tbmodel;
 pub mod tbwork;
+pub mod vdesk_journal;
 pub mod win;
 pub mod winro;
 
