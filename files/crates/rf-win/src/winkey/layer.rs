@@ -260,8 +260,9 @@ impl KeyLayer {
             if !self.win.any_down() {
                 self.combo_masked = false;
             }
-        } else if (win_key || self.shared.win_e_on() || self.shared.emoji_on() || self.shared.history_on()) && !stale && !self.shared.remote_in_front() {
-            let shell_combos = win_key && self.shared.combos_on();
+        } else if (win_key || self.shared.combos_on() || self.shared.win_e_on() || self.shared.emoji_on() || self.shared.history_on()) && !stale && !self.shared.remote_in_front() {
+            // Explorer's chords work whenever Files is the shell, even if the Start-key option is off (#9).
+            let shell_combos = self.shared.combos_on();
             // A permission for one key must never enable the other, Win+Tab or Win+Space.
             use crate::shellhost::input_panel::View;
             let own_panel = match k.vk {
@@ -296,28 +297,30 @@ impl KeyLayer {
                 && let Some(c) = WinMachine::ctrl_desktop_combo(k.vk)
             {
                 let _ = self.win.feed_ex(k.vk, true, false, true, false, true);
-                if !self.combo_masked {
-                    self.combo_masked = true;
-                    self.send_mask(log_only);
+                if self.shared.try_post(Posted::WinCombo(c)) {
+                    if !self.combo_masked {
+                        self.combo_masked = true;
+                        self.send_mask(log_only);
+                    }
+                    if let Some(slot) = combo_slot(k.vk) {
+                        self.combo_down[slot] = true;
+                    }
+                    taken = true;
                 }
-                if let Some(slot) = combo_slot(k.vk) {
-                    self.combo_down[slot] = true;
-                }
-                self.shared.post(Posted::WinCombo(c));
-                taken = true;
             } else if shell_combos && k.down && !k.injected() && self.win.one_down() && shift_only
                 && let Some(c) = WinMachine::shift_shell_combo(k.vk)
             {
                 let _ = self.win.feed_ex(k.vk, true, false, true, true, true);
-                if !self.combo_masked {
-                    self.combo_masked = true;
-                    self.send_mask(log_only);
+                if self.shared.try_post(Posted::WinCombo(c)) {
+                    if !self.combo_masked {
+                        self.combo_masked = true;
+                        self.send_mask(log_only);
+                    }
+                    if let Some(slot) = combo_slot(k.vk) {
+                        self.combo_down[slot] = true;
+                    }
+                    taken = true;
                 }
-                if let Some(slot) = combo_slot(k.vk) {
-                    self.combo_down[slot] = true;
-                }
-                self.shared.post(Posted::WinCombo(c));
-                taken = true;
             } else {
                 match self.win.feed_ex(k.vk, k.down, k.injected(), modifier_held, shift_only, panel_key) {
                     WinOutcome::Tap if win_key => {
@@ -335,10 +338,16 @@ impl KeyLayer {
                             || (c == super::machine::Combo::Search && win_key && self.shared.search_on())
                             || (win_key && self.shared.panel_on(c)) =>
                     {
-                        // A failed post must leave both halves of the shortcut to Windows.
-                        let panel = matches!(c, super::machine::Combo::InputPanel(_));
-                        if panel && !self.shared.try_post_with_mask(Posted::WinCombo(c), !self.combo_masked) {
-                            self.shared.revoke_emoji(self.shared.emoji_session());
+                        // Swallow a chord only if its action actually entered the queue (#12).
+                        let queued = if panel {
+                            self.shared.try_post_with_mask(Posted::WinCombo(c), !self.combo_masked)
+                        } else {
+                            self.shared.try_post(Posted::WinCombo(c))
+                        };
+                        if !queued {
+                            if panel {
+                                self.shared.revoke_emoji(self.shared.emoji_session());
+                            }
                             return false;
                         }
                         // one mask for the hold: the system will see the Windows key go down and up with nothing between
@@ -348,9 +357,6 @@ impl KeyLayer {
                         }
                         if let Some(slot) = combo_slot(k.vk) {
                             self.combo_down[slot] = true;
-                        }
-                        if !panel {
-                            self.shared.post(Posted::WinCombo(c));
                         }
                         taken = true;
                     }
@@ -541,12 +547,13 @@ impl KeyLayer {
             return Some(!log_only);
         }
         let alt = k.flags & LLKHF_ALTDOWN != 0;
-        let shell_combos = self.shared.win_on() && self.shared.combos_on();
-        if stale || self.shared.remote_in_front() || !shell_combos || !k.mods.ctrl() || k.mods.shift() || alt || self.win.any_down() {
+        if stale || self.shared.remote_in_front() || !self.shared.combos_on() || !k.mods.ctrl() || k.mods.shift() || alt || self.win.any_down() {
+            return None;
+        }
+        if !self.shared.try_post(Posted::StartTap) {
             return None;
         }
         self.ctrl_esc_down = true;
-        self.shared.post(Posted::StartTap);
         Some(!log_only)
     }
 
@@ -569,10 +576,9 @@ impl KeyLayer {
             return Some(!log_only);
         }
         let alt = k.flags & LLKHF_ALTDOWN != 0;
-        let shell_combos = self.shared.win_on() && self.shared.combos_on();
         if stale
             || self.shared.remote_in_front()
-            || !shell_combos
+            || !self.shared.combos_on()
             || self.shared.snip_left()
             || k.mods.ctrl()
             || k.mods.shift()
@@ -581,8 +587,10 @@ impl KeyLayer {
         {
             return None;
         }
+        if !self.shared.try_post(Posted::WinCombo(super::machine::Combo::Snip)) {
+            return None;
+        }
         self.print_screen_down = true;
-        self.shared.post(Posted::WinCombo(super::machine::Combo::Snip));
         Some(!log_only)
     }
 
@@ -2909,5 +2917,28 @@ mod tests {
             r.win_up(VK_LWIN);
             assert_eq!(r.posted(), vec![Posted::WinCombo(expected)]);
         }
+    }
+
+    #[test]
+    fn shell_combos_work_even_when_win_tap_is_off_and_pass_when_queue_is_full() {
+        // #9: Explorer's chords fire whenever combos_on is true, even if win_on is false.
+        let mut r = rig_with(false, false, false);
+        r.shared.set_combos(true);
+        r.win_down(VK_LWIN);
+        assert!(r.feed.push_raw(VK_LEFT, 0x4B, 0, true), "Win+Left swallowed with win_on=false");
+        assert!(r.feed.push_raw(VK_LEFT, 0x4B, 0, false));
+        r.win_up(VK_LWIN);
+        assert_eq!(r.posted(), vec![Posted::WinCombo(crate::winkey::Combo::SnapLeft)]);
+
+        // #12: When the queue is full, Ctrl+Esc and Print Screen must NOT be swallowed.
+        let mut full = rig();
+        full.shared.set_combos(true);
+        for _ in 0..crate::winkey::queue::CAPACITY {
+            full.shared.post(Posted::StartTap);
+        }
+        assert!(!full.feed.push_raw(VK_SNAPSHOT, 0x37, 0, true), "full queue must not swallow Print Screen");
+        full.feed.push_raw(VK_LCONTROL, 0x1D, 0, true);
+        assert!(!full.feed.push_raw(VK_ESCAPE, 0x01, 0, true), "full queue must not swallow Ctrl+Esc");
+        full.feed.push_raw(VK_LCONTROL, 0x1D, 0, false);
     }
 }
