@@ -137,9 +137,15 @@ pub trait Actions {
     fn open_windows_settings(&mut self);
     /// Win+X: the Start button's menu of system tools, which only Explorer opens for that key. False when there is no Dock to open it.
     fn open_system_menu(&mut self) -> bool;
-    /// Win+Tab with no Explorer: our window switcher, open until a window is chosen (Explorer's Task View is not there). False when
+    /// Win+Tab with no Explorer: our Task View (Explorer's Task View is not there). False when
     /// it could not be opened.
     fn open_task_view(&mut self) -> bool;
+    /// Win+Ctrl+D with no Explorer: create a new virtual desktop and switch to it.
+    fn new_desktop(&mut self) {}
+    /// Win+Ctrl+F4 with no Explorer: close the current virtual desktop.
+    fn close_desktop(&mut self) {}
+    /// Win+Ctrl+Left / Right with no Explorer: switch virtual desktop (`-1` or `+1`).
+    fn switch_desktop(&mut self, _delta: i32) {}
     /// Win+Shift+S: our screen snip.
     fn start_snip(&mut self);
     /// Win+. or Win+V: open our panel if enabled, otherwise the corresponding Windows view.
@@ -263,11 +269,43 @@ pub fn handle(p: Posted, log_only: bool, shared: &Shared, a: &mut dyn Actions) {
         }
         Posted::WinCombo(Combo::TaskView) => {
             if log_only {
-                a.log("win+tab: would open the window switcher (log only)");
+                a.log("win+tab: would toggle Task View (log only)");
             } else if a.open_task_view() {
-                a.log("win+tab: the window switcher");
+                a.log("win+tab: Task View");
             } else {
-                a.log("win+tab: the window switcher could not be opened");
+                a.log("win+tab: Task View could not be opened");
+            }
+        }
+        Posted::WinCombo(Combo::NewDesktop) => {
+            if log_only {
+                a.log("win+ctrl+d: would create a new desktop (log only)");
+            } else {
+                a.new_desktop();
+                a.log("win+ctrl+d: new desktop");
+            }
+        }
+        Posted::WinCombo(Combo::CloseDesktop) => {
+            if log_only {
+                a.log("win+ctrl+f4: would close the current desktop (log only)");
+            } else {
+                a.close_desktop();
+                a.log("win+ctrl+f4: close desktop");
+            }
+        }
+        Posted::WinCombo(Combo::PrevDesktop) => {
+            if log_only {
+                a.log("win+ctrl+left: would switch to the previous desktop (log only)");
+            } else {
+                a.switch_desktop(-1);
+                a.log("win+ctrl+left: previous desktop");
+            }
+        }
+        Posted::WinCombo(Combo::NextDesktop) => {
+            if log_only {
+                a.log("win+ctrl+right: would switch to the next desktop (log only)");
+            } else {
+                a.switch_desktop(1);
+                a.log("win+ctrl+right: next desktop");
             }
         }
         Posted::WinCombo(Combo::Search) => {
@@ -455,7 +493,19 @@ impl Actions for GpuiActions<'_> {
     }
 
     fn open_task_view(&mut self) -> bool {
-        crate::shell::switcher::open_task_view(self.cx)
+        crate::shell::task_view::toggle(self.cx)
+    }
+
+    fn new_desktop(&mut self) {
+        let _ = rf_win::vdesk::new_desktop_and_switch();
+    }
+
+    fn close_desktop(&mut self) {
+        let _ = rf_win::vdesk::close_current_desktop();
+    }
+
+    fn switch_desktop(&mut self, delta: i32) {
+        let _ = rf_win::vdesk::switch_dir(delta);
     }
 
     fn open_windows_settings(&mut self) {

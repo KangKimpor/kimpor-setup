@@ -58,6 +58,14 @@ pub enum Combo {
     /// Win+Tab: Explorer's Task View, which nothing answers with no Explorer (issue 2731): our window switcher, opened to stay. Taken
     /// only while no Explorer is the shell.
     TaskView,
+    /// Win+Ctrl+D: create a new virtual desktop and switch to it (only while no Explorer is the shell).
+    NewDesktop,
+    /// Win+Ctrl+F4: close the current virtual desktop (only while no Explorer is the shell).
+    CloseDesktop,
+    /// Win+Ctrl+Left: switch to the previous virtual desktop (only while no Explorer is the shell).
+    PrevDesktop,
+    /// Win+Ctrl+Right: switch to the next virtual desktop (only while no Explorer is the shell).
+    NextDesktop,
 }
 
 pub const VK_E: u32 = 0x45;
@@ -73,6 +81,9 @@ pub const VK_Q: u32 = 0x51;
 pub const VK_A: u32 = 0x41;
 pub const VK_N: u32 = 0x4E;
 pub const VK_TAB: u32 = 0x09;
+pub const VK_LEFT: u32 = 0x25;
+pub const VK_RIGHT: u32 = 0x27;
+pub const VK_F4: u32 = 0x73;
 pub const VK_SHIFT: u32 = 0x10;
 pub const VK_LSHIFT: u32 = 0xA0;
 pub const VK_RSHIFT: u32 = 0xA1;
@@ -175,6 +186,21 @@ impl WinMachine {
 
     pub const fn any_down(&self) -> bool {
         self.left || self.right
+    }
+
+    pub const fn one_down(&self) -> bool {
+        self.left != self.right
+    }
+
+    /// The virtual-desktop chord for `Win+Ctrl+<vk>` (only while one Windows key is held with Ctrl alone).
+    pub const fn ctrl_desktop_combo(vk: u32) -> Option<Combo> {
+        match vk {
+            VK_D => Some(Combo::NewDesktop),
+            VK_F4 => Some(Combo::CloseDesktop),
+            VK_LEFT => Some(Combo::PrevDesktop),
+            VK_RIGHT => Some(Combo::NextDesktop),
+            _ => None,
+        }
     }
 
     /// One key event. `injected`: a program sent it. `modifier_held`: Shift, Ctrl or Alt was down at this event (only looked at on a

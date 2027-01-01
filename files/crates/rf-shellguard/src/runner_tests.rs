@@ -11,7 +11,7 @@ use crate::statefile::{ShellStateFile, WorkAreaRec};
 use crate::sys::{HostLaunch, PidWait, StateStore, Sys, Wait};
 
 fn cfg(panic: bool) -> RunConfig {
-    RunConfig { launch: HostLaunch { exe: PathBuf::from("C:\\app\\kimporfiles.exe"), args: vec!["--shell".into()], ready_event: "Local\\ready".into() }, panic }
+    RunConfig { launch: HostLaunch { exe: PathBuf::from("C:\\app\\kimporfiles.exe"), args: vec!["--shell".into()], ready_event: "Local\\ready".into() }, panic, hidden_windows_in: None }
 }
 
 /// A world whose state file already knows this build, so the self-test does not run.
@@ -706,4 +706,43 @@ fn the_shell_from_before_ours_comes_back_with_the_fall_back() {
     // ... and the user is told why once
     assert_eq!(w.store.file.take_untold_fallback(), Some(Reason::Panic));
     assert_eq!(w.store.file.take_untold_fallback(), None);
+}
+
+/// The list of the windows a host had hidden for its virtual desktops is looked after before a host starts and, when the guard goes
+/// back to Explorer, before Explorer starts (the window in this list does not exist, so that means that it leaves the list).
+#[test]
+fn the_windows_a_dead_host_had_hidden_are_looked_after() {
+    use crate::vdesk_journal::{HiddenEntry, Journal, load_hidden, path_in};
+    let dir = std::env::temp_dir().join(format!("rf-sg-runner-vdesk-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = path_in(&dir);
+    let hide = || {
+        let mut j = Journal::default();
+        j.record_hidden(HiddenEntry { hwnd: 0x7fff_fff1, pid: 1, start: 1, session_id: 1, class: "Gone".into(), marker: 7, minimized: false, topmost: false, depth: 0 });
+        j.save(&path).unwrap();
+    };
+    hide();
+    let mut w = world();
+    w.procs.waits.extend([ready(101), (1000, Wait::Extra)]);
+    w.hotkey.pressed.push_back(true);
+    w.procs.explorer_up.extend([false, true]);
+    let mut lines = Vec::new();
+    {
+        let mut log = |s: &str| {
+            // the running host hides another window
+            if s.starts_with("event: HostStarted") {
+                assert!(load_hidden(&path).is_empty(), "looked after before the host started");
+                hide();
+            }
+            lines.push(s.to_string());
+        };
+        let mut sys = w.sys();
+        run_guard(&mut sys, &RunConfig { hidden_windows_in: Some(dir.clone()), ..cfg(false) }, &mut log);
+    }
+    let found: Vec<usize> = lines.iter().enumerate().filter(|(_, l)| l.starts_with("vdesk: recovered 0 window(s), forgot 1")).map(|(i, _)| i).collect();
+    assert_eq!(found.len(), 2, "{lines:?}");
+    let explorer = lines.iter().position(|l| l.starts_with("action:") && l.to_lowercase().contains("start explorer")).unwrap_or_else(|| panic!("{lines:?}"));
+    assert!(found[1] < explorer, "before Explorer starts: {lines:?}");
+    assert!(load_hidden(&path).is_empty());
+    let _ = std::fs::remove_dir_all(&dir);
 }

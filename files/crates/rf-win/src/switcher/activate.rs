@@ -82,6 +82,7 @@ fn in_front(ops: &mut dyn ActivateOps, hwnd: isize) -> bool {
 
 /// Brings `hwnd` to the front.
 pub fn activate(ops: &mut dyn ActivateOps, hwnd: isize) -> Outcome {
+    let _ = crate::vdesk::switch_to_window(hwnd);
     if !ops.exists(hwnd) {
         return Outcome::Gone;
     }

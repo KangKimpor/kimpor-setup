@@ -8,6 +8,7 @@ use gpui::{App, Window};
 
 use crate::i18n::tx;
 use crate::prompt::{self, Kind};
+use crate::t;
 
 /// Where the guard is, unpacked at the first question. `None`: this build came without one, and the switch is not offered.
 pub(crate) fn path() -> Option<&'static Path> {
@@ -44,7 +45,7 @@ impl Status {
 }
 
 fn title() -> &'static str {
-    tx("Windows Gezgini'nin yerini al", "Replace Windows Explorer")
+    t!("Windows Gezgini'nin yerini al")
 }
 
 fn turn_on() -> Result<(), String> {
