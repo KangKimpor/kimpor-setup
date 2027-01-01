@@ -89,6 +89,7 @@ pub struct Scrollbar {
     mode: ScrollbarMode,
     viewport: Viewport,
     classic: Option<&'static scroll::Classic>,
+    explorer_thin: bool,
 }
 
 impl Scrollbar {
@@ -97,7 +98,7 @@ impl Scrollbar {
     }
 
     fn on(id: ElementId, handle: Handle, mode: ScrollbarMode) -> Self {
-        Self { id, handle, axis: Axis::Vertical, mode, viewport: Viewport::Handle, classic: None }
+        Self { id, handle, axis: Axis::Vertical, mode, viewport: Viewport::Handle, classic: None, explorer_thin: false }
     }
 
     pub fn horizontal(id: impl Into<ElementId>, handle: &ScrollHandle, mode: ScrollbarMode) -> Self {
@@ -121,6 +122,13 @@ impl Scrollbar {
 
     pub fn classic(mut self, colors: &'static scroll::Classic) -> Self {
         self.classic = Some(colors);
+        self
+    }
+
+    /// Windows 11 Explorer navigation pane scrollbar: 3 px wide, light grey, inset from the edge,
+    /// widening on hover/drag.
+    pub fn explorer_thin(mut self) -> Self {
+        self.explorer_thin = true;
         self
     }
 
@@ -207,7 +215,7 @@ impl Element for Scrollbar {
         })?;
         let bounds = self.handle.bounds();
         let track = self.track(bounds, layout);
-        let inset = if self.classic.is_some() { scroll::CLASSIC_INSET } else { scroll::INSET };
+        let inset = if self.classic.is_some() { scroll::CLASSIC_INSET } else if self.explorer_thin { px(16.) } else { scroll::INSET };
         let Some(thumb) = Thumb::new(track, self.axis, bounds.size.along(self.axis), extent, offset, inset) else {
             // A resize can remove the track before the pointer is released.
             state.release(&self.handle);
@@ -373,13 +381,23 @@ impl State {
             self.wake_at_idle(end, window, cx);
         }
         if alpha > 0. {
-            let available = hit.bounds.size.along(thumb.axis.invert()) - scroll::INSET;
-            let width = (scroll::THUMB + (scroll::ACTIVE - scroll::THUMB) * expansion).min(available);
-            let bounds = thumb.bounds(hit.bounds, width, bar.classic.is_some());
+            let right_inset = if bar.explorer_thin { px(8.8) } else { scroll::INSET };
+            let rest_w = if bar.explorer_thin { px(2.4) } else { scroll::THUMB };
+            let available = hit.bounds.size.along(thumb.axis.invert()) - right_inset.min(px(4.));
+            let width = (rest_w + (scroll::ACTIVE - rest_w) * expansion).min(available);
+            let mut bounds = thumb.bounds(hit.bounds, width, bar.classic.is_some());
+            if bar.explorer_thin && thumb.axis == Axis::Vertical {
+                bounds.origin.x = hit.bounds.right() - right_inset - width;
+            }
             let ink = if let Some(colors) = bar.classic {
                 let mut ink = colors.thumb;
                 ink.a += (colors.active.a - ink.a) * expansion;
                 ink
+            } else if bar.explorer_thin {
+                let base = gpui::rgb(0x959595);
+                let mut c = Hsla::from(base);
+                c.a = 0.72 + 0.28 * expansion;
+                c
             } else {
                 theme.text_secondary.opacity(scroll::REST_OPACITY + (1. - scroll::REST_OPACITY) * expansion)
             };

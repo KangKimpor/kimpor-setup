@@ -12055,7 +12055,7 @@ impl Workspace {
                     // to scroll, a thumb drawn on an empty track; issue 419: outside the Windows look the sidebar had none at all)
                     .when(sidebar_scrollable && !classic_bar, |d| {
                         let mode = if explorer_look { ScrollbarMode::Always } else { crate::folder_view::scrollbar_mode() };
-                        d.child(Scrollbar::vertical(bar_id, &sidebar_scroll, mode).in_layout())
+                        d.child(if explorer_look { Scrollbar::vertical(bar_id, &sidebar_scroll, mode).in_layout().explorer_thin() } else { Scrollbar::vertical(bar_id, &sidebar_scroll, mode).in_layout() })
                     })
                     .when(classic_bar, |d| d.child(
                         div()
