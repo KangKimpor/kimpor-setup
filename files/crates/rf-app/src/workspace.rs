@@ -9028,7 +9028,6 @@ impl Workspace {
         cx: &mut Context<Self>,
         f: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
     ) -> AnyElement {
-        #[cfg(target_os = "windows")]
         let explorer_nav = cx.global::<crate::settings::Settings>().windows_file_explorer_theme;
         #[cfg(target_os = "windows")]
         let windows_nav_icon = explorer_nav
@@ -9063,6 +9062,10 @@ impl Workspace {
     fn render_toolbar(&mut self, available_width: f32, finder_mode: bool, sidebar_visible: bool, show_commands: bool, p: &Palette, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let popups_open = self.popups_open(cx);
         let explorer_look = cx.global::<crate::settings::Settings>().windows_file_explorer_theme;
+        let ops_visible = {
+            let ops = self.ops.read(cx);
+            ops.open || ops.running() > 0 || ops.needs_attention()
+        };
         let has_settings_button = cx.global::<crate::settings::Settings>().toolbar_extra.iter().any(|k| k == "settings");
         let chrome = toolbar_chrome(available_width, explorer_look, has_settings_button);
         let tab = self.active_tab().read(cx);
@@ -9337,7 +9340,7 @@ impl Workspace {
                     .child(omnibar)
                     .children(search_box),
             )
-            .when(!explorer_look, |d| d.child(crate::status_center::render_button(&self.ops, p, cx)))
+            .when(!explorer_look || ops_visible, |d| d.child(crate::status_center::render_button(&self.ops, p, cx)))
             // Settings as a button of its own (in place of the sidebar's row, when asked for): beside the Status Center, in the row
             // that every page has. On the command bar it was gone wherever the bar is not drawn (Home, the Recycle Bin, Settings
             // itself) and with the bar switched off, and the sidebar's row was gone too (issue 399).
