@@ -11753,6 +11753,9 @@ impl Workspace {
         }
         let hidden = cx.global::<crate::settings::Settings>().sidebar_hidden.clone();
         let shown = |k: &str| !hidden.iter().any(|h| h == k);
+        // In the Windows 11 look with the sidebar expanded, "This PC" and "Network" are the tree at the foot of the pane,
+        // replacing the separate Drives, Devices, Cloud and Linux, and Network sections (never showing two trees).
+        let explorer_tree = explorer_look && self.shows_tree(rail);
         // (with the folder tree on, the drives are the tree's roots: the user found the second list of them needless)
         let drives_section = shown("drives") && !self.shows_tree(rail);
         let drives = if drives_section { drives } else { Vec::new() };
@@ -11794,9 +11797,9 @@ impl Workspace {
         }
         col = self.append_tree(col, &cur, shown_elsewhere, rail, p, cx);
         // the user's own places of the Drives section, after the drives (issue 408)
-        let drive_places: Vec<PathBuf> = if shown("drives") { cx.global::<crate::settings::Settings>().drive_places.clone() } else { Vec::new() };
+        let drive_places: Vec<PathBuf> = if shown("drives") && !explorer_tree { cx.global::<crate::settings::Settings>().drive_places.clone() } else { Vec::new() };
         // network drives under Network instead (discussion 1174): their rows are made with the others and put there below
-        let net_apart = shown("network") && cx.global::<crate::settings::Settings>().sidebar_network_drives_apart;
+        let net_apart = shown("network") && !explorer_tree && cx.global::<crate::settings::Settings>().sidebar_network_drives_apart;
         let is_net = |d: &rf_win::drives::Drive| net_apart && d.kind == rf_win::drives::DriveKind::Network;
         if !finder && (drives.iter().any(|d| !is_net(d)) || !drive_places.is_empty()) {
             col = col.child(self.sidebar_fold(header(t!("Sürücüler")), t!("Sürücüler"), "drives", drives_folded, rail, p, cx));
@@ -11880,7 +11883,7 @@ impl Workspace {
         }
         // phones and cameras under This PC (issue 49: "The phone also doesn't show up as a location in sidebar"); they are no roots of
         // the folder tree, so they are listed with the tree on too
-        let devices = if shown("drives") { self.places.read(cx).devices.clone() } else { Vec::new() };
+        let devices = if shown("drives") && !explorer_tree { self.places.read(cx).devices.clone() } else { Vec::new() };
         if !finder && !devices.is_empty() {
             col = col.child(self.sidebar_fold(header(t!("Cihazlar")), t!("Cihazlar"), "devices", folded("devices"), rail, p, cx));
         }
@@ -11891,14 +11894,14 @@ impl Workspace {
                 col = col.child(self.sidebar_item(("sb-dev", i).into(), L::Usb, p.text_secondary, d.name.clone(), loc, active, false, None, p, cx, &["drive-removable-media"]));
             }
         }
-        let cloud = visible_places(self.places.read(cx).cloud.clone(), &cx.global::<crate::settings::Settings>().hidden_places);
+        let cloud = if explorer_tree { Vec::new() } else { visible_places(self.places.read(cx).cloud.clone(), &cx.global::<crate::settings::Settings>().hidden_places) };
         let cloud: Vec<_> = if finder {
             cloud.into_iter().filter(|c| !cloud_place_shown_as_drive(&c.path, &drive_roots, &cloud_drive_roots)).collect()
         } else {
             cloud
         };
         #[cfg(windows)]
-        let accounts = if self.picker.is_none() && shown("cloud") && cx.global::<crate::settings::Settings>().hyperdrive_enabled {
+        let accounts = if self.picker.is_none() && shown("cloud") && !explorer_tree && cx.global::<crate::settings::Settings>().hyperdrive_enabled {
             crate::hyperdrive::accounts(cx)
         } else {
             crate::hyperdrive::Accounts::Hidden
@@ -11907,7 +11910,7 @@ impl Workspace {
         let has_accounts = accounts != crate::hyperdrive::Accounts::Hidden;
         #[cfg(not(windows))]
         let has_accounts = false;
-        if !finder && (!cloud.is_empty() || has_accounts) && shown("cloud") {
+        if !finder && (!cloud.is_empty() || has_accounts) && shown("cloud") && !explorer_tree {
             col = col.child(self.sidebar_fold(header(t!("Bulut ve Linux")), t!("Bulut ve Linux"), "cloud", folded("cloud"), rail, p, cx));
         }
         if shown("cloud") && (finder || !folded("cloud")) {
@@ -11984,11 +11987,11 @@ impl Workspace {
                 }
             }
         }
-        let network = self.places.read(cx).network.clone();
-        if !finder && shown("network") {
+        let network = if explorer_tree { Vec::new() } else { self.places.read(cx).network.clone() };
+        if !finder && shown("network") && !explorer_tree {
             col = col.child(self.sidebar_fold(header(t!("Ağ")), t!("Ağ"), "network", folded("network"), rail, p, cx));
         }
-        if shown("network") && (finder || !folded("network")) {
+        if shown("network") && !explorer_tree && (finder || !folded("network")) {
             // Windows' Network folder first: the computers on the network, each opening to its shares (issue 468: "I don't see
             // Network like in Explorer. I see only network mapped drives")
             let net = Location::Shell { parsing: rf_win::shellfolder::NETWORK.to_string(), name: t!("Ağ").to_string() };

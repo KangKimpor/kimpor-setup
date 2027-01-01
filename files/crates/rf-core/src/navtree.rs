@@ -34,6 +34,17 @@ pub enum RootKind {
     External,
     Network,
     Optical,
+    /// Virtual container root for Windows 11 File Explorer's "This PC" branch.
+    ThisPc,
+    /// Virtual container root for Windows 11 File Explorer's "Network" branch.
+    NetworkRoot,
+}
+
+impl RootKind {
+    /// Virtual roots are populated from in-memory places when expanded, never watched or listed directly on disk.
+    pub fn is_virtual(self) -> bool {
+        matches!(self, Self::ThisPc | Self::NetworkRoot)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -517,6 +528,65 @@ impl NavTree {
 
     pub fn path_of(&self, id: NodeId) -> Option<&Path> {
         self.live(id).then(|| self.nodes[id as usize].path.as_path())
+    }
+
+    pub fn root_kind_of(&self, id: NodeId) -> Option<RootKind> {
+        self.live(id).then(|| self.nodes[id as usize].root).flatten()
+    }
+
+    /// Returns load requests for any currently expanded, loaded virtual roots so their children stay fresh
+    /// without ever touching closed virtual branches.
+    pub fn refresh_expanded_virtual_roots(&mut self) -> Vec<LoadRequest> {
+        let ids: Vec<NodeId> = self
+            .roots
+            .iter()
+            .copied()
+            .filter(|&id| {
+                self.live(id)
+                    && self.nodes[id as usize].root.is_some_and(RootKind::is_virtual)
+                    && self.nodes[id as usize].expanded
+                    && self.nodes[id as usize].load == Load::Loaded
+            })
+            .collect();
+        ids.into_iter().map(|id| self.request(id)).collect()
+    }
+
+    /// Populates a virtual container root (such as "This PC" or "Network") from `RootSpec` entries
+    /// without reading the filesystem. Existing matching children keep their expanded subtrees.
+    pub fn apply_child_roots(&mut self, req: &LoadRequest, specs: Vec<RootSpec>, now_ms: u64) -> Vec<LoadRequest> {
+        let id = req.id;
+        if !self.live(id) || self.nodes[id as usize].ver != req.ver {
+            return Vec::new();
+        }
+        self.nodes[id as usize].inflight = false;
+        let old = std::mem::take(&mut self.nodes[id as usize].children);
+        let mut by_key: HashMap<String, NodeId> = old.into_iter().map(|c| (self.nodes[c as usize].key.clone(), c)).collect();
+        let mut kids = Vec::with_capacity(specs.len());
+        let mut seen = HashSet::new();
+        for spec in specs {
+            let key = norm(&spec.path);
+            if !seen.insert(key.clone()) {
+                continue;
+            }
+            let cid = match by_key.remove(&key) {
+                Some(c) => c,
+                None => {
+                    let name = spec.path.to_string_lossy().trim_end_matches('\\').to_string();
+                    self.alloc(key, spec.path.clone(), name, Some(id))
+                }
+            };
+            let n = &mut self.nodes[cid as usize];
+            n.label = Some(spec.label);
+            n.root = Some(spec.kind);
+            kids.push(cid);
+        }
+        for (_, gone) in by_key {
+            self.free_subtree(gone);
+        }
+        self.nodes[id as usize].children = kids;
+        self.nodes[id as usize].load = Load::Loaded;
+        self.rebuild();
+        self.pump(now_ms)
     }
 
     /// Does the node get a chevron? Folders not listed yet might have folders, so they do.
@@ -1012,7 +1082,7 @@ impl NavTree {
             if !n.expanded {
                 continue;
             }
-            if matches!(n.load, Load::Loaded | Load::Loading(_)) {
+            if !n.root.is_some_and(RootKind::is_virtual) && matches!(n.load, Load::Loaded | Load::Loading(_)) {
                 let on_branch = self.selected_key.as_deref().is_some_and(|k| is_under(&n.key, k));
                 found.push((on_branch, n.seq, id));
             }
@@ -2317,5 +2387,56 @@ mod tests {
         assert_eq!(uniq.len(), 3);
         let shown: Vec<String> = labels(&t).into_iter().filter(|(d, _)| *d == 1).map(|(_, n)| n).collect();
         assert_eq!(shown, ["b_new", "E", "z_new"]);
+    }
+
+    #[test]
+    fn virtual_this_pc_and_network_roots_start_closed_and_are_never_watched() {
+        let mut t = NavTree::new();
+        let this_pc_path = PathBuf::from("::{20d04fe0-3aea-1069-a2d8-08002b30309d}");
+        let network_path = PathBuf::from("::{f02c1a0d-be21-4350-88b0-7367fc96ef3c}");
+        let reqs = t.set_roots(
+            vec![
+                root(this_pc_path.to_str().unwrap(), "This PC", RootKind::ThisPc),
+                root(network_path.to_str().unwrap(), "Network", RootKind::NetworkRoot),
+            ],
+            0,
+        );
+        assert!(reqs.is_empty(), "closed virtual roots must not trigger loads");
+        assert!(t.watch_set().is_empty());
+        assert_eq!(labels(&t), vec![(0, "This PC".into()), (0, "Network".into())]);
+
+        // Arrow right / toggle opens This PC and requests its virtual children.
+        let pc_id = t.rows()[0].id;
+        assert_eq!(t.root_kind_of(pc_id), Some(RootKind::ThisPc));
+        let open_reqs = t.toggle(pc_id, 1);
+        assert_eq!(open_reqs.len(), 1);
+        assert!(t.watch_set().is_empty(), "virtual roots must never be watched");
+
+        // Populate drives via apply_child_roots (no disk I/O), preserving open drive subtrees on refresh.
+        t.apply_child_roots(&open_reqs[0], vec![root(r"C:\", "Local Disk (C:)", RootKind::Fixed)], 2);
+        assert_eq!(labels(&t), vec![(0, "This PC".into()), (1, "Local Disk (C:)".into()), (0, "Network".into())]);
+        let c_id = t.rows()[1].id;
+        let c_req = t.toggle(c_id, 3).remove(0);
+        t.apply_listing(&c_req, Ok(items(&["Windows"])), 4);
+        assert_eq!(labels(&t).len(), 4);
+
+        let refresh_reqs = t.refresh_expanded_virtual_roots();
+        assert_eq!(refresh_reqs.len(), 1, "only expanded virtual root refreshes");
+        t.apply_child_roots(
+            &refresh_reqs[0],
+            vec![root(r"C:\", "Local Disk (C:)", RootKind::Fixed), root(r"D:\", "Data (D:)", RootKind::Fixed)],
+            5,
+        );
+        assert!(t.rows().iter().any(|r| t.info(r, 5).label == "Windows"), "open subtree preserved");
+        assert!(t.rows().iter().any(|r| t.info(r, 5).label == "Data (D:)"));
+
+        // Keys: Left on child goes to parent, Left on open parent closes it, Enter navigates.
+        t.set_cursor(c_id);
+        let k_left_close = t.key(TreeKey::Left, 6);
+        assert!(k_left_close.changed, "Left closes open drive");
+        let k_left_parent = t.key(TreeKey::Left, 7);
+        assert_eq!(k_left_parent.cursor_row, Some(0), "Left moves cursor to This PC parent");
+        let k_enter = t.key(TreeKey::Enter, 8);
+        assert_eq!(k_enter.navigate.map(|(id, _)| id), Some(pc_id));
     }
 }
