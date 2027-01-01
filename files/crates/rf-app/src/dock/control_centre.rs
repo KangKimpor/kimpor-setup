@@ -1728,7 +1728,8 @@ impl CcView {
         let now = Instant::now();
         // more than one program plays: the first line says which this is, and a click on it turns to the next
         let several = media.sources > 1;
-        let source = (!super::skin::win11() || !s.app.is_empty()).then(|| {
+        // In both looks, omit the source line when no readable app name exists (no blank line).
+        let source = (!s.app.is_empty()).then(|| {
             div().id("cc-source").truncate().text_xs().text_color(secondary).child(cc_model::media_source_line(&app, media.source, media.sources)).when(several, |d| {
                 let (stop, ring, hover) = (self.stop("cc-source", 0, cx), look.pal.ring(), look.pal.text().hsla());
                 d.cursor_pointer()

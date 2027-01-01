@@ -503,26 +503,49 @@ pub fn parse_win11_start_layout(json: &str) -> Vec<PinnedApp> {
     out
 }
 
-/// Read-only export of the user's real Windows 11 Start pins using `Export-StartLayout` into a temporary file,
-/// deleted right after reading. Returns `None` on failure (never alters Windows' Start layout).
-pub fn export_win11_start_pins() -> Option<Vec<PinnedApp>> {
+/// Spawns `cmd` with hidden window and waits at most `timeout`. On timeout or error, kills only that child process
+/// handle and waits for it to exit so no orphan process lingers.
+fn run_with_timeout(cmd: &mut std::process::Command, timeout: std::time::Duration) -> Option<std::process::ExitStatus> {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    let tmp = std::env::temp_dir().join(format!("rf-start-layout-{}.json", std::process::id()));
-    let cmd = format!("Export-StartLayout -Path '{}'", tmp.to_string_lossy().replace('\'', "''"));
-    let status = std::process::Command::new("powershell.exe")
-        .args(["-NoProfile", "-NonInteractive", "-Command", &cmd])
+    let mut child = cmd
         .creation_flags(CREATE_NO_WINDOW)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
-        .status()
+        .spawn()
         .ok()?;
-    let text = std::fs::read_to_string(&tmp).ok();
-    let _ = std::fs::remove_file(&tmp);
-    if !status.success() {
-        return None;
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return Some(status),
+            Ok(None) => {
+                if std::time::Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
     }
+}
+
+/// Read-only export of the user's real Windows 11 Start pins using `Export-StartLayout` into a temporary file,
+/// deleted right after reading. Waits at most 10 s before killing that PowerShell process and returning `None`.
+pub fn export_win11_start_pins() -> Option<Vec<PinnedApp>> {
+    let tmp = std::env::temp_dir().join(format!("rf-start-layout-{}-{}.json", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis()));
+    let script = format!("Export-StartLayout -Path '{}'", tmp.to_string_lossy().replace('\'', "''"));
+    let mut cmd = std::process::Command::new("powershell.exe");
+    cmd.args(["-NoProfile", "-NonInteractive", "-Command", &script]);
+    let status = run_with_timeout(&mut cmd, std::time::Duration::from_secs(10));
+    let text = status.filter(|s| s.success()).and_then(|_| std::fs::read_to_string(&tmp).ok());
+    let _ = std::fs::remove_file(&tmp);
     let parsed = parse_win11_start_layout(&text?);
     (!parsed.is_empty()).then_some(parsed)
 }
@@ -1143,6 +1166,16 @@ mod tests {
         assert_eq!(got[1].aumid.as_deref(), Some("msedge"));
         assert_eq!(got[2].name, "App");
         assert!(got[2].exe.is_some());
+    }
+
+    #[test]
+    fn run_with_timeout_kills_a_slow_child_and_returns_none() {
+        let mut cmd = std::process::Command::new("cmd.exe");
+        cmd.args(["/C", "ping -n 10 127.0.0.1 >nul"]);
+        let start = std::time::Instant::now();
+        let res = run_with_timeout(&mut cmd, std::time::Duration::from_millis(250));
+        assert!(res.is_none(), "slow command must time out and return None");
+        assert!(start.elapsed() < std::time::Duration::from_secs(3), "timed out command must be killed promptly");
     }
 
     #[test]

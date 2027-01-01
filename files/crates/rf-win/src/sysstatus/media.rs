@@ -247,6 +247,55 @@ pub fn app_name(aumid: &str) -> String {
     }
 }
 
+/// Looks up a display name for `aumid` from known `(id, name)` entries first (case-insensitive), then falls back
+/// to `app_name` (which drops raw hex install hashes), or `""` when no readable name exists.
+pub fn resolve_app_name(aumid: &str, known: &[(&str, &str)]) -> String {
+    let want = aumid.trim();
+    if want.is_empty() {
+        return String::new();
+    }
+    if let Some((_, name)) = known.iter().find(|(id, name)| !name.trim().is_empty() && id.eq_ignore_ascii_case(want)) {
+        return (*name).trim().to_string();
+    }
+    app_name(want)
+}
+
+/// Resolves `aumid` using the installed Start/All apps list and executable version info when `app_name` would
+/// otherwise drop a bare hex AUMID (such as Firefox's install hash). Cached per worker call so it is cheap.
+fn lookup_app_name(aumid: &str) -> String {
+    let direct = app_name(aumid);
+    if !direct.is_empty() || aumid.trim().is_empty() {
+        return direct;
+    }
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    static CACHE: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
+    let key = aumid.trim().to_ascii_lowercase();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(guard) = cache.lock()
+        && let Some(hit) = guard.get(&key)
+    {
+        return hit.clone();
+    }
+    let mut found = String::new();
+    if let Ok(apps) = crate::apps::list() {
+        let pairs: Vec<(&str, &str)> = apps.iter().map(|a| (a.id.as_str(), a.name.as_str())).collect();
+        found = resolve_app_name(aumid, &pairs);
+        if found.is_empty()
+            && let Some(exe) = apps.iter().find(|a| a.id.eq_ignore_ascii_case(aumid.trim())).and_then(|a| a.target.as_ref())
+        {
+            let info = crate::pe::version(exe);
+            if let Some(desc) = info.description.filter(|s| !s.trim().is_empty()) {
+                found = desc;
+            }
+        }
+    }
+    if let Ok(mut guard) = cache.lock() {
+        guard.insert(key, found.clone());
+    }
+    found
+}
+
 /// BGRA (straight alpha) from RGBA, in place.
 pub fn rgba_to_bgra(px: &mut [u8]) {
     for p in px.as_chunks_mut::<4>().0 {
@@ -515,7 +564,7 @@ impl Reader {
                 .unwrap_or(0);
             self.current = Some((session.clone(), id.clone(), t1, t2, t3));
         }
-        let app = app_name(&id);
+        let app = lookup_app_name(&id);
         let (playing, can_previous, can_next, can_toggle, can_seek) = match session.GetPlaybackInfo() {
             Ok(info) => {
                 let c = info.Controls().ok();
@@ -664,6 +713,12 @@ mod tests {
         // a family name with no app id: no hash
         assert_eq!(app_name("Microsoft.WindowsMediaPlayer_8wekyb3d8bbwe"), "WindowsMediaPlayer");
         assert_eq!(app_name("308046B0AF4A39CB"), "", "raw hex AUMID hash is never shown as an app name");
+        assert_eq!(
+            resolve_app_name("308046B0AF4A39CB", &[("308046B0AF4A39CB", "Firefox")]),
+            "Firefox",
+            "known app list resolves bare hex AUMIDs to readable names"
+        );
+        assert_eq!(resolve_app_name("308046B0AF4A39CB", &[]), "");
     }
 
     #[test]
