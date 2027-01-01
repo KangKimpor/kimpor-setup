@@ -23,7 +23,7 @@ pub mod apply;
 pub mod journal;
 pub mod model;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -568,7 +568,7 @@ impl<O: WindowOps> VdeskCore<O> {
 // ---------------------------------------------------------------- single worker thread + cached snapshot
 
 type SwitchCallback = Arc<dyn Fn(SwitchNotice) + Send + Sync>;
-type ChangeCallback = Arc<dyn Fn() + Send + Sync>;
+type ChangeCallback = Arc<dyn Fn() -> bool + Send + Sync>;
 
 enum Cmd {
     Event(WinEvent),
@@ -604,6 +604,7 @@ struct WorkerGuard;
 impl Drop for WorkerGuard {
     fn drop(&mut self) {
         WORKER_ALIVE.store(false, Ordering::Release);
+        publish_snapshot(Snapshot::default());
         // M5: best-effort recovery if the worker exits or unwinds unexpectedly.
         let _ = journal::recover(&mut |s| log::warn!("{s}"));
     }
@@ -634,6 +635,14 @@ pub fn set_on_switch(cb: impl Fn(SwitchNotice) + Send + Sync + 'static) {
 }
 
 pub fn subscribe(cb: impl Fn() + Send + Sync + 'static) {
+    subscribe_while(move || {
+        cb();
+        true
+    });
+}
+
+/// Registers a change callback that is automatically removed once it returns `false`.
+pub fn subscribe_while(cb: impl Fn() -> bool + Send + Sync + 'static) {
     if let Ok(mut g) = ON_CHANGE.lock() {
         g.push(Arc::new(cb));
     }
@@ -641,8 +650,16 @@ pub fn subscribe(cb: impl Fn() + Send + Sync + 'static) {
 
 fn emit_change() {
     let cbs: Vec<ChangeCallback> = ON_CHANGE.lock().unwrap_or_else(|p| p.into_inner()).clone();
-    for cb in cbs {
-        cb();
+    let mut drop_any = false;
+    for cb in &cbs {
+        if !cb() {
+            drop_any = true;
+        }
+    }
+    if drop_any {
+        if let Ok(mut g) = ON_CHANGE.lock() {
+            g.retain(|cb| cb());
+        }
     }
 }
 

@@ -115,21 +115,28 @@ pub fn close_window_any_desktop_with(api: &dyn WinApi, w: WinRef) -> bool {
     api.owner(w.hwnd) == Some(w.pid) && api.post_close(w.hwnd)
 }
 
+/// Pure M8 owner check: matches the window's own PID, or for a Store `ApplicationFrameWindow`
+/// matches its inner `CoreWindow` process id.
+pub fn owner_matches_pid(owner_pid: u32, is_frame: bool, inner_pid: Option<u32>, want_pid: u32) -> bool {
+    owner_pid == want_pid || (is_frame && inner_pid.is_some_and(|p| p != 0 && p == want_pid))
+}
+
 pub fn close_window_any_desktop(w: WinRef) -> bool {
     let matches_pid = Win32.owner(w.hwnd).is_some_and(|owner_pid| {
-        if owner_pid == w.pid {
-            return true;
-        }
-        // M8: SwitchItem carries the inner Store app's PID while the frame belongs to ApplicationFrameHost.
-        if class_of(w.hwnd) == FRAME_CLASS {
+        let is_frame = class_of(w.hwnd) == FRAME_CLASS;
+        let inner_pid = if is_frame && owner_pid != w.pid {
             let class = crate::wide::wide(CORE_CLASS);
-            if let Ok(child) = unsafe { FindWindowExW(Some(h(w.hwnd)), None, windows::core::PCWSTR(class.as_ptr()), None) } {
-                let mut inner_pid = 0u32;
-                unsafe { GetWindowThreadProcessId(child, Some(&mut inner_pid)) };
-                return inner_pid != 0 && inner_pid == w.pid;
-            }
-        }
-        false
+            unsafe { FindWindowExW(Some(h(w.hwnd)), None, windows::core::PCWSTR(class.as_ptr()), None) }
+                .ok()
+                .map(|child| {
+                    let mut p = 0u32;
+                    unsafe { GetWindowThreadProcessId(child, Some(&mut p)) };
+                    p
+                })
+        } else {
+            None
+        };
+        owner_matches_pid(owner_pid, is_frame, inner_pid, w.pid)
     });
     matches_pid && Win32.post_close(w.hwnd)
 }
@@ -341,6 +348,11 @@ mod tests {
         let wrong_pid = fake(vec![(10, 999, false)]);
         assert!(!close_window_any_desktop_with(&wrong_pid, seen));
         assert!(wrong_pid.posted.borrow().is_empty());
+
+        // M8: Store app frame belongs to ApplicationFrameHost (77), inner CoreWindow to app (90).
+        assert!(owner_matches_pid(77, true, Some(90), 90));
+        assert!(!owner_matches_pid(77, true, Some(91), 90));
+        assert!(!owner_matches_pid(77, false, Some(90), 90));
     }
 
     #[test]

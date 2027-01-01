@@ -809,4 +809,19 @@ mod tests {
         assert_eq!(plan.moved_to, 1);
         assert_eq!(plan.to_show, vec![20, 21], "owner before dialog");
     }
+
+    #[test]
+    fn m7_out_of_order_nested_owners_converge_to_one_family() {
+        let mut m = DesktopModel::new();
+        // Child (3) discovered first, then middle (2), then root (1): all must share root family 1.
+        m.track_window(3, Some(2), false, true, false, false);
+        m.track_window(2, Some(1), false, true, false, false);
+        m.track_window(1, None, false, true, false, false);
+        assert_eq!(m.family_members(3), vec![1, 2, 3]);
+        assert_eq!(m.family_members(1), vec![1, 2, 3]);
+        m.mark_family_unhideable(3);
+        assert!(m.is_on_all_desktops(1));
+        assert!(m.is_on_all_desktops(2));
+        assert!(m.is_on_all_desktops(3));
+    }
 }

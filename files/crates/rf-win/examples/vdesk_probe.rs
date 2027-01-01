@@ -265,8 +265,18 @@ fn main() {
         assert!(is_vis(w_norm), "late-hidden window must be visible after recover");
         assert!(!has_mark(w_norm), "mark must be removed once confirmed visible");
 
+        // 3. Host killed between mark and hide: w_norm is marked while still visible, no hide sent.
+        unsafe {
+            let _ = SetPropW(HWND(w_norm as *mut c_void), w!("Kimpors.VdeskMarker"), Some(HANDLE(3 as *mut c_void)));
+        }
+        let mut logs3 = Vec::new();
+        let r3 = rf_shellguard::vdesk_journal::recover(&mut |s| logs3.push(s.to_string()));
+        println!("killed-between-mark-and-hide recover: {r3:?} {logs3:?}");
+        assert!(is_vis(w_norm), "window must remain visible");
+        assert!(!has_mark(w_norm), "mark must be cleared once confirmed visible");
+
         let _ = std::fs::remove_dir_all(&dir);
-        println!("PASS: mark-only hidden desktop (normal/max/min/dialog, refusing owner, hung, concurrent, real late hide)!");
+        println!("PASS: mark-only hidden desktop (normal/max/min/dialog, refusing owner, hung, concurrent, real late hide, killed-between-mark-and-hide)!");
     });
     handle.join().unwrap();
     unsafe {
