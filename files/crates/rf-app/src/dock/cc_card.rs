@@ -25,7 +25,8 @@ fn desc() -> &'static str {
 
 pub(crate) fn card(p: &Palette, s: &Settings, live: bool) -> Div {
     let words = Words::current();
-    let (accent, border, hover, pressed, secondary) = (p.accent, p.border, p.hover, p.pressed, p.text_secondary);
+    let (border, hover, pressed, secondary) = (p.border, p.hover, p.pressed, p.text_secondary);
+    let shown_edge = Hsla { a: 0.5, ..p.text };
     let chip = |key: &'static str, label: &'static str| -> AnyElement {
         let shown = !s.dock_cc_hidden.iter().any(|h| h == key);
         h_flex()
@@ -36,7 +37,7 @@ pub(crate) fn card(p: &Palette, s: &Settings, live: bool) -> Div {
             .items_center()
             .rounded(crate::theme::RADIUS_SM)
             .border_1()
-            .border_color(if shown { accent } else { border })
+            .border_color(if shown { shown_edge } else { border })
             .bg(hover)
             .text_sm()
             .when(!shown, |d| d.text_color(secondary))

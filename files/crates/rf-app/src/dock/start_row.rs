@@ -62,9 +62,9 @@ impl StartView {
 
     /// A button of the bottom row: a square with a rounded plate that shows on hover, a keyboard stop and a tooltip.
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn row_button(&self, id: &'static str, icon: L, on: bool, focus: &FocusHandle, tip: &'static str, side: f32, icon_size: f32, radius: f32, pal: Palette, theme: ThemePalette) -> Stateful<Div> {
+    pub(super) fn row_button(&self, id: &'static str, icon: L, on: bool, focus: &FocusHandle, tip: &'static str, side: f32, icon_size: f32, radius: f32, pal: Palette, _theme: ThemePalette) -> Stateful<Div> {
         let (hover, pressed) = (pal.hover_fill().hsla(), pal.pressed_fill().hsla());
-        let ring = theme.accent;
+        let ring = pal.ring();
         div()
             .id(id)
             .size(px(side))

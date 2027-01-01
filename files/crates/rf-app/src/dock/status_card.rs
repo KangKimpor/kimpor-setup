@@ -60,7 +60,7 @@ struct RowDrag {
 impl Render for RowDrag {
     fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         let p = Palette::for_window(window);
-        div().px_3().py_1p5().rounded(crate::theme::RADIUS).bg(p.card_bg).border_1().border_color(p.accent).text_sm().text_color(p.text).shadow_md().child(self.title.clone())
+        div().px_3().py_1p5().rounded(crate::theme::RADIUS).bg(p.card_bg).border_1().border_color(Hsla { a: 0.5, ..p.text }).text_sm().text_color(p.text).shadow_md().child(self.title.clone())
     }
 }
 
