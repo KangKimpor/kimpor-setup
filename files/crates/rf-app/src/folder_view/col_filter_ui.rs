@@ -2,6 +2,7 @@
 //! and the strip of the filters in use above the list. The boxes and what they accept are `rf_core::col_filter`'s.
 
 use gpui::*;
+use gpui::prelude::FluentBuilder;
 use rf_core::Entry;
 use rf_core::col_filter::{ColFilterKind, ColumnFilters, DateBucket, NameBucket, SizeBucket, type_key_label};
 use rf_ui::{Icon, IconName as L, h_flex, tokens::icon};
