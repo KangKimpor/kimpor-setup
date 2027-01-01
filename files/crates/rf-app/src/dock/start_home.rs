@@ -455,6 +455,7 @@ impl StartView {
         let pressed = super::super::skin::plate_pressed(dark).hsla();
         let card_bg = if dark { gpui::hsla(0.0, 0.0, 1.0, 0.045) } else { gpui::hsla(0.0, 0.0, 0.0, 0.03) };
         let card_border = super::super::skin::flyout_border(dark).hsla();
+        let ring = pal.ring();
 
         let toggle_btn = |id: &'static str, label: &'static str| {
             h_flex()
@@ -468,6 +469,7 @@ impl StartView {
                 .bg(card_bg)
                 .border_1()
                 .border_color(card_border)
+                .focus_visible(move |s| s.border_color(ring))
                 .cursor_pointer()
                 .text_size(px(12.))
                 .text_color(text)
@@ -516,6 +518,7 @@ impl StartView {
                         .cursor_pointer()
                         .border_2()
                         .border_color(transparent_black())
+                        .focus_visible(move |s| s.border_color(ring))
                         .hover(move |s| s.bg(hover))
                         .active(move |s| s.bg(pressed))
                         .child(tile_icon)
@@ -586,6 +589,9 @@ impl StartView {
                             .gap(px(12.))
                             .items_center()
                             .rounded(px(4.))
+                            .border_1()
+                            .border_color(transparent_black())
+                            .focus_visible(move |s| s.border_color(ring))
                             .cursor_pointer()
                             .hover(move |s| s.bg(hover))
                             .active(move |s| s.bg(pressed))
@@ -870,6 +876,7 @@ impl StartView {
                             .bg(card_bg)
                             .border_1()
                             .border_color(card_border)
+                            .focus_visible(move |s| s.border_color(ring))
                             .cursor_pointer()
                             .text_size(px(12.))
                             .text_color(text)

@@ -104,8 +104,12 @@ pub(crate) fn is_dark() -> bool {
 }
 
 /// Whether transparency effects are enabled for the Windows 11 look (`EnableTransparency`).
+/// Always false in High Contrast mode (M17: opaque surfaces in system colours, no acrylic).
 /// In automated test runs (`RUSTYFILES_TOASTS_FAKE` set), `KIMPORS_DOCK_TEST_TRANSPARENT=0|1` overrides it without touching the registry.
 pub(crate) fn transparency_enabled() -> bool {
+    if os_settings().high_contrast.enabled {
+        return false;
+    }
     if rf_win::toasts::fake_from_env().is_some() {
         match std::env::var("KIMPORS_DOCK_TEST_TRANSPARENT").as_deref() {
             Ok("0") => return false,
@@ -220,8 +224,12 @@ pub const FLYOUT_ACRYLIC_ALPHA: f32 = 0.92;
 pub const START_BLUE_FROM: u32 = 0x7FF6FF;
 pub const START_BLUE_TO: u32 = 0x0093FF;
 
-/// Taskbar surface fill: accent dark shade when `ColorPrevalence` is on, otherwise system dark/light tint.
+/// Taskbar surface fill: system background in High Contrast, accent dark shade when `ColorPrevalence` is on, otherwise system dark/light tint.
 pub fn bar_fill_rgb(dark: bool, accent_prevalence: bool, accent: u32) -> u32 {
+    let hc = os_settings().high_contrast;
+    if hc.enabled {
+        return hc.bg;
+    }
     if accent_prevalence {
         if dark { rf_win::accent::from_color(accent).shades[5] } else { rf_win::accent::from_color(accent).base() }
     } else if dark {
@@ -314,8 +322,12 @@ pub fn running_indicator_color(dark: bool, active: bool, accent: u32) -> Tint {
     }
 }
 
-/// Flyout surface fill: transparent when Windows 11 Acrylic GPU glass is active, solid panel colour otherwise.
+/// Flyout surface fill: opaque system colour in High Contrast, transparent when Windows 11 Acrylic GPU glass is active, solid panel colour otherwise.
 pub fn panel_fill_win11(dark: bool, glass_fallback: bool) -> Tint {
+    let hc = os_settings().high_contrast;
+    if hc.enabled {
+        return Tint::new(hc.bg, 1.0);
+    }
     if transparency_enabled() && !glass_fallback {
         Tint::new(0x000000, 0.0)
     } else {
@@ -331,7 +343,54 @@ pub fn flyout_fill(dark: bool, transparency: bool) -> Tint {
 }
 
 pub fn flyout_border(dark: bool) -> Tint {
+    let hc = os_settings().high_contrast;
+    if hc.enabled {
+        return Tint::new(hc.text, 1.0);
+    }
     if dark { Tint::new(0xFFFFFF, 0.10) } else { Tint::new(0x000000, 0.08) }
+}
+
+/// Single source of truth for right-side tray and status button horizontal spans `(x, width)` in both LTR and RTL (M14).
+#[derive(Clone, Debug, PartialEq)]
+pub struct TrayLayout {
+    pub chevron: (f32, f32),
+    pub trays: Vec<(f32, f32)>,
+    pub statuses: Vec<(f32, f32)>,
+    pub total_width: f32,
+}
+
+pub fn tray_item_rects(chevron_w: f32, tray_count: usize, tray_w: f32, status_widths: &[f32], rtl: bool) -> TrayLayout {
+    let status_sum: f32 = status_widths.iter().sum();
+    let total_width = chevron_w + (tray_count as f32) * tray_w + status_sum;
+    let mut trays = Vec::with_capacity(tray_count);
+    let mut statuses = Vec::with_capacity(status_widths.len());
+    if !rtl {
+        let mut x = 0.0;
+        let chevron = (x, chevron_w);
+        x += chevron_w;
+        for _ in 0..tray_count {
+            trays.push((x, tray_w));
+            x += tray_w;
+        }
+        for &w in status_widths {
+            statuses.push((x, w));
+            x += w;
+        }
+        TrayLayout { chevron, trays, statuses, total_width }
+    } else {
+        let mut right = total_width;
+        right -= chevron_w;
+        let chevron = (right, chevron_w);
+        for _ in 0..tray_count {
+            right -= tray_w;
+            trays.push((right, tray_w));
+        }
+        for &w in status_widths {
+            right -= w;
+            statuses.push((right, w));
+        }
+        TrayLayout { chevron, trays, statuses, total_width }
+    }
 }
 
 /// Progress bar track and fill colours (normal / paused / error).
@@ -770,5 +829,20 @@ mod tests {
         assert!(!mid.done && mid.opacity > 0.0 && mid.opacity < 1.0 && mid.drop_px > 0.0);
         let end = flyout_frame(FLYOUT_ANIM_MS, true, true);
         assert!(end.done && end.opacity == 1.0 && end.drop_px == 0.0);
+    }
+
+    #[test]
+    fn tray_item_rects_mirror_cleanly_between_ltr_and_rtl() {
+        let ltr = tray_item_rects(32.0, 2, 32.0, &[44.0, 84.0], false);
+        assert_eq!(ltr.total_width, 224.0);
+        assert_eq!(ltr.chevron, (0.0, 32.0));
+        assert_eq!(ltr.trays, vec![(32.0, 32.0), (64.0, 32.0)]);
+        assert_eq!(ltr.statuses, vec![(96.0, 44.0), (140.0, 84.0)]);
+
+        let rtl = tray_item_rects(32.0, 2, 32.0, &[44.0, 84.0], true);
+        assert_eq!(rtl.total_width, 224.0);
+        assert_eq!(rtl.chevron, (192.0, 32.0));
+        assert_eq!(rtl.trays, vec![(160.0, 32.0), (128.0, 32.0)]);
+        assert_eq!(rtl.statuses, vec![(84.0, 44.0), (0.0, 84.0)]);
     }
 }

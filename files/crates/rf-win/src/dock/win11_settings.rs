@@ -16,6 +16,57 @@ pub enum SearchBoxMode {
     IconAndLabel,
 }
 
+/// Windows High Contrast state (`SPI_GETHIGHCONTRAST` + system colours in `0xRRGGBB`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct HighContrast {
+    pub enabled: bool,
+    pub bg: u32,
+    pub text: u32,
+    pub highlight: u32,
+}
+
+/// Converts a Win32 `COLORREF` (`0x00BBGGRR`) into `0xRRGGBB`.
+pub const fn colorref_to_rgb(colorref: u32) -> u32 {
+    let r = colorref & 0xFF;
+    let g = (colorref >> 8) & 0xFF;
+    let b = (colorref >> 16) & 0xFF;
+    (r << 16) | (g << 8) | b
+}
+
+/// Pure parser for `HIGHCONTRASTW.dwFlags` and `COLOR_WINDOW` / `COLOR_WINDOWTEXT` / `COLOR_HIGHLIGHT`.
+pub const fn parse_high_contrast(flags: u32, bg_colorref: u32, fg_colorref: u32, hi_colorref: u32) -> HighContrast {
+    const HCF_HIGHCONTRASTON: u32 = 0x0000_0001;
+    let enabled = (flags & HCF_HIGHCONTRASTON) != 0;
+    HighContrast {
+        enabled,
+        bg: colorref_to_rgb(bg_colorref),
+        text: colorref_to_rgb(fg_colorref),
+        highlight: colorref_to_rgb(hi_colorref),
+    }
+}
+
+/// Reads Windows' High Contrast mode and system colours (read-only).
+pub fn read_high_contrast() -> HighContrast {
+    use windows::Win32::Graphics::Gdi::{COLOR_HIGHLIGHT, COLOR_WINDOW, COLOR_WINDOWTEXT, GetSysColor};
+    use windows::Win32::UI::Accessibility::{HIGHCONTRASTW, HCF_HIGHCONTRASTON};
+    use windows::Win32::UI::WindowsAndMessaging::{SPI_GETHIGHCONTRAST, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SystemParametersInfoW};
+    let mut hc = HIGHCONTRASTW { cbSize: std::mem::size_of::<HIGHCONTRASTW>() as u32, ..Default::default() };
+    let ok = unsafe {
+        SystemParametersInfoW(
+            SPI_GETHIGHCONTRAST,
+            hc.cbSize,
+            Some((&mut hc as *mut HIGHCONTRASTW).cast()),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        )
+    }
+    .is_ok();
+    let flags = if ok { hc.dwFlags.0 & HCF_HIGHCONTRASTON.0 } else { 0 };
+    let bg = unsafe { GetSysColor(COLOR_WINDOW) };
+    let fg = unsafe { GetSysColor(COLOR_WINDOWTEXT) };
+    let hi = unsafe { GetSysColor(COLOR_HIGHLIGHT) };
+    parse_high_contrast(flags, bg, fg, hi)
+}
+
 /// Snapshot of Windows 11's own taskbar settings (read-only).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Win11TaskbarSettings {
@@ -43,6 +94,8 @@ pub struct Win11TaskbarSettings {
     pub accent_on_taskbar: bool,
     /// `Explorer\Advanced\TaskbarDeveloperSettings` -> `TaskbarEndTask` (1 shows "End task" in taskbar app menu).
     pub end_task: bool,
+    /// Windows High Contrast state and system colours (`SPI_GETHIGHCONTRAST`).
+    pub high_contrast: HighContrast,
 }
 
 impl Default for Win11TaskbarSettings {
@@ -60,6 +113,7 @@ impl Default for Win11TaskbarSettings {
             transparency: true,
             accent_on_taskbar: false,
             end_task: false,
+            high_contrast: HighContrast::default(),
         }
     }
 }
@@ -97,6 +151,7 @@ pub fn parse(
         transparency: crate::accent::transparency_from_value(enable_transparency),
         accent_on_taskbar: color_prevalence == Some(1),
         end_task: end_task == Some(1),
+        high_contrast: HighContrast::default(),
     }
 }
 
@@ -109,9 +164,9 @@ const KEY_ADVANCED: &str = r"Software\Microsoft\Windows\CurrentVersion\Explorer\
 const KEY_PERSONALIZE: &str = r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize";
 const KEY_DEV_SETTINGS: &str = r"Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced\TaskbarDeveloperSettings";
 
-/// Reads all Windows 11 taskbar settings directly from HKCU (read-only).
+/// Reads all Windows 11 taskbar settings directly from HKCU (read-only) plus High Contrast state.
 pub fn read_live() -> Win11TaskbarSettings {
-    parse(
+    let mut s = parse(
         read_u32(KEY_SEARCH, "SearchboxTaskbarMode"),
         read_u32(KEY_ADVANCED, "ShowTaskViewButton"),
         read_u32(KEY_ADVANCED, "TaskbarAl"),
@@ -124,7 +179,9 @@ pub fn read_live() -> Win11TaskbarSettings {
         read_u32(KEY_PERSONALIZE, "EnableTransparency"),
         read_u32(KEY_PERSONALIZE, "ColorPrevalence"),
         read_u32(KEY_DEV_SETTINGS, "TaskbarEndTask"),
-    )
+    );
+    s.high_contrast = read_high_contrast();
+    s
 }
 
 fn cache() -> &'static Mutex<Win11TaskbarSettings> {
@@ -271,6 +328,21 @@ mod tests {
         assert!(!custom.transparency);
         assert!(custom.accent_on_taskbar);
         assert!(custom.end_task);
+    }
+
+    #[test]
+    fn parse_high_contrast_converts_flags_and_colorrefs() {
+        let off = parse_high_contrast(0, 0x0010_2030, 0x00AA_BBCC, 0x0001_0203);
+        assert!(!off.enabled);
+        assert_eq!(off.bg, 0x302010);
+        assert_eq!(off.text, 0xCCBBAA);
+        assert_eq!(off.highlight, 0x030201);
+
+        let on = parse_high_contrast(1, 0x0000_0000, 0x0000_FFFF, 0x00FF_FF00);
+        assert!(on.enabled);
+        assert_eq!(on.bg, 0x000000);
+        assert_eq!(on.text, 0xFFFF00);
+        assert_eq!(on.highlight, 0x00FFFF);
     }
 
     #[test]
