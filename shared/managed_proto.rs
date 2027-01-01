@@ -104,6 +104,7 @@ pub enum KeyAction {
     VolumeDown,
     VolumeMute,
     FocusTray,
+    SwitchClose,
 }
 
 /// One top-level window on the current virtual desktop.
@@ -402,6 +403,7 @@ impl HostMsg {
                     KeyAction::VolumeDown => w.u8(10),
                     KeyAction::VolumeMute => w.u8(11),
                     KeyAction::FocusTray => w.u8(12),
+                    KeyAction::SwitchClose => w.u8(13),
                 }
                 w.finish()
             }
@@ -462,6 +464,7 @@ impl HostMsg {
                     10 => KeyAction::VolumeDown,
                     11 => KeyAction::VolumeMute,
                     12 => KeyAction::FocusTray,
+                    13 => KeyAction::SwitchClose,
                     v => return Err(ProtoError::InvalidEnum(v)),
                 };
                 HostMsg::KeyAction(kind)
@@ -715,6 +718,7 @@ mod tests {
             HostMsg::KeyAction(KeyAction::VolumeDown),
             HostMsg::KeyAction(KeyAction::VolumeMute),
             HostMsg::KeyAction(KeyAction::FocusTray),
+            HostMsg::KeyAction(KeyAction::SwitchClose),
             HostMsg::Windows {
                 list: vec![WindowEntry {
                     hwnd: 0x123456,

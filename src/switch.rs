@@ -82,6 +82,10 @@ impl Switch {
     }
 
     pub fn prepare(&mut self, ctx: &Ctx) -> Result<()> {
+        self.relayout(ctx, true)
+    }
+
+    pub fn relayout(&mut self, ctx: &Ctx, animate_in: bool) -> Result<()> {
         let (s, m) = (ctx.scale, ctx.monitor);
         let (wide, high) = ((m.right - m.left) as f32 / s - (PAD + SIDE) * 2.0, (m.bottom - m.top) as f32 / s - (PAD + SIDE) * 2.0 - TITLE);
         (self.side, self.cols) = fit(self.cards.len(), wide, high);
@@ -89,14 +93,23 @@ impl Switch {
         let (w, h) = (self.cols as f32 * self.side + (PAD + SIDE) * 2.0, rows as f32 * self.side + TITLE + (PAD + SIDE) * 2.0 - 6.0);
         let (w, h) = ((w * s).ceil() as i32, (h * s).ceil() as i32);
         let (left, top) = ((m.left + m.right - w) / 2, (m.top + m.bottom - h) / 2);
-        self.win = RECT { left, top, right: left + w, bottom: top + h };
-        self.surface = None; // a window can only have one composition target
-        self.surface = Some(Surface::new(&ctx.g, self.hwnd, w as u32, h as u32, true)?);
-        wnd::place(self.hwnd, self.win);
+        let next_win = RECT { left, top, right: left + w, bottom: top + h };
+        let same_size = self.surface.as_ref().is_some_and(|sf| sf.w == w as u32 && sf.h == h as u32);
+        self.win = next_win;
+        if animate_in || !same_size {
+            self.surface = None; // a window can only have one composition target
+            self.surface = Some(Surface::new(&ctx.g, self.hwnd, w as u32, h as u32, true)?);
+            wnd::place(self.hwnd, self.win);
+        }
         let (x, y) = self.cell(self.chosen);
-        self.pick.0.set(x);
-        self.pick.1.set(y);
-        self.vis.set(0.3);
+        if animate_in {
+            self.pick.0.set(x);
+            self.pick.1.set(y);
+            self.vis.set(0.3);
+        } else {
+            self.pick.0.to = x;
+            self.pick.1.to = y;
+        }
         self.vis.to = 1.0;
         self.dirty = true;
         Ok(())
@@ -149,6 +162,54 @@ impl Switch {
             self.choose(i);
         }
         hit.is_some()
+    }
+
+    /// The currently chosen window while the switcher is open.
+    pub fn chosen_window(&self) -> Option<HWND> {
+        self.cards.get(self.chosen).map(|c| c.window).filter(|_| self.open)
+    }
+
+    /// Removes `hwnd` from the open switcher, choosing the next remaining window (or closing if none remain).
+    /// Returns `true` if the switcher stays open.
+    pub fn remove_window(&mut self, hwnd: HWND) -> bool {
+        let Some(pos) = self.cards.iter().position(|c| c.window == hwnd) else {
+            return self.open;
+        };
+        self.cards.remove(pos);
+        if self.cards.is_empty() {
+            self.close();
+            return false;
+        }
+        self.chosen = next_chosen_after_remove(self.chosen, pos, self.cards.len());
+        (self.pick.0.to, self.pick.1.to) = self.cell(self.chosen);
+        self.dirty = true;
+        true
+    }
+
+    /// Replaces the open switcher's cards with the live window list while keeping the chosen window selected.
+    /// Returns `true` if the switcher changed and stayed open.
+    pub fn sync_cards(&mut self, cards: Vec<Card>) -> bool {
+        if !self.open {
+            return false;
+        }
+        let same = self.cards.len() == cards.len()
+            && self.cards.iter().zip(&cards).all(|(a, b)| a.window == b.window && a.title == b.title);
+        if same {
+            return false;
+        }
+        if cards.is_empty() {
+            self.cards.clear();
+            self.close();
+            return false;
+        }
+        let cur = self.cards.get(self.chosen).map(|c| c.window);
+        self.chosen = cur
+            .and_then(|h| cards.iter().position(|c| c.window == h))
+            .unwrap_or_else(|| self.chosen.min(cards.len() - 1));
+        self.cards = cards;
+        (self.pick.0.to, self.pick.1.to) = self.cell(self.chosen);
+        self.dirty = true;
+        true
     }
 
     /// Ends the choosing; what to switch to.
@@ -236,5 +297,28 @@ mod tests {
             let (side, cols) = fit(n, 930.0, 450.0);
             assert!(cols as f32 * side <= 930.0 && n.div_ceil(cols) as f32 * side <= 450.0, "{n}: {side} {cols}");
         }
+    }
+
+    #[test]
+    fn closing_the_chosen_window_picks_the_next_one() {
+        // Removing middle keeps the same index (which is now the next window).
+        assert_eq!(next_chosen_after_remove(1, 1, 2), 1);
+        // Removing the last window clamps to the new last window.
+        assert_eq!(next_chosen_after_remove(2, 2, 2), 1);
+        // Removing an earlier window shifts selection left to keep the same window.
+        assert_eq!(next_chosen_after_remove(2, 0, 2), 1);
+        // Removing a later window leaves selection unchanged.
+        assert_eq!(next_chosen_after_remove(0, 2, 2), 0);
+    }
+}
+
+fn next_chosen_after_remove(chosen: usize, removed: usize, remaining: usize) -> usize {
+    if remaining == 0 {
+        return 0;
+    }
+    if removed < chosen {
+        chosen - 1
+    } else {
+        chosen.min(remaining - 1)
     }
 }

@@ -499,7 +499,8 @@ pub fn managed_key_for_effect(effect: Effect) -> Option<rf_win::managed_proto::K
         Effect::Move(Dir::Left | Dir::Up) => Some(KeyAction::SwitchPrev),
         Effect::Move(Dir::Right | Dir::Down) => Some(KeyAction::SwitchNext),
         Effect::Choose => Some(KeyAction::SwitchCommit),
-        Effect::Cancel | Effect::Close => Some(KeyAction::SwitchCancel),
+        Effect::Cancel => Some(KeyAction::SwitchCancel),
+        Effect::Close => Some(KeyAction::SwitchClose),
     }
 }
 
@@ -1751,7 +1752,7 @@ mod tests {
         assert_eq!(managed_key_for_effect(Effect::Move(Dir::Left)), Some(KeyAction::SwitchPrev));
         assert_eq!(managed_key_for_effect(Effect::Choose), Some(KeyAction::SwitchCommit));
         assert_eq!(managed_key_for_effect(Effect::Cancel), Some(KeyAction::SwitchCancel));
-        assert_eq!(managed_key_for_effect(Effect::Close), Some(KeyAction::SwitchCancel));
+        assert_eq!(managed_key_for_effect(Effect::Close), Some(KeyAction::SwitchClose));
         assert!(!is_windows_start("0x9 chrome.exe[7] Chrome_WidgetWin_1 'start menu experience host - Google'"), "a title does not make it Start");
         assert!(!is_windows_start("none"));
     }

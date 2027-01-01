@@ -379,6 +379,7 @@ impl App {
             KeyAction::SwitchPrev => self.switch_step(true),
             KeyAction::SwitchCommit => self.switch_to(),
             KeyAction::SwitchCancel => self.switch.close(),
+            KeyAction::SwitchClose => self.switch_close_chosen(),
             KeyAction::WinA | KeyAction::WinN => self.toggle_panel(),
             KeyAction::WinNumber(n) => {
                 let target = self.dock.items.iter().filter(|i| i.app().is_some()).nth(n as usize).and_then(|i| {
@@ -1135,6 +1136,16 @@ impl App {
                 self.reopen_preview();
             }
         }
+        if self.switch.open {
+            let cards = self.switch_cards(&list);
+            if self.switch.sync_cards(cards) {
+                if self.switch.surface.is_some() {
+                    let _ = self.switch.relayout(&self.ctx, false);
+                }
+            } else if !self.switch.open {
+                hooks::done_switching();
+            }
+        }
         // Most news about windows changes nothing that is drawn.
         let same = before.iter().copied().eq(self.dock.items.iter().map(|i| i.windows.is_empty()));
         self.dock.dirty |= fresh || !same || self.active != self.active_item();
@@ -1322,6 +1333,33 @@ impl App {
 
     // ------------------------------------------------------------------ switcher
 
+    fn switch_cards(&self, all: &[crate::apps::AppWindow]) -> Vec<switch::Card> {
+        let mut list: Vec<HWND> = all.iter().map(|w| w.hwnd).collect();
+        // Windows that nobody has been to since we started keep the order they lie in.
+        list.sort_by_key(|h| self.recent.iter().position(|r| r == h).unwrap_or(usize::MAX));
+        list.into_iter()
+            .map(|h| {
+                let app = self.dock.items.iter().find(|i| i.windows.contains(&h));
+                switch::Card { window: h, title: apps::title(h), icon: app.and_then(|i| i.icon.clone()) }
+            })
+            .collect()
+    }
+
+    fn switch_close_chosen(&mut self) {
+        let Some(h) = self.switch.chosen_window() else { return };
+        // Posts WM_CLOSE only, never terminates the process.
+        apps::close(h);
+        if self.switch.remove_window(h) {
+            if self.switch.surface.is_some() {
+                let _ = self.switch.relayout(&self.ctx, false);
+            }
+        } else {
+            self.cancel(Timer::ShowSwitch);
+            self.cancel(Timer::HeldAlt);
+            hooks::done_switching();
+        }
+    }
+
     fn switch_step(&mut self, back: bool) {
         if self.switch.open {
             return self.switch.step(back);
@@ -1333,19 +1371,12 @@ impl App {
         self.pad.close();
         self.sync_windows();
         let all = self.tracker.windows();
-        let mut list: Vec<HWND> = all.iter().map(|w| w.hwnd).collect();
-        // Windows that nobody has been to since we started keep the order they lie in.
-        list.sort_by_key(|h| self.recent.iter().position(|r| r == h).unwrap_or(usize::MAX));
-        if list.is_empty() {
+        let cards = self.switch_cards(&all);
+        if cards.is_empty() {
             return hooks::done_switching();
         }
-        let here = list[0] == apps::main_window(unsafe { GetForegroundWindow() }, &all);
-        let first = if back { list.len() - 1 } else { here as usize };
-        let card = |h: HWND| {
-            let app = self.dock.items.iter().find(|i| i.windows.contains(&h));
-            switch::Card { window: h, title: apps::title(h), icon: app.and_then(|i| i.icon.clone()) }
-        };
-        let cards = list.into_iter().map(card).collect();
+        let here = cards[0].window == apps::main_window(unsafe { GetForegroundWindow() }, &all);
+        let first = if back { cards.len() - 1 } else { here as usize };
         self.switch.start(cards, first);
         self.arm(Timer::HeldAlt, 150);
         // Whoever has let go already goes there without seeing any of this.
