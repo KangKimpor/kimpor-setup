@@ -288,23 +288,87 @@ pub fn explorer() -> String {
     format!("{}\\explorer.exe", std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".into())).to_lowercase()
 }
 
-/// First-run pins: Kimpor's Files when available (otherwise File Explorer), plus whatever is pinned to the Windows taskbar.
-pub fn default_pins() -> Vec<String> {
-    let companion = files();
-    let mut out = vec![];
-    if let Ok(appdata) = std::env::var("APPDATA") {
-        let dir = Path::new(&appdata).join("Microsoft\\Internet Explorer\\Quick Launch\\User Pinned\\TaskBar");
-        let mut files: Vec<_> = std::fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("lnk"))).collect();
-        files.sort_by_key(|p| !p.to_string_lossy().contains("Explorer"));
-        out.extend(files.iter().filter(|p| companion.is_none() || !p.to_string_lossy().contains("Explorer")).map(|p| p.to_string_lossy().into_owned()));
+/// True only when Windows' own `explorer.exe` owns the visible shell window.
+pub fn explorer_is_shell() -> bool {
+    unsafe {
+        let hwnd = GetShellWindow();
+        if hwnd.0.is_null() || !IsWindowVisible(hwnd).as_bool() {
+            return false;
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if pid == 0 {
+            return false;
+        }
+        let Ok(process) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
+            return false;
+        };
+        let mut buf = [0u16; 1024];
+        let mut len = buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(process, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut len).is_ok();
+        let _ = CloseHandle(process);
+        if !ok {
+            return false;
+        }
+        let img = String::from_utf16_lossy(&buf[..len as usize]).to_lowercase();
+        img == explorer()
+    }
+}
+
+fn is_explorer_pin(path: &Path, target: Option<&str>, windows_dir: &str) -> bool {
+    let want = format!("{}\\explorer.exe", windows_dir.trim_end_matches(['\\', '/'])).to_lowercase();
+    if let Some(t) = target.map(str::trim).filter(|s| !s.is_empty()) {
+        return t.replace('/', "\\").to_lowercase() == want;
+    }
+    // Only check the link's own file name, never its parent folder ("...\Internet Explorer\Quick Launch\...").
+    path.file_stem()
+        .and_then(|s| s.to_str())
+        .is_some_and(|s| s.eq_ignore_ascii_case("File Explorer") || s.eq_ignore_ascii_case("Windows Explorer") || s.eq_ignore_ascii_case("explorer"))
+}
+
+fn build_default_pins(mut entries: Vec<(PathBuf, Option<String>)>, companion: Option<&str>, windows_dir: &str) -> Vec<String> {
+    entries.sort_by_key(|(p, t)| !is_explorer_pin(p, t.as_deref(), windows_dir));
+    let mut out: Vec<String> = Vec::new();
+    let mut has_explorer = false;
+    for (p, t) in entries {
+        let is_exp = is_explorer_pin(&p, t.as_deref(), windows_dir);
+        if is_exp {
+            has_explorer = true;
+            if companion.is_some() {
+                continue;
+            }
+        }
+        out.push(p.to_string_lossy().into_owned());
     }
     if let Some(files_exe) = companion {
-        out.insert(0, files_exe);
-    } else if !out.iter().any(|p| p.contains("Explorer")) {
-        out.insert(0, explorer());
+        out.insert(0, files_exe.to_string());
+    } else if !has_explorer {
+        out.insert(0, format!("{}\\explorer.exe", windows_dir.trim_end_matches(['\\', '/'])).to_lowercase());
     }
     out.push("shell:AppsFolder\\windows.immersivecontrolpanel_cw5n1h2txyewy!microsoft.windows.immersivecontrolpanel".into());
     out
+}
+
+/// First-run pins: Kimpor's Files when available (otherwise File Explorer), plus whatever is pinned to the Windows taskbar.
+pub fn default_pins() -> Vec<String> {
+    let companion = files();
+    let windows_dir = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".into());
+    let mut entries = Vec::new();
+    if let Ok(appdata) = std::env::var("APPDATA") {
+        let dir = Path::new(&appdata).join("Microsoft\\Internet Explorer\\Quick Launch\\User Pinned\\TaskBar");
+        entries = std::fs::read_dir(dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("lnk")))
+            .map(|p| {
+                let target = shortcut(&p.to_string_lossy()).ok().map(|id| id.exe).filter(|s| !s.is_empty());
+                (p, target)
+            })
+            .collect();
+    }
+    build_default_pins(entries, companion.as_deref(), &windows_dir)
 }
 
 pub fn title(hwnd: HWND) -> String {
@@ -648,6 +712,33 @@ mod tests {
     #[test]
     fn escapes_everything_special() {
         assert_eq!(escape("a b&c=\u{e9}/1"), "a%20b%26c%3D%C3%A9%2F1");
+    }
+
+    #[test]
+    fn default_pins_judge_explorer_by_target_or_filename_not_parent_folder() {
+        let base = r"C:\Users\u\AppData\Roaming\Microsoft\Internet Explorer\Quick Launch\User Pinned\TaskBar";
+        let chrome = PathBuf::from(format!(r"{base}\Google Chrome.lnk"));
+        let explorer_lnk = PathBuf::from(format!(r"{base}\File Explorer.lnk"));
+        let custom_name_exp = PathBuf::from(format!(r"{base}\Browse.lnk"));
+        let entries = vec![
+            (chrome.clone(), Some(r"c:\program files\google\chrome\chrome.exe".into())),
+            (explorer_lnk.clone(), None),
+            (custom_name_exp.clone(), Some(r"C:\Windows\explorer.exe".into())),
+        ];
+        let with_files = build_default_pins(entries.clone(), Some(r"C:\Kimpor\kimpors-files.exe"), r"C:\Windows");
+        assert!(with_files.contains(&chrome.to_string_lossy().into_owned()), "Chrome must not be dropped because of 'Internet Explorer' in parent path");
+        assert!(!with_files.contains(&explorer_lnk.to_string_lossy().into_owned()));
+        assert!(!with_files.contains(&custom_name_exp.to_string_lossy().into_owned()));
+        assert_eq!(with_files[0], r"C:\Kimpor\kimpors-files.exe");
+
+        // Without companion Files and with only Chrome pinned, Explorer must still be inserted at 0.
+        let no_exp = build_default_pins(
+            vec![(chrome.clone(), Some(r"c:\program files\google\chrome\chrome.exe".into()))],
+            None,
+            r"C:\Windows",
+        );
+        assert_eq!(no_exp[0], r"c:\windows\explorer.exe");
+        assert_eq!(no_exp[1], chrome.to_string_lossy());
     }
 
     #[test]
