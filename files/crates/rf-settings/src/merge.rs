@@ -260,6 +260,59 @@ pub fn save_tracked(cell: &BaselineCell, path: &Path, mine: Table, default_base:
     saved
 }
 
+/// Writes ONLY the named top-level fields on top of whatever the settings file currently holds, under the shared file lock,
+/// and updates ONLY those keys in `cell`. Never touches or overwrites any other setting (used by Focus recovery).
+pub fn save_fields_tracked(cell: &BaselineCell, path: &Path, fields: &[(&str, Option<Value>)]) -> Saved {
+    if fields.is_empty() {
+        return Saved::Nothing;
+    }
+    let resolved = resolved_path(path);
+    let path = &resolved;
+    let _lock = FileLock::acquire(path);
+    let changes: Vec<Change> = fields.iter().map(|(k, v)| Change { path: vec![(*k).to_string()], value: v.clone() }).collect();
+    let base_table = match read_state(path) {
+        FileState::Parsed(t) => t,
+        FileState::Missing => Table::new(),
+        FileState::Unreadable => return Saved::Unreadable,
+        FileState::Broken => {
+            log::warn!("settings: file unreadable as TOML while saving Focus recovery fields; leaving file untouched");
+            return Saved::Failed;
+        }
+    };
+    let next = apply(base_table.clone(), &changes);
+    let saved = if next == base_table {
+        Saved::Nothing
+    } else {
+        let text = match toml::to_string_pretty(&next) {
+            Ok(t) => t,
+            Err(e) => {
+                log::warn!("settings save fields: {e}");
+                return Saved::Failed;
+            }
+        };
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let tmp = path.with_extension(format!("toml.{}.f{}.tmp", std::process::id(), n));
+        if std::fs::write(&tmp, text).is_ok() && std::fs::rename(&tmp, path).is_ok() {
+            Saved::Wrote
+        } else {
+            let _ = std::fs::remove_file(&tmp);
+            Saved::Failed
+        }
+    };
+    if matches!(saved, Saved::Wrote | Saved::Nothing)
+        && let Some(b) = cell.lock().as_mut()
+    {
+        for c in &changes {
+            set(b, &c.path, c.value.clone());
+        }
+    }
+    saved
+}
+
 /// A mutex shared by every process of the user's session that saves this file, so that two saves do not read-modify-write at the
 /// same moment. Waits at most three seconds; if it cannot be had the save goes on without it (the window for a lost change is the few
 /// milliseconds between a read and a rename, against a settings file that would never be saved at all).
@@ -620,6 +673,33 @@ size = 9
         for i in 0..8 {
             assert_eq!(end.get(&format!("k{i}")), Some(&Value::Integer(25)), "writer {i}'s last value");
         }
+        let _ = std::fs::remove_dir_all(p.parent().unwrap());
+    }
+
+    #[test]
+    fn save_fields_tracked_only_touches_named_keys_and_preserves_other_edits() {
+        let p = scratch("fields_only");
+        std::fs::write(&p, "dock_enabled = false\nother = \"new\"\ndock_focus_end_epoch = 100\n").unwrap();
+        // Stale baseline still thinks dock_enabled = true and other = "old".
+        let cell = BaselineCell::new(Some(table("dock_enabled = true\nother = \"old\"\ndock_focus_end_epoch = 100\n")));
+        let saved = save_fields_tracked(
+            &cell,
+            &p,
+            &[
+                ("dock_focus_end_epoch", None),
+                ("dock_focus_prev_dnd", None),
+            ],
+        );
+        assert!(matches!(saved, Saved::Wrote));
+        let disk = table(&std::fs::read_to_string(&p).unwrap());
+        assert_eq!(disk.get("dock_enabled"), Some(&Value::Boolean(false)), "must not revert dock_enabled");
+        assert_eq!(disk.get("other"), Some(&Value::String("new".into())), "must preserve simultaneous edits");
+        assert_eq!(disk.get("dock_focus_end_epoch"), None);
+        assert_eq!(disk.get("dock_focus_prev_dnd"), None);
+        // Baseline keeps dock_enabled = true and other = "old", and only clears the Focus keys.
+        let b = cell.lock().clone().unwrap();
+        assert_eq!(b.get("dock_enabled"), Some(&Value::Boolean(true)));
+        assert_eq!(b.get("dock_focus_end_epoch"), None);
         let _ = std::fs::remove_dir_all(p.parent().unwrap());
     }
 }

@@ -62,6 +62,9 @@ pub const PRIVATE_KEYS: &[&str] = &[
     // (Settings' own memory: what was changed on this PC and where Settings stood, design 6.8)
     "settings_recent",
     "settings_page",
+    // (active Focus session recovery state belongs strictly to this PC's running notification switch)
+    "dock_focus_end_epoch",
+    "dock_focus_prev_dnd",
 ];
 
 /// The keys of [`PROGRAM_KEYS`] whose value in `imported` is another than in `current` (missing counts as empty).
@@ -220,6 +223,8 @@ pub fn apply_import(text: String, dialogs: Option<bool>, take_programs: bool, cx
                 s.recent_removed = old.recent_removed.clone();
                 s.settings_recent = old.settings_recent.clone();
                 s.settings_page = old.settings_page.clone();
+                s.dock_focus_end_epoch = old.dock_focus_end_epoch;
+                s.dock_focus_prev_dnd = old.dock_focus_prev_dnd;
 s.recent_hidden = old.recent_hidden.clone();
                 if !take_programs {
                     s.git_path = old.git_path.clone();
@@ -268,6 +273,18 @@ mod tests {
         assert!(!back.contains("theirs") && !back.contains("theirs-path"));
         assert_eq!(from_portable("%USERPROFILE%x", r"C:\Users\Me"), "%USERPROFILE%x", "only as a whole path part");
         assert_eq!(from_portable(r"%USERPROFILE%\Docs", r"C:\Users\Me"), r"C:\Users\Me\Docs");
+    }
+
+    #[test]
+    fn focus_recovery_keys_never_export_or_import() {
+        let mut s = toml::Table::new();
+        s.insert("dock_focus_end_epoch".into(), toml::Value::Integer(12345));
+        s.insert("dock_focus_prev_dnd".into(), toml::Value::Boolean(true));
+        s.insert("show_hidden".into(), true.into());
+        let text = export_text(&s, false, r"C:\Users\Me").unwrap();
+        assert!(!text.contains("dock_focus_end_epoch") && !text.contains("dock_focus_prev_dnd") && text.contains("show_hidden"));
+        let (back, _) = import_text("dock_focus_end_epoch = 99999\ndock_focus_prev_dnd = true\nshow_hidden = false\n", r"C:\Users\Me").unwrap();
+        assert!(!back.contains("dock_focus_end_epoch") && !back.contains("dock_focus_prev_dnd"));
     }
 
     #[test]

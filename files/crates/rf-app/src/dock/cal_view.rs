@@ -182,15 +182,98 @@ fn focus_over(end: u64, now: u64, win11: bool) -> bool {
     !win11 || now >= end
 }
 
-/// Ends the saved Focus session if there is one, and puts Do not disturb back as it was before it. The write is done here and now: the
-/// process may be about to end.
+fn focus_saved_ok(s: rf_settings::merge::Saved) -> bool {
+    matches!(s, rf_settings::merge::Saved::Wrote | rf_settings::merge::Saved::Nothing)
+}
+
+/// Pure ordered start sequence: read real previous DND state, persist the recovery record to disk, then mute ONLY if saved.
+/// If muting fails after saving, clears the record so no phantom recovery state remains.
+pub(crate) fn focus_start_step(
+    end_epoch: u64,
+    read_prev_dnd: impl FnOnce() -> Option<bool>,
+    mut save_record: impl FnMut(Option<u64>, Option<bool>) -> bool,
+    set_banners: impl FnOnce(bool) -> bool,
+) -> Option<bool> {
+    let prev_dnd = read_prev_dnd()?;
+    if !save_record(Some(end_epoch), Some(prev_dnd)) {
+        log::warn!("focus: recovery record could not be written; refusing to mute notifications");
+        return None;
+    }
+    if !set_banners(false) {
+        log::warn!("focus: muting notifications failed; clearing recovery record");
+        let _ = save_record(None, None);
+        return None;
+    }
+    Some(prev_dnd)
+}
+
+/// Pure ordered end sequence: restore previous banner state, and clear the recovery record ONLY after confirmed restore.
+pub(crate) fn focus_end_step(
+    prev_dnd: bool,
+    set_banners: impl FnOnce(bool) -> bool,
+    clear_record: impl FnOnce(Option<u64>, Option<bool>) -> bool,
+) -> bool {
+    if !set_banners(!prev_dnd) {
+        log::warn!("focus: restoring notifications failed; keeping recovery record for retry");
+        return false;
+    }
+    clear_record(None, None)
+}
+
+/// Ends the saved Focus session if there is one, and puts Do not disturb back as it was before it.
+/// Runs synchronously on the ordered mute queue (used on permanent stop / handoff); clears the two Focus fields ONLY after
+/// confirmed restoration, never touching any other setting in the file.
 pub fn end_focus_now(cx: &mut App) {
     let (Some(_), prev) = saved_focus(cx) else { return };
-    let _ = rf_win::toasts::mute::set_banners_enabled(!prev.unwrap_or(false));
-    save(cx, |s| {
+    let prev_dnd = prev.unwrap_or(false);
+    let cleared = rf_win::toasts::mute::call(move || {
+        focus_end_step(
+            prev_dnd,
+            rf_win::toasts::mute::set_banners_enabled,
+            |e, p| focus_saved_ok(crate::settings::Settings::save_focus_fields(e, p)),
+        )
+    })
+    .unwrap_or(false);
+    if cleared && cx.has_global::<crate::settings::Settings>() {
+        let s = cx.global_mut::<crate::settings::Settings>();
         s.dock_focus_end_epoch = None;
         s.dock_focus_prev_dnd = None;
-    });
+    }
+}
+
+/// Restores an expired Focus session at startup of Files or the Dock, asynchronously on the ordered mute queue so startup
+/// never blocks on COM. Keeps the recovery record if restoration fails so the next start retries.
+pub fn restore_focus_if_expired(cx: &mut App) {
+    let (Some(end), prev) = saved_focus(cx) else { return };
+    if now_epoch_secs() < end {
+        return;
+    }
+    let prev_dnd = prev.unwrap_or(false);
+    cx.spawn(async move |cx| {
+        let cleared = cx
+            .background_executor()
+            .spawn(async move {
+                rf_win::toasts::mute::call(move || {
+                    focus_end_step(
+                        prev_dnd,
+                        rf_win::toasts::mute::set_banners_enabled,
+                        |e, p| focus_saved_ok(crate::settings::Settings::save_focus_fields(e, p)),
+                    )
+                })
+                .unwrap_or(false)
+            })
+            .await;
+        if cleared {
+            let _ = cx.update(|cx| {
+                if cx.has_global::<crate::settings::Settings>() {
+                    let s = cx.global_mut::<crate::settings::Settings>();
+                    s.dock_focus_end_epoch = None;
+                    s.dock_focus_prev_dnd = None;
+                }
+            });
+        }
+    })
+    .detach();
 }
 
 /// Ends a Focus session when its time comes, whether the clock's panel is open or not: looked at now (it may have run out while no Dock
@@ -199,7 +282,7 @@ pub fn watch_focus(cx: &mut App) {
     static WATCHING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     let Some(end) = saved_focus(cx).0 else { return };
     if focus_over(end, now_epoch_secs(), super::skin::win11()) {
-        end_focus_now(cx);
+        restore_focus_if_expired(cx);
         return;
     }
     if WATCHING.swap(true, std::sync::atomic::Ordering::Relaxed) {
@@ -210,7 +293,7 @@ pub fn watch_focus(cx: &mut App) {
             let left = cx.update(|cx| saved_focus(cx).0).map(|end| end.saturating_sub(now_epoch_secs()));
             let Some(left) = left else { break };
             if left == 0 {
-                cx.update(end_focus_now);
+                cx.update(restore_focus_if_expired);
                 break;
             }
             cx.background_executor().timer(Duration::from_secs(left.min(20))).await;
@@ -615,35 +698,39 @@ impl CalView {
     fn start_focus_session(&mut self, cx: &mut Context<Self>) {
         let mins = self.focus_mins.clamp(5, 120);
         let end_epoch = now_epoch_secs() + u64::from(mins) * 60;
-        let fallback_prev = self.notif_muted;
-        self.focus_end_epoch = Some(end_epoch);
-        self.focus_prev_dnd = Some(fallback_prev);
-        self.notif_muted = true;
         self.notif_mute_gen = self.notif_mute_gen.wrapping_add(1);
         let mute_gen = self.notif_mute_gen;
-        save(cx, move |s| {
-            s.dock_focus_end_epoch = Some(end_epoch);
-            s.dock_focus_prev_dnd = Some(fallback_prev);
-        });
-        watch_focus(cx);
         cx.spawn(async move |this, cx| {
+            // Ordered on the single mute queue: read real previous state, persist recovery record (ONLY its two fields), THEN mute.
             let prev = cx
                 .background_executor()
                 .spawn(async move {
-                    let prev_dnd = !rf_win::toasts::mute::banners_enabled();
-                    let _ = rf_win::toasts::mute::set_banners_enabled(false);
-                    prev_dnd
+                    rf_win::toasts::mute::call(move || {
+                        focus_start_step(
+                            end_epoch,
+                            || rf_win::toasts::mute::banners_enabled_checked().map(|on| !on),
+                            |e, p| focus_saved_ok(crate::settings::Settings::save_focus_fields(e, p)),
+                            rf_win::toasts::mute::set_banners_enabled,
+                        )
+                    })
+                    .flatten()
                 })
                 .await;
             let _ = this.update(cx, |me, cx| {
-                if me.focus_end_epoch == Some(end_epoch) {
-                    me.focus_prev_dnd = Some(prev);
-                    save(cx, move |s| s.dock_focus_prev_dnd = Some(prev));
+                if let Some(prev_dnd) = prev {
+                    me.focus_end_epoch = Some(end_epoch);
+                    me.focus_prev_dnd = Some(prev_dnd);
+                    if cx.has_global::<crate::settings::Settings>() {
+                        let s = cx.global_mut::<crate::settings::Settings>();
+                        s.dock_focus_end_epoch = Some(end_epoch);
+                        s.dock_focus_prev_dnd = Some(prev_dnd);
+                    }
                     if me.notif_mute_gen == mute_gen {
                         me.notif_muted = true;
                     }
-                    cx.notify();
+                    watch_focus(cx);
                 }
+                cx.notify();
             });
         })
         .detach();
@@ -651,20 +738,44 @@ impl CalView {
     }
 
     fn end_focus_session(&mut self, cx: &mut Context<Self>) {
-        let prev_dnd = self.focus_prev_dnd.unwrap_or(false);
-        self.focus_end_epoch = None;
-        self.focus_prev_dnd = None;
-        self.notif_muted = prev_dnd;
+        let Some(prev_dnd) = self.focus_prev_dnd.or_else(|| saved_focus(cx).1) else {
+            self.focus_end_epoch = None;
+            return;
+        };
         self.notif_mute_gen = self.notif_mute_gen.wrapping_add(1);
-        save(cx, |s| {
-            s.dock_focus_end_epoch = None;
-            s.dock_focus_prev_dnd = None;
-        });
-        cx.background_executor()
-            .spawn(async move {
-                let _ = rf_win::toasts::mute::set_banners_enabled(!prev_dnd);
-            })
-            .detach();
+        let mute_gen = self.notif_mute_gen;
+        cx.spawn(async move |this, cx| {
+            // Ordered on the single mute queue: restore banners FIRST, clear the recovery record ONLY after confirmed restore.
+            let cleared = cx
+                .background_executor()
+                .spawn(async move {
+                    rf_win::toasts::mute::call(move || {
+                        focus_end_step(
+                            prev_dnd,
+                            rf_win::toasts::mute::set_banners_enabled,
+                            |e, p| focus_saved_ok(crate::settings::Settings::save_focus_fields(e, p)),
+                        )
+                    })
+                    .unwrap_or(false)
+                })
+                .await;
+            let _ = this.update(cx, |me, cx| {
+                if cleared {
+                    me.focus_end_epoch = None;
+                    me.focus_prev_dnd = None;
+                    if cx.has_global::<crate::settings::Settings>() {
+                        let s = cx.global_mut::<crate::settings::Settings>();
+                        s.dock_focus_end_epoch = None;
+                        s.dock_focus_prev_dnd = None;
+                    }
+                    if me.notif_mute_gen == mute_gen {
+                        me.notif_muted = prev_dnd;
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
         cx.notify();
     }
 
@@ -1586,5 +1697,68 @@ mod tests {
         assert_eq!(super::win11_notif_height(8, 30, 420.0), 420.0);
         assert_eq!(super::win11_cal_height(false), 462.0);
         assert_eq!(super::win11_cal_height(true), 96.0);
+    }
+
+    #[test]
+    fn focus_start_persists_before_muting_and_end_keeps_record_on_restore_failure() {
+        // Start: must read, then save, then mute in strict order.
+        let mut events = Vec::new();
+        let got = super::focus_start_step(
+            500,
+            || {
+                events.push("read");
+                Some(false)
+            },
+            |e, p| {
+                events.push("save");
+                assert_eq!((e, p), (Some(500), Some(false)));
+                true
+            },
+            |on| {
+                events.push("mute");
+                assert!(!on);
+                true
+            },
+        );
+        assert_eq!(got, Some(false));
+        assert_eq!(events, vec!["read", "save", "mute"]);
+
+        // Start: if saving fails, never mute.
+        let mut muted = false;
+        let got = super::focus_start_step(500, || Some(false), |_, _| false, |_| { muted = true; true });
+        assert_eq!(got, None);
+        assert!(!muted);
+
+        // Start: if muting fails after save, clear the record.
+        let mut saves = Vec::new();
+        let got = super::focus_start_step(500, || Some(true), |e, p| { saves.push((e, p)); true }, |_| false);
+        assert_eq!(got, None);
+        assert_eq!(saves, vec![(Some(500), Some(true)), (None, None)]);
+
+        // Start: if reading real previous state fails, abort.
+        let got = super::focus_start_step(500, || None, |_, _| panic!("must not save"), |_| panic!("must not mute"));
+        assert_eq!(got, None);
+
+        // End: if restoring fails, do NOT clear recovery record.
+        let mut cleared = false;
+        assert!(!super::focus_end_step(false, |_| false, |_, _| { cleared = true; true }));
+        assert!(!cleared);
+
+        // End: restores previous state (prev_dnd = true -> banners_enabled = false), then clears record.
+        let mut order = Vec::new();
+        assert!(super::focus_end_step(
+            true,
+            |on| {
+                order.push("restore");
+                assert!(!on);
+                true
+            },
+            |e, p| {
+                order.push("clear");
+                assert_eq!((e, p), (None, None));
+                true
+            },
+        ));
+        assert_eq!(order, vec!["restore", "clear"]);
     }
 }

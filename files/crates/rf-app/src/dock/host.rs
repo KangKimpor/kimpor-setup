@@ -2865,7 +2865,8 @@ fn apply_reloaded(fresh: Option<Settings>, stamp: Option<SystemTime>, cx: &mut A
         log::info!("dock: the switch is off in the settings file; stopping");
         crate::shell::exits::log_exit(crate::shell::exits::Exit::SwitchOff, "");
         crate::shell::taskbar_hide::release_autohide_now();
-        // (nothing is left that would end a Focus session: notifications come back now)
+        // Install fresh settings first so Focus cleanup sees the new state, and only touches its two recovery fields.
+        cx.set_global(fresh);
         super::cal_view::end_focus_now(cx);
         shutdown(cx);
         return;
@@ -3366,6 +3367,8 @@ fn stop_win11_bar(cx: &mut App) {
     rf_win::dock::system::set_own_band(None);
     crate::shell::live::layout_changed(cx);
     follow_look(cx);
+    // The managed macOS Dock has taken over: end any active Focus session from the Windows 11 bar.
+    super::cal_view::end_focus_now(cx);
     log::info!("shell: Windows 11 bar removed (keeping session alive)");
 }
 
@@ -4043,6 +4046,8 @@ pub fn run(messages: Option<UnboundedReceiver<String>>, cx: &mut App) {
                     Command::Stop => {
                         crate::shell::exits::log_exit(crate::shell::exits::Exit::StopMessage, "");
                         crate::shell::taskbar_hide::release_autohide_now();
+                        // Permanent stop: restore notifications from any active Focus session (preserved across Restart).
+                        cx.update(super::cal_view::end_focus_now);
                         cx.update(shutdown);
                         break;
                     }
