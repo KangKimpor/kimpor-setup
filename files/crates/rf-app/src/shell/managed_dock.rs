@@ -332,25 +332,53 @@ fn supervise(
     let mut tracker = RestartTracker::default();
     let tray_view = tray.as_ref().map(|(v, _)| v.clone());
 
-    // Optional tray-event pump forwarding changes from TrayView to the managed Dock.
-    if let Some((view, events)) = tray {
+    // Optional tray-model pump forwarding live diffs from TrayView to the managed Dock.
+    // Polls `view.generation()` instead of competing with `tray_feed` on the shared MPMC event receiver.
+    if let Some((view, _events)) = tray {
         let tx_tray = tx.clone();
         let stop_tray = stop.clone();
         let _ = std::thread::Builder::new().name("rf-managed-dock-tray".into()).spawn(move || {
+            let mut last_gen = view.generation();
+            let mut last_icons: std::collections::HashMap<u64, TrayIconMsg> = view
+                .snapshot()
+                .icons
+                .iter()
+                .map(|i| {
+                    let msg = tray_icon_to_msg(i);
+                    (msg.id, msg)
+                })
+                .collect();
             while !stop_tray.load(Ordering::Relaxed) {
-                match events.recv_timeout(Duration::from_millis(250)) {
-                    Ok(TrayEvent::Added(id)) | Ok(TrayEvent::Changed(id, _)) => {
-                        let snap = view.snapshot();
-                        if let Some(icon) = snap.icons.iter().find(|i| i.id == id) {
-                            log::info!("managed dock: forwarding tray icon update (total {})", snap.icons.len());
-                            let _ = tx_tray.send(HostMsg::TrayUpsert { icon: tray_icon_to_msg(icon) });
+                std::thread::sleep(Duration::from_millis(100));
+                let now_gen = view.generation();
+                if now_gen == last_gen {
+                    continue;
+                }
+                last_gen = now_gen;
+                let snap = view.snapshot();
+                let mut seen = std::collections::HashSet::with_capacity(snap.icons.len());
+                let mut sent = 0usize;
+                for icon in &snap.icons {
+                    let msg = tray_icon_to_msg(icon);
+                    seen.insert(msg.id);
+                    if last_icons.get(&msg.id) != Some(&msg) {
+                        last_icons.insert(msg.id, msg.clone());
+                        if tx_tray.send(HostMsg::TrayUpsert { icon: msg }).is_err() {
+                            return;
                         }
+                        sent += 1;
                     }
-                    Ok(TrayEvent::Removed(id)) => {
-                        let _ = tx_tray.send(HostMsg::TrayRemove { id: id.0 });
+                }
+                let removed: Vec<u64> = last_icons.keys().copied().filter(|id| !seen.contains(id)).collect();
+                for id in removed {
+                    last_icons.remove(&id);
+                    if tx_tray.send(HostMsg::TrayRemove { id }).is_err() {
+                        return;
                     }
-                    Ok(TrayEvent::Balloon(_)) | Err(crossbeam_channel::RecvTimeoutError::Timeout) => {}
-                    Err(crossbeam_channel::RecvTimeoutError::Disconnected) => break,
+                    sent += 1;
+                }
+                if sent > 0 {
+                    log::info!("managed dock: forwarded {sent} tray icon change(s) (total {})", last_icons.len());
                 }
             }
         });

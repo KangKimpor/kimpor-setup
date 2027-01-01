@@ -3538,43 +3538,45 @@ pub fn run(messages: Option<UnboundedReceiver<String>>, cx: &mut App) {
     if let Some(glass) = panel_right_glass {
         super::panel::init_control_centre(glass, display, scale, geo.placements.right.glass, cx);
     }
-    // the clock's panel and the bell's panel (each only when its setting is on)
-    super::panel::init_extra(cx);
-    // what the right island's symbols follow all the time (sound, network)
-    if let Some(right) = sys_right {
-        // (the bell's badge: a count of the notifications, followed only with the setting on)
-        super::notif_state::init(right.clone(), cx);
-        super::sysstate::start(right, cx);
-    }
     let dark = env.dark;
-    on_message_loop(cx, move || start_windows(setup, dark));
-    if fullscreen {
-        apply_visibility(MonId::HOME, cx);
-    }
-    apply_reserve(cx);
-    // auto-hide's watch (nothing runs while the setting is off)
-    sync_autohide(cx);
-    // adaptive tone's watch (nothing runs while the setting is off)
-    sync_tone_watch(cx);
-    // the screen's bottom corners: Start and Show desktop
-    super::corners::start(cx);
-    // the room between the islands as a right-click target (nothing runs while the setting is off)
-    super::gaps::on_settings(cx);
-    // HyperIsland (nothing runs while the setting is off)
-    super::hyperisland::on_settings(cx);
-    // the Recycle Bin's icon follows the bin (nothing runs while the bin is hidden)
-    super::bin_feed::on_settings(cx);
-    // the thin dock first so `ThinHost` is ready before `band_backdrop::start` reads its state (issue 1065)
-    super::thin::start(cx);
-    // the full-edge backdrop strip behind the Dock (nothing runs while the setting is off)
-    super::band_backdrop::start(cx);
-    // the input language at the caret when it is switched (the setting's switch; nothing runs when it is off)
-    super::lang_hint::start(cx);
-    // The other programs' tray icons (nothing at all without a tray source: see tray_source.rs). After the setup job above has been queued:
-    // the strip asks for a wider right island at once, and that placement must come after the first one, which was worked out for the
-    // island without a strip and would otherwise be the last word.
-    if let Some(right) = tray_right {
-        super::tray_strip::start(right, cx);
+    if initial_bar == SessionBar::Win11 {
+        // the clock's panel and the bell's panel (each only when its setting is on)
+        super::panel::init_extra(cx);
+        // what the right island's symbols follow all the time (sound, network)
+        if let Some(right) = sys_right {
+            // (the bell's badge: a count of the notifications, followed only with the setting on)
+            super::notif_state::init(right.clone(), cx);
+            super::sysstate::start(right, cx);
+        }
+        on_message_loop(cx, move || start_windows(setup, dark));
+        if fullscreen {
+            apply_visibility(MonId::HOME, cx);
+        }
+        apply_reserve(cx);
+        // auto-hide's watch (nothing runs while the setting is off)
+        sync_autohide(cx);
+        // adaptive tone's watch (nothing runs while the setting is off)
+        sync_tone_watch(cx);
+        // the screen's bottom corners: Start and Show desktop
+        super::corners::start(cx);
+        // the room between the islands as a right-click target (nothing runs while the setting is off)
+        super::gaps::on_settings(cx);
+        // HyperIsland (nothing runs while the setting is off)
+        super::hyperisland::on_settings(cx);
+        // the Recycle Bin's icon follows the bin (nothing runs while the bin is hidden)
+        super::bin_feed::on_settings(cx);
+        // the thin dock first so `ThinHost` is ready before `band_backdrop::start` reads its state (issue 1065)
+        super::thin::start(cx);
+        // the full-edge backdrop strip behind the Dock (nothing runs while the setting is off)
+        super::band_backdrop::start(cx);
+        // the input language at the caret when it is switched (the setting's switch; nothing runs when it is off)
+        super::lang_hint::start(cx);
+        // The other programs' tray icons (nothing at all without a tray source: see tray_source.rs). After the setup job above has been queued:
+        // the strip asks for a wider right island at once, and that placement must come after the first one, which was worked out for the
+        // island without a strip and would otherwise be the last word.
+        if let Some(right) = tray_right {
+            super::tray_strip::start(right, cx);
+        }
     }
     // the parts the one switch brings (`parts.rs`): the desktop cover, the keyboard layer, the tray host, Explorer's taskbar. The tray
     // host and the keyboard layer come before the taskbar is hidden, so that no icon and no key is lost in between.
