@@ -1350,21 +1350,52 @@ fn seed_quick_access_if_unset(cx: &mut Context<Places>) {
     if SEEDED.swap(true, std::sync::atomic::Ordering::Relaxed) {
         return;
     }
+    let explorer = cx.try_global::<crate::settings::Settings>().is_some_and(|s| s.windows_file_explorer_theme);
     cx.spawn(async move |_, cx| {
         let fetched = cx
             .background_spawn(async move {
-                let qa = read_existing_quick_access_pins().ok()?;
+                let entries = rf_win::quick_access::pinned_entries().ok()?;
+                if explorer {
+                    let mut folders = Vec::new();
+                    let mut recycle_pos = None;
+                    for entry in entries {
+                        match entry {
+                            rf_win::quick_access::QuickAccessPin::Folder(p) => {
+                                if !p.as_os_str().is_empty() && recent_probe_allowed(&p) && p.is_dir() && !folders.iter().any(|x| same_folder(x, &p)) {
+                                    folders.push(p);
+                                }
+                            }
+                            rf_win::quick_access::QuickAccessPin::RecycleBin => {
+                                recycle_pos = Some(folders.len());
+                            }
+                        }
+                    }
+                    return (!folders.is_empty()).then_some((folders, recycle_pos));
+                }
+                let qa: Vec<PathBuf> = entries
+                    .into_iter()
+                    .filter_map(|e| match e {
+                        rf_win::quick_access::QuickAccessPin::Folder(p) if !p.as_os_str().is_empty() && recent_probe_allowed(&p) && p.is_dir() => Some(p),
+                        _ => None,
+                    })
+                    .collect();
                 let base: Vec<PathBuf> = rf_win::known_folders().into_iter().map(|(_, p)| p).collect();
                 let merged = merge_quick_access_pins(&base, &qa);
-                (merged.len() > base.len()).then_some(merged)
+                (merged.len() > base.len()).then_some((merged, None))
             })
             .await;
-        if let Some(merged) = fetched {
+        if let Some((merged, recycle_pos)) = fetched {
             let _ = cx.update(|cx| {
                 let still_unset = cx.try_global::<crate::settings::Settings>().is_some_and(|s| s.pinned.is_none());
                 if still_unset {
                     // Saving Settings refreshes Places and updates Kimpor's Dock Jump List.
-                    crate::settings::update(cx, move |s| s.pinned = Some(merged));
+                    crate::settings::update(cx, move |s| {
+                        s.pinned = Some(merged);
+                        if let Some(pos) = recycle_pos {
+                            s.sidebar_recycle_place = crate::settings::SidebarRecyclePlace::Pinned;
+                            s.recycle_pin_position = Some(pos);
+                        }
+                    });
                 }
             });
         }

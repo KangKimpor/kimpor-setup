@@ -7,7 +7,7 @@ use std::time::Duration;
 use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx, CoTaskMemFree, CoUninitialize};
 use windows::Win32::UI::Shell::{
     BHID_EnumItems, BHID_SFUIObject, CMF_NORMAL, GCS_VERBA, IContextMenu, IEnumShellItems, IShellItem,
-    SHCreateItemFromParsingName, SIGDN_FILESYSPATH,
+    SHCreateItemFromParsingName, SIGDN_DESKTOPABSOLUTEPARSING, SIGDN_FILESYSPATH,
 };
 use windows::Win32::UI::WindowsAndMessaging::{CreatePopupMenu, DestroyMenu};
 use windows::core::{PSTR, w};
@@ -25,7 +25,17 @@ impl Drop for ComGuard {
 /// Reads the pinned filesystem folders, including Windows' own default pins, without checking
 /// whether their destinations are online. Runs on its own bounded STA thread so an offline pin
 /// querying context menus can never stall the shared shell STA thread.
-pub fn pinned_folders() -> anyhow::Result<Vec<PathBuf>> {
+/// One entry pinned in Explorer's Quick Access (`shell:::{679f85cb-0220-4080-b29b-5540cc05aab6}`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum QuickAccessPin {
+    Folder(PathBuf),
+    RecycleBin,
+}
+
+const RECYCLE_BIN_CLSID: &str = "::{645ff040-5081-101b-9f08-00aa002f954e}";
+
+/// Reads Explorer's pinned entries (folders and pinned Recycle Bin) in their exact shell order.
+pub fn pinned_entries() -> anyhow::Result<Vec<QuickAccessPin>> {
     let (tx, rx) = mpsc::channel();
     std::thread::Builder::new()
         .name("rf-quick-access".into())
@@ -39,7 +49,32 @@ pub fn pinned_folders() -> anyhow::Result<Vec<PathBuf>> {
         .map_err(Into::into)
 }
 
-fn read_pins() -> windows::core::Result<Vec<PathBuf>> {
+/// Reads the pinned filesystem folders, including Windows' own default pins, without checking
+/// whether their destinations are online. Runs on its own bounded STA thread so an offline pin
+/// querying context menus can never stall the shared shell STA thread.
+pub fn pinned_folders() -> anyhow::Result<Vec<PathBuf>> {
+    Ok(pinned_entries()?
+        .into_iter()
+        .filter_map(|p| match p {
+            QuickAccessPin::Folder(path) => Some(path),
+            QuickAccessPin::RecycleBin => None,
+        })
+        .collect())
+}
+
+fn is_recycle_bin(item: &IShellItem) -> bool {
+    unsafe {
+        let Ok(raw) = item.GetDisplayName(SIGDN_DESKTOPABSOLUTEPARSING) else { return false };
+        if raw.is_null() {
+            return false;
+        }
+        let s = std::ffi::OsString::from_wide(raw.as_wide()).to_string_lossy().into_owned();
+        CoTaskMemFree(Some(raw.0.cast()));
+        s.eq_ignore_ascii_case(RECYCLE_BIN_CLSID)
+    }
+}
+
+fn read_pins() -> windows::core::Result<Vec<QuickAccessPin>> {
     let root: IShellItem = unsafe {
         SHCreateItemFromParsingName(w!("shell:::{679f85cb-0220-4080-b29b-5540cc05aab6}"), None)
             .or_else(|_| SHCreateItemFromParsingName(w!("::{679f85cb-0220-4080-b29b-5540cc05aab6}"), None))?
@@ -52,8 +87,13 @@ fn read_pins() -> windows::core::Result<Vec<PathBuf>> {
         unsafe { items.Next(&mut batch, Some(&mut count))? };
         let end = count < batch.len() as u32;
         for item in batch.into_iter().flatten() {
-            if let Some(path) = folder_path(&item).filter(|_| can_unpin(&item)) {
-                pins.push(path);
+            if !can_unpin(&item) {
+                continue;
+            }
+            if let Some(path) = folder_path(&item) {
+                pins.push(QuickAccessPin::Folder(path));
+            } else if is_recycle_bin(&item) {
+                pins.push(QuickAccessPin::RecycleBin);
             }
         }
         if end {

@@ -1187,6 +1187,8 @@ pub struct Workspace {
     preview: Entity<Preview>,
     details_pane: Entity<details_pane::DetailsPane>,
     details_open: bool,
+    sidebar_overlays: std::collections::HashMap<PathBuf, i32>,
+    sidebar_overlays_asked: std::collections::HashSet<PathBuf>,
     #[cfg(windows)]
     cloud_preview: Option<cloud_preview::CloudPreview>,
     #[cfg(windows)]
@@ -3415,6 +3417,8 @@ impl Workspace {
             preview,
             details_pane,
             details_open: prefs.details_pane_open,
+            sidebar_overlays: Default::default(),
+            sidebar_overlays_asked: Default::default(),
             #[cfg(windows)]
             cloud_preview: None,
             #[cfg(windows)]
@@ -10778,8 +10782,13 @@ impl Workspace {
         let shell_icon = if finder { None } else if windows_icons {
             let icon_px = icon_px as u32;
             match &target {
+                Location::Home if windows_theme => self.images.update(cx, |images, cx| {
+                    images.shell_icon_ui("::{f874310e-b6b7-47dc-bc84-b9e6b38f5903}", icon_px, cx)
+                }),
                 Location::Home => None,
-                Location::Gallery if windows_gallery => None,
+                Location::Gallery if windows_gallery => self.images.update(cx, |images, cx| {
+                    images.shell_icon_ui("::{e88865ea-0e1c-4e20-9aa6-edcd0212c87c}", icon_px, cx)
+                }),
                 Location::RecycleBin => {
                     let state = crate::places::recycle_icon_state(self.places.read(cx).recycle_full);
                     self.images.update(cx, |images, cx| {
@@ -10805,6 +10814,15 @@ impl Workspace {
             let icon_px = icon_px as u32;
             target.path().and_then(|path| {
                 self.images.update(cx, |images, cx| images.custom_folder_icon_ui(path, icon_px, cx))
+            })
+        } else {
+            None
+        };
+        let sidebar_overlay = if windows_theme && cx.global::<crate::settings::Settings>().show_overlays {
+            target3.path().and_then(|path| {
+                let idx = *self.sidebar_overlays.get(path)?;
+                let device = ((icon_px * 2.0) as u32).max(32);
+                self.images.update(cx, |c, cx| c.overlay(idx, device, cx))
             })
         } else {
             None
@@ -10879,6 +10897,7 @@ impl Workspace {
                             None => Icon::new(icon).size(px(icon_px)).text_color(icon_color).into_any_element(),
                         },
                     } })
+                    .when_some(sidebar_overlay, |d, im| d.child(img(im).size(px(icon_px)).absolute().top_0().left_0().object_fit(ObjectFit::Contain)))
                     .when_some(tag_dot.filter(|_| !finder), |d, c| d.child(crate::tags::corner_dot(c, p.card_bg)))
                     .when_some(letter, |d, l| {
                         d.child(
@@ -10910,7 +10929,7 @@ impl Workspace {
                         .flex_1()
                         .overflow_hidden()
                         // (room for the eject button, which stands over the name's line so the drive's bar keeps its full width)
-                        .child(div().whitespace_nowrap().overflow_hidden().text_ellipsis().when(eject_letter.is_some(), |d| d.pr(px(22.))).when(crate::i18n::active().is_rtl(), |d| d.flex()).child(label))
+                        .child(div().whitespace_nowrap().overflow_hidden().when(!windows_theme, |d| d.text_ellipsis()).when(eject_letter.is_some(), |d| d.pr(px(22.))).when(crate::i18n::active().is_rtl(), |d| d.flex()).child(label))
                         .children(extra),
                 )
             })
@@ -10934,7 +10953,7 @@ impl Workspace {
                             }
                         }))
                         .child(if windows_theme {
-                            crate::icons::explorer_svg_icon(crate::icons::ExplorerSvg::PinFilled, px(pin_icon.min(14.)), p.dark)
+                            crate::icons::explorer_svg_icon(crate::icons::ExplorerSvg::PinFilled, px(pin_icon.max(16.)), p.dark)
                         } else {
                             Icon::new(L::Pin)
                                 .size(px(pin_icon))
@@ -11247,6 +11266,48 @@ impl Workspace {
         // (the pins and drives are read off the UI thread and are there a moment after the window: see the tags below)
         let places_loaded = places.loaded;
         let rail = self.sidebar_rail;
+        #[cfg(windows)]
+        if cx.global::<crate::settings::Settings>().windows_file_explorer_theme && cx.global::<crate::settings::Settings>().show_overlays {
+            let todo: Vec<PathBuf> = pinned
+                .iter()
+                .map(|f| f.path.clone())
+                .filter(|p| p.parent().is_some() && !self.sidebar_overlays_asked.contains(p))
+                .collect();
+            if !todo.is_empty() {
+                for p in &todo {
+                    self.sidebar_overlays_asked.insert(p.clone());
+                }
+                cx.spawn(async move |this, cx| {
+                    let found = cx
+                        .background_spawn(async move {
+                            let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                            let mut by_dir: std::collections::HashMap<PathBuf, Vec<String>> = std::collections::HashMap::new();
+                            for path in todo {
+                                if let (Some(parent), Some(name)) = (path.parent(), path.file_name()) {
+                                    by_dir.entry(parent.to_path_buf()).or_default().push(name.to_string_lossy().into_owned());
+                                }
+                            }
+                            let mut out = Vec::new();
+                            for (dir, names) in by_dir {
+                                for (name, idx) in rf_win::overlays::indexes(&dir, names, cancel.clone()) {
+                                    out.push((dir.join(name), idx));
+                                }
+                            }
+                            out
+                        })
+                        .await;
+                    if !found.is_empty() {
+                        let _ = this.update(cx, |ws, cx| {
+                            for (path, idx) in found {
+                                ws.sidebar_overlays.insert(path, idx);
+                            }
+                            cx.notify();
+                        });
+                    }
+                })
+                .detach();
+            }
+        }
         let finder = self.finder_chrome(cx);
         let explorer_look = cx.global::<crate::settings::Settings>().windows_file_explorer_theme;
         // the compact sidebar (Settings > Appearance) also closes up the room under a section's divider and above its heading: the
@@ -11255,7 +11316,7 @@ impl Workspace {
             let s = cx.global::<crate::settings::Settings>();
             (s.sidebar_compact || s.sidebar_extra_compact, s.sidebar_medium && !s.sidebar_compact && !s.sidebar_extra_compact, s.sidebar_extra_compact)
         };
-        let below_divider = if compact { px(0.) } else if medium { px(4.) } else { px(8.) };
+        let below_divider = if compact { px(0.) } else if medium { px(4.) } else if explorer_look { px(16.) } else { px(8.) };
         // a section folded with a click on its heading shows the heading alone (issues 351 and 1050); not on the rail, whose headings
         // are bare dividers with nothing to click on: there every section stays open
         let folded_keys = cx.global::<crate::settings::Settings>().sidebar_folded.clone();
@@ -11949,9 +12010,8 @@ impl Workspace {
                     // the thin scrollbar, in every look, only while there is something to scroll (issue 229: it stood there with nothing
                     // to scroll, a thumb drawn on an empty track; issue 419: outside the Windows look the sidebar had none at all)
                     .when(sidebar_scrollable && !classic_bar, |d| {
-                        d.child(
-                            Scrollbar::vertical(bar_id, &sidebar_scroll, crate::folder_view::scrollbar_mode()).in_layout(),
-                        )
+                        let mode = if explorer_look { ScrollbarMode::Always } else { crate::folder_view::scrollbar_mode() };
+                        d.child(Scrollbar::vertical(bar_id, &sidebar_scroll, mode).in_layout())
                     })
                     .when(classic_bar, |d| d.child(
                         div()
