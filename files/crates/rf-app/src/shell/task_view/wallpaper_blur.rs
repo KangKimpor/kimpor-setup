@@ -20,6 +20,7 @@ pub fn load_blurred_wallpaper(monitors: &[(String, Rect)]) -> Option<Arc<RenderI
     let img = image::load_from_memory(&bytes).ok()?;
     let small = img.resize(320, 180, FilterType::Triangle);
     let blurred = image::imageops::blur(&small, 12.0);
-    let rgba = image::RgbaImage::from(blurred);
+    let mut rgba = image::RgbaImage::from(blurred);
+    crate::icon_theme::to_bgra(rgba.as_mut());
     Some(Arc::new(RenderImage::new(vec![image::Frame::new(rgba)])))
 }

@@ -147,6 +147,27 @@ fn same_file(a: &Path, b: &Path) -> bool {
     }
 }
 
+/// Is it certain that `pid` is not `image` any more? Windows gives ids out again: after a restart the id in the state file can belong
+/// to a service that may not be opened, and taking that for our host would end every sign-in in Explorer. The list of processes names
+/// those as well. False when the list cannot be read.
+fn runs_another_program(pid: u32, image: &Path) -> bool {
+    use windows::Win32::System::RemoteDesktop::{WTS_CURRENT_SERVER_HANDLE, WTS_PROCESS_INFOW, WTSEnumerateProcessesW, WTSFreeMemory};
+    let Some(ours) = image.file_name().and_then(|n| n.to_str()) else { return false };
+    let mut list: *mut WTS_PROCESS_INFOW = std::ptr::null_mut();
+    let mut count = 0u32;
+    // SAFETY: the list is Windows' own, read within `count` entries and freed once.
+    unsafe {
+        if WTSEnumerateProcessesW(Some(WTS_CURRENT_SERVER_HANDLE), 0, 1, &mut list, &mut count).is_err() || list.is_null() {
+            return false;
+        }
+        let same = std::slice::from_raw_parts(list, count as usize)
+            .iter()
+            .any(|p| p.ProcessId == pid && (p.pProcessName.is_null() || p.pProcessName.to_string().map_or(true, |n| n.eq_ignore_ascii_case(ours))));
+        WTSFreeMemory(list.cast());
+        !same
+    }
+}
+
 /// Ends the process `pid` if, and only if, it runs `image` (and matches `expected_start` when known).
 /// Unknown outcomes (access denied, unreadable image or start time) return `HostEnd::StillAlive` (H1/H2).
 fn end_process_running_checked(pid: u32, expected_start: Option<u64>, image: &Path) -> crate::sys::HostEnd {
@@ -158,7 +179,7 @@ fn end_process_running_checked(pid: u32, expected_start: Option<u64>, image: &Pa
             Ok(h) => h,
             Err(e) => {
                 // Only ERROR_INVALID_PARAMETER means the process does not exist; denied/other means it may live.
-                return if e.code() == ERROR_INVALID_PARAMETER.to_hresult() {
+                return if e.code() == ERROR_INVALID_PARAMETER.to_hresult() || runs_another_program(pid, image) {
                     HostEnd::NotRunning
                 } else {
                     HostEnd::StillAlive
@@ -167,7 +188,7 @@ fn end_process_running_checked(pid: u32, expected_start: Option<u64>, image: &Pa
         };
         let Some(img) = image_path_of(h) else {
             let _ = CloseHandle(h);
-            return HostEnd::StillAlive;
+            return if runs_another_program(pid, image) { HostEnd::NotRunning } else { HostEnd::StillAlive };
         };
         if !same_file(&img, image) {
             let _ = CloseHandle(h);
@@ -617,6 +638,18 @@ impl Drop for RealProcesses {
 
 #[cfg(test)]
 mod startup_mark_tests {
+    #[test]
+    fn an_id_windows_gave_to_something_else_is_not_our_host() {
+        use super::*;
+        let host = Path::new(r"C:\x\kimporfiles.exe");
+        assert!(runs_another_program(4, host), "the System process");
+        assert!(runs_another_program(0xFFFF_FFF0, host), "nobody");
+        let own = std::env::current_exe().unwrap();
+        assert!(!runs_another_program(std::process::id(), &own));
+        // id 4 may not be opened with the rights to end it: that alone must not read as "our host still runs"
+        assert_eq!(end_process_running_checked(4, None, host), crate::sys::HostEnd::NotRunning);
+    }
+
     #[test]
     fn the_mark_is_explorers_key_for_the_session_and_it_is_there_afterwards() {
         assert_eq!(super::startup_marker_path(4, "RunStuffHasBeenRun"), r"Software\Microsoft\Windows\CurrentVersion\Explorer\SessionInfo\4\RunStuffHasBeenRun");

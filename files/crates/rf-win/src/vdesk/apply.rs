@@ -107,6 +107,14 @@ pub fn is_manageable_style(
     true
 }
 
+/// A tool window with a title bar that belongs to another window: a program's palette or tool dialog. It goes with its program to
+/// another desktop. (A tool window without a title bar is a tooltip, a menu or a bar like our own Dock, and is left alone.)
+pub fn is_owned_palette(style: u32, ex_style: u32, owned: bool) -> bool {
+    const WS_CAPTION: u32 = 0x00C0_0000;
+    const WS_EX_NOACTIVATE: u32 = 0x0800_0000;
+    owned && style & WS_CAPTION == WS_CAPTION && ex_style & WS_EX_NOACTIVATE == 0
+}
+
 /// Real Win32 implementation. Never sends synchronous messages to target windows.
 pub struct Win32Ops;
 
@@ -270,7 +278,10 @@ impl WindowOps for Win32Ops {
             GetWindowThreadProcessId(h, Some(&mut pid));
             let is_own = pid == 0 || pid == std::process::id();
             let style = GetWindowLongPtrW(h, GWL_STYLE) as u32;
-            let ex_style = GetWindowLongPtrW(h, GWL_EXSTYLE) as u32;
+            let mut ex_style = GetWindowLongPtrW(h, GWL_EXSTYLE) as u32;
+            if is_owned_palette(style, ex_style, self.owner_of(hwnd).is_some()) {
+                ex_style &= !0x80; // WS_EX_TOOLWINDOW
+            }
             let is_child = style & WS_CHILD.0 != 0;
             let class = class_of(h);
             let mut cloaked = 0u32;
@@ -354,6 +365,14 @@ impl WindowOps for Win32Ops {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_palette_goes_with_its_program_and_a_tooltip_does_not() {
+        assert!(is_owned_palette(0x94C0_0000, 0x80, true));
+        assert!(!is_owned_palette(0x94C0_0000, 0x80, false), "no owner: a bar or a gadget");
+        assert!(!is_owned_palette(0x9400_0000, 0x80, true), "no title bar: a tooltip or a menu");
+        assert!(!is_owned_palette(0x94C0_0000, 0x0800_0080, true));
+    }
 
     #[test]
     fn manageable_style_excludes_shell_child_app_cloaked_tool_and_noactivate() {

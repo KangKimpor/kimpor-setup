@@ -497,6 +497,13 @@ impl DesktopModel {
         }
     }
 
+    /// The window's own program has hidden it (closed to the tray, a dialog that is done).
+    pub fn note_app_hid(&mut self, hwnd: isize) {
+        if let Some(w) = self.windows.get_mut(&hwnd) {
+            w.was_visible = false;
+        }
+    }
+
     pub fn mark_shown(&mut self, hwnd: isize) {
         if let Some(w) = self.windows.get_mut(&hwnd) {
             w.hidden_by_us = false;

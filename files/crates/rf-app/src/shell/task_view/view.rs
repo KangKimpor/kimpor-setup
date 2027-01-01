@@ -522,7 +522,8 @@ impl TaskView {
         cx.spawn(async move |this, cx| {
             for delay_ms in [150u64, 250, 500] {
                 cx.background_executor().timer(Duration::from_millis(delay_ms)).await;
-                let exists = rf_win::window::exists(hwnd);
+                // (a program that closes to the tray hides its window instead; on another desktop that cannot be told)
+                let exists = rf_win::window::exists(hwnd) && (was_other || vdesk::is_shown(hwnd));
                 if should_remove_card_after_close(exists) {
                     let _ = this.update(cx, |v, cx| {
                         v.all_windows.retain(|e| e.item.hwnd != hwnd);
@@ -532,7 +533,7 @@ impl TaskView {
                     return;
                 }
             }
-            if was_other {
+            if was_other && vdesk::has_prompt(hwnd) {
                 vdesk::switch_and_activate(hwnd);
             }
         })

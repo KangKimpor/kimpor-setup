@@ -103,6 +103,8 @@ fn run_helper(out_file: &str) {
         let w_dlg = CreateWindowExW(Default::default(), class, w!("Dialog"), WS_POPUP | WS_VISIBLE, 250, 250, 240, 140, Some(w_norm), None, Some(hinst.into()), None).unwrap();
         let w_refuse = CreateWindowExW(Default::default(), class, w!("Refuse"), WS_OVERLAPPEDWINDOW | WS_VISIBLE, 320, 120, 320, 220, None, None, Some(hinst.into()), None).unwrap();
         let w_refuse_dlg = CreateWindowExW(Default::default(), class, w!("RefuseDlg"), WS_POPUP | WS_VISIBLE, 350, 150, 200, 120, Some(w_refuse), None, Some(hinst.into()), None).unwrap();
+        // A program closed to the tray: its window is there, full size, and never shown.
+        let w_tray = CreateWindowExW(Default::default(), class, w!("InTray"), WS_OVERLAPPEDWINDOW, 180, 180, 400, 300, None, None, Some(hinst.into()), None).unwrap();
         REFUSE_HWND = w_refuse.0 as isize;
 
         let _ = ShowWindow(w_norm, SW_SHOWNORMAL);
@@ -128,9 +130,9 @@ fn run_helper(out_file: &str) {
         let w_hung = hrx.recv().unwrap();
 
         let text = format!(
-            "{} {} {} {} {} {} {}",
+            "{} {} {} {} {} {} {} {}",
             w_norm.0 as isize, w_max.0 as isize, w_min.0 as isize, w_dlg.0 as isize,
-            w_hung, w_refuse.0 as isize, w_refuse_dlg.0 as isize,
+            w_hung, w_refuse.0 as isize, w_refuse_dlg.0 as isize, w_tray.0 as isize,
         );
         let tmp = format!("{out_file}.tmp");
         std::fs::write(&tmp, text).unwrap();
@@ -198,9 +200,10 @@ fn main() {
         assert!(wait_for(|| out_file_clone.exists(), Duration::from_secs(5)), "helper did not write hwnds");
         let line = std::fs::read_to_string(&out_file_clone).unwrap();
         let hwnds: Vec<isize> = line.split_whitespace().map(|s| s.parse().unwrap()).collect();
-        assert_eq!(hwnds.len(), 7, "expected 7 test windows, got {line:?}");
+        assert_eq!(hwnds.len(), 8, "expected 8 test windows, got {line:?}");
         let [w_norm, w_max, w_min, w_dlg, w_hung, w_refuse, w_refuse_dlg] =
             [hwnds[0], hwnds[1], hwnds[2], hwnds[3], hwnds[4], hwnds[5], hwnds[6]];
+        let w_tray = hwnds[7];
         let is_vis = |h: isize| unsafe { IsWindowVisible(HWND(h as *mut c_void)).as_bool() };
         let is_min = |h: isize| unsafe { IsIconic(HWND(h as *mut c_void)).as_bool() };
         let is_max = |h: isize| unsafe { IsZoomed(HWND(h as *mut c_void)).as_bool() };
@@ -216,8 +219,13 @@ fn main() {
         core.model.mark_family_unhideable(w_hung);
         core.new_desktop_and_switch();
         assert!(wait_for(|| !is_vis(w_norm) && !is_vis(w_max) && !is_vis(w_min) && !is_vis(w_dlg), Duration::from_secs(2)));
+        assert!(!has_mark(w_tray), "a window its program keeps hidden is not ours to mark");
         assert!(is_vis(w_refuse), "refusing owner must stay visible");
         assert!(is_vis(w_refuse_dlg), "dialog of refusing owner must be rolled back visible");
+        core.switch_to(1);
+        assert!(wait_for(|| is_vis(w_norm) && is_vis(w_max) && is_vis(w_min) && is_vis(w_dlg), Duration::from_secs(2)), "back on desktop 1");
+        assert!(!is_vis(w_tray), "a program closed to the tray stays there");
+        core.switch_dir(1);
         drop(core);
 
         // Simulate a dead host leaving a mark on w_hung too, then run two concurrent recoveries!

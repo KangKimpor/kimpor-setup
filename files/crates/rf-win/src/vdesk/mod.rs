@@ -202,7 +202,9 @@ impl<O: WindowOps> VdeskCore<O> {
                     family_ok = false;
                     break;
                 }
-                if !self.ops.exists(h) {
+                // A window its own program keeps hidden (closed to the tray, a helper window) is left alone: taken for one of ours,
+                // it would be shown on the way back.
+                if !self.ops.exists(h) || (!self.ops.is_visible(h) && !self.model.is_hidden_by_us(h)) {
                     continue;
                 }
                 if !self.ops.can_hide(h) || !self.ops.set_marker(h, desktop_id) {
@@ -449,7 +451,9 @@ impl<O: WindowOps> VdeskCore<O> {
         };
         let cur = self.model.current();
         if target.is_none() || target == Some(cur) {
-            self.show_windows(&moved);
+            // (only what we hid: a helper window its program keeps hidden stays so)
+            let ours: Vec<isize> = moved.into_iter().filter(|&h| self.model.is_hidden_by_us(h) || self.unresolved.contains_key(&h)).collect();
+            self.show_windows(&ours);
         } else {
             self.hide_windows(&moved);
         }
@@ -461,9 +465,33 @@ impl<O: WindowOps> VdeskCore<O> {
         self.move_window(hwnd, target)
     }
 
+    /// `h` is on the screen and we did not put it there: it is tracked from now on, and a window its program had hidden until
+    /// now (one that comes back from the tray) opens on the desktop the user is looking at, as in Windows.
+    fn note_visible(&mut self, h: isize) {
+        if !self.ops.is_managed(h) {
+            return;
+        }
+        let was_away = self.model.window(h).is_some_and(|w| !w.was_visible && !w.hidden_by_us);
+        let owner = self.ops.owner_of(h);
+        let min = self.ops.is_minimized(h);
+        let top = self.ops.is_topmost(h);
+        self.model.track_window(h, owner, false, true, min, top);
+        let cur = self.model.current();
+        let elsewhere = self.model.window(h).is_some_and(|w| w.family == h && w.desktop.is_some_and(|d| d != cur));
+        if was_away && elsewhere {
+            self.move_window(h, Some(cur));
+        }
+    }
+
     pub fn on_event(&mut self, ev: WinEvent) -> Option<SwitchNotice> {
         match ev {
             WinEvent::Created(h) => {
+                // A new window with the handle of one we had hidden: what is known about the old one does not apply.
+                if self.model.is_hidden_by_us(h) && self.ops.get_marker(h).is_none() {
+                    self.in_flight.remove(&h);
+                    self.unresolved.remove(&h);
+                    self.model.untrack_window(h);
+                }
                 if self.ops.is_managed(h) {
                     let owner = self.ops.owner_of(h);
                     let vis = self.ops.is_visible(h);
@@ -484,11 +512,14 @@ impl<O: WindowOps> VdeskCore<O> {
                 None
             }
             WinEvent::Hidden(h) => {
-                let _ = self.take_own_event(h, true);
+                if !self.take_own_event(h, true) && !self.model.is_hidden_by_us(h) && !self.ops.is_visible(h) {
+                    self.model.note_app_hid(h);
+                }
                 None
             }
             WinEvent::Shown(h) => {
-                if self.take_own_event(h, false) {
+                // (a late event of a window that is hidden again by now says nothing)
+                if self.take_own_event(h, false) || !self.ops.is_visible(h) {
                     return None;
                 }
                 if self.model.is_hidden_by_us(h) {
@@ -509,11 +540,8 @@ impl<O: WindowOps> VdeskCore<O> {
                         }
                         ReshowAction::Ignore => {}
                     }
-                } else if self.ops.is_managed(h) {
-                    let owner = self.ops.owner_of(h);
-                    let min = self.ops.is_minimized(h);
-                    let top = self.ops.is_topmost(h);
-                    self.model.track_window(h, owner, false, true, min, top);
+                } else {
+                    self.note_visible(h);
                 }
                 None
             }
@@ -522,11 +550,8 @@ impl<O: WindowOps> VdeskCore<O> {
                 if h == 0 || !self.ops.exists(h) || !self.ops.is_foreground(h) {
                     return None;
                 }
-                if self.model.window(h).is_none() && self.ops.is_managed(h) {
-                    let owner = self.ops.owner_of(h);
-                    let min = self.ops.is_minimized(h);
-                    let top = self.ops.is_topmost(h);
-                    self.model.track_window(h, owner, false, true, min, top);
+                if self.ops.is_visible(h) && self.model.window(h).is_none_or(|w| !w.was_visible) {
+                    self.note_visible(h);
                 }
                 if let Some(plan) = self.model.on_foreground(h) {
                     return Some(self.apply_switch_plan(plan, None));
@@ -965,6 +990,16 @@ pub fn pin_window(hwnd: isize, all: bool) {
     let _ = send_cmd(Cmd::PinWindow(hwnd, all));
 }
 
+/// Does `hwnd` have a window of its own in front of it that wants an answer ("Save changes?")?
+pub fn has_prompt(hwnd: isize) -> bool {
+    Win32Ops.last_enabled_popup(hwnd) != hwnd
+}
+
+/// Is `hwnd` there and shown?
+pub fn is_shown(hwnd: isize) -> bool {
+    Win32Ops.exists(hwnd) && Win32Ops.is_visible(hwnd)
+}
+
 pub fn retry_unresolved() {
     let _ = send_cmd(Cmd::RetryUnresolved);
 }
@@ -1068,6 +1103,7 @@ fn spawn_watcher(tx: Sender<Cmd>) -> std::io::Result<u32> {
 mod tests {
     use super::*;
     use std::cell::RefCell;
+    use std::collections::HashSet;
     use std::rc::Rc;
 
     #[derive(Default)]
@@ -1311,6 +1347,78 @@ mod tests {
         assert!(w.borrow().visible.contains(&1));
         assert!(w.borrow().visible.contains(&2));
         assert!(w.borrow().marks.is_empty());
+    }
+
+    #[test]
+    fn a_window_its_program_keeps_hidden_is_never_marked_or_shown() {
+        let w = Rc::new(RefCell::new(World { now: Some(Instant::now()), ..Default::default() }));
+        // 10 is an open window, 11 its hidden helper, 20 a program that was closed to the tray.
+        w.borrow_mut().windows.extend([10, 11, 20]);
+        w.borrow_mut().owners.insert(11, 10);
+        w.borrow_mut().visible.insert(10);
+        let (mut core, _) = new_core(w.clone());
+        core.adopt_existing();
+        let d2 = core.new_desktop_and_switch().to;
+        assert!(w.borrow().visible.is_empty());
+        assert_eq!(w.borrow().marks.keys().copied().collect::<Vec<_>>(), vec![10]);
+        core.switch_to(1);
+        assert_eq!(w.borrow().visible.iter().copied().collect::<Vec<_>>(), vec![10]);
+        // moving the open one away and back does not bring the helper out either
+        core.move_window(10, Some(d2));
+        core.move_window(10, Some(1));
+        core.pin_window(10, true);
+        assert_eq!(w.borrow().visible.iter().copied().collect::<Vec<_>>(), vec![10]);
+    }
+
+    #[test]
+    fn a_window_that_comes_back_from_the_tray_opens_on_the_desktop_in_use() {
+        let w = Rc::new(RefCell::new(World { now: Some(Instant::now()), ..Default::default() }));
+        w.borrow_mut().windows.insert(20);
+        w.borrow_mut().visible.insert(20);
+        let (mut core, _) = new_core(w.clone());
+        core.adopt_existing();
+        // its program hides it, the user goes to another desktop and opens it there
+        w.borrow_mut().visible.remove(&20);
+        core.on_event(WinEvent::Hidden(20));
+        let d2 = core.new_desktop_and_switch().to;
+        w.borrow_mut().visible.insert(20);
+        w.borrow_mut().foreground = 20;
+        assert!(core.on_event(WinEvent::Shown(20)).is_none(), "no jump back to the desktop it was on before");
+        assert!(core.on_event(WinEvent::Foreground(20)).is_none());
+        assert_eq!(core.model.current(), d2);
+        assert_eq!(core.model.desktop_of(20), Some(Some(d2)));
+    }
+
+    #[test]
+    fn a_late_shown_event_of_a_window_hidden_again_is_ignored() {
+        let w = Rc::new(RefCell::new(World { now: Some(Instant::now()), ..Default::default() }));
+        w.borrow_mut().windows.insert(10);
+        w.borrow_mut().visible.insert(10);
+        let (mut core, _) = new_core(w.clone());
+        core.adopt_existing();
+        core.new_desktop_and_switch();
+        let before = w.borrow().hide_count;
+        for _ in 0..10 {
+            core.on_event(WinEvent::Shown(10));
+        }
+        assert_eq!(w.borrow().hide_count, before);
+        assert!(core.model.is_hidden_by_us(10));
+    }
+
+    #[test]
+    fn a_new_window_with_an_old_handle_starts_afresh() {
+        let w = Rc::new(RefCell::new(World { now: Some(Instant::now()), ..Default::default() }));
+        w.borrow_mut().windows.insert(10);
+        w.borrow_mut().visible.insert(10);
+        let (mut core, _) = new_core(w.clone());
+        core.adopt_existing();
+        let d2 = core.new_desktop_and_switch().to;
+        // the old window is gone with its mark, a new one has its handle, and the event of the old one's end comes late
+        w.borrow_mut().marks.clear();
+        w.borrow_mut().visible.insert(10);
+        core.on_event(WinEvent::Created(10));
+        assert!(!core.model.is_hidden_by_us(10));
+        assert_eq!(core.model.desktop_of(10), Some(Some(d2)));
     }
 
     #[test]
