@@ -18,6 +18,30 @@ use rf_win::startup::{self, FileSessionMarker, RegistryRunOnce, SessionMarker as
 
 /// The log of the last run, in the app's data folder.
 pub const LOG_FILE: &str = "shell-startup.log";
+/// Argument passed by `rf-shellguard` when falling back to Explorer with a half-done start-up list.
+/// Finishes the remaining entries from the session file and exits without opening any window, Dock, or tray icon.
+pub const FINISH_ARG: &str = "--finish-startup";
+
+/// Completes a partial start-up run synchronously and returns. Used only with [`FINISH_ARG`].
+pub fn finish_startup_only() {
+    let Some(dir) = crate::settings::local_data_dir() else { return };
+    let keep = crate::settings::app_dir().unwrap_or_else(|| dir.clone());
+    let Some(mut marker) = FileSessionMarker::for_this_sign_in(&keep) else { return };
+    let Some(token) = ShellModeToken::for_partial_session(&marker) else {
+        log::info!("shell: {FINISH_ARG} found no partial start-up session for this sign-in");
+        return;
+    };
+    let entries = startup::list();
+    let plan = startup::plan::shell_plan(&entries, startup::session_options(), rf_win::desktop::wallhost::is_running());
+    let mut launcher = Trail { inner: ShellLauncher::new(&token), dir: &dir };
+    let mut store = RegistryRunOnce::new(&token);
+    let mut pacer = ThreadPacer::new(None, None);
+    if let Some(report) = startup::run_session(&entries, &plan, &mut launcher, &mut store, &mut pacer, &mut marker) {
+        let lines = report.log_lines(&entries);
+        write_log(&dir, &lines.join("\r\n"));
+        log::info!("shell: {FINISH_ARG}: {} launched, {} failed", report.launched(), report.failed());
+    }
+}
 
 fn write_log(dir: &std::path::Path, text: &str) {
     if let Err(e) = std::fs::File::create(dir.join(LOG_FILE)).and_then(|mut f| f.write_all(text.as_bytes())) {

@@ -180,11 +180,17 @@ impl Runner<'_, '_> {
             },
             Action::ProbeExplorer => self.sys.procs.explorer_shell_up(0),
             Action::StartExplorer => {
-                // If the host never started any start-up program, give the volatile start-up markers back so Explorer runs them.
-                if let Some(dir) = &self.cfg.hidden_windows_in
-                    && crate::win::procs::clear_startup_markers_if_unused(dir)
-                {
-                    (self.log)("action: cleared unused start-up markers so Explorer runs the start-up list");
+                // Keep markers set on a half-done list (spawning --finish-startup without waiting); clear only created markers if nothing started.
+                if let Some(dir) = &self.cfg.hidden_windows_in {
+                    match crate::win::procs::handle_startup_on_explorer_fallback(dir, &self.cfg.launch.exe) {
+                        crate::win::procs::FallbackStartupAction::ClearCreatedMarkers => {
+                            (self.log)("action: cleared created start-up markers so Explorer runs the start-up list");
+                        }
+                        crate::win::procs::FallbackStartupAction::FinishWithHost => {
+                            (self.log)("action: kept start-up markers and started --finish-startup to complete the list");
+                        }
+                        crate::win::procs::FallbackStartupAction::Nothing => {}
+                    }
                 }
                 match self.sys.procs.start_explorer() {
                     Ok(()) => true,

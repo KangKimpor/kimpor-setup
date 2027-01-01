@@ -736,8 +736,22 @@ pub fn logon_session_key() -> Option<String> {
     logon_session_keys().into_iter().min()
 }
 
-/// The LUIDs (paired with logon time when available) of this sign-in's logon sessions: the process token's, and its linked token's
-/// when there is one. With UAC on, one sign-in of an administrator is two logon sessions (the limited token and the elevated one).
+/// The kernel's exact boot time (FILETIME, 100 ns intervals since 1601) via `SystemTimeOfDayInformation`.
+fn boot_time_filetime() -> Option<i64> {
+    #[link(name = "ntdll")]
+    unsafe extern "system" {
+        fn NtQuerySystemInformation(class: u32, info: *mut std::ffi::c_void, len: u32, returned: *mut u32) -> i32;
+    }
+    const SYSTEM_TIME_OF_DAY_INFORMATION: u32 = 3;
+    let mut buf = [0u64; 6];
+    let mut returned = 0u32;
+    let status = unsafe { NtQuerySystemInformation(SYSTEM_TIME_OF_DAY_INFORMATION, buf.as_mut_ptr().cast(), std::mem::size_of_val(&buf) as u32, &mut returned) };
+    (status >= 0 && returned >= 8).then_some(buf[0] as i64)
+}
+
+/// The LUIDs (paired with logon time, or boot time as fallback) of this sign-in's logon sessions: the process token's, and its
+/// linked token's when there is one. With UAC on, one sign-in of an administrator is two logon sessions. A key without any time
+/// is never used (LUIDs repeat after a reboot).
 pub fn logon_session_keys() -> Vec<String> {
     use windows::Win32::Security::Authentication::Identity::{LsaFreeReturnBuffer, LsaGetLogonSessionData};
     use windows::Win32::Security::{TOKEN_LINKED_TOKEN, TokenLinkedToken};
@@ -756,11 +770,9 @@ pub fn logon_session_keys() -> Vec<String> {
             } else {
                 None
             }
-        };
-        Some(match time {
-            Some(t) => format!("{:x}-{:x}@{t}", luid.HighPart, luid.LowPart),
-            None => format!("{:x}-{:x}", luid.HighPart, luid.LowPart),
-        })
+        }
+        .or_else(boot_time_filetime)?;
+        Some(format!("{:x}-{:x}@{time}", luid.HighPart, luid.LowPart))
     }
     let mut token = HANDLE::default();
     let mut keys = Vec::new();
@@ -894,16 +906,33 @@ impl FileSessionMarker {
                 // Legacy format written before two-state tracking.
                 self.states.insert(entry.to_string(), rf_startup::run::EntryState::Started);
             } else if let Some(payload) = line.strip_prefix("ABOUT ") {
-                let mut parts = payload.splitn(6, ' ');
+                let mut parts = payload.split_whitespace();
                 let Some(k) = parts.next() else { continue };
-                let src = parts.next().and_then(|s| s.parse::<u8>().ok()).and_then(source_from_code);
+                let Some(second) = parts.next() else { continue };
+                // New format: ABOUT <key> <del:0|1> <found:0|1> <src> <name> <cmd> <prog> <args>
+                // Old format: ABOUT <key> <src> <name> <cmd> <prog> <args> (treated as deleted_before_launch: false, found: true)
+                let (deleted_before_launch, found, src_tok) = if let Some(flag_found) = parts.clone().next().filter(|s| (*s == "0" || *s == "1") && (second == "0" || second == "1")) {
+                    let _ = parts.next();
+                    (second == "1", flag_found == "1", parts.next())
+                } else {
+                    (false, true, Some(second))
+                };
+                let src = src_tok.and_then(|s| s.parse::<u8>().ok()).and_then(source_from_code);
                 let name = parts.next().filter(|s| *s != "-").and_then(hex_decode);
                 let cmd = parts.next().filter(|s| *s != "-").and_then(hex_decode);
                 let prog = parts.next().filter(|s| *s != "-").and_then(hex_decode);
                 let args = parts.next().filter(|s| *s != "-").and_then(hex_decode);
                 self.states.insert(
                     k.to_string(),
-                    rf_startup::run::EntryState::AboutToStart { command: cmd, source: src, name, program: prog, args },
+                    rf_startup::run::EntryState::AboutToStart {
+                        deleted_before_launch,
+                        command: cmd,
+                        source: src,
+                        name,
+                        program: prog,
+                        args,
+                        found,
+                    },
                 );
             } else if let Some(payload) = line.strip_prefix("ENDED ") {
                 if let Some((k, cmd_hex)) = payload.split_once(' ')
@@ -929,13 +958,15 @@ impl FileSessionMarker {
                     buf.push_str(k);
                     buf.push('\n');
                 }
-                rf_startup::run::EntryState::AboutToStart { command, source, name, program, args } => {
+                rf_startup::run::EntryState::AboutToStart { deleted_before_launch, command, source, name, program, args, found } => {
+                    let del = if *deleted_before_launch { '1' } else { '0' };
+                    let f = if *found { '1' } else { '0' };
                     let src = source.map(|s| source_code(s).to_string()).unwrap_or_else(|| "-".into());
                     let n = name.as_deref().map(|s| hex_encode(s.as_bytes())).unwrap_or_else(|| "-".into());
                     let c = command.as_deref().map(|s| hex_encode(s.as_bytes())).unwrap_or_else(|| "-".into());
                     let p = program.as_deref().map(|s| hex_encode(s.as_bytes())).unwrap_or_else(|| "-".into());
                     let a = args.as_deref().map(|s| hex_encode(s.as_bytes())).unwrap_or_else(|| "-".into());
-                    buf.push_str(&format!("ABOUT {k} {src} {n} {c} {p} {a}\n"));
+                    buf.push_str(&format!("ABOUT {k} {del} {f} {src} {n} {c} {p} {a}\n"));
                 }
                 rf_startup::run::EntryState::EndedPendingDelete { command } => {
                     buf.push_str(&format!("ENDED {k} {}\n", hex_encode(command.as_bytes())));
@@ -965,18 +996,26 @@ impl FileSessionMarker {
         let keys = logon_session_keys();
         (!keys.is_empty()).then(|| FileSessionMarker::with_keys(dir, &keys))
     }
+
+    /// True when the session file for this sign-in holds an in-progress (not finished) run.
+    pub fn has_partial_session(&self) -> bool {
+        !self.key.is_empty() && !self.states.is_empty() && (!self.done || self.states.values().any(|s| matches!(s, rf_startup::run::EntryState::EndedPendingDelete { .. })))
+    }
 }
 
 impl SessionMarker for FileSessionMarker {
     fn already_ran(&self) -> bool {
-        if self.done {
-            return true;
-        }
         if self.key.is_empty() {
             return false;
         }
-        let Ok(text) = std::fs::read_to_string(&self.path) else {
+        if self.states.values().any(|s| matches!(s, rf_startup::run::EntryState::EndedPendingDelete { .. })) {
             return false;
+        }
+        if self.write_warned && self.done {
+            return true;
+        }
+        let Ok(text) = std::fs::read_to_string(&self.path) else {
+            return self.write_warned && self.done;
         };
         let mut lines = text.lines();
         let Some(first) = lines.next().map(str::trim) else {
@@ -986,6 +1025,9 @@ impl SessionMarker for FileSessionMarker {
             return false;
         }
         let rest: Vec<&str> = lines.map(str::trim).filter(|l| !l.is_empty()).collect();
+        if rest.iter().any(|l| l.starts_with("ENDED ")) {
+            return false;
+        }
         rest.is_empty() || rest.iter().any(|l| *l == "DONE")
     }
 
@@ -1006,9 +1048,18 @@ impl SessionMarker for FileSessionMarker {
     fn pending_deleted_runonce(&self) -> Vec<(String, rf_startup::run::EntryState)> {
         self.states
             .iter()
-            .filter(|(_, s)| matches!(s, rf_startup::run::EntryState::AboutToStart { command: Some(_), source: Some(_), name: Some(_), .. }))
+            .filter(|(_, s)| {
+                matches!(
+                    s,
+                    rf_startup::run::EntryState::AboutToStart { deleted_before_launch: true, command: Some(_), source: Some(_), name: Some(_), .. }
+                )
+            })
             .map(|(k, s)| (k.clone(), s.clone()))
             .collect()
+    }
+
+    fn has_pending_delete(&self) -> bool {
+        self.states.values().any(|s| matches!(s, rf_startup::run::EntryState::EndedPendingDelete { .. }))
     }
 }
 
@@ -1316,11 +1367,13 @@ mod tests {
         p1.set_entry_state(
             "k2",
             rf_startup::run::EntryState::AboutToStart {
+                deleted_before_launch: true,
                 command: Some(r#""C:\a b\tool.exe" --flag"#.into()),
                 source: Some(Source::RunOnceUser),
                 name: Some("job".into()),
                 program: Some(r"C:\a b\tool.exe".into()),
                 args: Some("--flag".into()),
+                found: true,
             },
         );
         p1.set_entry_state("k3", rf_startup::run::EntryState::EndedPendingDelete { command: r"C:\bang.exe".into() });
@@ -1331,27 +1384,42 @@ mod tests {
         assert_eq!(
             p2.entry_state("k2"),
             Some(rf_startup::run::EntryState::AboutToStart {
+                deleted_before_launch: true,
                 command: Some(r#""C:\a b\tool.exe" --flag"#.into()),
                 source: Some(Source::RunOnceUser),
                 name: Some("job".into()),
                 program: Some(r"C:\a b\tool.exe".into()),
                 args: Some("--flag".into()),
+                found: true,
             })
         );
         assert_eq!(p2.entry_state("k3"), Some(rf_startup::run::EntryState::EndedPendingDelete { command: r"C:\bang.exe".into() }));
+        assert!(p2.has_pending_delete());
         p2.set_entry_state("k2", rf_startup::run::EntryState::Started);
+        p2.set_entry_state("k3", rf_startup::run::EntryState::Started);
         p2.mark_ran();
         let p3 = FileSessionMarker::new(&partial_dir, "9a-8b@12345");
         assert!(p3.already_ran());
         assert_eq!(p3.entry_state("k1"), Some(rf_startup::run::EntryState::Started));
         assert_eq!(p3.entry_state("k2"), Some(rf_startup::run::EntryState::Started));
-        // Unwritable path keeps state in memory without panicking or stopping.
+        // Unwritable path keeps state in memory without panicking or stopping, and answers from memory only after a write failure.
         let bad_dir = dir.join("not-a-dir");
         std::fs::write(&bad_dir, b"blocker").unwrap();
         let mut mem = FileSessionMarker::new(&bad_dir, "1-2@99");
         mem.set_entry_state("x", rf_startup::run::EntryState::Started);
         assert_eq!(mem.entry_state("x"), Some(rf_startup::run::EntryState::Started));
         assert!(mem.write_warned);
+        mem.mark_ran();
+        assert!(mem.already_ran(), "in-memory done is returned after write failure");
+        // Empty key always returns false even if mark_ran was called.
+        let mut empty_k = FileSessionMarker::new(&partial_dir, "");
+        empty_k.mark_ran();
+        assert!(!empty_k.already_ran());
+        // A DONE file that still has an ENDED pending delete is not finished yet.
+        let pending_dir = dir.join("pending");
+        std::fs::create_dir_all(&pending_dir).unwrap();
+        std::fs::write(pending_dir.join(FileSessionMarker::FILE_NAME), "5a-6b@10\nDONE\nENDED k1 41\n").unwrap();
+        assert!(!FileSessionMarker::new(&pending_dir, "5a-6b@10").already_ran());
         // legacy single-line format still counts as done for the same sign-in
         let legacy_dir = dir.join("legacy");
         std::fs::create_dir_all(&legacy_dir).unwrap();

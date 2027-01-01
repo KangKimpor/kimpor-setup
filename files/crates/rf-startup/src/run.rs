@@ -169,13 +169,15 @@ pub fn entry_session_key(entry: &StartupEntry) -> String {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum EntryState {
     /// Recorded immediately before launch (or before deleting a `RunOnce` without `!`).
-    /// For `RunOnce` without `!`, carries the original command/program/args so a restart after delete can still launch it.
+    /// Only entries with `deleted_before_launch: true` may be recovered from their saved command if absent from the registry.
     AboutToStart {
+        deleted_before_launch: bool,
         command: Option<String>,
         source: Option<Source>,
         name: Option<String>,
         program: Option<String>,
         args: Option<String>,
+        found: bool,
     },
     /// Launch returned (success or definite failure). Skipped on restart.
     Started,
@@ -194,15 +196,20 @@ pub trait SessionMarker {
     }
     /// Persist this specific entry's state before advancing. Failures must be logged and kept in memory, never halting start-up.
     fn set_entry_state(&mut self, _key: &str, _state: EntryState) {}
-    /// Entries whose `RunOnce` value was deleted before launch but whose launch never completed before a restart.
+    /// Entries whose `RunOnce` value was deleted before launch (loaded at start) and whose launch never completed before a restart.
     fn pending_deleted_runonce(&self) -> Vec<(String, EntryState)> {
         Vec::new()
     }
+    /// True when any `RunOnce` with `!` still owes a deletion. No `DONE` may be written or honoured while one is open.
+    fn has_pending_delete(&self) -> bool {
+        false
+    }
 }
 
-/// `run_all` for a host: nothing at all when this sign-in already finished the list (`None`), otherwise finishes any
-/// `RunOnce` entries deleted before a crash, runs every entry not yet `Started` in `marker` (recording `AboutToStart` before
-/// launch and `Started` after, or `EndedPendingDelete` for `!` RunOnce), and marks the whole session done when not stopped early.
+/// `run_all` for a host: nothing at all when this sign-in already finished the list (`None`) and no deletion is open, otherwise
+/// finishes any `RunOnce` entries deleted before a crash, runs every entry not yet `Started` in `marker` (recording `AboutToStart`
+/// before launch and `Started` after, or `EndedPendingDelete` for `!` RunOnce), and marks the whole session done only when not
+/// stopped early and no pending deletion remains.
 pub fn run_session(
     entries: &[StartupEntry],
     plan: &Plan,
@@ -211,18 +218,29 @@ pub fn run_session(
     pacer: &mut dyn Pacer,
     marker: &mut dyn SessionMarker,
 ) -> Option<RunReport> {
-    if marker.already_ran() {
+    if marker.already_ran() && !marker.has_pending_delete() {
         return None;
     }
+    // Snapshot what was loaded before this run writes anything, so fresh records are never mistaken for crash recovery.
+    let loaded_pending = marker.pending_deleted_runonce();
     let mut report = run_with_marker(entries, plan, launcher, store, pacer, Some(marker));
     // Recover RunOnce entries whose registry value was deleted before a previous crash and therefore no longer appear in `entries`.
     if !report.stopped_early {
         let present: HashSet<String> = entries.iter().map(entry_session_key).collect();
-        for (key, state) in marker.pending_deleted_runonce() {
+        for (key, state) in loaded_pending {
             if present.contains(&key) {
                 continue;
             }
-            if let EntryState::AboutToStart { command: Some(cmd), source: Some(source), name: Some(name), program, args } = state {
+            if let EntryState::AboutToStart {
+                deleted_before_launch: true,
+                command: Some(cmd),
+                source: Some(source),
+                name: Some(name),
+                program,
+                args,
+                found,
+            } = state
+            {
                 let recovered = StartupEntry {
                     source,
                     ordinal: 0,
@@ -238,12 +256,18 @@ pub fn run_session(
                     shortcut: super::model::ShortcutState::NotShortcut,
                     run_as_admin: false,
                     approval: super::model::Approval::NotApplicable,
-                    presence: super::model::Presence::Unknown,
+                    presence: if found { super::model::Presence::Found } else { super::model::Presence::Missing },
                     running: super::model::Running::NotChecked,
                 };
                 if pacer.stop_requested() {
                     report.stopped_early = true;
                     break;
+                }
+                // Check whether the recovered job is already running before launching it again.
+                if launcher.already_running(&recovered) {
+                    marker.set_entry_state(&key, EntryState::Started);
+                    report.records.push(Record { entry: None, outcome: Outcome::Skipped(SkipReason::AlreadyRunning) });
+                    continue;
                 }
                 let pacer_ref = RefCell::new(&mut *pacer);
                 let stop = || pacer_ref.borrow_mut().stop_requested();
@@ -259,7 +283,8 @@ pub fn run_session(
             }
         }
     }
-    if !report.stopped_early {
+    let delete_failed = report.records.iter().any(|r| matches!(r.outcome, Outcome::DeleteFailed(DeleteWhen::AfterRun, _)));
+    if !report.stopped_early && !delete_failed && !marker.has_pending_delete() {
         marker.mark_ran();
     }
     Some(report)
@@ -285,6 +310,10 @@ fn run_with_marker(
     let mut already_started: HashSet<usize> = HashSet::new();
     // entries that were started, waited for, and ended: only those may have a "delete after" done
     let mut ended: HashSet<usize> = HashSet::new();
+    // keys written by THIS run, kept separate from records loaded at start so fresh writes are never mistaken for crash recovery
+    let mut written_this_run: HashSet<String> = HashSet::new();
+    // RunOnce entries deleted during this very run: always launched, never skipped because another copy runs already
+    let mut deleted_this_run: HashSet<usize> = HashSet::new();
     let pacer = RefCell::new(pacer);
     let mut push = |entry: Option<usize>, outcome: Outcome| report.records.push(Record { entry, outcome });
     let mut stopped = false;
@@ -313,7 +342,11 @@ fn run_with_marker(
                     continue;
                 }
                 let key = entry_session_key(e);
-                let prev = marker.as_ref().and_then(|m| m.entry_state(&key));
+                let prev = if written_this_run.contains(&key) {
+                    None
+                } else {
+                    marker.as_ref().and_then(|m| m.entry_state(&key))
+                };
                 if when == DeleteWhen::BeforeLaunch {
                     if matches!(prev, Some(EntryState::Started)) {
                         already_started.insert(entry);
@@ -326,26 +359,29 @@ fn run_with_marker(
                         m.set_entry_state(
                             &key,
                             EntryState::AboutToStart {
+                                deleted_before_launch: true,
                                 command: Some(e.command.clone()),
                                 source: Some(e.source),
                                 name: Some(e.name.clone()),
                                 program: Some(e.program.clone()),
                                 args: Some(e.args.clone()),
+                                found: e.presence != super::model::Presence::Missing,
                             },
                         );
+                        written_this_run.insert(key.clone());
                     }
                     match store.delete(e.source, &e.name) {
                         Ok(()) => {
+                            deleted_this_run.insert(entry);
                             push(Some(entry), Outcome::Deleted(when));
                             owed = true;
                         }
                         Err(why) => {
-                            // If this was a fresh entry that could not be deleted, do not launch it now or on restart.
-                            if prev.is_none() {
-                                blocked.insert(entry);
-                                if let Some(m) = marker.as_deref_mut() {
-                                    m.set_entry_state(&key, EntryState::Started);
-                                }
+                            // A failed delete before launch always blocks the launch, including for recovered records.
+                            blocked.insert(entry);
+                            if let Some(m) = marker.as_deref_mut() {
+                                m.set_entry_state(&key, EntryState::Started);
+                                written_this_run.insert(key);
                             }
                             push(Some(entry), Outcome::DeleteFailed(when, why));
                         }
@@ -361,7 +397,7 @@ fn run_with_marker(
                         _ => e.command.clone(),
                     };
                     let res = if pending_from_restart {
-                        store.delete_if_matches(e.source, &e.name, &expected).map(|deleted| deleted)
+                        store.delete_if_matches(e.source, &e.name, &expected)
                     } else {
                         store.delete(e.source, &e.name).map(|()| true)
                     };
@@ -369,6 +405,7 @@ fn run_with_marker(
                         Ok(true) => {
                             if let Some(m) = marker.as_deref_mut() {
                                 m.set_entry_state(&key, EntryState::Started);
+                                written_this_run.insert(key);
                             }
                             push(Some(entry), Outcome::Deleted(when));
                         }
@@ -376,6 +413,7 @@ fn run_with_marker(
                             // Value was already deleted or replaced with a different command: stop trying to delete it.
                             if let Some(m) = marker.as_deref_mut() {
                                 m.set_entry_state(&key, EntryState::Started);
+                                written_this_run.insert(key);
                             }
                         }
                         Err(why) => {
@@ -398,7 +436,11 @@ fn run_with_marker(
                     continue;
                 }
                 let key = entry_session_key(e);
-                let prev = marker.as_ref().and_then(|m| m.entry_state(&key));
+                let prev = if written_this_run.contains(&key) {
+                    None
+                } else {
+                    marker.as_ref().and_then(|m| m.entry_state(&key))
+                };
                 match prev {
                     Some(EntryState::Started) => {
                         already_started.insert(entry);
@@ -414,28 +456,35 @@ fn run_with_marker(
                         if launcher.already_running(e) {
                             if let Some(m) = marker.as_deref_mut() {
                                 m.set_entry_state(&key, EntryState::Started);
+                                written_this_run.insert(key);
                             }
                             push(Some(entry), Outcome::Skipped(SkipReason::AlreadyRunning));
                             continue;
                         }
                     }
                     None => {
-                        if recheck_running && launcher.already_running(e) {
+                        // A RunOnce job deleted in this very run is always launched, even if another copy is running.
+                        if !deleted_this_run.contains(&entry) && recheck_running && launcher.already_running(e) {
                             push(Some(entry), Outcome::Skipped(SkipReason::AlreadyRunning));
                             continue;
                         }
-                        if let Some(m) = marker.as_deref_mut() {
+                        if !deleted_this_run.contains(&entry)
+                            && let Some(m) = marker.as_deref_mut()
+                        {
                             let is_runonce = e.source.kind() == SourceKind::RunOnce;
                             m.set_entry_state(
                                 &key,
                                 EntryState::AboutToStart {
+                                    deleted_before_launch: false,
                                     command: is_runonce.then(|| e.command.clone()),
                                     source: is_runonce.then_some(e.source),
                                     name: is_runonce.then(|| e.name.clone()),
                                     program: is_runonce.then(|| e.program.clone()),
                                     args: is_runonce.then(|| e.args.clone()),
+                                    found: e.presence != super::model::Presence::Missing,
                                 },
                             );
+                            written_this_run.insert(key.clone());
                         }
                     }
                 }
@@ -444,6 +493,7 @@ fn run_with_marker(
                     Ok(LaunchOutcome::Started) => {
                         if let Some(m) = marker.as_deref_mut() {
                             m.set_entry_state(&key, EntryState::Started);
+                            written_this_run.insert(key);
                         }
                         push(Some(entry), Outcome::Launched);
                     }
@@ -457,18 +507,21 @@ fn run_with_marker(
                                 EntryState::Started
                             };
                             m.set_entry_state(&key, state);
+                            written_this_run.insert(key);
                         }
                         push(Some(entry), Outcome::LaunchedAndEnded(code));
                     }
                     Err(LaunchError::TimedOut) => {
                         if let Some(m) = marker.as_deref_mut() {
                             m.set_entry_state(&key, EntryState::Started);
+                            written_this_run.insert(key);
                         }
                         push(Some(entry), Outcome::LaunchTimedOut);
                     }
                     Err(LaunchError::Interrupted) => {
                         if let Some(m) = marker.as_deref_mut() {
                             m.set_entry_state(&key, EntryState::Started);
+                            written_this_run.insert(key);
                         }
                         push(Some(entry), Outcome::LaunchInterrupted);
                     }
@@ -476,6 +529,7 @@ fn run_with_marker(
                         // Definite failure: record Started so it is not tried again in the same sign-in.
                         if let Some(m) = marker.as_deref_mut() {
                             m.set_entry_state(&key, EntryState::Started);
+                            written_this_run.insert(key);
                         }
                         push(Some(entry), Outcome::LaunchFailed(why));
                     }
@@ -826,9 +880,12 @@ mod tests {
             fn pending_deleted_runonce(&self) -> Vec<(String, EntryState)> {
                 self.states
                     .iter()
-                    .filter(|(_, s)| matches!(s, EntryState::AboutToStart { command: Some(_), .. }))
+                    .filter(|(_, s)| matches!(s, EntryState::AboutToStart { deleted_before_launch: true, command: Some(_), .. }))
                     .map(|(k, s)| (k.clone(), s.clone()))
                     .collect()
+            }
+            fn has_pending_delete(&self) -> bool {
+                self.states.values().any(|s| matches!(s, EntryState::EndedPendingDelete { .. }))
             }
         }
         let l = vec![
@@ -853,16 +910,26 @@ mod tests {
         assert_eq!(launcher2.started, vec!["second", "once"]);
         assert!(r2.records.iter().any(|r| r.entry == Some(0) && r.outcome == Outcome::Skipped(SkipReason::AlreadyStartedInSession)));
 
+        // S1: RunOnce deleted in this very run is ALWAYS launched even when another copy of the program is running.
+        let mut m_s1 = EntryMarker::default();
+        let s1_once = vec![test_entry(RunOnceUser, 1, "once", r"C:\c.exe", "")];
+        let mut l_s1 = FakeLauncher { running_now: ["once".into()].into(), ..Default::default() };
+        let mut st_s1 = FakeStore::default();
+        let r_s1 = run_session(&s1_once, &build(&s1_once, &PlanOptions::default()), &mut l_s1, &mut st_s1, &mut FakePacer { ready: true, ..Default::default() }, &mut m_s1).unwrap();
+        assert_eq!(st_s1.deleted, vec![(RunOnceUser, "once".into())]);
+        assert_eq!(l_s1.started, vec!["once"], "a RunOnce deleted in this run must not be skipped as already running");
+        assert!(r_s1.records.iter().any(|r| r.outcome == Outcome::Launched));
+
         // Border test: crash while `AboutToStart` — relaunched if not running, skipped if running.
         let mut m_about = EntryMarker::default();
-        m_about.set_entry_state(&entry_session_key(&l[0]), EntryState::AboutToStart { command: None, source: None, name: None, program: None, args: None });
+        m_about.set_entry_state(&entry_session_key(&l[0]), EntryState::AboutToStart { deleted_before_launch: false, command: None, source: None, name: None, program: None, args: None, found: true });
         let mut l_not_running = FakeLauncher::default();
         let _ = run_session(&l[..1], &build(&l[..1], &PlanOptions::default()), &mut l_not_running, &mut FakeStore::default(), &mut FakePacer { ready: true, ..Default::default() }, &mut m_about).unwrap();
         assert_eq!(l_not_running.started, vec!["first"], "AboutToStart must relaunch when not running");
         assert_eq!(m_about.entry_state(&entry_session_key(&l[0])), Some(EntryState::Started));
 
         let mut m_about_run = EntryMarker::default();
-        m_about_run.set_entry_state(&entry_session_key(&l[0]), EntryState::AboutToStart { command: None, source: None, name: None, program: None, args: None });
+        m_about_run.set_entry_state(&entry_session_key(&l[0]), EntryState::AboutToStart { deleted_before_launch: false, command: None, source: None, name: None, program: None, args: None, found: true });
         let mut l_running = FakeLauncher { running_now: ["first".into()].into(), ..Default::default() };
         let r_skip = run_session(&l[..1], &build(&l[..1], &PlanOptions::default()), &mut l_running, &mut FakeStore::default(), &mut FakePacer { ready: true, ..Default::default() }, &mut m_about_run).unwrap();
         assert!(l_running.started.is_empty(), "AboutToStart must skip when already running");
@@ -879,36 +946,106 @@ mod tests {
         let _ = run_session(&l[..1], &build(&l[..1], &PlanOptions::default()), &mut l_retry, &mut FakeStore::default(), &mut FakePacer { ready: true, ..Default::default() }, &mut m_fail).unwrap();
         assert!(l_retry.started.is_empty(), "definite failure must not be retried");
 
-        // Border test: RunOnce without `!` deleted before crash is recovered from saved command even when absent from `entries`.
+        // S2 case 1: RunOnce without `!` (`deleted_before_launch: true`) deleted before crash is recovered when not running.
         let mut m_once = EntryMarker::default();
         let once_entry = test_entry(RunOnceUser, 1, "gone", r"C:\gone.exe", "");
         let once_key = entry_session_key(&once_entry);
         m_once.set_entry_state(
             &once_key,
             EntryState::AboutToStart {
+                deleted_before_launch: true,
                 command: Some(once_entry.command.clone()),
                 source: Some(once_entry.source),
                 name: Some(once_entry.name.clone()),
                 program: Some(once_entry.program.clone()),
                 args: Some(once_entry.args.clone()),
+                found: true,
             },
         );
         let mut l_rec = FakeLauncher::default();
         let _ = run_session(&[], &build(&[], &PlanOptions::default()), &mut l_rec, &mut FakeStore::default(), &mut FakePacer { ready: true, ..Default::default() }, &mut m_once).unwrap();
         assert_eq!(l_rec.started, vec!["gone"], "deleted RunOnce must be recovered from session marker");
+        assert_eq!(l_rec.rechecked, vec!["gone"], "recovered RunOnce must check already_running");
         assert_eq!(m_once.entry_state(&once_key), Some(EntryState::Started));
 
-        // Border test: RunOnce with `!` recorded `EndedPendingDelete` finishes deleting on restart ONLY if command still matches.
+        // S2 case 2: recovered RunOnce is skipped when already running (with Presence::Found preserved).
+        let mut m_once_run = EntryMarker::default();
+        m_once_run.set_entry_state(
+            &once_key,
+            EntryState::AboutToStart {
+                deleted_before_launch: true,
+                command: Some(once_entry.command.clone()),
+                source: Some(once_entry.source),
+                name: Some(once_entry.name.clone()),
+                program: Some(once_entry.program.clone()),
+                args: Some(once_entry.args.clone()),
+                found: true,
+            },
+        );
+        let mut l_rec_run = FakeLauncher { running_now: ["gone".into()].into(), ..Default::default() };
+        let r_rec_run = run_session(&[], &build(&[], &PlanOptions::default()), &mut l_rec_run, &mut FakeStore::default(), &mut FakePacer { ready: true, ..Default::default() }, &mut m_once_run).unwrap();
+        assert!(l_rec_run.started.is_empty(), "recovered RunOnce must not launch when already running");
+        assert!(r_rec_run.records.iter().any(|r| r.outcome == Outcome::Skipped(SkipReason::AlreadyRunning)));
+        assert_eq!(m_once_run.entry_state(&once_key), Some(EntryState::Started));
+
+        // S2 case 3: `!` RunOnce (`deleted_before_launch: false`) absent from registry is NOT launched from saved command.
+        let mut m_bang_gone = EntryMarker::default();
+        let bang_gone = test_entry(RunOnceUser, 1, "!gone", r"C:\bgone.exe", "");
+        let bang_gone_key = entry_session_key(&bang_gone);
+        m_bang_gone.set_entry_state(
+            &bang_gone_key,
+            EntryState::AboutToStart {
+                deleted_before_launch: false,
+                command: Some(bang_gone.command.clone()),
+                source: Some(bang_gone.source),
+                name: Some(bang_gone.name.clone()),
+                program: Some(bang_gone.program.clone()),
+                args: Some(bang_gone.args.clone()),
+                found: true,
+            },
+        );
+        let mut l_bang_gone = FakeLauncher::default();
+        let _ = run_session(&[], &build(&[], &PlanOptions::default()), &mut l_bang_gone, &mut FakeStore::default(), &mut FakePacer { ready: true, ..Default::default() }, &mut m_bang_gone).unwrap();
+        assert!(l_bang_gone.started.is_empty(), "bang job absent from registry must never launch from saved command");
+
+        // S2 case 4: failed delete before launch blocks the launch for a recovered record too.
+        let mut m_del_fail = EntryMarker::default();
+        let rec_entry = test_entry(RunOnceUser, 1, "stillthere", r"C:\st.exe", "");
+        let rec_key = entry_session_key(&rec_entry);
+        m_del_fail.set_entry_state(
+            &rec_key,
+            EntryState::AboutToStart {
+                deleted_before_launch: true,
+                command: Some(rec_entry.command.clone()),
+                source: Some(rec_entry.source),
+                name: Some(rec_entry.name.clone()),
+                program: Some(rec_entry.program.clone()),
+                args: Some(rec_entry.args.clone()),
+                found: true,
+            },
+        );
+        let mut st_refuse = FakeStore { refuse: ["stillthere".into()].into(), ..Default::default() };
+        let mut l_refuse = FakeLauncher::default();
+        let r_refuse = run_session(&[rec_entry.clone()], &build(&[rec_entry], &PlanOptions::default()), &mut l_refuse, &mut st_refuse, &mut FakePacer { ready: true, ..Default::default() }, &mut m_del_fail).unwrap();
+        assert!(l_refuse.started.is_empty(), "failed delete before launch must block recovered record too");
+        assert!(r_refuse.records.iter().any(|r| r.outcome == Outcome::NotLaunchedDeleteFailed));
+        assert_eq!(m_del_fail.entry_state(&rec_key), Some(EntryState::Started));
+
+        // S3: RunOnce with `!` recorded `EndedPendingDelete` finishes deleting on restart even if `done` was set,
+        // and does not mark `done` if delete fails.
         struct MatchStore {
             current: String,
             deleted: Vec<String>,
+            fail: bool,
         }
         impl RunOnceStore for MatchStore {
             fn delete(&mut self, _: Source, name: &str) -> Result<(), String> {
+                if self.fail { return Err("denied".into()); }
                 self.deleted.push(name.to_string());
                 Ok(())
             }
             fn delete_if_matches(&mut self, _: Source, name: &str, expected: &str) -> Result<bool, String> {
+                if self.fail { return Err("denied".into()); }
                 if self.current == expected {
                     self.deleted.push(name.to_string());
                     Ok(true)
@@ -919,18 +1056,24 @@ mod tests {
         }
         let bang = test_entry(RunOnceUser, 1, "!job", r"C:\job.exe", "");
         let bang_key = entry_session_key(&bang);
-        let mut m_bang = EntryMarker::default();
+        let mut m_bang = EntryMarker { done: true, ..Default::default() };
         m_bang.set_entry_state(&bang_key, EntryState::EndedPendingDelete { command: bang.command.clone() });
-        let mut s_match = MatchStore { current: bang.command.clone(), deleted: vec![] };
+        let mut s_match = MatchStore { current: bang.command.clone(), deleted: vec![], fail: false };
         let mut l_bang = FakeLauncher::default();
         let _ = run_session(&[bang.clone()], &build(&[bang.clone()], &PlanOptions::default()), &mut l_bang, &mut s_match, &mut FakePacer { ready: true, ..Default::default() }, &mut m_bang).unwrap();
         assert!(l_bang.started.is_empty(), "EndedPendingDelete must not relaunch");
         assert_eq!(s_match.deleted, vec!["!job"]);
         assert_eq!(m_bang.entry_state(&bang_key), Some(EntryState::Started));
 
+        let mut m_bang_fail = EntryMarker::default();
+        m_bang_fail.set_entry_state(&bang_key, EntryState::EndedPendingDelete { command: bang.command.clone() });
+        let mut s_fail = MatchStore { current: bang.command.clone(), deleted: vec![], fail: true };
+        let _ = run_session(&[bang.clone()], &build(&[bang.clone()], &PlanOptions::default()), &mut FakeLauncher::default(), &mut s_fail, &mut FakePacer { ready: true, ..Default::default() }, &mut m_bang_fail).unwrap();
+        assert!(!m_bang_fail.done, "must not mark session DONE while pending delete failed");
+
         let mut m_diff = EntryMarker::default();
         m_diff.set_entry_state(&bang_key, EntryState::EndedPendingDelete { command: r"C:\old.exe".into() });
-        let mut s_diff = MatchStore { current: bang.command.clone(), deleted: vec![] };
+        let mut s_diff = MatchStore { current: bang.command.clone(), deleted: vec![], fail: false };
         let mut l_diff = FakeLauncher::default();
         let _ = run_session(&[bang.clone()], &build(&[bang], &PlanOptions::default()), &mut l_diff, &mut s_diff, &mut FakePacer { ready: true, ..Default::default() }, &mut m_diff).unwrap();
         assert!(s_diff.deleted.is_empty(), "changed command must not be deleted");

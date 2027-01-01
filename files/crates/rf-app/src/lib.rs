@@ -2728,6 +2728,12 @@ pub fn main() {
         update_splash::run();
         return;
     }
+    // started by the shell guard on fallback to finish a half-done start-up list: no window, no Dock, no tray
+    #[cfg(windows)]
+    if std::env::args().nth(1).as_deref() == Some(shell::startup::FINISH_ARG) {
+        shell::startup::finish_startup_only();
+        return;
+    }
     // The start at sign-in: the dock first, before anything of the app's own is prepared (see `dock::control::start_early`). One
     // line in the log says how long after Explorer this process came, so that a slow sign-in can be read from the log afterwards.
     // Not for a test copy that runs beside the real app.
