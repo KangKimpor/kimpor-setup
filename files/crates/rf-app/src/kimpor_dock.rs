@@ -174,7 +174,7 @@ fn stop() -> Result<()> {
     Ok(())
 }
 
-fn dock_executable(files_exe: &Path) -> Result<PathBuf> {
+pub(crate) fn dock_executable(files_exe: &Path) -> Result<PathBuf> {
     let installed = files_exe.with_file_name(DOCK_EXE);
     if fs::read(&installed).is_ok_and(|bytes| bytes == DOCK_BYTES) {
         return Ok(installed);

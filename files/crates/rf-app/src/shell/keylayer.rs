@@ -359,6 +359,53 @@ pub fn is_windows_start(described: &str) -> bool {
     d.contains("startmenuexperiencehost.exe") || d.contains("searchhost.exe")
 }
 
+/// Seam for the Task View worker to handle Win+Tab in shell mode.
+static TASK_VIEW_HANDLER: OnceLock<std::sync::Mutex<Option<Box<dyn Fn(&mut App) -> bool + Send + Sync>>>> = OnceLock::new();
+
+pub fn set_task_view_handler(f: impl Fn(&mut App) -> bool + Send + Sync + 'static) {
+    *TASK_VIEW_HANDLER.get_or_init(|| std::sync::Mutex::new(None)).lock().unwrap_or_else(|e| e.into_inner()) = Some(Box::new(f));
+}
+
+/// Maps a switcher chord effect to a managed-Dock key action (pure).
+pub fn managed_key_for_effect(effect: Effect) -> Option<rf_win::managed_proto::KeyAction> {
+    use rf_win::managed_proto::KeyAction;
+    use rf_win::switcher::chord::Dir;
+    match effect {
+        Effect::Open { backwards, .. } | Effect::Step { backwards } => {
+            Some(if backwards { KeyAction::SwitchPrev } else { KeyAction::SwitchNext })
+        }
+        Effect::Move(Dir::Left | Dir::Up) => Some(KeyAction::SwitchPrev),
+        Effect::Move(Dir::Right | Dir::Down) => Some(KeyAction::SwitchNext),
+        Effect::Choose => Some(KeyAction::SwitchCommit),
+        Effect::Cancel => Some(KeyAction::SwitchCancel),
+        Effect::Close => None,
+    }
+}
+
+/// Virtual desktop chords (Win+Ctrl+D, +F4, +Left, +Right): seam for the Task View worker.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VdeskChord {
+    NewDesktop,
+    CloseDesktop,
+    PrevDesktop,
+    NextDesktop,
+}
+
+static VDESK_HANDLER: OnceLock<std::sync::Mutex<Option<Box<dyn Fn(VdeskChord, &mut App) -> bool + Send + Sync>>>> = OnceLock::new();
+
+pub fn set_vdesk_chord_handler(f: impl Fn(VdeskChord, &mut App) -> bool + Send + Sync + 'static) {
+    *VDESK_HANDLER.get_or_init(|| std::sync::Mutex::new(None)).lock().unwrap_or_else(|e| e.into_inner()) = Some(Box::new(f));
+}
+
+pub fn dispatch_vdesk_chord(chord: VdeskChord, cx: &mut App) -> bool {
+    if let Some(m) = VDESK_HANDLER.get() {
+        if let Some(f) = m.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+            return f(chord, cx);
+        }
+    }
+    false
+}
+
 struct GpuiActions<'a> {
     cx: &'a mut App,
     shared: Arc<Shared>,
@@ -366,6 +413,9 @@ struct GpuiActions<'a> {
 
 impl Actions for GpuiActions<'_> {
     fn toggle_start(&mut self) -> bool {
+        if crate::shell::managed_dock::is_running() {
+            return crate::shell::managed_dock::send_key(rf_win::managed_proto::KeyAction::Start);
+        }
         let done = if self.cx.try_global::<Settings>().is_some_and(tap_opens_search) {
             // (HyperSearch stays closed over a full-screen program, issue 4248: the tap is given back to Windows there)
             if rf_win::dock::fullscreen::foreground_is_fullscreen() {
@@ -399,6 +449,15 @@ impl Actions for GpuiActions<'_> {
     }
 
     fn open_switcher(&mut self, scope: Scope, backwards: bool, seq: u16) -> bool {
+        if crate::shell::managed_dock::is_running() {
+            let action = if backwards {
+                rf_win::managed_proto::KeyAction::SwitchPrev
+            } else {
+                rf_win::managed_proto::KeyAction::SwitchNext
+            };
+            let _ = (scope, seq);
+            return crate::shell::managed_dock::send_key(action);
+        }
         let shared = self.shared.clone();
         let req = OpenRequest {
             scope,
@@ -455,6 +514,13 @@ impl Actions for GpuiActions<'_> {
     }
 
     fn open_task_view(&mut self) -> bool {
+        if let Some(m) = TASK_VIEW_HANDLER.get() {
+            if let Some(f) = m.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+                if f(self.cx) {
+                    return true;
+                }
+            }
+        }
         crate::shell::switcher::open_task_view(self.cx)
     }
 
@@ -490,18 +556,31 @@ impl Actions for GpuiActions<'_> {
     }
 
     fn dock_app(&mut self, n: u8) {
+        if crate::shell::managed_dock::is_running() {
+            let _ = crate::shell::managed_dock::send_key(rf_win::managed_proto::KeyAction::WinNumber(n));
+            return;
+        }
         crate::dock::open_app_number(usize::from(n), self.cx);
     }
 
     fn open_search(&mut self) -> bool {
+        if crate::shell::managed_dock::is_running() {
+            return crate::shell::managed_dock::send_key(rf_win::managed_proto::KeyAction::Search);
+        }
         crate::dock::open_search(self.cx)
     }
 
     fn toggle_control_centre(&mut self) -> bool {
+        if crate::shell::managed_dock::is_running() {
+            return crate::shell::managed_dock::send_key(rf_win::managed_proto::KeyAction::WinA);
+        }
         crate::dock::toggle_control_centre(self.cx)
     }
 
     fn toggle_notifications(&mut self) -> bool {
+        if crate::shell::managed_dock::is_running() {
+            return crate::shell::managed_dock::send_key(rf_win::managed_proto::KeyAction::WinN);
+        }
         crate::dock::toggle_notifications(self.cx)
     }
 
@@ -511,10 +590,19 @@ impl Actions for GpuiActions<'_> {
     }
 
     fn apply(&mut self, effect: Effect) {
+        if crate::shell::managed_dock::is_running() {
+            if let Some(action) = managed_key_for_effect(effect) {
+                let _ = crate::shell::managed_dock::send_key(action);
+            }
+            return;
+        }
         switcher::apply_effect(effect, self.cx);
     }
 
     fn close_switcher(&mut self) -> bool {
+        if crate::shell::managed_dock::is_running() {
+            return crate::shell::managed_dock::send_key(rf_win::managed_proto::KeyAction::SwitchCancel);
+        }
         if !switcher::is_open(self.cx) {
             return false;
         }
@@ -1331,6 +1419,22 @@ mod tests {
         assert!(is_windows_start("0x1a2b StartMenuExperienceHost.exe[4120] Windows.UI.Core.CoreWindow 'Başlat'"));
         assert!(is_windows_start("0x77 SearchHost.exe[991] Windows.UI.Core.CoreWindow 'Ara'"));
         assert!(!is_windows_start("0x5 rustyfiles.exe[10] Zed::Window ''"));
+    }
+
+    #[test]
+    fn switcher_effects_map_to_managed_dock_keys() {
+        use super::managed_key_for_effect;
+        use rf_win::managed_proto::KeyAction;
+        use rf_win::switcher::chord::Dir;
+        assert_eq!(managed_key_for_effect(Effect::Open { scope: Scope::AllWindows, backwards: false }), Some(KeyAction::SwitchNext));
+        assert_eq!(managed_key_for_effect(Effect::Open { scope: Scope::AllWindows, backwards: true }), Some(KeyAction::SwitchPrev));
+        assert_eq!(managed_key_for_effect(Effect::Step { backwards: false }), Some(KeyAction::SwitchNext));
+        assert_eq!(managed_key_for_effect(Effect::Step { backwards: true }), Some(KeyAction::SwitchPrev));
+        assert_eq!(managed_key_for_effect(Effect::Move(Dir::Right)), Some(KeyAction::SwitchNext));
+        assert_eq!(managed_key_for_effect(Effect::Move(Dir::Left)), Some(KeyAction::SwitchPrev));
+        assert_eq!(managed_key_for_effect(Effect::Choose), Some(KeyAction::SwitchCommit));
+        assert_eq!(managed_key_for_effect(Effect::Cancel), Some(KeyAction::SwitchCancel));
+        assert_eq!(managed_key_for_effect(Effect::Close), None);
         assert!(!is_windows_start("0x9 chrome.exe[7] Chrome_WidgetWin_1 'start menu experience host - Google'"), "a title does not make it Start");
         assert!(!is_windows_start("none"));
     }

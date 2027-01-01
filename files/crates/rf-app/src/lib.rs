@@ -694,7 +694,7 @@ fn is_test_profile_for(
     norm(std::path::Path::new(rf_dir)) != norm(&default_dir)
 }
 
-fn is_test_profile() -> bool {
+pub(crate) fn is_test_profile() -> bool {
     let local = std::env::var_os("LOCALAPPDATA").or_else(|| dirs::data_local_dir().map(|d| d.into_os_string()));
     is_test_profile_for(
         std::env::var_os("KIMPORS_FILES_CONFIG_DIR").as_deref(),
