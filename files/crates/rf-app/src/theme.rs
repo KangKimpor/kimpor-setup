@@ -658,7 +658,7 @@ impl Palette {
     }
 
     pub(crate) fn explorer_title_bar(&self, height: Pixels, button_width: Pixels, button_height: Pixels, window_active: bool, content: impl IntoElement) -> rf_ui::title_bar::ExplorerTitleBar {
-        let btn_text = if window_active { self.text } else if self.dark { hex(0x7C7B7A) } else { hexa(0x000000, 0.45) };
+        let btn_text = if window_active { self.text } else if self.dark { hex(0x828180) } else { hexa(0x000000, 0.45) };
         rf_ui::title_bar::ExplorerTitleBar {
             surface: Surface::Window { background: self.titlebar_bg, text: btn_text, hover: self.hover, pressed: self.pressed },
             labels: caption_labels(),

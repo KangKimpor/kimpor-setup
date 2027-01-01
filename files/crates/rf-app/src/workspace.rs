@@ -7059,7 +7059,7 @@ impl Workspace {
                     // tab actions button on its left, issue 168: "the tabs should have some more space to the top, so the icons ... align")
                     .h(px(tab_h))
                     .w(px(tab_w))
-                    .when(windows_theme, |d| d.relative().pl(px(7.5)).pr(px(4. + end_room)).gap(px(11.2)).text_size(px(12.)).font_weight(FontWeight::SEMIBOLD))
+                    .when(windows_theme, |d| d.relative().pl(px(7.5)).pr(px(4. + end_room)).gap(px(9.6)).text_size(px(12.)).font_weight(FontWeight::SEMIBOLD))
                     .when(!windows_theme, |d| d.pl_3().pr(px(4. + end_room)).gap_2().text_sm())
                     .items_center()
                     .when(pinned && !named_pin, |d| d.px(px(0.)).justify_center())
@@ -7368,7 +7368,7 @@ impl Workspace {
             #[cfg(target_os = "windows")]
             {
                 crate::icons::windows_theme_icon_glyph(L::Plus)
-                    .map(|glyph| div().font_weight(FontWeight::MEDIUM).child(crate::icons::windows_theme_glyph(glyph, px(12.))).into_any_element())
+                    .map(|glyph| div().font_weight(FontWeight::MEDIUM).child(crate::icons::windows_theme_glyph(glyph, px(13.))).into_any_element())
                     .unwrap_or_else(fluent_plus)
             }
             #[cfg(not(target_os = "windows"))]
@@ -7573,7 +7573,7 @@ impl Workspace {
                         }))
                     });
         if windows_theme {
-            p.explorer_title_bar(titlebar_h, px(46.), px(32.), window.is_window_active(), bar_body).into_any_element()
+            p.explorer_title_bar(titlebar_h, px(46.4), px(32.), window.is_window_active(), bar_body).into_any_element()
         } else {
             p.title_bar(titlebar_h, bar_body).into_any_element()
         }
