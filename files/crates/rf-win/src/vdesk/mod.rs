@@ -1,31 +1,36 @@
-//! Our own virtual desktops, used only while `explorer.exe` is not the Windows shell.
+//! Our own virtual desktops, used only while `explorer.exe` is not the Windows shell (and only in a
+//! session started and watched by `kimpors-shellguard.exe`).
+//!
+//! # Safety base: window marks only
+//!
+//! There is no file journal of hidden windows. Before any window is hidden, `SetPropW` writes
+//! [`journal::MARKER_PROP`] (`desktop_id >= 1`) and reads it back. Recovery (`rf_shellguard::vdesk_journal::recover`)
+//! enumerates windows carrying that mark, queues `ShowWindowAsync(SW_SHOWNA / SW_SHOWMINNOACTIVE)`
+//! owners-before-dialogs with no waiting in between, always re-checks after `LATE_HIDE_DELAY`, and
+//! removes the mark only from a window confirmed visible.
 //!
 //! # Threading model
 //!
-//! All window operations, `vdesk.json` I/O (`sync_all`), and waits run on ONE worker thread
-//! (`rf-vdesk-worker`). The UI thread and the WinEvent hook only send commands over an unbounded
-//! channel (no event is ever dropped because a lock is busy) and read a cached [`Snapshot`] from
-//! an `RwLock`.
+//! All window operations and waits run on ONE worker thread (`rf-vdesk-worker`). The UI thread and
+//! the WinEvent hook only send commands over an unbounded channel and read a cached [`Snapshot`].
 //!
 //! # External integration for `kimpors-dock.exe` (macOS Dock)
 //!
-//! 1. **Toggle Task View:** post registered window message [`TOGGLE_TASK_VIEW_MSG_NAME`]
-//!    (`"Kimpors.ToggleTaskView"`) to the host's `Shell_TrayWnd`.
-//! 2. **Desktop state:** read `<KIMPORS_FILES_CONFIG_DIR>/vdesk.json` (format in [`journal`]).
+//! Post registered window message [`TOGGLE_TASK_VIEW_MSG_NAME`] (`"Kimpors.ToggleTaskView"`) to the
+//! host's `Shell_TrayWnd`.
 
 pub mod apply;
 pub mod journal;
 pub mod model;
 
 use std::collections::{HashMap, HashSet};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
-use apply::{LATE_HIDE_DELAY, VERIFY_BUDGET, VERIFY_STEP, Win32Ops, WindowOps, is_complete_identity};
-use journal::{HiddenEntry, IdentityCheck, Journal, check_identity, new_marker, quarantine};
+use apply::{VERIFY_BUDGET, VERIFY_STEP, Win32Ops, WindowOps};
 use model::{Desktop, DesktopModel, ReshowAction, SwitchPlan};
 
 /// Registered window message name that `kimpors-dock.exe` posts to the host's `Shell_TrayWnd`.
@@ -79,55 +84,29 @@ pub enum WinEvent {
 }
 
 const IN_FLIGHT_WINDOW: Duration = Duration::from_millis(600);
+/// Retry delays (seconds) for windows that could not be shown (H8).
+const RETRY_BACKOFF_SECS: [u64; 4] = [2, 5, 15, 30];
 
-/// Orchestrator combining [`DesktopModel`], [`Journal`], and [`WindowOps`].
+/// Orchestrator combining [`DesktopModel`] and [`WindowOps`] using window marks only.
 pub struct VdeskCore<O: WindowOps> {
     pub model: DesktopModel,
     pub ops: O,
-    pub journal: Journal,
-    journal_path: PathBuf,
-    /// Set when the existing journal could not be read; no new hides run while `Some`.
-    pub journal_blocked: Option<String>,
+    /// Shared flag checked before every single hide (H6).
+    stop_flag: Arc<AtomicBool>,
     /// `(hwnd -> (expecting_hidden, deadline))` to tell our own hide/show events from app events.
     in_flight: HashMap<isize, (bool, Instant)>,
+    /// Windows that could not be shown yet: `(retry_attempt, next_try_at)` (H8).
+    pub unresolved: HashMap<isize, (u32, Instant)>,
 }
 
 impl<O: WindowOps> VdeskCore<O> {
-    pub fn new(ops: O, journal_path: PathBuf) -> Self {
-        let (journal, journal_blocked) = match Journal::load_strict(&journal_path) {
-            Ok(j) => (j, None),
-            Err(err) => {
-                let msg = err.to_string();
-                log::warn!("vdesk: {msg}");
-                match quarantine(&journal_path) {
-                    Ok(dest) => log::warn!("vdesk: quarantined unreadable journal to {}", dest.display()),
-                    Err(e) => log::warn!("vdesk: could not quarantine {}: {e}", journal_path.display()),
-                }
-                (Journal::default(), Some(msg))
-            }
-        };
-        let desktops: Vec<Desktop> = journal.desktops.iter().cloned().map(journal::desktop_of).collect();
-        let model = DesktopModel::from_saved(desktops, journal.current);
-        Self { model, ops, journal, journal_path, journal_blocked, in_flight: HashMap::new() }
-    }
-
-    fn sync_journal_desktops(&mut self) {
-        self.journal.version = journal::VERSION;
-        self.journal.current = self.model.current();
-        self.journal.desktops = self.model.desktops().iter().map(journal::saved_of).collect();
-    }
-
-    fn try_save_journal(&mut self) -> bool {
-        if self.journal_blocked.is_some() {
-            return false;
-        }
-        self.sync_journal_desktops();
-        match self.journal.save(&self.journal_path) {
-            Ok(()) => true,
-            Err(e) => {
-                log::warn!("vdesk: failed to save {}: {e}", self.journal_path.display());
-                false
-            }
+    pub fn new(ops: O, stop_flag: Arc<AtomicBool>) -> Self {
+        Self {
+            model: DesktopModel::new(),
+            ops,
+            stop_flag,
+            in_flight: HashMap::new(),
+            unresolved: HashMap::new(),
         }
     }
 
@@ -148,61 +127,192 @@ impl<O: WindowOps> VdeskCore<O> {
         false
     }
 
-    /// Recovers all entries in `self.journal.hidden` (owners before dialogs):
-    /// - Queues shows for ALL matching windows first (even if currently visible — Rule 2).
-    /// - Waits for ALL of them together until one common deadline (Rule 3).
-    /// - Re-checks once after [`LATE_HIDE_DELAY`] to catch late async hides.
-    /// - Unreadable identity keeps the entry (Rule 1).
-    pub fn recover_from_journal(&mut self) -> usize {
-        if self.journal.hidden.is_empty() {
-            return 0;
-        }
-        self.restore_entries_common_deadline(self.journal.hidden.clone(), journal::RECOVER_BUDGET, true)
+    fn record_unresolved(&mut self, hwnd: isize) {
+        let now = self.ops.now();
+        let entry = self.unresolved.entry(hwnd).or_insert((0, now));
+        let idx = (entry.0 as usize).min(RETRY_BACKOFF_SECS.len() - 1);
+        entry.1 = now + Duration::from_secs(RETRY_BACKOFF_SECS[idx]);
+        entry.0 = entry.0.saturating_add(1);
     }
 
-    /// Queues shows for `targets` (owners first), waits together up to `budget`, optionally
-    /// re-checks after [`LATE_HIDE_DELAY`], and updates journal + model per Rule 1.
-    fn restore_entries_common_deadline(&mut self, mut entries: Vec<HiddenEntry>, budget: Duration, check_late: bool) -> usize {
-        if entries.is_empty() {
-            return 0;
+    /// Reads existing windows (and any marks left by a previous host) into the model.
+    pub fn adopt_existing(&mut self) {
+        let hwnds = self.ops.enum_windows();
+        for h in hwnds {
+            if !self.ops.is_managed(h) {
+                continue;
+            }
+            let owner = self.ops.owner_of(h);
+            let vis = self.ops.is_visible(h);
+            let min = self.ops.is_minimized(h);
+            let top = self.ops.is_topmost(h);
+            self.model.track_window(h, owner, false, vis, min, top);
+            if self.ops.is_foreground(h) {
+                self.model.remember_active(self.model.current(), h);
+            }
         }
-        entries.sort_by_key(|e| (e.depth, e.hwnd));
-        let deadline = self.ops.now() + budget;
+    }
 
-        // Phase 1: queue EVERY matching show without waiting in between.
-        let mut pending: Vec<HiddenEntry> = Vec::new();
-        let mut forgotten: Vec<isize> = Vec::new();
-        for e in entries {
-            let live = self.ops.identity(e.hwnd);
-            match check_identity(&e, &live) {
-                IdentityCheck::GoneOrDifferent => {
-                    forgotten.push(e.hwnd);
+    /// Hides `hwnds` grouped by ownership family (M7 + H6):
+    /// 1. Check `can_hide` and `set_marker` (with read-back) for the **entire family** first.
+    /// 2. If any member fails, clear newly-set un-hidden marks for that family, mark the whole family
+    ///    unhideable, and hide **none** of them.
+    /// 3. Check `stop_flag` before every single `hide_async`.
+    /// 4. If a hide fails or times out, roll back the whole family via queued `show_async`, keeping
+    ///    marks and `unresolved` entries on any member not confirmed visible (H8).
+    fn hide_windows(&mut self, hwnds: &[isize]) {
+        if hwnds.is_empty() || self.stop_flag.load(Ordering::Acquire) {
+            return;
+        }
+        // Group requested handles by ownership family, preserving dialogs-before-owners inside each.
+        let mut by_family: HashMap<isize, Vec<isize>> = HashMap::new();
+        let mut family_order: Vec<isize> = Vec::new();
+        for &h in hwnds {
+            let fam = self.model.window(h).map(|w| w.family).unwrap_or(h);
+            if !by_family.contains_key(&fam) {
+                family_order.push(fam);
+            }
+            by_family.entry(fam).or_default().push(h);
+        }
+
+        for fam in family_order {
+            if self.stop_flag.load(Ordering::Acquire) {
+                return;
+            }
+            let mut members = by_family.remove(&fam).unwrap_or_default();
+            for m in self.model.family_members(fam) {
+                if !members.contains(&m) {
+                    members.push(m);
                 }
-                IdentityCheck::Unreadable => {
-                    // Rule 1: keep entry and retry later.
+            }
+            self.model.sort_dialogs_first(&mut members);
+
+            let desktop_id = self
+                .model
+                .window(fam)
+                .and_then(|w| w.desktop)
+                .or_else(|| members.iter().find_map(|&m| self.model.window(m).and_then(|w| w.desktop)))
+                .unwrap_or_else(|| self.model.current());
+
+            // Phase 1 (M7): verify EVERY member can be hidden and accepts its mark before hiding ANY.
+            let mut prepared: Vec<isize> = Vec::new();
+            let mut family_ok = true;
+            for &h in &members {
+                if self.stop_flag.load(Ordering::Acquire) {
+                    family_ok = false;
+                    break;
                 }
-                IdentityCheck::Match => {
-                    // Rule 2: ALWAYS queue a show, even when `is_visible` is currently true.
-                    let min = e.minimized || self.ops.is_minimized(e.hwnd);
-                    self.mark_in_flight(e.hwnd, false);
-                    if self.ops.show_async(e.hwnd, min) {
-                        pending.push(e);
+                if !self.ops.exists(h) {
+                    continue;
+                }
+                if !self.ops.can_hide(h) || !self.ops.set_marker(h, desktop_id) {
+                    family_ok = false;
+                    break;
+                }
+                prepared.push(h);
+            }
+            if !family_ok {
+                for h in prepared {
+                    if self.ops.is_visible(h) {
+                        self.ops.clear_marker(h);
+                    } else {
+                        self.record_unresolved(h);
                     }
+                }
+                if !self.stop_flag.load(Ordering::Acquire) {
+                    let already_hidden = self.model.mark_family_unhideable(fam);
+                    if !already_hidden.is_empty() {
+                        self.show_windows(&already_hidden);
+                    }
+                }
+                continue;
+            }
+
+            // Phase 2: hide dialogs before owners, checking `stop_flag` before EACH hide (H6).
+            let mut attempted: Vec<isize> = Vec::new();
+            let mut failed = false;
+            for &h in &prepared {
+                if self.stop_flag.load(Ordering::Acquire) {
+                    failed = true;
+                    break;
+                }
+                if !self.ops.can_hide(h) || self.ops.get_marker(h) != Some(desktop_id) {
+                    failed = true;
+                    break;
+                }
+                attempted.push(h);
+                let min = self.ops.is_minimized(h);
+                let top = self.ops.is_topmost(h);
+                self.mark_in_flight(h, true);
+                if self.ops.hide_async(h) && apply::wait_visible(&mut self.ops, h, false) {
+                    self.model.mark_hidden(h, true, min, top);
+                } else {
+                    self.in_flight.remove(&h);
+                    failed = true;
+                    break;
+                }
+            }
+
+            if failed {
+                // Roll back the whole family: queue show for every attempted window (and any mark not hidden yet).
+                let unattempted: Vec<isize> = prepared.into_iter().filter(|h| !attempted.contains(h)).collect();
+                for h in unattempted {
+                    if self.ops.is_visible(h) {
+                        self.ops.clear_marker(h);
+                    } else {
+                        attempted.push(h);
+                    }
+                }
+                if !self.stop_flag.load(Ordering::Acquire) {
+                    let _ = self.model.mark_family_unhideable(fam);
+                }
+                if !attempted.is_empty() {
+                    self.show_windows(&attempted);
                 }
             }
         }
+    }
 
-        // Phase 2: wait for all queued windows together until the single common deadline.
-        let mut shown_candidates: Vec<HiddenEntry> = Vec::new();
+    /// Shows `hwnds` (owners before dialogs) using one common deadline.
+    /// Keeps the mark, `hidden_by_us`, desktop membership, and schedules retry if a window stays hidden (H8).
+    fn show_windows(&mut self, hwnds: &[isize]) -> Vec<isize> {
+        if hwnds.is_empty() {
+            return Vec::new();
+        }
+        let mut ordered = hwnds.to_vec();
+        self.model.sort_owners_first(&mut ordered);
+        let deadline = self.ops.now() + VERIFY_BUDGET;
+
+        // Queue every show first without waiting in between.
+        let mut pending = Vec::new();
+        for h in ordered {
+            if !self.ops.exists(h) {
+                self.unresolved.remove(&h);
+                self.model.untrack_window(h);
+                continue;
+            }
+            let min = self.ops.is_minimized(h);
+            self.mark_in_flight(h, false);
+            if self.ops.show_async(h, min) {
+                pending.push(h);
+            } else {
+                self.in_flight.remove(&h);
+                self.record_unresolved(h);
+            }
+        }
+
+        // Wait together up to one shared deadline.
+        let mut confirmed = Vec::new();
         while !pending.is_empty() {
             let mut next = Vec::new();
-            for e in pending {
-                if !self.ops.exists(e.hwnd) {
-                    forgotten.push(e.hwnd);
-                } else if self.ops.is_visible(e.hwnd) {
-                    shown_candidates.push(e);
+            for h in pending {
+                if !self.ops.exists(h) {
+                    self.unresolved.remove(&h);
+                    self.model.untrack_window(h);
+                } else if self.ops.is_visible(h) {
+                    confirmed.push(h);
                 } else {
-                    next.push(e);
+                    next.push(h);
                 }
             }
             pending = next;
@@ -213,281 +323,44 @@ impl<O: WindowOps> VdeskCore<O> {
             self.ops.sleep(VERIFY_STEP.min(left));
         }
 
-        // Optional single shared re-check for late async hides.
-        if check_late && !shown_candidates.is_empty() && self.ops.now() + LATE_HIDE_DELAY <= deadline {
-            self.ops.sleep(LATE_HIDE_DELAY);
-            let mut confirmed = Vec::new();
-            for e in shown_candidates {
-                let live = self.ops.identity(e.hwnd);
-                if !live.exists {
-                    forgotten.push(e.hwnd);
-                } else if self.ops.is_visible(e.hwnd) {
-                    confirmed.push(e);
-                } else if check_identity(&e, &live) == IdentityCheck::Match {
-                    // Late hide landed! Re-queue show right now.
-                    let min = e.minimized || self.ops.is_minimized(e.hwnd);
-                    self.mark_in_flight(e.hwnd, false);
-                    if self.ops.show_async(e.hwnd, min) {
-                        pending.push(e);
-                    }
-                }
-            }
-            shown_candidates = confirmed;
-
-            while !pending.is_empty() {
-                let mut next = Vec::new();
-                for e in pending {
-                    if !self.ops.exists(e.hwnd) {
-                        forgotten.push(e.hwnd);
-                    } else if self.ops.is_visible(e.hwnd) {
-                        shown_candidates.push(e);
-                    } else {
-                        next.push(e);
-                    }
-                }
-                pending = next;
-                if pending.is_empty() || self.ops.now() >= deadline {
-                    break;
-                }
-                let left = deadline.saturating_duration_since(self.ops.now());
-                self.ops.sleep(VERIFY_STEP.min(left));
-            }
+        for &h in &confirmed {
+            self.ops.clear_marker(h);
+            self.unresolved.remove(&h);
+            self.model.finalize_unhideable_shown(h);
         }
-
-        // Rule 1: remove entry and clear marker ONLY for confirmed-visible or confirmed-gone/different.
-        let mut changed = false;
-        for h in forgotten {
-            self.journal.remove_hidden(h);
-            self.model.untrack_window(h);
-            changed = true;
+        // H8: unresolved windows stay hidden_by_us with their desktop intact and retry later!
+        for h in pending {
+            self.record_unresolved(h);
         }
-        let mut shown = 0usize;
-        for e in shown_candidates {
-            self.ops.clear_marker(e.hwnd);
-            self.journal.remove_hidden(e.hwnd);
-            self.model.mark_shown(e.hwnd);
-            shown += 1;
-            changed = true;
-        }
-        if changed {
-            let _ = self.try_save_journal();
-        }
-        shown
+        confirmed
     }
 
-    pub fn adopt_existing(&mut self) {
-        let hwnds = self.ops.enum_windows();
-        for h in hwnds {
-            if self.ops.is_managed(h) {
-                let owner = self.ops.owner_of(h);
-                let vis = self.ops.is_visible(h);
-                let min = self.ops.is_minimized(h);
-                let top = self.ops.is_topmost(h);
-                self.model.track_window(h, owner, false, vis, min, top);
-                if self.ops.is_foreground(h) {
-                    self.model.remember_active(self.model.current(), h);
-                }
-            }
+    /// Retries any unresolved windows (called at desktop switch, unlock, wake, or backoff expiry).
+    pub fn retry_unresolved(&mut self, force: bool) {
+        let now = self.ops.now();
+        let due: Vec<isize> = self
+            .unresolved
+            .iter()
+            .filter(|(_, (_, next_at))| force || *next_at <= now)
+            .map(|(&h, _)| h)
+            .collect();
+        if !due.is_empty() {
+            let _ = self.show_windows(&due);
         }
     }
 
-    /// Rolls back a set of failed families (Rule 5):
-    /// 1. Marks each family unhideable in the model.
-    /// 2. Keeps EVERY journal entry & marker intact until a show is queued and confirmed visible!
-    /// 3. Queues `show_async` for all affected family members (including already-hidden siblings)
-    ///    in owner-before-dialog order and verifies them together.
-    fn rollback_families(&mut self, bad_hwnds: &[isize], attempted: &[HiddenEntry]) {
-        let mut families = HashSet::new();
-        for &h in bad_hwnds {
-            if let Some(w) = self.model.window(h) {
-                families.insert(w.family);
-            } else {
-                families.insert(h);
-            }
-        }
-        let mut member_hwnds = HashSet::new();
-        for &h in bad_hwnds {
-            member_hwnds.insert(h);
-            for m in self.model.family_members(h) {
-                member_hwnds.insert(m);
-            }
-        }
-        for w in self.model.windows() {
-            if families.contains(&w.family) {
-                member_hwnds.insert(w.hwnd);
-            }
-        }
-        for &h in bad_hwnds {
-            let _ = self.model.mark_family_unhideable(h);
-        }
-
-        // Collect journal entries for every member that was marked/journaled (whether hidden now or
-        // possibly hidden by a slow queued `ShowWindowAsync`).
-        let mut entries_to_restore: Vec<HiddenEntry> = Vec::new();
-        let mut seen = HashSet::new();
-        for e in &self.journal.hidden {
-            if member_hwnds.contains(&e.hwnd) && seen.insert(e.hwnd) {
-                entries_to_restore.push(e.clone());
-            }
-        }
-        for e in attempted {
-            if member_hwnds.contains(&e.hwnd) && seen.insert(e.hwnd) {
-                entries_to_restore.push(e.clone());
-            }
-        }
-        if !entries_to_restore.is_empty() {
-            let _ = self.restore_entries_common_deadline(entries_to_restore, VERIFY_BUDGET, false);
-        }
-    }
-
-    /// Hides `hwnds`, grouped by ownership family (Rules 1, 2, 4, 5, 6).
-    fn hide_windows(&mut self, hwnds: &[isize]) {
-        if hwnds.is_empty() || self.journal_blocked.is_some() {
-            return;
-        }
-        let mut pending: Vec<HiddenEntry> = Vec::new();
-        let mut abort_families: Vec<isize> = Vec::new();
-        let mut created_markers: Vec<isize> = Vec::new();
-
-        for &h in hwnds {
-            if !self.ops.is_managed(h) {
-                continue;
-            }
-            let live = self.ops.identity(h);
-            if !is_complete_identity(&live) {
-                abort_families.push(h);
-                continue;
-            }
-            let marker = new_marker();
-            if !self.ops.set_marker(h, marker) {
-                abort_families.push(h);
-                continue;
-            }
-            created_markers.push(h);
-            let entry = HiddenEntry {
-                hwnd: h,
-                pid: live.pid.unwrap_or(0),
-                start: live.start.unwrap_or(0),
-                session_id: live.session_id.unwrap_or(0),
-                class: live.class.unwrap_or_default(),
-                marker,
-                minimized: self.ops.is_minimized(h),
-                topmost: self.ops.is_topmost(h),
-                depth: self.model.owner_depth(h) as u32,
-            };
-            self.journal.record_hidden(entry.clone());
-            pending.push(entry);
-        }
-
-        // Before hiding ANYTHING, abort any family where a member failed identity or marker.
-        if !abort_families.is_empty() {
-            let mut aborted_set = HashSet::new();
-            for &bad in &abort_families {
-                aborted_set.insert(bad);
-                for m in self.model.family_members(bad) {
-                    aborted_set.insert(m);
-                }
-            }
-            let rollback_entries: Vec<HiddenEntry> = pending.iter().filter(|e| aborted_set.contains(&e.hwnd)).cloned().collect();
-            pending.retain(|e| !aborted_set.contains(&e.hwnd));
-            // Any sibling already hidden earlier needs rollback via queued show (entries kept!).
-            self.rollback_families(&abort_families, &rollback_entries);
-            // Entries that were never passed to hide_async can have their markers cleared only if not in journal.
-            for h in created_markers {
-                if !self.journal.hidden.iter().any(|e| e.hwnd == h) && aborted_set.contains(&h) {
-                    self.ops.clear_marker(h);
-                }
-            }
-        }
-
-        if pending.is_empty() {
-            return;
-        }
-
-        // Rule 6: journal MUST be flushed to disk BEFORE any hide_async call.
-        if !self.try_save_journal() {
-            for e in pending {
-                self.journal.remove_hidden(e.hwnd);
-                self.ops.clear_marker(e.hwnd);
-            }
-            return;
-        }
-
-        let mut failed_families: Vec<isize> = Vec::new();
-        let mut hide_attempted: Vec<HiddenEntry> = Vec::new();
-        for entry in pending {
-            // Rule 4: re-check full identity, marker, and `is_managed` RIGHT before hiding THIS window.
-            if !self.ops.is_managed(entry.hwnd) {
-                failed_families.push(entry.hwnd);
-                hide_attempted.push(entry);
-                continue;
-            }
-            let live = self.ops.identity(entry.hwnd);
-            match check_identity(&entry, &live) {
-                IdentityCheck::Match => {}
-                IdentityCheck::GoneOrDifferent => {
-                    // Handle was reused or gone since we marked it: DO NOT hide it!
-                    failed_families.push(entry.hwnd);
-                    self.journal.remove_hidden(entry.hwnd);
-                    continue;
-                }
-                IdentityCheck::Unreadable => {
-                    // Rule 1 & Rule 4: DO NOT hide it, and keep the journal entry!
-                    failed_families.push(entry.hwnd);
-                    continue;
-                }
-            }
-            hide_attempted.push(entry.clone());
-            self.mark_in_flight(entry.hwnd, true);
-            if self.ops.hide_async(entry.hwnd) {
-                // Bounded check: if it hasn't hidden yet (slow hide >300 ms), treat family as failed
-                // and roll back via queued show (keeping journal entry until confirmed visible!).
-                if apply::wait_visible(&mut self.ops, entry.hwnd, false) {
-                    self.model.mark_hidden(entry.hwnd, true, entry.minimized, entry.topmost);
-                } else {
-                    self.in_flight.remove(&entry.hwnd);
-                    failed_families.push(entry.hwnd);
-                }
-            } else {
-                self.in_flight.remove(&entry.hwnd);
-                failed_families.push(entry.hwnd);
-            }
-        }
-
-        if !failed_families.is_empty() {
-            // Rule 5: DO NOT clear entries or markers first! `rollback_families` queues shows for
-            // every member (including already-hidden dialogs/siblings) and only removes each entry
-            // once confirmed visible or gone.
-            self.rollback_families(&failed_families, &hide_attempted);
-            let _ = self.try_save_journal();
-        }
-    }
-
-    /// Shows `hwnds` (owners before dialogs) using the common-deadline queue+wait helper.
-    fn show_windows(&mut self, hwnds: &[isize]) {
-        if hwnds.is_empty() {
-            return;
-        }
-        let wanted: HashSet<isize> = hwnds.iter().copied().collect();
-        let entries: Vec<HiddenEntry> = self.journal.hidden.iter().filter(|e| wanted.contains(&e.hwnd)).cloned().collect();
-        for &h in hwnds {
-            if !entries.iter().any(|e| e.hwnd == h) {
-                self.model.mark_shown(h);
-            }
-        }
-        let _ = self.restore_entries_common_deadline(entries, VERIFY_BUDGET, false);
-    }
-
-    fn apply_switch_plan(&mut self, plan: SwitchPlan) -> SwitchNotice {
+    fn apply_switch_plan(&mut self, plan: SwitchPlan, activate_override: Option<isize>) -> SwitchNotice {
         let from_idx = self.model.desktops().iter().position(|d| d.id == plan.from).unwrap_or(0);
         let to_idx = self.model.desktops().iter().position(|d| d.id == plan.to).unwrap_or(0);
         let direction = if to_idx > from_idx { 1 } else if to_idx < from_idx { -1 } else { 0 };
 
+        // Retry any unresolved windows at every switch (H8).
+        self.retry_unresolved(true);
         self.show_windows(&plan.to_show);
         self.hide_windows(&plan.to_hide);
-        let _ = self.try_save_journal();
 
-        match plan.activate {
+        // M3: activate target ONLY after its desktop's windows have been shown.
+        match activate_override.or(plan.activate) {
             Some(h) if self.ops.exists(h) => {
                 let target = self.ops.last_enabled_popup(h);
                 self.ops.activate(target);
@@ -504,35 +377,48 @@ impl<O: WindowOps> VdeskCore<O> {
 
     pub fn switch_to(&mut self, id: u64) -> Option<SwitchNotice> {
         let plan = self.model.switch_to(id)?;
-        Some(self.apply_switch_plan(plan))
+        Some(self.apply_switch_plan(plan, None))
     }
 
     pub fn switch_dir(&mut self, delta: i32) -> Option<SwitchNotice> {
         let plan = self.model.switch_dir(delta)?;
-        Some(self.apply_switch_plan(plan))
+        Some(self.apply_switch_plan(plan, None))
+    }
+
+    /// M3: single ordered operation — switch to `hwnd`'s desktop, show its windows, then activate.
+    pub fn switch_and_activate(&mut self, hwnd: isize) -> Option<SwitchNotice> {
+        let desk = self.model.desktop_of(hwnd)?;
+        if let Some(d) = desk
+            && d != self.model.current()
+        {
+            let plan = self.model.switch_to(d)?;
+            return Some(self.apply_switch_plan(plan, Some(hwnd)));
+        }
+        if self.model.is_hidden_by_us(hwnd) {
+            self.show_windows(&[hwnd]);
+        }
+        if self.ops.exists(hwnd) {
+            let target = self.ops.last_enabled_popup(hwnd);
+            self.ops.activate(target);
+        }
+        None
     }
 
     pub fn new_desktop(&mut self, name: Option<String>) -> u64 {
-        let id = self.model.new_desktop(name);
-        let _ = self.try_save_journal();
-        id
+        self.model.new_desktop(name)
     }
 
     pub fn new_desktop_and_switch(&mut self) -> SwitchNotice {
         let id = self.model.new_desktop(None);
         let plan = self.model.switch_to(id).expect("new desktop differs from current");
-        self.apply_switch_plan(plan)
+        self.apply_switch_plan(plan, None)
     }
 
     pub fn close_desktop(&mut self, id: u64) -> Option<Option<SwitchNotice>> {
         let closed = self.model.close_desktop(id)?;
-        let notice = closed.switch.map(|plan| self.apply_switch_plan(plan));
-        if notice.is_none() {
-            // Finding 12: show windows moved from closed non-current desktop onto current desktop.
-            if !closed.to_show.is_empty() {
-                self.show_windows(&closed.to_show);
-            }
-            let _ = self.try_save_journal();
+        let notice = closed.switch.map(|plan| self.apply_switch_plan(plan, None));
+        if notice.is_none() && !closed.to_show.is_empty() {
+            self.show_windows(&closed.to_show);
         }
         Some(notice)
     }
@@ -543,19 +429,11 @@ impl<O: WindowOps> VdeskCore<O> {
     }
 
     pub fn rename_desktop(&mut self, id: u64, name: &str) -> bool {
-        if self.model.rename_desktop(id, name) {
-            let _ = self.try_save_journal();
-            return true;
-        }
-        false
+        self.model.rename_desktop(id, name)
     }
 
     pub fn reorder_desktop(&mut self, id: u64, to_index: usize) -> bool {
-        if self.model.reorder_desktop(id, to_index) {
-            let _ = self.try_save_journal();
-            return true;
-        }
-        false
+        self.model.reorder_desktop(id, to_index)
     }
 
     pub fn move_window(&mut self, hwnd: isize, target: Option<u64>) -> bool {
@@ -570,8 +448,7 @@ impl<O: WindowOps> VdeskCore<O> {
             return false;
         };
         let cur = self.model.current();
-        let should_show = target.is_none() || target == Some(cur);
-        if should_show {
+        if target.is_none() || target == Some(cur) {
             self.show_windows(&moved);
         } else {
             self.hide_windows(&moved);
@@ -582,17 +459,6 @@ impl<O: WindowOps> VdeskCore<O> {
     pub fn pin_window(&mut self, hwnd: isize, all: bool) -> bool {
         let target = if all { None } else { Some(self.model.current()) };
         self.move_window(hwnd, target)
-    }
-
-    pub fn switch_to_window(&mut self, hwnd: isize) -> Option<SwitchNotice> {
-        let desk = self.model.desktop_of(hwnd)??;
-        if desk != self.model.current() {
-            return self.switch_to(desk);
-        }
-        if self.model.is_hidden_by_us(hwnd) {
-            self.show_windows(&[hwnd]);
-        }
-        None
     }
 
     pub fn on_event(&mut self, ev: WinEvent) -> Option<SwitchNotice> {
@@ -608,12 +474,13 @@ impl<O: WindowOps> VdeskCore<O> {
                 None
             }
             WinEvent::Destroyed(h) => {
-                self.in_flight.remove(&h);
-                self.model.untrack_window(h);
-                if self.journal.hidden.iter().any(|e| e.hwnd == h) {
-                    self.journal.remove_hidden(h);
-                    let _ = self.try_save_journal();
+                // H9: a late Destroyed(h) must NEVER delete a brand-new window that reused handle `h`.
+                if self.ops.exists(h) {
+                    return None;
                 }
+                self.in_flight.remove(&h);
+                self.unresolved.remove(&h);
+                self.model.untrack_window(h);
                 None
             }
             WinEvent::Hidden(h) => {
@@ -628,9 +495,8 @@ impl<O: WindowOps> VdeskCore<O> {
                     let fg = self.ops.is_foreground(h);
                     match self.model.on_window_shown(h, fg) {
                         ReshowAction::SwitchToWindow(plan) => {
-                            // Still verify show/clear marker cleanly via restore_entries.
                             self.show_windows(&[h]);
-                            return Some(self.apply_switch_plan(plan));
+                            return Some(self.apply_switch_plan(plan, Some(h)));
                         }
                         ReshowAction::KeepShown => {
                             self.show_windows(&[h]);
@@ -652,7 +518,8 @@ impl<O: WindowOps> VdeskCore<O> {
                 None
             }
             WinEvent::Foreground(h) => {
-                if h == 0 || !self.ops.exists(h) {
+                // M4: verify `h` is STILL the foreground window right now (never switch back on stale events).
+                if h == 0 || !self.ops.exists(h) || !self.ops.is_foreground(h) {
                     return None;
                 }
                 if self.model.window(h).is_none() && self.ops.is_managed(h) {
@@ -662,24 +529,31 @@ impl<O: WindowOps> VdeskCore<O> {
                     self.model.track_window(h, owner, false, true, min, top);
                 }
                 if let Some(plan) = self.model.on_foreground(h) {
-                    return Some(self.apply_switch_plan(plan));
+                    return Some(self.apply_switch_plan(plan, None));
                 }
                 None
             }
         }
     }
 
-    /// Shows every window recorded in the journal (owners before dialogs, common deadline).
-    /// Keeps unresolved entries so a subsequent start or guard can still recover them.
+    /// Shows every window hidden by this core (and any marked windows in Win32).
     pub fn restore_all(&mut self) -> usize {
-        self.restore_entries_common_deadline(self.journal.hidden.clone(), journal::RECOVER_BUDGET, true)
+        let mut to_show: Vec<isize> = self.model.hidden_hwnds();
+        for h in self.unresolved.keys().copied() {
+            if !to_show.contains(&h) {
+                to_show.push(h);
+            }
+        }
+        let mut seen = self.show_windows(&to_show).len();
+        seen += journal::recover(&mut |_| {}).shown;
+        seen
     }
 
     pub fn snapshot(&self, active: bool) -> Snapshot {
         let window_desktops = self
             .model
             .windows()
-            .map(|w| (w.hwnd, if w.unhideable { None } else { w.desktop }))
+            .map(|w| (w.hwnd, if w.unhideable && !w.hidden_by_us { None } else { w.desktop }))
             .collect();
         Snapshot {
             active,
@@ -700,7 +574,7 @@ enum Cmd {
     Event(WinEvent),
     SwitchTo(u64),
     SwitchDir(i32),
-    SwitchToWindow(isize),
+    SwitchAndActivate(isize),
     NewDesktop(Option<String>),
     NewDesktopAndSwitch,
     NewDesktopAndMoveWindow(isize),
@@ -710,20 +584,30 @@ enum Cmd {
     ReorderDesktop(u64, usize),
     MoveWindow(isize, Option<u64>),
     PinWindow(isize, bool),
+    RetryUnresolved,
     Stop(mpsc::Sender<()>),
 }
 
 struct Handle {
     tx: Sender<Cmd>,
+    stop_flag: Arc<AtomicBool>,
     watch_thread: u32,
 }
 
 static WORKER: Mutex<Option<Handle>> = Mutex::new(None);
-static JOURNAL_PATH: Mutex<Option<PathBuf>> = Mutex::new(None);
-static ONESHOT_RECOVERED: AtomicBool = AtomicBool::new(false);
+static WORKER_ALIVE: AtomicBool = AtomicBool::new(false);
 static SNAPSHOT: OnceLock<RwLock<Snapshot>> = OnceLock::new();
 static ON_SWITCH: Mutex<Option<SwitchCallback>> = Mutex::new(None);
 static ON_CHANGE: Mutex<Vec<ChangeCallback>> = Mutex::new(Vec::new());
+
+struct WorkerGuard;
+impl Drop for WorkerGuard {
+    fn drop(&mut self) {
+        WORKER_ALIVE.store(false, Ordering::Release);
+        // M5: best-effort recovery if the worker exits or unwinds unexpectedly.
+        let _ = journal::recover(&mut |s| log::warn!("{s}"));
+    }
+}
 
 fn snap_lock() -> &'static RwLock<Snapshot> {
     SNAPSHOT.get_or_init(|| RwLock::new(Snapshot::default()))
@@ -736,6 +620,9 @@ fn publish_snapshot(s: Snapshot) {
 }
 
 fn send_cmd(cmd: Cmd) -> bool {
+    if !WORKER_ALIVE.load(Ordering::Acquire) {
+        return false;
+    }
     let tx = WORKER.lock().unwrap_or_else(|p| p.into_inner()).as_ref().map(|h| h.tx.clone());
     tx.is_some_and(|tx| tx.send(cmd).is_ok())
 }
@@ -768,20 +655,15 @@ fn emit_switch(notice: Option<SwitchNotice>) {
     emit_change();
 }
 
-/// Beside-mode one-shot recovery: runs once on a background thread without starting the service
-/// or watcher (Rule 10, Finding 10 & 13).
-pub fn recover_journal_once(config_dir: &Path) {
-    let path = journal::path_in(config_dir);
-    if let Ok(mut g) = JOURNAL_PATH.lock() {
-        *g = Some(path);
-    }
-    if ONESHOT_RECOVERED.swap(true, Ordering::SeqCst) {
+/// One-shot mark recovery (used in beside mode or on clean-up). Safe twice or concurrently.
+pub fn recover_marked_once() {
+    static DONE: AtomicBool = AtomicBool::new(false);
+    if DONE.swap(true, Ordering::SeqCst) {
         return;
     }
-    let dir = config_dir.to_path_buf();
-    let _ = std::thread::Builder::new().name("rf-vdesk-recover".into()).spawn(move || {
+    let _ = std::thread::Builder::new().name("rf-vdesk-recover".into()).spawn(|| {
         let mut logs = Vec::new();
-        let rec = journal::recover(&dir, &mut |s| logs.push(s.to_string()));
+        let rec = journal::recover(&mut |s| logs.push(s.to_string()));
         for l in logs {
             log::info!("{l}");
         }
@@ -791,105 +673,135 @@ pub fn recover_journal_once(config_dir: &Path) {
     });
 }
 
-/// Synchronous recovery entry point (kept for probes / tests).
-pub fn recover_journal_at_start(config_dir: &Path) -> usize {
-    let path = journal::path_in(config_dir);
-    if let Ok(mut g) = JOURNAL_PATH.lock() {
-        *g = Some(path.clone());
-    }
-    let mut core = VdeskCore::new(Win32Ops, path);
-    core.recover_from_journal()
-}
-
-/// Starts the virtual desktop worker thread (shell mode only).
-/// Rule 7 / Finding 9: if already running, DOES NOTHING AT ALL.
-pub fn start(config_dir: &Path) {
+/// Starts the virtual desktop worker thread (shell mode only, guarded session only).
+/// H6: refuses to start while a previous worker thread is still alive.
+/// M5: refuses to hide and recovers all marked windows if the WinEvent watcher fails to install.
+pub fn start(_config_dir: &Path) {
     let mut g = WORKER.lock().unwrap_or_else(|p| p.into_inner());
-    if g.is_some() {
+    if g.is_some() || WORKER_ALIVE.load(Ordering::Acquire) {
         return;
     }
-    let path = journal::path_in(config_dir);
-    if let Ok(mut jp) = JOURNAL_PATH.lock() {
-        *jp = Some(path.clone());
-    }
+    let stop_flag = Arc::new(AtomicBool::new(false));
+    let worker_stop = stop_flag.clone();
     let (tx, rx): (Sender<Cmd>, Receiver<Cmd>) = mpsc::channel();
-    let tx_events = tx.clone();
-    let worker_spawned = std::thread::Builder::new().name("rf-vdesk-worker".into()).spawn(move || {
-        let mut core = VdeskCore::new(Win32Ops, path);
-        // Only recover once per process start (Finding 10).
-        if !ONESHOT_RECOVERED.swap(true, Ordering::SeqCst) {
-            let recovered = core.recover_from_journal();
-            if recovered > 0 {
-                log::info!("vdesk: recovered {recovered} window(s) before starting");
-            }
+    let watch_thread = match spawn_watcher(tx.clone()) {
+        Ok(tid) => tid,
+        Err(e) => {
+            log::warn!("vdesk: WinEvent watcher failed to install ({e}); recovering and staying inactive");
+            let _ = journal::recover(&mut |s| log::warn!("{s}"));
+            return;
         }
+    };
+
+    WORKER_ALIVE.store(true, Ordering::Release);
+    let spawned = std::thread::Builder::new().name("rf-vdesk-worker".into()).spawn(move || {
+        let _guard = WorkerGuard;
+        let _ = journal::recover(&mut |s| log::info!("{s}"));
+        let mut core = VdeskCore::new(Win32Ops, worker_stop.clone());
         core.adopt_existing();
         publish_snapshot(core.snapshot(true));
         emit_change();
 
-        while let Ok(cmd) = rx.recv() {
+        while !worker_stop.load(Ordering::Acquire) {
+            let Ok(first) = rx.recv_timeout(Duration::from_secs(2)) else {
+                // Periodic retry check for any unresolved windows (H8).
+                if !core.unresolved.is_empty() {
+                    core.retry_unresolved(false);
+                    publish_snapshot(core.snapshot(true));
+                    emit_change();
+                }
+                continue;
+            };
+            // M4: drain consecutive queued commands/events in one batch before publishing snapshot.
+            let mut batch = vec![first];
+            while let Ok(more) = rx.try_recv() {
+                batch.push(more);
+            }
             let mut notice = None;
             let mut dirty = false;
-            match cmd {
-                Cmd::Event(ev) => {
-                    notice = core.on_event(ev);
-                    dirty = true;
-                }
-                Cmd::SwitchTo(id) => {
-                    notice = core.switch_to(id);
-                    dirty = notice.is_some();
-                }
-                Cmd::SwitchDir(d) => {
-                    notice = core.switch_dir(d);
-                    dirty = notice.is_some();
-                }
-                Cmd::SwitchToWindow(h) => {
-                    notice = core.switch_to_window(h);
-                    dirty = true;
-                }
-                Cmd::NewDesktop(name) => {
-                    let _ = core.new_desktop(name);
-                    dirty = true;
-                }
-                Cmd::NewDesktopAndSwitch => {
-                    notice = Some(core.new_desktop_and_switch());
-                    dirty = true;
-                }
-                Cmd::NewDesktopAndMoveWindow(h) => {
-                    let id = core.new_desktop(None);
-                    dirty = core.move_window(h, Some(id)) || true;
-                }
-                Cmd::CloseDesktop(id) => {
-                    if let Some(opt_n) = core.close_desktop(id) {
-                        notice = opt_n;
+            let mut stop_reply = None;
+            for cmd in batch {
+                match cmd {
+                    Cmd::Event(ev) => {
+                        if let Some(n) = core.on_event(ev) {
+                            notice = Some(n);
+                        }
                         dirty = true;
                     }
-                }
-                Cmd::CloseCurrentDesktop => {
-                    notice = core.close_current_desktop();
-                    dirty = notice.is_some();
-                }
-                Cmd::RenameDesktop(id, name) => {
-                    dirty = core.rename_desktop(id, &name);
-                }
-                Cmd::ReorderDesktop(id, idx) => {
-                    dirty = core.reorder_desktop(id, idx);
-                }
-                Cmd::MoveWindow(h, target) => {
-                    dirty = core.move_window(h, target);
-                }
-                Cmd::PinWindow(h, all) => {
-                    dirty = core.pin_window(h, all);
-                }
-                Cmd::Stop(done) => {
-                    let n = core.restore_all();
-                    if n > 0 {
-                        log::info!("vdesk: restored {n} hidden window(s) on stop");
+                    Cmd::SwitchTo(id) => {
+                        if let Some(n) = core.switch_to(id) {
+                            notice = Some(n);
+                            dirty = true;
+                        }
                     }
-                    publish_snapshot(Snapshot::default());
-                    let _ = done.send(());
-                    return;
+                    Cmd::SwitchDir(d) => {
+                        if let Some(n) = core.switch_dir(d) {
+                            notice = Some(n);
+                            dirty = true;
+                        }
+                    }
+                    Cmd::SwitchAndActivate(h) => {
+                        if let Some(n) = core.switch_and_activate(h) {
+                            notice = Some(n);
+                        }
+                        dirty = true;
+                    }
+                    Cmd::NewDesktop(name) => {
+                        let _ = core.new_desktop(name);
+                        dirty = true;
+                    }
+                    Cmd::NewDesktopAndSwitch => {
+                        notice = Some(core.new_desktop_and_switch());
+                        dirty = true;
+                    }
+                    Cmd::NewDesktopAndMoveWindow(h) => {
+                        let id = core.new_desktop(None);
+                        dirty = core.move_window(h, Some(id)) || true;
+                    }
+                    Cmd::CloseDesktop(id) => {
+                        if let Some(opt_n) = core.close_desktop(id) {
+                            if let Some(n) = opt_n {
+                                notice = Some(n);
+                            }
+                            dirty = true;
+                        }
+                    }
+                    Cmd::CloseCurrentDesktop => {
+                        if let Some(n) = core.close_current_desktop() {
+                            notice = Some(n);
+                            dirty = true;
+                        }
+                    }
+                    Cmd::RenameDesktop(id, name) => {
+                        dirty |= core.rename_desktop(id, &name);
+                    }
+                    Cmd::ReorderDesktop(id, idx) => {
+                        dirty |= core.reorder_desktop(id, idx);
+                    }
+                    Cmd::MoveWindow(h, target) => {
+                        dirty |= core.move_window(h, target);
+                    }
+                    Cmd::PinWindow(h, all) => {
+                        dirty |= core.pin_window(h, all);
+                    }
+                    Cmd::RetryUnresolved => {
+                        core.retry_unresolved(true);
+                        dirty = true;
+                    }
+                    Cmd::Stop(done) => {
+                        stop_reply = Some(done);
+                        break;
+                    }
                 }
+            }
+            if let Some(done) = stop_reply {
+                let n = core.restore_all();
+                if n > 0 {
+                    log::info!("vdesk: restored {n} hidden window(s) on stop");
+                }
+                publish_snapshot(Snapshot::default());
+                let _ = done.send(());
+                return;
             }
             if dirty {
                 publish_snapshot(core.snapshot(true));
@@ -900,20 +812,25 @@ pub fn start(config_dir: &Path) {
                 }
             }
         }
+        let _ = core.restore_all();
+        publish_snapshot(Snapshot::default());
     });
-    if let Err(e) = worker_spawned {
+    if let Err(e) = spawned {
+        WORKER_ALIVE.store(false, Ordering::Release);
+        stop_watcher(watch_thread);
         log::warn!("vdesk: could not start worker thread: {e}");
         return;
     }
-    let watch_thread = spawn_watcher(tx_events).unwrap_or(0);
-    *g = Some(Handle { tx, watch_thread });
-    log::info!("vdesk: started (shell mode)");
+    *g = Some(Handle { tx, stop_flag, watch_thread });
+    log::info!("vdesk: started (mark-only, shell mode)");
 }
 
-/// Stops the service and waits up to 4 s for the worker to restore all hidden windows.
+/// Signals the worker to stop immediately (H6: checked before every single hide) and waits up to
+/// 4 s on a background call; never starts a second worker while the old one lives.
 pub fn stop() {
     let handle = WORKER.lock().unwrap_or_else(|p| p.into_inner()).take();
     let Some(h) = handle else { return };
+    h.stop_flag.store(true, Ordering::Release);
     if h.watch_thread != 0 {
         stop_watcher(h.watch_thread);
     }
@@ -925,18 +842,18 @@ pub fn stop() {
     emit_change();
 }
 
-/// Best-effort panic-hook recovery using the shared `rf_shellguard::vdesk_journal::recover`.
+/// Non-blocking stop trigger for the UI thread (H6).
+pub fn stop_async() {
+    let _ = std::thread::Builder::new().name("rf-vdesk-stop".into()).spawn(stop);
+}
+
+/// Best-effort panic-hook recovery using window marks (no file I/O).
 pub fn restore_on_panic() {
-    if let Ok(g) = JOURNAL_PATH.try_lock()
-        && let Some(path) = g.clone()
-        && let Some(dir) = path.parent()
-    {
-        let _ = journal::recover(dir, &mut |_| {});
-    }
+    let _ = journal::recover(&mut |_| {});
 }
 
 pub fn is_active() -> bool {
-    WORKER.lock().unwrap_or_else(|p| p.into_inner()).is_some()
+    WORKER_ALIVE.load(Ordering::Acquire) && WORKER.lock().unwrap_or_else(|p| p.into_inner()).is_some()
 }
 
 pub fn current_desktop() -> u64 {
@@ -988,7 +905,11 @@ pub fn switch_dir(delta: i32) {
 }
 
 pub fn switch_to_window(hwnd: isize) {
-    let _ = send_cmd(Cmd::SwitchToWindow(hwnd));
+    let _ = send_cmd(Cmd::SwitchAndActivate(hwnd));
+}
+
+pub fn switch_and_activate(hwnd: isize) {
+    let _ = send_cmd(Cmd::SwitchAndActivate(hwnd));
 }
 
 pub fn new_desktop(name: Option<String>) {
@@ -1025,6 +946,10 @@ pub fn move_window(hwnd: isize, target: Option<u64>) {
 
 pub fn pin_window(hwnd: isize, all: bool) {
     let _ = send_cmd(Cmd::PinWindow(hwnd, all));
+}
+
+pub fn retry_unresolved() {
+    let _ = send_cmd(Cmd::RetryUnresolved);
 }
 
 // ---------------------------------------------------------------- out-of-context WinEvent watcher
@@ -1065,7 +990,6 @@ unsafe extern "system" fn win_event_proc(
         EVENT_SYSTEM_FOREGROUND => WinEvent::Foreground(raw),
         _ => return,
     };
-    // Unbounded send: never blocks and never drops an event due to a busy lock!
     EVENT_TX.with(|c| {
         if let Some(tx) = c.borrow().as_ref() {
             let _ = tx.send(Cmd::Event(ev));
@@ -1077,10 +1001,10 @@ fn spawn_watcher(tx: Sender<Cmd>) -> std::io::Result<u32> {
     use windows::Win32::System::Threading::GetCurrentThreadId;
     use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent};
     use windows::Win32::UI::WindowsAndMessaging::{
-        DispatchMessageW, EVENT_OBJECT_CREATE, EVENT_OBJECT_HIDE, EVENT_SYSTEM_FOREGROUND, GetMessageW, MSG, TranslateMessage,
-        WINEVENT_OUTOFCONTEXT,
+        DispatchMessageW, EVENT_OBJECT_CREATE, EVENT_OBJECT_HIDE, EVENT_SYSTEM_FOREGROUND, GetMessageW, MSG,
+        TranslateMessage, WINEVENT_OUTOFCONTEXT,
     };
-    let (ready_tx, ready_rx) = mpsc::channel::<u32>();
+    let (ready_tx, ready_rx) = mpsc::channel::<Result<u32, String>>();
     std::thread::Builder::new().name("rf-vdesk-watch".into()).spawn(move || {
         EVENT_TX.with(|c| *c.borrow_mut() = Some(tx));
         let ranges = [
@@ -1091,7 +1015,19 @@ fn spawn_watcher(tx: Sender<Cmd>) -> std::io::Result<u32> {
             .iter()
             .map(|&(a, b)| unsafe { SetWinEventHook(a, b, None, Some(win_event_proc), 0, 0, WINEVENT_OUTOFCONTEXT) })
             .collect();
-        let _ = ready_tx.send(unsafe { GetCurrentThreadId() });
+        // M5: if any hook failed to install, abort cleanly instead of hiding blindly.
+        if hooks.iter().any(|h| h.is_invalid()) {
+            for h in hooks {
+                if !h.is_invalid() {
+                    unsafe {
+                        let _ = UnhookWinEvent(h);
+                    }
+                }
+            }
+            let _ = ready_tx.send(Err("SetWinEventHook returned null".into()));
+            return;
+        }
+        let _ = ready_tx.send(Ok(unsafe { GetCurrentThreadId() }));
         let mut msg = MSG::default();
         unsafe {
             while GetMessageW(&mut msg, None, 0, 0).as_bool() {
@@ -1105,7 +1041,10 @@ fn spawn_watcher(tx: Sender<Cmd>) -> std::io::Result<u32> {
             }
         }
     })?;
-    Ok(ready_rx.recv().unwrap_or(0))
+    ready_rx
+        .recv()
+        .map_err(|_| std::io::Error::other("watcher exited"))?
+        .map_err(std::io::Error::other)
 }
 
 #[cfg(test)]
@@ -1116,96 +1055,69 @@ mod tests {
 
     #[derive(Default)]
     struct World {
-        ids: HashMap<isize, journal::LiveIdentity>,
+        windows: HashSet<isize>,
         owners: HashMap<isize, isize>,
-        min: HashSet<isize>,
+        marks: HashMap<isize, u64>,
         visible: HashSet<isize>,
+        min: HashSet<isize>,
         refuse_marker: HashSet<isize>,
+        cannot_hide: HashSet<isize>,
         refuse_hide: HashSet<isize>,
         refuse_show: HashSet<isize>,
-        /// Hides that return `true` from `hide_async` but stay visible past VERIFY_BUDGET (Finding 2).
-        slow_hide: HashSet<isize>,
-        /// Mutate identity on the 2nd identity read (simulates handle reuse right before hide — Finding 5).
-        reuse_before_hide: Option<(isize, journal::LiveIdentity)>,
-        /// Window hidden during LATE_HIDE_DELAY sleep (real Finding 18 test).
-        late_hide_on_sleep: Option<isize>,
+        hung_hide: HashSet<isize>,
         foreground: isize,
         calls: Vec<String>,
-        journal_at_hide: Vec<usize>,
-        journal_path: PathBuf,
+        stop_on_hide_count: Option<(usize, Arc<AtomicBool>)>,
+        hide_count: usize,
         now: Option<Instant>,
-        slept_late: bool,
     }
 
     #[derive(Clone)]
     struct FakeOps(Rc<RefCell<World>>);
 
     impl WindowOps for FakeOps {
-        fn exists(&self, h: isize) -> bool {
-            self.0.borrow().ids.get(&h).is_some_and(|i| i.exists)
-        }
-        fn is_visible(&self, h: isize) -> bool {
-            self.0.borrow().visible.contains(&h)
-        }
-        fn is_minimized(&self, h: isize) -> bool {
-            self.0.borrow().min.contains(&h)
-        }
+        fn exists(&self, h: isize) -> bool { self.0.borrow().windows.contains(&h) }
+        fn is_visible(&self, h: isize) -> bool { self.0.borrow().visible.contains(&h) }
+        fn is_minimized(&self, h: isize) -> bool { self.0.borrow().min.contains(&h) }
         fn is_topmost(&self, _h: isize) -> bool { false }
-        fn identity(&self, h: isize) -> journal::LiveIdentity {
+        fn set_marker(&mut self, h: isize, mark: u64) -> bool {
             let mut w = self.0.borrow_mut();
-            let already_marked = w.ids.get(&h).is_some_and(|i| i.marker.is_some());
-            if already_marked
-                && let Some((target, new_id)) = w.reuse_before_hide.take()
-                && target == h
-            {
-                w.ids.insert(h, new_id.clone());
-                return new_id;
-            }
-            w.ids.get(&h).cloned().unwrap_or(journal::LiveIdentity {
-                exists: false, pid: None, start: None, session_id: None, class: None, marker: None, marker_unreadable: false,
-            })
-        }
-        fn set_marker(&mut self, h: isize, m: u64) -> bool {
-            let mut w = self.0.borrow_mut();
-            if w.refuse_marker.contains(&h) {
+            if w.refuse_marker.contains(&h) || mark == 0 {
                 return false;
             }
-            if let Some(i) = w.ids.get_mut(&h) {
-                i.marker = Some(m);
-            }
+            w.marks.insert(h, mark);
+            w.calls.push(format!("mark:{h}:{mark}"));
             true
         }
+        fn get_marker(&self, h: isize) -> Option<u64> { self.0.borrow().marks.get(&h).copied() }
         fn clear_marker(&mut self, h: isize) {
             let mut w = self.0.borrow_mut();
-            if let Some(i) = w.ids.get_mut(&h) {
-                i.marker = None;
-            }
+            w.marks.remove(&h);
             w.calls.push(format!("clear:{h}"));
         }
-        fn owner_of(&self, h: isize) -> Option<isize> {
-            self.0.borrow().owners.get(&h).copied()
-        }
+        fn owner_of(&self, h: isize) -> Option<isize> { self.0.borrow().owners.get(&h).copied() }
         fn last_enabled_popup(&self, h: isize) -> isize { h }
-        fn is_foreground(&self, h: isize) -> bool {
-            self.0.borrow().foreground == h
+        fn is_foreground(&self, h: isize) -> bool { self.0.borrow().foreground == h }
+        fn is_managed(&self, h: isize) -> bool { self.exists(h) }
+        fn can_hide(&self, h: isize) -> bool {
+            let w = self.0.borrow();
+            w.windows.contains(&h) && !w.cannot_hide.contains(&h)
         }
-        fn is_managed(&self, h: isize) -> bool {
-            self.exists(h)
-        }
-        fn enum_windows(&self) -> Vec<isize> {
-            self.0.borrow().ids.keys().copied().collect()
-        }
+        fn enum_windows(&self) -> Vec<isize> { self.0.borrow().windows.iter().copied().collect() }
         fn hide_async(&mut self, h: isize) -> bool {
             let mut w = self.0.borrow_mut();
-            let saved = Journal::load(&w.journal_path);
-            w.journal_at_hide.push(saved.hidden.len());
+            w.hide_count += 1;
+            if let Some((n, ref flag)) = w.stop_on_hide_count
+                && w.hide_count >= n
+            {
+                flag.store(true, Ordering::Release);
+            }
             if w.refuse_hide.contains(&h) {
                 w.calls.push(format!("hide-refused:{h}"));
                 return false;
             }
-            if w.slow_hide.contains(&h) {
-                // Returns true (queued) but remains visible past VERIFY_BUDGET!
-                w.calls.push(format!("hide-slow:{h}"));
+            if w.hung_hide.contains(&h) {
+                w.calls.push(format!("hide-hung:{h}"));
                 return true;
             }
             w.visible.remove(&h);
@@ -1232,216 +1144,174 @@ mod tests {
         }
         fn sleep(&mut self, d: Duration) {
             let mut w = self.0.borrow_mut();
-            let cur = w.now.unwrap_or_else(Instant::now);
-            w.now = Some(cur + d);
-            if d == LATE_HIDE_DELAY && !w.slept_late {
-                w.slept_late = true;
-                if let Some(target) = w.late_hide_on_sleep.take() {
-                    w.visible.remove(&target);
-                }
-            }
+            w.now = Some(w.now.unwrap_or_else(Instant::now) + d);
         }
-        fn now(&self) -> Instant {
-            self.0.borrow().now.unwrap_or_else(Instant::now)
-        }
+        fn now(&self) -> Instant { self.0.borrow().now.unwrap_or_else(Instant::now) }
     }
 
-    fn temp_path(tag: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("rf-vdesk-core-{tag}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        journal::path_in(&dir)
-    }
-
-    fn lid(pid: u32, start: u64, class: &str) -> journal::LiveIdentity {
-        journal::LiveIdentity::readable(pid, start, 1, class, None)
+    fn new_core(w: Rc<RefCell<World>>) -> (VdeskCore<FakeOps>, Arc<AtomicBool>) {
+        let stop = Arc::new(AtomicBool::new(false));
+        (VdeskCore::new(FakeOps(w), stop.clone()), stop)
     }
 
     #[test]
-    fn finding_1_dialog_hidden_owner_refuses_shows_dialog_back_before_removing_entry() {
-        let path = temp_path("f1");
-        let w = Rc::new(RefCell::new(World { journal_path: path.clone(), now: Some(Instant::now()), ..Default::default() }));
-        w.borrow_mut().ids.insert(10, lid(100, 1000, "Owner"));
-        w.borrow_mut().ids.insert(11, lid(100, 1000, "#32770"));
+    fn refused_mark_hides_nothing_in_family() {
+        let w = Rc::new(RefCell::new(World { now: Some(Instant::now()), ..Default::default() }));
+        w.borrow_mut().windows.extend([10, 11]);
+        w.borrow_mut().visible.extend([10, 11]);
         w.borrow_mut().owners.insert(11, 10);
-        w.borrow_mut().visible.insert(10);
-        w.borrow_mut().visible.insert(11);
-        // Owner refuses hide, dialog hides first (depth 1 -> hidden before owner depth 0).
+        w.borrow_mut().refuse_marker.insert(11);
+
+        let (mut core, _) = new_core(w.clone());
+        core.adopt_existing();
+        core.new_desktop_and_switch();
+
+        assert!(w.borrow().visible.contains(&10));
+        assert!(w.borrow().visible.contains(&11));
+        assert!(w.borrow().calls.iter().all(|c| !c.starts_with("hide:")), "M7: no member may be hidden");
+        assert!(w.borrow().marks.is_empty(), "newly-set mark on visible sibling must be cleared");
+    }
+
+    #[test]
+    fn refused_hide_rolls_back_already_hidden_dialog_and_clears_only_when_visible() {
+        let w = Rc::new(RefCell::new(World { now: Some(Instant::now()), ..Default::default() }));
+        w.borrow_mut().windows.extend([10, 11]);
+        w.borrow_mut().visible.extend([10, 11]);
+        w.borrow_mut().owners.insert(11, 10);
         w.borrow_mut().refuse_hide.insert(10);
 
-        let mut core = VdeskCore::new(FakeOps(w.clone()), path.clone());
+        let (mut core, _) = new_core(w.clone());
         core.adopt_existing();
         core.new_desktop_and_switch();
 
-        assert!(w.borrow().visible.contains(&10), "owner stayed visible");
-        assert!(w.borrow().visible.contains(&11), "dialog MUST be shown back when owner refused hide!");
-        assert!(w.borrow().calls.iter().any(|c| c.starts_with("show:11:")), "show must be queued for dialog");
-        assert!(Journal::load(&path).hidden.is_empty(), "journal cleared only after dialog confirmed visible");
-        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+        assert!(w.borrow().visible.contains(&10));
+        assert!(w.borrow().visible.contains(&11));
+        assert!(w.borrow().marks.is_empty());
+        assert!(w.borrow().calls.iter().any(|c| c.starts_with("show:11:")));
     }
 
     #[test]
-    fn finding_2_slow_hide_queues_show_after_it_and_keeps_entry_if_unresolved() {
-        let path = temp_path("f2");
-        let w = Rc::new(RefCell::new(World { journal_path: path.clone(), now: Some(Instant::now()), ..Default::default() }));
-        w.borrow_mut().ids.insert(1, lid(10, 100, "App"));
-        w.borrow_mut().visible.insert(1);
-        w.borrow_mut().slow_hide.insert(1);
-
-        let mut core = VdeskCore::new(FakeOps(w.clone()), path.clone());
+    fn stop_flag_halts_hiding_with_50_windows_waiting() {
+        let w = Rc::new(RefCell::new(World { now: Some(Instant::now()), ..Default::default() }));
+        for h in 1..=50 {
+            w.borrow_mut().windows.insert(h);
+            w.borrow_mut().visible.insert(h);
+        }
+        let (mut core, stop) = new_core(w.clone());
+        w.borrow_mut().stop_on_hide_count = Some((2, stop.clone()));
         core.adopt_existing();
         core.new_desktop_and_switch();
 
-        assert!(w.borrow().calls.iter().any(|c| c.starts_with("show:1:")), "must queue show after slow hide");
-        assert!(w.borrow().visible.contains(&1));
-        assert!(Journal::load(&path).hidden.is_empty());
-
-        // If the rollback show is refused too, the journal entry MUST stay unresolved (Rule 1).
-        let path2 = temp_path("f2-unresolved");
-        let w2 = Rc::new(RefCell::new(World { journal_path: path2.clone(), now: Some(Instant::now()), ..Default::default() }));
-        w2.borrow_mut().ids.insert(2, lid(10, 100, "App"));
-        w2.borrow_mut().visible.insert(2);
-        w2.borrow_mut().slow_hide.insert(2);
-        w2.borrow_mut().refuse_show.insert(2);
-
-        let mut core2 = VdeskCore::new(FakeOps(w2.clone()), path2.clone());
-        core2.adopt_existing();
-        core2.new_desktop_and_switch();
-        assert!(w2.borrow().calls.iter().any(|c| c.starts_with("show:2:")), "must still queue show");
-        assert_eq!(Journal::load(&path2).hidden.len(), 1, "unresolved entry must stay in journal");
-
-        let _ = std::fs::remove_dir_all(path.parent().unwrap());
-        let _ = std::fs::remove_dir_all(path2.parent().unwrap());
+        assert!(w.borrow().hide_count <= 2, "H6: must stop immediately when stop_flag turns true");
+        core.restore_all();
+        assert_eq!(w.borrow().visible.len(), 50);
+        assert!(w.borrow().marks.is_empty());
     }
 
     #[test]
-    fn finding_5_handle_reused_right_before_hide_is_not_hidden() {
-        let path = temp_path("f5");
-        let w = Rc::new(RefCell::new(World { journal_path: path.clone(), now: Some(Instant::now()), ..Default::default() }));
-        w.borrow_mut().ids.insert(1, lid(10, 100, "App"));
-        w.borrow_mut().visible.insert(1);
-
-        let mut core = VdeskCore::new(FakeOps(w.clone()), path.clone());
-        core.adopt_existing();
-        // Reuse handle right when hide loop re-checks identity!
-        w.borrow_mut().reuse_before_hide = Some((1, journal::LiveIdentity::readable(999, 888, 1, "OtherApp", None)));
-        core.new_desktop_and_switch();
-        assert!(w.borrow().visible.contains(&1), "reused handle must NOT be hidden");
-        assert!(!w.borrow().calls.iter().any(|c| c == "hide:1"));
-        let _ = std::fs::remove_dir_all(path.parent().unwrap());
-    }
-
-    #[test]
-    fn finding_18_real_late_hide_is_caught_and_restored_on_second_pass() {
-        let path = temp_path("f18");
-        let mut j = Journal::default();
-        j.record_hidden(HiddenEntry { hwnd: 30, pid: 300, start: 3000, session_id: 1, class: "App".into(), marker: 55, minimized: false, topmost: false, depth: 0 });
-        j.save(&path).unwrap();
-
-        let w = Rc::new(RefCell::new(World { journal_path: path.clone(), now: Some(Instant::now()), ..Default::default() }));
-        w.borrow_mut().ids.insert(30, journal::LiveIdentity::readable(300, 3000, 1, "App", Some(55)));
-        w.borrow_mut().late_hide_on_sleep = Some(30); // hidden DURING the LATE_HIDE_DELAY sleep!
-
-        let mut core = VdeskCore::new(FakeOps(w.clone()), path.clone());
-        assert_eq!(core.recover_from_journal(), 1);
-        assert!(w.borrow().visible.contains(&30), "late-hidden window must be visible after recovery");
-        assert_eq!(w.borrow().calls.iter().filter(|c| c.starts_with("show:30:")).count(), 2, "must re-queue show after late hide");
-        assert!(Journal::load(&path).hidden.is_empty());
-        let _ = std::fs::remove_dir_all(path.parent().unwrap());
-    }
-
-    #[test]
-    fn finding_12_closing_non_current_desktop_restores_moved_windows_in_core() {
-        let path = temp_path("f12");
-        let w = Rc::new(RefCell::new(World { journal_path: path.clone(), now: Some(Instant::now()), ..Default::default() }));
-        w.borrow_mut().ids.insert(1, lid(10, 100, "D1App"));
-        w.borrow_mut().ids.insert(2, lid(20, 200, "D2App"));
-        w.borrow_mut().visible.insert(1);
-        w.borrow_mut().visible.insert(2);
-
-        let mut core = VdeskCore::new(FakeOps(w.clone()), path.clone());
-        w.borrow_mut().ids.remove(&2);
-        w.borrow_mut().visible.remove(&2);
+    fn h8_failed_show_keeps_desktop_and_retries_later() {
+        let w = Rc::new(RefCell::new(World { now: Some(Instant::now()), ..Default::default() }));
+        w.borrow_mut().windows.insert(10);
+        w.borrow_mut().visible.insert(10);
+        let (mut core, _) = new_core(w.clone());
         core.adopt_existing();
         let d2 = core.new_desktop_and_switch().to;
-        assert!(!w.borrow().visible.contains(&1));
-        w.borrow_mut().ids.insert(2, lid(20, 200, "D2App"));
+        assert!(!w.borrow().visible.contains(&10));
+
+        // Refuse showing 10 when returning to Desktop 1.
+        w.borrow_mut().refuse_show.insert(10);
+        core.switch_to(1);
+        assert!(core.unresolved.contains_key(&10), "must record unresolved retry");
+        assert_eq!(core.model.desktop_of(10), Some(Some(1)), "must keep desktop membership");
+        assert!(core.model.is_hidden_by_us(10), "must keep hidden_by_us for Dock/Task View");
+
+        // Now allow show and retry!
+        w.borrow_mut().refuse_show.clear();
+        core.retry_unresolved(true);
+        assert!(w.borrow().visible.contains(&10));
+        assert!(!core.unresolved.contains_key(&10));
+        assert!(w.borrow().marks.is_empty());
+        let _ = d2;
+    }
+
+    #[test]
+    fn h9_late_destroyed_event_never_deletes_live_reused_window() {
+        let w = Rc::new(RefCell::new(World { now: Some(Instant::now()), ..Default::default() }));
+        w.borrow_mut().windows.insert(42);
+        w.borrow_mut().visible.insert(42);
+        let (mut core, _) = new_core(w.clone());
+        core.adopt_existing();
+        core.on_event(WinEvent::Destroyed(42));
+        assert!(core.model.window(42).is_some(), "live window with same handle must NOT be dropped");
+        w.borrow_mut().windows.remove(&42);
+        core.on_event(WinEvent::Destroyed(42));
+        assert!(core.model.window(42).is_none());
+    }
+
+    #[test]
+    fn m3_switch_and_activate_shows_before_activating() {
+        let w = Rc::new(RefCell::new(World { now: Some(Instant::now()), ..Default::default() }));
+        w.borrow_mut().windows.insert(10);
+        w.borrow_mut().visible.insert(10);
+        let (mut core, _) = new_core(w.clone());
+        core.adopt_existing();
+        core.new_desktop_and_switch();
+        w.borrow_mut().calls.clear();
+
+        core.switch_and_activate(10);
+        let wb = w.borrow();
+        let show_pos = wb.calls.iter().position(|c| c.starts_with("show:10:")).unwrap();
+        let act_pos = wb.calls.iter().position(|c| c == "activate:10").unwrap();
+        assert!(show_pos < act_pos, "must show window before activating it: {:?}", wb.calls);
+    }
+
+    #[test]
+    fn m4_stale_foreground_event_does_not_switch_back() {
+        let w = Rc::new(RefCell::new(World { now: Some(Instant::now()), ..Default::default() }));
+        w.borrow_mut().windows.insert(10);
+        w.borrow_mut().visible.insert(10);
+        let (mut core, _) = new_core(w.clone());
+        core.adopt_existing();
+        let d2 = core.new_desktop_and_switch().to;
+        // 10 is NOT foreground right now -> stale event must be ignored.
+        w.borrow_mut().foreground = 0;
+        assert!(core.on_event(WinEvent::Foreground(10)).is_none());
+        assert_eq!(core.model.current(), d2);
+    }
+
+    #[test]
+    fn mark_lives_through_simulated_kill_between_mark_and_hide_and_between_hides() {
+        let w = Rc::new(RefCell::new(World { now: Some(Instant::now()), ..Default::default() }));
+        w.borrow_mut().windows.extend([1, 2]);
+        w.borrow_mut().visible.extend([1, 2]);
+        // Simulate host killed right after marking window 1 (before hiding) and hiding window 2.
+        w.borrow_mut().marks.insert(1, 2);
+        w.borrow_mut().marks.insert(2, 2);
+        w.borrow_mut().visible.remove(&2);
+
+        let (mut core, _) = new_core(w.clone());
+        core.show_windows(&[1, 2]);
+        assert!(w.borrow().visible.contains(&1));
+        assert!(w.borrow().visible.contains(&2));
+        assert!(w.borrow().marks.is_empty());
+    }
+
+    #[test]
+    fn closing_non_current_desktop_shows_windows_moved_to_current() {
+        let w = Rc::new(RefCell::new(World { now: Some(Instant::now()), ..Default::default() }));
+        w.borrow_mut().windows.insert(1);
+        w.borrow_mut().visible.insert(1);
+        let (mut core, _) = new_core(w.clone());
+        core.adopt_existing();
+        let d2 = core.new_desktop_and_switch().to;
+        w.borrow_mut().windows.insert(2);
         w.borrow_mut().visible.insert(2);
         core.adopt_existing();
         core.switch_to(1);
         assert!(w.borrow().visible.contains(&1));
         assert!(!w.borrow().visible.contains(&2));
-
-        // Close Desktop 2 while staying on Desktop 1 -> window 2 moves to Desktop 1 and MUST be shown!
         core.close_desktop(d2);
-        assert!(w.borrow().visible.contains(&2), "window moved onto current desktop must be shown");
-        assert!(Journal::load(&path).hidden.is_empty());
-        let _ = std::fs::remove_dir_all(path.parent().unwrap());
-    }
-
-    #[test]
-    fn writes_journal_with_marker_before_hiding_and_restores_owners_first() {
-        let path = temp_path("owners-first");
-        let w = Rc::new(RefCell::new(World { journal_path: path.clone(), now: Some(Instant::now()), ..Default::default() }));
-        w.borrow_mut().ids.insert(1, lid(10, 100, "App"));
-        w.borrow_mut().ids.insert(2, lid(10, 100, "#32770"));
-        w.borrow_mut().owners.insert(2, 1);
-        w.borrow_mut().visible.insert(1);
-        w.borrow_mut().visible.insert(2);
-
-        let mut core = VdeskCore::new(FakeOps(w.clone()), path.clone());
-        core.adopt_existing();
-        core.new_desktop_and_switch();
-        assert!(w.borrow().journal_at_hide.iter().all(|&n| n == 2));
-        w.borrow_mut().calls.clear();
-
-        assert_eq!(core.restore_all(), 2);
-        let wb = w.borrow();
-        let shows: Vec<&str> = wb.calls.iter().map(String::as_str).filter(|c| c.starts_with("show:")).collect();
-        assert_eq!(shows, vec!["show:1:min=false", "show:2:min=false"], "owner before dialog");
-        assert!(Journal::load(&path).hidden.is_empty());
-        let _ = std::fs::remove_dir_all(path.parent().unwrap());
-    }
-
-    #[test]
-    fn failed_journal_write_refuses_to_hide_anything() {
-        let dir = std::env::temp_dir().join(format!("rf-vdesk-failwrite-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let bad_journal_path = dir.join("vdesk.json");
-        std::fs::create_dir_all(&bad_journal_path).unwrap();
-
-        let w = Rc::new(RefCell::new(World { journal_path: bad_journal_path.clone(), now: Some(Instant::now()), ..Default::default() }));
-        w.borrow_mut().ids.insert(1, lid(10, 100, "App"));
-        w.borrow_mut().visible.insert(1);
-
-        let mut core = VdeskCore::new(FakeOps(w.clone()), bad_journal_path);
-        assert!(core.journal_blocked.is_some(), "unreadable journal must block hiding");
-        core.adopt_existing();
-        core.new_desktop_and_switch();
-        assert!(w.borrow().visible.contains(&1));
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn family_with_elevated_member_stays_visible_together() {
-        let path = temp_path("elev-family");
-        let w = Rc::new(RefCell::new(World { journal_path: path.clone(), now: Some(Instant::now()), ..Default::default() }));
-        w.borrow_mut().ids.insert(10, lid(100, 1000, "App"));
-        w.borrow_mut().ids.insert(11, lid(100, 1000, "#32770"));
-        w.borrow_mut().owners.insert(11, 10);
-        w.borrow_mut().visible.insert(10);
-        w.borrow_mut().visible.insert(11);
-        w.borrow_mut().refuse_marker.insert(11);
-
-        let mut core = VdeskCore::new(FakeOps(w.clone()), path.clone());
-        core.adopt_existing();
-        core.new_desktop_and_switch();
-        assert!(w.borrow().visible.contains(&10));
-        assert!(w.borrow().visible.contains(&11));
-        assert!(core.model.is_on_all_desktops(10));
-        assert!(core.model.is_on_all_desktops(11));
-        assert!(Journal::load(&path).hidden.is_empty());
-        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+        assert!(w.borrow().visible.contains(&2));
+        assert!(w.borrow().marks.is_empty());
     }
 }

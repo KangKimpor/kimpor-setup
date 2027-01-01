@@ -109,13 +109,29 @@ pub fn close_window(w: WinRef) -> bool {
 }
 
 /// Closes a window that may currently be hidden on another virtual desktop (skips visibility check,
-/// still verifies the handle belongs to `w.pid`).
+/// still verifies the handle belongs to `w.pid`, or for a Store `ApplicationFrameWindow` matches
+/// the inner `CoreWindow` process id — M8).
 pub fn close_window_any_desktop_with(api: &dyn WinApi, w: WinRef) -> bool {
     api.owner(w.hwnd) == Some(w.pid) && api.post_close(w.hwnd)
 }
 
 pub fn close_window_any_desktop(w: WinRef) -> bool {
-    close_window_any_desktop_with(&Win32, w)
+    let matches_pid = Win32.owner(w.hwnd).is_some_and(|owner_pid| {
+        if owner_pid == w.pid {
+            return true;
+        }
+        // M8: SwitchItem carries the inner Store app's PID while the frame belongs to ApplicationFrameHost.
+        if class_of(w.hwnd) == FRAME_CLASS {
+            let class = crate::wide::wide(CORE_CLASS);
+            if let Ok(child) = unsafe { FindWindowExW(Some(h(w.hwnd)), None, windows::core::PCWSTR(class.as_ptr()), None) } {
+                let mut inner_pid = 0u32;
+                unsafe { GetWindowThreadProcessId(child, Some(&mut inner_pid)) };
+                return inner_pid != 0 && inner_pid == w.pid;
+            }
+        }
+        false
+    });
+    matches_pid && Win32.post_close(w.hwnd)
 }
 
 // ---------------------------------------------------------------- end task

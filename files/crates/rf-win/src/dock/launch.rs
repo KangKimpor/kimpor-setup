@@ -356,7 +356,10 @@ pub(crate) fn focus_target(h: HWND) -> HWND {
 /// Brings a task window to the front and gives it the keyboard; a minimised one is restored first. The restore is asked
 /// without waiting (a window that hangs must not hang the dock).
 pub fn activate(hwnd: isize) {
-    let _ = crate::vdesk::switch_to_window(hwnd);
+    if crate::vdesk::is_active() && !crate::vdesk::is_on_current_desktop(hwnd) {
+        crate::vdesk::switch_and_activate(hwnd);
+        return;
+    }
     let h = HWND(hwnd as *mut _);
     let (restore_h, minimized, taken, disabled) = unsafe {
         if !IsWindow(Some(h)).as_bool() {

@@ -378,14 +378,33 @@ impl DesktopModel {
                 reshow_count: 0,
             },
         );
-        // Re-parent any existing windows that named `hwnd` as their owner.
-        let children: Vec<isize> = self.windows.values().filter(|w| w.owner == Some(hwnd)).map(|w| w.hwnd).collect();
-        for c in children {
-            if let Some(cw) = self.windows.get_mut(&c) {
-                cw.family = family;
+        // Recompute all families so out-of-order nested owners converge to their true root (M7).
+        self.recompute_families();
+        desktop
+    }
+
+    /// Recomputes every tracked window's root-owner family (cycle-safe, handles arbitrary order).
+    pub fn recompute_families(&mut self) {
+        let pairs: Vec<(isize, Option<isize>)> = self.windows.values().map(|w| (w.hwnd, w.owner)).collect();
+        let new_families: Vec<(isize, isize)> = pairs.into_iter().map(|(h, o)| (h, self.compute_family(h, o))).collect();
+        let mut unhideable_families = HashSet::new();
+        for (h, f) in &new_families {
+            if self.windows.get(h).is_some_and(|w| w.unhideable) {
+                unhideable_families.insert(*f);
             }
         }
-        desktop
+        for (h, f) in new_families {
+            if let Some(w) = self.windows.get_mut(&h) {
+                w.family = f;
+                if unhideable_families.contains(&f) {
+                    w.unhideable = true;
+                    if !w.hidden_by_us {
+                        w.desktop = None;
+                        w.pinned = false;
+                    }
+                }
+            }
+        }
     }
 
     pub fn untrack_window(&mut self, hwnd: isize) -> Option<TrackedWindow> {
@@ -439,22 +458,34 @@ impl DesktopModel {
 
     /// Marks the **entire ownership family** of `hwnd` as unhideable and returns any members
     /// that were previously hidden by us (sorted owners-first) so the caller shows them right back.
+    /// H8: keeps `hidden_by_us` and `desktop` intact on still-hidden members until confirmed visible!
     pub fn mark_family_unhideable(&mut self, hwnd: isize) -> Vec<isize> {
         let family = self.windows.get(&hwnd).map(|w| w.family).unwrap_or(hwnd);
         let mut show_siblings = Vec::new();
         for w in self.windows.values_mut() {
             if w.family == family {
+                w.unhideable = true;
                 if w.hidden_by_us {
                     show_siblings.push(w.hwnd);
+                } else {
+                    w.desktop = None;
+                    w.pinned = false;
                 }
-                w.unhideable = true;
-                w.hidden_by_us = false;
-                w.desktop = None;
-                w.pinned = false;
             }
         }
         self.sort_owners_first(&mut show_siblings);
         show_siblings
+    }
+
+    /// Clears `desktop` and `pinned` once an unhideable window is confirmed visible.
+    pub fn finalize_unhideable_shown(&mut self, hwnd: isize) {
+        if let Some(w) = self.windows.get_mut(&hwnd) {
+            w.hidden_by_us = false;
+            if w.unhideable {
+                w.desktop = None;
+                w.pinned = false;
+            }
+        }
     }
 
     pub fn mark_hidden(&mut self, hwnd: isize, visible: bool, minimized: bool, topmost: bool) {
