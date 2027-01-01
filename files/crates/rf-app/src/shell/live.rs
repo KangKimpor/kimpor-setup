@@ -85,24 +85,32 @@ pub fn holds_edges() -> bool {
 }
 static MINIMIZED: Mutex<Option<MinimizedKeeper>> = Mutex::new(None);
 
+/// Whether this process was started by `kimpors-shellguard.exe` as the real Windows shell (H10).
+fn is_guarded_shell() -> bool {
+    std::env::var_os(rf_win::shellhost::ready::VAR).is_some_and(|s| !s.is_empty())
+}
+
 /// The host's start, after its windows exist: brings the parts in line with the mode it started in.
 pub fn start(cx: &mut App) {
-    // Finding 13: sync mode once from the authoritative lookup so host and watcher agree.
     let mode = current().unwrap_or_else(rf_win::shellhost::mode::detect);
     CURRENT.store(code(mode), Ordering::Relaxed);
     start_vdesk_bridge(cx);
     if let Some(dir) = crate::settings::app_dir() {
-        if mode == ShellMode::Shell {
-            // Worker thread recovers any leftover journal once and starts watching.
+        // H10: only hide windows in a session started and watched by the guard as the shell.
+        if mode == ShellMode::Shell && is_guarded_shell() {
             rf_win::vdesk::start(&dir);
         } else {
-            // Rule 10 / Finding 10: beside Explorer, recover a leftover journal once off the UI thread.
-            rf_win::vdesk::recover_journal_once(&dir);
+            rf_win::vdesk::recover_marked_once();
         }
     }
     sync_keys(cx);
     sync_minimized();
     sync_work_area(cx);
+    // M6: re-check once after setup in case Explorer appeared between the initial look and the watcher.
+    let now_mode = rf_win::shellhost::mode::detect();
+    if now_mode != mode {
+        on_shell_changed(now_mode, cx);
+    }
 }
 
 enum VdeskUiMsg {
@@ -152,20 +160,20 @@ pub fn on_shell_changed(mode: ShellMode, cx: &mut App) {
 }
 
 fn sync_vdesk(prev: Option<ShellMode>, mode: ShellMode, cx: &mut App) {
-    if mode == ShellMode::Shell {
-        // Finding 9 / Rule 7: skip redundant restarts if ShellChanged fires without a mode change.
+    // H10: virtual desktops only run when the guard started us as the real shell.
+    if mode == ShellMode::Shell && is_guarded_shell() {
         if prev != Some(ShellMode::Shell) || !rf_win::vdesk::is_active() {
             if let Some(dir) = crate::settings::app_dir() {
                 rf_win::vdesk::start(&dir);
             }
         }
     } else {
-        // Rule 10 / Finding 13: close any open Task View overlay when Explorer takes over.
         if super::task_view::is_open(cx) {
             super::task_view::close(cx);
         }
         if rf_win::vdesk::is_active() {
-            rf_win::vdesk::stop();
+            // H6: never wait on the UI thread when Explorer takes over.
+            rf_win::vdesk::stop_async();
         }
     }
 }

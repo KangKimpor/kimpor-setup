@@ -1737,7 +1737,11 @@ fn on_system_event(ev: SystemEvent, cx: &mut App) {
                 right.update(cx, |v, cx| v.refresh_clock(cx));
             }
         }
-        SystemEvent::DisplayWake => recover_glass_after_wake(cx),
+        SystemEvent::DisplayWake => {
+            // H8: retry any virtual-desktop windows that could not be shown before sleep.
+            rf_win::vdesk::retry_unresolved();
+            recover_glass_after_wake(cx);
+        }
     }
 }
 

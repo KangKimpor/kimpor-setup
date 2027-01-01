@@ -238,6 +238,28 @@ impl TaskView {
             .detach();
         }
 
+        // M2: refresh Task View whenever the worker publishes a finished virtual-desktop change.
+        if !preview_only {
+            let (tx, mut rx) = futures::channel::mpsc::unbounded::<()>();
+            vdesk::subscribe(move || {
+                let _ = tx.unbounded_send(());
+            });
+            cx.spawn(async move |this, cx| {
+                use futures::StreamExt as _;
+                while rx.next().await.is_some() {
+                    let ok = this
+                        .update(cx, |v, cx| {
+                            v.sync_from_vdesk(cx);
+                        })
+                        .is_ok();
+                    if !ok {
+                        break;
+                    }
+                }
+            })
+            .detach();
+        }
+
         TaskView {
             hwnd,
             wid: window_id,
@@ -460,11 +482,8 @@ impl TaskView {
             match reason {
                 CloseReason::ActivateWindow(h) => {
                     if !preview_only {
-                        vdesk::switch_to_window(h);
-                        std::thread::spawn(move || {
-                            let mut ops = rf_win::switcher::activate::Win32Ops;
-                            let _ = rf_win::switcher::activate::activate(&mut ops, h);
-                        });
+                        // M3: single ordered worker command (switch, show, then activate popup/window).
+                        vdesk::switch_and_activate(h);
                     }
                 }
                 CloseReason::CancelRestorePrevious => {
@@ -483,15 +502,43 @@ impl TaskView {
         });
     }
 
+    fn post_close_and_watch(&mut self, hwnd: isize, pid: u32, cx: &mut Context<Self>) {
+        if self.preview_only {
+            self.all_windows.retain(|e| e.item.hwnd != hwnd);
+            self.window_desktops.remove(&hwnd);
+            self.relayout(cx);
+            return;
+        }
+        // M9: post SC_CLOSE and only remove the card once the window is really gone.
+        // If it stays alive (e.g. a cancelled "Save?" dialog), keep the card and bring a prompt on
+        // another desktop forward.
+        if !close_window_any_desktop(WinRef { hwnd, pid }) {
+            return;
+        }
+        let was_other = self.window_desktops.get(&hwnd).copied().flatten().is_some_and(|d| d != self.current_desktop);
+        cx.spawn(async move |this, cx| {
+            for delay_ms in [150u64, 250, 500] {
+                cx.background_executor().timer(Duration::from_millis(delay_ms)).await;
+                let gone = !rf_win::window::exists(hwnd);
+                if gone {
+                    let _ = this.update(cx, |v, cx| {
+                        v.all_windows.retain(|e| e.item.hwnd != hwnd);
+                        v.window_desktops.remove(&hwnd);
+                        v.relayout(cx);
+                    });
+                    return;
+                }
+            }
+            if was_other {
+                vdesk::switch_and_activate(hwnd);
+            }
+        })
+        .detach();
+    }
+
     fn close_card_window(&mut self, idx: usize, cx: &mut Context<Self>) {
         let Some(entry) = self.shown_windows.get(idx).cloned() else { return };
-        // Finding 17: verify close request actually succeeded before removing the card!
-        let closed = self.preview_only || close_window_any_desktop(WinRef { hwnd: entry.item.hwnd, pid: entry.item.pid });
-        if closed {
-            self.all_windows.retain(|e| e.item.hwnd != entry.item.hwnd);
-            self.window_desktops.remove(&entry.item.hwnd);
-            self.relayout(cx);
-        }
+        self.post_close_and_watch(entry.item.hwnd, entry.item.pid, cx);
     }
 
     fn activate_desktop_slot(&mut self, slot_idx: usize, cx: &mut Context<Self>) {
@@ -652,15 +699,7 @@ impl TaskView {
 
         let ent_close = cx.entity().clone();
         items.push(Item::action(t!("Kapat"), MenuIcon::Lucide(L::X), move |_, cx| {
-            // Finding 17: only drop the card when closing actually succeeded.
-            let closed = preview_only || close_window_any_desktop(WinRef { hwnd, pid });
-            if closed {
-                let _ = ent_close.update(cx, |v, cx| {
-                    v.all_windows.retain(|e| e.item.hwnd != hwnd);
-                    v.window_desktops.remove(&hwnd);
-                    v.relayout(cx);
-                });
-            }
+            let _ = ent_close.update(cx, |v, cx| v.post_close_and_watch(hwnd, pid, cx));
         }));
 
         fluent_menu::show_on_glass(Menu { quick: Vec::new(), items }, pos, window, cx);
