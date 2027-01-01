@@ -5,7 +5,8 @@ use std::path::PathBuf;
 use std::sync::mpsc;
 use std::time::Duration;
 use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx, CoTaskMemFree, CoUninitialize};
-use windows::Win32::UI::Shell::PropertiesSystem::{PROPERTYKEY, PSGetPropertyKeyFromName};
+use windows::Win32::Foundation::PROPERTYKEY;
+use windows::Win32::UI::Shell::PropertiesSystem::PSGetPropertyKeyFromName;
 use windows::Win32::UI::Shell::{
     BHID_EnumItems, IEnumShellItems, IShellItem, IShellItem2, SHCreateItemFromParsingName,
     SIGDN_DESKTOPABSOLUTEPARSING, SIGDN_FILESYSPATH,
