@@ -155,7 +155,7 @@ pub fn focus_remaining_mins(end_epoch: Option<u64>, now_epoch: u64) -> Option<u3
 /// Windows 11 notifications card height: compact 120 dip when empty, grows with grouped content up to `max_h`, then scrolls.
 pub fn win11_notif_height(groups: usize, items: usize, max_h: f32) -> f32 {
     if items == 0 {
-        return 120.0.min(max_h.max(120.0));
+        return 120.0_f32.min(max_h.max(120.0));
     }
     let est = 56.0 + (groups as f32) * 32.0 + (items as f32) * 62.0 + 12.0;
     est.clamp(120.0, max_h.max(120.0))
@@ -178,10 +178,11 @@ pub fn restore_focus_if_expired(cx: &mut App) {
         std::thread::spawn(move || {
             let _ = rf_win::toasts::mute::set_banners_enabled(!prev_dnd);
         });
-        if let Some(s) = cx.try_global_mut::<crate::settings::Settings>() {
+        if cx.has_global::<crate::settings::Settings>() {
+            let s = cx.global_mut::<crate::settings::Settings>();
             s.dock_focus_end_epoch = None;
             s.dock_focus_prev_dnd = None;
-            let _ = s.save();
+            s.save();
         }
     }
 }
@@ -426,7 +427,7 @@ impl CalView {
     }
 
     fn max_win11_notif_h(&self, cx: &App) -> f32 {
-        let work_h = super::host::monitor_work(cx).map_or(864.0, |(_, r)| r.h);
+        let work_h = super::host::monitor_work(cx).map_or(864.0, |(scale, r)| (r.bottom - r.top) as f32 / scale.max(1.0));
         let cal_h = win11_cal_height(self.collapsed);
         (work_h - super::skin::FLYOUT_GAP - cal_h - super::skin::FLYOUT_GAP - 16.0).max(120.0)
     }
@@ -587,10 +588,11 @@ impl CalView {
         self.notif_muted = true;
         self.notif_mute_gen = self.notif_mute_gen.wrapping_add(1);
         let mute_gen = self.notif_mute_gen;
-        if let Some(s) = cx.try_global_mut::<crate::settings::Settings>() {
+        if cx.has_global::<crate::settings::Settings>() {
+            let s = cx.global_mut::<crate::settings::Settings>();
             s.dock_focus_end_epoch = Some(end_epoch);
             s.dock_focus_prev_dnd = Some(fallback_prev);
-            let _ = s.save();
+            s.save();
         }
         cx.spawn(async move |this, cx| {
             let prev = cx
@@ -604,9 +606,10 @@ impl CalView {
             let _ = this.update(cx, |me, cx| {
                 if me.focus_end_epoch == Some(end_epoch) {
                     me.focus_prev_dnd = Some(prev);
-                    if let Some(s) = cx.try_global_mut::<crate::settings::Settings>() {
+                    if cx.has_global::<crate::settings::Settings>() {
+                        let s = cx.global_mut::<crate::settings::Settings>();
                         s.dock_focus_prev_dnd = Some(prev);
-                        let _ = s.save();
+                        s.save();
                     }
                     if me.notif_mute_gen == mute_gen {
                         me.notif_muted = true;
@@ -625,10 +628,11 @@ impl CalView {
         self.focus_prev_dnd = None;
         self.notif_muted = prev_dnd;
         self.notif_mute_gen = self.notif_mute_gen.wrapping_add(1);
-        if let Some(s) = cx.try_global_mut::<crate::settings::Settings>() {
+        if cx.has_global::<crate::settings::Settings>() {
+            let s = cx.global_mut::<crate::settings::Settings>();
             s.dock_focus_end_epoch = None;
             s.dock_focus_prev_dnd = None;
-            let _ = s.save();
+            s.save();
         }
         cx.background_executor()
             .spawn(async move {
@@ -640,9 +644,10 @@ impl CalView {
 
     fn set_collapsed(&mut self, collapsed: bool, cx: &mut Context<Self>) {
         self.collapsed = collapsed;
-        if let Some(s) = cx.try_global_mut::<crate::settings::Settings>() {
+        if cx.has_global::<crate::settings::Settings>() {
+            let s = cx.global_mut::<crate::settings::Settings>();
             s.dock_win11_calendar_collapsed = collapsed;
-            let _ = s.save();
+            s.save();
         }
         self.refit_win11(cx);
         cx.notify();

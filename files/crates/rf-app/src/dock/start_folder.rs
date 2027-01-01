@@ -141,7 +141,7 @@ impl StartView {
         }
         let dark = pal.mix < 0.5;
         let plain = self.popup.as_ref().is_none_or(|g| g.fallback());
-        let fill = if super::skin::win11() { super::skin::panel_fill_win11(dark, plain).hsla() } else { glass_watch::dock_panel_fill(dark, plain) };
+        let fill = if super::super::skin::win11() { super::super::skin::panel_fill_win11(dark, plain).hsla() } else { glass_watch::dock_panel_fill(dark, plain) };
         let (hover, border, text) = (pal.hover_fill().hsla(), pal.separator().hsla(), pal.text().hsla());
         let menu_w = 180.0;
         let h = 2.0 * MENU_ROW + 12.0;
