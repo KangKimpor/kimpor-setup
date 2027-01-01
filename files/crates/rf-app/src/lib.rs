@@ -1969,8 +1969,7 @@ pub(crate) fn activate_main_services(cx: &mut App) {
         return;
     }
     let s = cx.global::<settings::Settings>().clone();
-    log::info!("main services activated (catch_explorer_windows={})", s.catch_explorer_windows);
-    background::sync_explorer_catch(s.catch_explorer_windows);
+    log::info!("main services activated");
     if std::env::var_os("RUSTYFILES_CONFIG_DIR").is_none() || std::env::var_os("RUSTYFILES_STATE_API").is_some() {
         state_api::apply(s.state_api, cx);
     }
@@ -2909,7 +2908,6 @@ pub fn main() {
                     // A place of the shell (Control Panel, Fonts) goes through Explorer's own verb, which never comes back here
                     // (issue 2273: handed over as `explorer.exe ::{CLSID}`, it came back through our verb and the guard dropped it)
                     if rf_win::default_fm::is_shell_place(&arg) {
-                        rf_win::explorer_catch::quiet_for(std::time::Duration::from_secs(5));
                         if rf_win::default_fm::open_place_in_explorer(&arg) {
                             rf_win::handover::trace("main: a place of the shell, opened by Explorer's own verb; this process ends");
                             return;
@@ -2918,7 +2916,6 @@ pub fn main() {
                     if !rf_win::default_fm::forwarded_recently(&arg) {
                         rf_win::default_fm::note_forward(&arg);
                         rf_win::handover::trace("main: handed to Explorer, this process ends");
-                        rf_win::explorer_catch::quiet_for(std::time::Duration::from_secs(5));
                         let _ = std::process::Command::new("explorer.exe").arg(&arg).spawn();
                         return;
                     }

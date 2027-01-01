@@ -77,7 +77,6 @@ pub mod ftp;
 pub mod remote;
 pub mod sftp;
 pub mod keys;
-pub mod explorer_catch;
 pub mod look;
 pub mod listing;
 pub mod localized;

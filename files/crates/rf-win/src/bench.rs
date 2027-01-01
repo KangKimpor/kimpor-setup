@@ -506,11 +506,6 @@ pub fn measure_launch(app: &App, arg: &std::ffi::OsStr, title: &str, quiet: Dura
     for (k, v) in &app.env {
         cmd.env(k, v);
     }
-    // File Explorer's window is the one measured: "Catch Explorer windows" must leave it alone (issue 1326: it was taken over and
-    // opened in rustyfiles, so Explorer's half measured nothing)
-    if app.kind == AppKind::Explorer {
-        crate::explorer_catch::quiet_for(timeout + Duration::from_secs(2));
-    }
     let mut child = cmd.spawn().map_err(|e| anyhow::anyhow!("{}: {e}", app.exe.display()))?;
     let child_pid = child.id();
 

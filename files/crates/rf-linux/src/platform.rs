@@ -4207,12 +4207,6 @@ pub mod look {
         #[derive(Debug, Clone, Copy, PartialEq, Eq)]
         pub enum TargetKind { Explorer, Desktop, Dialog, Everything, DirectoryOpus, None }
 
-        pub enum ExplorerPlace {
-            Path(PathBuf),
-            Shell(String),
-            None,
-        }
-
         pub fn classify(_class: &str, _title: &str, _has_shell_view: bool, _has_dui_view: bool) -> TargetKind {
             TargetKind::None
         }
@@ -4220,8 +4214,6 @@ pub mod look {
         pub fn foreground_target() -> (TargetKind, isize) { (TargetKind::None, 0) }
         pub fn is_typing(_hwnd: isize) -> bool { false }
         pub fn selected_path(_kind: TargetKind, _hwnd: isize) -> Option<PathBuf> { None }
-        pub fn explorer_place(_hwnd: isize) -> Option<crate::explorer_catch::Caught> { None }
-        pub fn explorer_place_now(_hwnd: isize) -> ExplorerPlace { ExplorerPlace::None }
     }
 
     pub mod hook {
