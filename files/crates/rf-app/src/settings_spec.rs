@@ -226,6 +226,7 @@ pub(crate) const PLACEMENT: &[Place] = {
     p("catch_explorer_windows", Some(WindowsExplorer), Child),
     // 1.1 windows/startup
     p("kimpor_dock_enabled", Some(WindowsStartup), Top),
+    p("kimpor_dock_look", Some(WindowsStartup), Child),
     p("run_in_background", Some(WindowsStartup), Top),
     p("hide_tray_icon", Some(WindowsStartup), Child),
     // 1.1 windows/dialogs
@@ -1207,6 +1208,7 @@ pub(crate) const LABELS: &[(&str, &str, Shown)] = &[
     ("tips_off", "Öneriler", Shown::Flipped),
     ("hide_tray_icon", "Tepsi simgesini gizle", Shown::Switch),
     ("kimpor_dock_enabled", "Kimpor's Dock", Shown::Switch),
+    ("kimpor_dock_look", "Dock görünümü", Shown::Name),
     ("run_in_background", "Pencere kapatılınca arka planda çalışmaya devam et", Shown::Switch),
     ("notify_long_ops", "Uzun işlemler bitince bildirim göster", Shown::Switch),
     ("sound_long_ops", "Uzun işlemler bitince ses çal", Shown::Switch),

@@ -431,6 +431,18 @@ pub enum DockMagnify {
     Full,
 }
 
+/// How the Dock looks. Files' own look is chosen apart from it (`windows_file_explorer_theme`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum DockLook {
+    /// Kimpor's Dock (`kimpors-dock.exe`).
+    #[default]
+    MacOs,
+    /// The taskbar in `rf-app/src/dock`, drawn as Windows 11's.
+    #[serde(rename = "windows_11")]
+    Windows11,
+}
+
 /// Backdrop strip behind the Dock in the reserved screen band while a maximised window is on that monitor (or always when `dock_backdrop_always` is on; issue 984).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
@@ -1232,6 +1244,8 @@ pub struct Settings {
     pub theme: ThemePref,
     /// Start Kimpor's Dock when the file manager starts.
     pub kimpor_dock_enabled: bool,
+    /// Which of the two Docks `kimpor_dock_enabled` starts.
+    pub kimpor_dock_look: DockLook,
     /// UI language (`system` follows the Windows UI language).
     pub language: Lang,
     /// Which side the windows are laid out from; automatic follows the language (issue 4866).
@@ -2796,6 +2810,7 @@ impl Default for Settings {
         Self {
             theme: ThemePref::System,
             kimpor_dock_enabled: false,
+            kimpor_dock_look: DockLook::MacOs,
             language: Lang::System,
             layout_direction: LayoutDirection::Auto,
             default_view: DefaultView::Details,
@@ -4319,4 +4334,15 @@ fn kimpor_dock_defaults_off_and_round_trips() {
     let enabled = Settings { kimpor_dock_enabled: true, ..Default::default() };
     let saved = toml::to_string(&enabled).unwrap();
     assert!(Settings::parse_lenient(&saved).unwrap().kimpor_dock_enabled);
+}
+
+#[cfg(test)]
+#[test]
+fn the_dock_looks_like_macos_until_another_look_is_chosen() {
+    assert_eq!(Settings::default().kimpor_dock_look, DockLook::MacOs);
+    assert_eq!(Settings::parse_lenient("kimpor_dock_enabled = true").unwrap().kimpor_dock_look, DockLook::MacOs);
+    let chosen = Settings { kimpor_dock_look: DockLook::Windows11, ..Default::default() };
+    let saved = toml::to_string(&chosen).unwrap();
+    assert!(saved.contains("kimpor_dock_look = \"windows_11\""));
+    assert_eq!(Settings::parse_lenient(&saved).unwrap().kimpor_dock_look, DockLook::Windows11);
 }

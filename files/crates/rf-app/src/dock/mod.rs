@@ -90,6 +90,8 @@ pub(crate) mod popup_win;
 mod recent_apps;
 mod reorder;
 mod right;
+/// The Windows 11 look of this taskbar.
+pub(crate) mod skin;
 pub mod size_pref;
 pub mod cc_card;
 pub mod menu_card;

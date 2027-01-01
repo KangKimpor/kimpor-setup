@@ -2785,6 +2785,7 @@ fn apply_reloaded(fresh: Option<Settings>, stamp: Option<SystemTime>, cx: &mut A
         }
     }
     fresh.apply_side_effects();
+    super::skin::follow(&fresh);
     let new = Prefs::of(&fresh);
     rf_win::dock::attention::set_ignored(fresh.dock_ignore_attention);
     cx.set_global(fresh);
@@ -3150,6 +3151,7 @@ pub fn run(messages: Option<UnboundedReceiver<String>>, cx: &mut App) {
     // (this process is started with NUL standard handles, and every program it starts would inherit them: issue 5824)
     #[cfg(windows)]
     rf_win::stdhandles::drop_null_std_handles();
+    super::skin::follow(cx.global::<Settings>());
     let prefs = Prefs::of(cx.global::<Settings>());
     // (before the islands are made: each glass takes the switch and opacity when it is made)
     super::look::set_follows_app_theme(prefs.app_theme);
