@@ -531,7 +531,8 @@ fn apply_explorer(p: &mut Palette, window_active: bool, material: bool) {
         p.tab_active = hex(0xF7F9FC);
         p.address_bg = hex(0xF7F9FC);
         p.toolbar_bg = hexa(0xFFFFFF, 0.88);
-        p.sidebar_bg = hexa(0xF3F3F3, 0.55);
+        // (as in the dark look, the sidebar and the list share one ground)
+        p.sidebar_bg = hexa(0xFFFFFF, 0.96);
         p.content_bg = hexa(0xFFFFFF, 0.96);
     } else {
         p.window_bg = hex(0xF3F3F3);
@@ -539,7 +540,7 @@ fn apply_explorer(p: &mut Palette, window_active: bool, material: bool) {
         p.tab_active = hex(0xFBFBFB);
         p.address_bg = hex(0xFBFBFB);
         p.toolbar_bg = hex(0xFFFFFF);
-        p.sidebar_bg = hex(0xF3F3F3);
+        p.sidebar_bg = hex(0xFFFFFF);
         p.content_bg = hex(0xFFFFFF);
     }
     p.card_bg = hex(0xFBFBFB);

@@ -168,6 +168,7 @@ pub enum ExplorerSvg {
     StatusGrid,
     TabFootLeft,
     TabFootRight,
+    ThisPc,
 }
 
 fn explorer_svg_bytes(kind: ExplorerSvg, dark: bool) -> &'static [u8] {
@@ -193,6 +194,14 @@ fn explorer_svg_bytes(kind: ExplorerSvg, dark: bool) -> &'static [u8] {
 <path d="M8.5 3.5h7v1.8l-1.5 1.4v4.8l2 2.2v1.6H8v-1.6l2-2.2V6.7L8.5 5.3V3.5z" fill="#6E6E6E"/>
 <path d="M11.1 15.3h1.8v5.5l-.9 1.2-.9-1.2v-5.5z" fill="#6E6E6E"/>
 </g>
+</svg>"##,
+        (ExplorerSvg::ThisPc, true) => br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" fill="none">
+<rect x="1.7" y="2.6" width="16.6" height="12.4" rx="2.6" stroke="#CFCFCF" stroke-width="1.3"/>
+<path d="M7.6 15v2.3M12.4 15v2.3M5.6 17.6h8.8" stroke="#CFCFCF" stroke-width="1.3" stroke-linecap="round"/>
+</svg>"##,
+        (ExplorerSvg::ThisPc, false) => br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" fill="none">
+<rect x="1.7" y="2.6" width="16.6" height="12.4" rx="2.6" stroke="#4A4A4A" stroke-width="1.3"/>
+<path d="M7.6 15v2.3M12.4 15v2.3M5.6 17.6h8.8" stroke="#4A4A4A" stroke-width="1.3" stroke-linecap="round"/>
 </svg>"##,
         (ExplorerSvg::New, true) => br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" fill="none">
 <circle cx="10" cy="10" r="8" stroke="#E0E0E0" stroke-width="1.15"/>

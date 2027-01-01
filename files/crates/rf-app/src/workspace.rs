@@ -9032,7 +9032,7 @@ impl Workspace {
         let windows_nav_icon = explorer_nav
             .then(|| crate::icons::windows_theme_icon_glyph(icon))
             .flatten()
-            .map(|glyph| if id == "up" { crate::icons::windows_theme_glyph(glyph, px(11.5)) } else { crate::icons::windows_theme_glyph(glyph, px(12.5)) });
+            .map(|glyph| if id == "up" { crate::icons::windows_theme_glyph(glyph, px(12.)) } else { crate::icons::windows_theme_glyph(glyph, px(12.5)) });
         #[cfg(not(target_os = "windows"))]
         let windows_nav_icon = None;
         div()
@@ -9572,10 +9572,10 @@ impl Workspace {
                         .id(id)
                         .role(Role::Button)
                         .aria_label(name)
+                        // (told to screen readers; Explorer itself does not mark the button while the pane is open)
                         .aria_selected(selected)
-                        .when(selected, |d| d.bg(p.hover))
                         .h(px(43.))
-                        .w(px(89.))
+                        .min_w(px(89.))
                         .mr(px(10.))
                         .pt(px(4.))
                         .gap_1p5()
@@ -9589,7 +9589,7 @@ impl Workspace {
                         .active(|s| s.bg(p.pressed))
                         .when(!popups_open, |d| d.tooltip(move |_, cx| crate::preview::clear_of_preview(rf_ui::tooltip::label(tip, cx), cx)))
                         .child(details_icon)
-                        .child(div().pt(px(4.)).whitespace_nowrap().child(name))
+                        .child(div().pt(px(2.4)).whitespace_nowrap().child(name))
                         .on_click(cx.listener(move |this, _, window, cx| run(this, window, cx)))
                 } else {
                     rf_ui::toggle::labelled(button, name, if enabled { p.text } else { p.text_tertiary }, rem)
@@ -9601,6 +9601,7 @@ impl Workspace {
         let drop = |id: &'static str, icon: L, label: Option<&'static str>, tip: &'static str, enabled: bool, look: crate::toolbar_layout::Look, cx: &mut Context<Self>, which: fn(&Self, &App) -> crate::ctx_menu::BarMenu| {
             // (a word of its own, or the tooltip's: "Sırala ve gruplandır")
             let label: Option<SharedString> = look.word_shown(label.is_some()).then(|| label.map(SharedString::from).unwrap_or_else(|| crate::i18n::t(tip).into()));
+            let worded = label.is_some();
             // (where the button stands, so its menu can open on its left edge: a click carries no bounds, issue 1876)
             let spot = std::rc::Rc::new(std::cell::Cell::new(Bounds::<Pixels>::default()));
             let reported = spot.clone();
@@ -9612,10 +9613,11 @@ impl Workspace {
                 .when(windows_theme, |d| {
                     let d = d.h(px(43.)).pt(px(4.)).justify_center().text_size(px(12.));
                     match id {
-                        "cb-new" => d.w(px(88.)).gap_1p5().font_weight(FontWeight::MEDIUM),
-                        "cb-sort" => d.w(px(84.)).pr(px(4.)).gap_1p5(),
-                        "cb-view" => d.w(px(90.)).pr(px(4.)).gap_1p5(),
-                        "cb-more" => d.w(px(44.)).pr(px(4.)),
+                        // (at least as wide as Explorer's: a longer word in another language makes them wider)
+                        "cb-new" if worded => d.min_w(px(91.6)).gap(px(9.2)).font_weight(FontWeight::MEDIUM),
+                        "cb-sort" if worded => d.min_w(px(96.)).pr(px(4.)).gap(px(8.4)),
+                        "cb-view" if worded => d.min_w(px(86.)).pr(px(4.)).gap(px(8.4)),
+                        "cb-more" => d.w(px(52.)).pr(px(4.)),
                         _ => d.px_2().gap_1(),
                     }
                 })
@@ -9626,7 +9628,7 @@ impl Workspace {
                 .text_color(if enabled { p.text } else if windows_theme { theme::explorer_disabled_icon(p) } else { p.text_tertiary })
                 .when(!popups_open, |d| d.tooltip(move |_, cx| crate::preview::clear_of_preview(rf_ui::tooltip::label(crate::i18n::t(tip), cx), cx)))
                 .when(look.icon(), |d| d.child(div().flex().when(accent_icons && enabled, |d| d.text_color(p.accent)).child(toolbar_icon(icon))))
-                .children(label.map(|l| div().when(windows_theme, |d| d.pt(px(4.))).whitespace_nowrap().child(l)))
+                .children(label.map(|l| div().when(windows_theme, |d| d.pt(px(2.4))).whitespace_nowrap().child(l)))
                 // (Explorer's "See more" has no arrow, issue 229; nor with Windows' pictures in the other look, issue 403)
                 .when(!(windows_icons && id == "cb-more"), |d| d.child(div().text_color(p.text_secondary).child(if windows_theme { Icon::new(L::ChevronDown).size(px(10.)).into_any_element() } else { toolbar_icon(L::ChevronDown) })))
                 .when(enabled, |d| {
@@ -9639,7 +9641,7 @@ impl Workspace {
                 })
                 .child(canvas(move |b, _, _| reported.set(b), |_, _, _, _| ()).absolute().top_0().left_0().size_full())
         };
-        let sep = || div().w(px(1.)).h(px(20.)).when(windows_theme, |d| d.mx(px(3.5))).when(!windows_theme, |d| d.mx_1()).bg(p.divider);
+        let sep = || div().w(px(1.)).h(px(20.)).when(windows_theme, |d| d.ml(px(3.5)).mr(px(1.9))).when(!windows_theme, |d| d.mx_1()).bg(p.divider);
         // which buttons the user wants (Settings > Appearance > Toolbar buttons)
         let (hidden, extras, commands) = {
             let st = cx.global::<crate::settings::Settings>();
@@ -10266,9 +10268,9 @@ impl Workspace {
             // Windows 11 File Explorer drops leading segments (including the drive) behind "..."
             // so nothing stands between the computer icon and "..." once the path overflows.
             let win_sum = |cs: &[(String, Location)]| -> f32 {
-                cs.iter().enumerate().map(|(i, (l, _))| est_text(l, i + 1 == cs.len()) + 41.).sum()
+                cs.iter().enumerate().map(|(i, (l, _))| est_text(l, i + 1 == cs.len()) + 48.).sum()
             };
-            while crumbs.len() > 1 && win_sum(&crumbs) + 120. > budget {
+            while crumbs.len() > 1 && win_sum(&crumbs) + 135. > budget {
                 let (_, removed) = crumbs.remove(0);
                 hidden = Some(removed);
             }
@@ -10302,7 +10304,7 @@ impl Workspace {
                 .justify_center()
                 .when(finder_bar, |d| d.w(px(18.)).flex_shrink_0().rounded(seg_radius).cursor_pointer())
                 .when(!finder_bar && !windows_theme, |d| d.px_0p5().rounded(theme::RADIUS_SM))
-                .when(!finder_bar && windows_theme, |d| d.px(px(4.)).rounded(theme::explorer_radius()))
+                .when(!finder_bar && windows_theme, |d| d.px(px(7.2)).rounded(theme::explorer_radius()))
                 .hover(move |s| s.bg(if in_pair { part_hover } else { p.hover }).text_color(p.text)).active(move |s| s.bg(part_pressed))
                 .child(Icon::new(L::ChevronRight).size(if windows_theme { px(13.) } else { icon::XS }).text_color(if windows_theme { p.text.opacity(0.88) } else { p.text_tertiary }))
                 .on_hover({
@@ -10391,12 +10393,12 @@ impl Workspace {
                 .h(px(CRUMB_H))
                 .flex()
                 .items_center()
-                .px_1()
+                .map(|d| if windows_theme { d.pl(px(6.4)).pr(px(5.6)) } else { d.px_1() })
                 .rounded(theme::RADIUS_SM)
                 .hover(|s| s.bg(p.hover))
                 .child(if windows_theme {
                     if matches!(loc, Location::Path(_) | Location::Search { .. } | Location::Shell { .. }) || loc.is_this_pc() {
-                        Icon::new(L::Monitor).size(px(16.)).text_color(p.text_secondary).into_any_element()
+                        crate::icons::explorer_svg_icon(crate::icons::ExplorerSvg::ThisPc, px(16.), p.dark)
                     } else {
                         self.images
                             .update(cx, |images, cx| images.shell_icon_ui("::{f874310e-b6b7-47dc-bc84-b9e6b38f5903}", 16, cx))
@@ -10460,7 +10462,7 @@ impl Workspace {
                                 .h(px(CRUMB_H))
                                 .flex()
                                 .items_center()
-                                .px_1p5()
+                                .map(|d| if windows_theme { d.pl(px(7.6)).pr(px(7.6)).mr(px(3.2)) } else { d.px_1p5() })
                                 .rounded(theme::RADIUS_SM)
                                 .text_color(p.text_secondary)
                                 .hover(|s| s.bg(p.hover).text_color(p.text))
