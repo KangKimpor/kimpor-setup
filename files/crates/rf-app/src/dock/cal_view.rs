@@ -1701,27 +1701,28 @@ mod tests {
 
     #[test]
     fn focus_start_persists_before_muting_and_end_keeps_record_on_restore_failure() {
+        use std::cell::RefCell;
         // Start: must read, then save, then mute in strict order.
-        let mut events = Vec::new();
+        let events = RefCell::new(Vec::new());
         let got = super::focus_start_step(
             500,
             || {
-                events.push("read");
+                events.borrow_mut().push("read");
                 Some(false)
             },
             |e, p| {
-                events.push("save");
+                events.borrow_mut().push("save");
                 assert_eq!((e, p), (Some(500), Some(false)));
                 true
             },
             |on| {
-                events.push("mute");
+                events.borrow_mut().push("mute");
                 assert!(!on);
                 true
             },
         );
         assert_eq!(got, Some(false));
-        assert_eq!(events, vec!["read", "save", "mute"]);
+        assert_eq!(*events.borrow(), vec!["read", "save", "mute"]);
 
         // Start: if saving fails, never mute.
         let mut muted = false;
@@ -1745,20 +1746,20 @@ mod tests {
         assert!(!cleared);
 
         // End: restores previous state (prev_dnd = true -> banners_enabled = false), then clears record.
-        let mut order = Vec::new();
+        let order = RefCell::new(Vec::new());
         assert!(super::focus_end_step(
             true,
             |on| {
-                order.push("restore");
+                order.borrow_mut().push("restore");
                 assert!(!on);
                 true
             },
             |e, p| {
-                order.push("clear");
+                order.borrow_mut().push("clear");
                 assert_eq!((e, p), (None, None));
                 true
             },
         ));
-        assert_eq!(order, vec!["restore", "clear"]);
+        assert_eq!(*order.borrow(), vec!["restore", "clear"]);
     }
 }

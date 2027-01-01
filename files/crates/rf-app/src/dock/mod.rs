@@ -47,6 +47,7 @@ mod snow_strip;
 mod bin_feed;
 pub(crate) mod cal_feed;
 mod cal_view;
+pub use cal_view::restore_focus_if_expired;
 mod cc_model;
 pub mod control;
 mod control_centre;
