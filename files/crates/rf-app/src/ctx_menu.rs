@@ -1429,6 +1429,8 @@ impl FolderView {
                 // (what it holds: `MORE_KEYS`, less what `more_left_out` takes away)
                 let (undo, redo) = crate::undo::next_labels();
                 let none = self.selected.is_empty();
+                let in_folder = self.location().path().is_some();
+                let can_props = self.current_dir().is_some() || !self.selection_paths().is_empty();
                 // A command that stands on the toolbar as a button of its own is not asked for here a second time (issue 402), as
                 // Explorer's "See more" has only what its bar has no room for. (The bar hidden: all of them.)
                 let st = cx.global::<crate::settings::Settings>();
@@ -1455,31 +1457,34 @@ impl FolderView {
                         icon(L::SquareCheck),
                         act(&me, |v, _, cx| v.select_all_items(cx)),
                     )
+                    .enabled(in_folder)
                     .hint(crate::keymap_editor::menu_keys("Ctrl+A", cx))),
                     ("selectnone", Item::action(
                         t!("Hiçbirini seçme"),
                         icon(L::Square),
                         act(&me, |v, _, cx| v.select_no_items(cx)),
                     )
-                    .enabled(!none)),
+                    .enabled(in_folder && !none)),
                     ("invertsel", Item::action(
                         t!("Seçimi tersine çevir"),
                         icon(L::ArrowLeftRight),
                         act(&me, |v, _, cx| v.invert_selected_items(cx)),
-                    )),
+                    )
+                    .enabled(in_folder)),
                     // (discussion 1419: the right-click menu's "Select same type" here too, and on the bar when asked for)
                     ("selectsame", Item::action(
                         t!("Aynı türdekileri seç"),
                         icon(L::Files),
                         act(&me, |v, _, cx| v.select_same_type(cx)),
                     )
-                    .enabled(!none)),
+                    .enabled(in_folder && !none)),
                     ("", Item::Separator),
                     ("props", Item::action(
                         t!("Özellikler"),
                         icon(L::Wrench),
-                        act(&me, |v, _, cx| v.folder_properties(cx)),
-                    )),
+                        act(&me, |v, _, cx| if v.selection_paths().is_empty() { v.folder_properties(cx) } else { v.properties(cx) }),
+                    )
+                    .enabled(can_props)),
                     ("settings", Item::action(
                         t!("Ayarlar"),
                         icon(L::Settings),
@@ -3434,8 +3439,12 @@ pub fn more_left_out(st: &crate::settings::Settings, key: &str) -> bool {
     }
     match key {
         MORE_EXIT => st.toolbar_hidden.iter().any(|h| h == key),
-        // (on the bar unless hidden, in either look)
-        "props" => st.show_toolbar && !st.toolbar_hidden.iter().any(|h| h == key),
+        // Only leave Properties out when the current look's command bar actually carries it.
+        "props" => {
+            st.show_toolbar
+                && crate::toolbar_layout::order(&st.toolbar_order, st.windows_file_explorer_theme).iter().any(|k| k == key)
+                && !st.toolbar_hidden.iter().any(|h| h == key)
+        }
         // (Settings as a button stands in the address row, which every page has)
         _ => st.show_toolbar && st.toolbar_extra.iter().any(|h| h == key),
     }
@@ -3458,6 +3467,9 @@ pub fn more_is_empty(st: &crate::settings::Settings) -> bool {
 /// Whether nothing the More menu holds right now can be used: then the toolbar leaves its button out as well (issue 406: with Select
 /// all and Invert selection on the bar, the menu held only a greyed "Select none"). Only Undo, Redo and Select none are ever unavailable.
 pub fn more_all_disabled(st: &crate::settings::Settings, can_undo: bool, can_redo: bool, any_selected: bool) -> bool {
+    if st.windows_file_explorer_theme {
+        return false;
+    }
     MORE_KEYS.iter().filter(|k| !more_left_out(st, k)).all(|&k| match k {
         "undo" => !can_undo,
         "redo" => !can_redo,
@@ -3550,6 +3562,19 @@ mod more_tests {
             _ => None,
         });
         assert_eq!(filter_disabled, Some(false));
+    }
+
+    #[test]
+    fn explorer_more_keeps_props_and_stays_enabled_without_selection() {
+        let mut s = crate::settings::Settings::default();
+        assert!(more_left_out(&s, "props"), "ordinary look puts props on the command bar by default");
+        s.windows_file_explorer_theme = true;
+        assert!(!more_left_out(&s, "props"), "Explorer look omits props from the bar so More keeps it");
+        for k in ["selectall", "invertsel", "settings"] {
+            s.toolbar_extra.push(k.into());
+        }
+        s.toolbar_hidden.push(MORE_EXIT.into());
+        assert!(!super::more_all_disabled(&s, false, false, false), "Explorer More keeps relocated chrome commands");
     }
 }
 

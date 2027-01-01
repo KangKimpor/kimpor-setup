@@ -9851,7 +9851,7 @@ impl Workspace {
                     if windows_theme {
                         slots.push(None);
                     }
-                    drop("cb-more", L::Ellipsis, None, "Diğer", in_folder, look("more"), cx, |_, _| crate::ctx_menu::BarMenu::More).into_any_element()
+                    drop("cb-more", L::Ellipsis, None, "Diğer", in_folder || windows_theme, look("more"), cx, |_, _| crate::ctx_menu::BarMenu::More).into_any_element()
                 }),
                 // (in the Explorer look only: in the other one they stand in the right group)
                 "sort" => on("sort").then(|| drop("cb-sort", L::ArrowUpDown, sort_label, "Sırala ve gruplandır", can_organize, look("sort"), cx, |_, _| crate::ctx_menu::BarMenu::Sort).into_any_element()),
