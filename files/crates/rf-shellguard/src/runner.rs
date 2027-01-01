@@ -223,7 +223,7 @@ impl Runner<'_, '_> {
             Action::ProbeExplorer => self.sys.procs.explorer_shell_up(0),
             Action::StartExplorer => {
                 // Keep markers set on a half-done list (spawning --finish-startup without waiting); clear only created markers if nothing started.
-                if let Some(dir) = &self.cfg.hidden_windows_in {
+                if let Some(dir) = &self.cfg.launch.state_dir {
                     match crate::win::procs::handle_startup_on_explorer_fallback(dir, &self.cfg.launch.exe) {
                         crate::win::procs::FallbackStartupAction::ClearCreatedMarkers => {
                             (self.log)("action: cleared created start-up markers so Explorer runs the start-up list");
