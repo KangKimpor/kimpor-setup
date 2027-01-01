@@ -66,6 +66,30 @@ pub enum Combo {
     PrevDesktop,
     /// Win+Ctrl+Right: switch to the next virtual desktop (only while no Explorer is the shell).
     NextDesktop,
+    /// Win+Left / Right / Up / Down: snap the foreground window (only while no Explorer is the shell).
+    SnapLeft,
+    SnapRight,
+    SnapUp,
+    SnapDown,
+    /// Win+Shift+Left / Right: move the foreground window to the previous / next monitor.
+    MoveMonitorLeft,
+    MoveMonitorRight,
+    /// Win+Shift+Up / Down: stretch vertically or restore / minimize.
+    StretchVertical,
+    RestoreOrMinimize,
+    /// Win+M / Win+Shift+M: minimize all / undo minimize all.
+    MinimizeAll,
+    UndoMinimizeAll,
+    /// Win+T: cycle through running taskbar windows.
+    CycleApps,
+    /// Win+B: focus the notification area tray strip.
+    FocusTray,
+    /// Win+Home: minimize or restore all windows except the active one.
+    MinimizeOthers,
+    /// Win+P: open DisplaySwitch.exe (project).
+    Project,
+    /// Win+K: open Cast / connected devices Settings page.
+    Cast,
 }
 
 pub const VK_E: u32 = 0x45;
@@ -82,7 +106,17 @@ pub const VK_A: u32 = 0x41;
 pub const VK_N: u32 = 0x4E;
 pub const VK_TAB: u32 = 0x09;
 pub const VK_LEFT: u32 = 0x25;
+pub const VK_UP: u32 = 0x26;
 pub const VK_RIGHT: u32 = 0x27;
+pub const VK_DOWN: u32 = 0x28;
+pub const VK_HOME: u32 = 0x24;
+pub const VK_SNAPSHOT: u32 = 0x2C;
+pub const VK_B: u32 = 0x42;
+pub const VK_H: u32 = 0x48;
+pub const VK_K: u32 = 0x4B;
+pub const VK_M: u32 = 0x4D;
+pub const VK_P: u32 = 0x50;
+pub const VK_T: u32 = 0x54;
 pub const VK_F4: u32 = 0x73;
 pub const VK_SHIFT: u32 = 0x10;
 pub const VK_LSHIFT: u32 = 0xA0;
@@ -106,6 +140,17 @@ const fn combo_of(vk: u32, input_panels: bool) -> Option<Combo> {
         VK_V if input_panels => Some(Combo::InputPanel(View::Clipboard)),
         VK_SPACE if input_panels => Some(Combo::NextLayout),
         VK_TAB if input_panels => Some(Combo::TaskView),
+        VK_H if input_panels => Some(Combo::InputPanel(View::Dictation)),
+        VK_LEFT if input_panels => Some(Combo::SnapLeft),
+        VK_RIGHT if input_panels => Some(Combo::SnapRight),
+        VK_UP if input_panels => Some(Combo::SnapUp),
+        VK_DOWN if input_panels => Some(Combo::SnapDown),
+        VK_M if input_panels => Some(Combo::MinimizeAll),
+        VK_T if input_panels => Some(Combo::CycleApps),
+        VK_B if input_panels => Some(Combo::FocusTray),
+        VK_HOME if input_panels => Some(Combo::MinimizeOthers),
+        VK_P if input_panels => Some(Combo::Project),
+        VK_K if input_panels => Some(Combo::Cast),
         // (Win+Shift+S is the snip: a held Shift keeps it out of here)
         VK_S | VK_Q => Some(Combo::Search),
         VK_A => Some(Combo::ControlCentre),
@@ -199,6 +244,18 @@ impl WinMachine {
             VK_F4 => Some(Combo::CloseDesktop),
             VK_LEFT => Some(Combo::PrevDesktop),
             VK_RIGHT => Some(Combo::NextDesktop),
+            _ => None,
+        }
+    }
+
+    /// The shell chord for `Win+Shift+<vk>` (only while one Windows key is held with Shift alone and no Explorer is the shell).
+    pub const fn shift_shell_combo(vk: u32) -> Option<Combo> {
+        match vk {
+            VK_LEFT => Some(Combo::MoveMonitorLeft),
+            VK_RIGHT => Some(Combo::MoveMonitorRight),
+            VK_UP => Some(Combo::StretchVertical),
+            VK_DOWN => Some(Combo::RestoreOrMinimize),
+            VK_M => Some(Combo::UndoMinimizeAll),
             _ => None,
         }
     }
@@ -726,5 +783,36 @@ mod tests {
 
         // normal bare Win tap still opens Start afterwards
         assert_eq!(run(&mut m, &[(VK_LWIN, true), (VK_LWIN, false)]), vec![WinOutcome::Nothing, WinOutcome::Tap]);
+    }
+
+    #[test]
+    fn shell_only_combos_fire_only_when_input_panels_is_enabled() {
+        let cases = [
+            (VK_LEFT, Combo::SnapLeft),
+            (VK_RIGHT, Combo::SnapRight),
+            (VK_UP, Combo::SnapUp),
+            (VK_DOWN, Combo::SnapDown),
+            (VK_M, Combo::MinimizeAll),
+            (VK_T, Combo::CycleApps),
+            (VK_B, Combo::FocusTray),
+            (VK_HOME, Combo::MinimizeOthers),
+            (VK_P, Combo::Project),
+            (VK_K, Combo::Cast),
+            (VK_H, Combo::InputPanel(View::Dictation)),
+        ];
+        for (vk, expected) in cases {
+            let mut shell = WinMachine::new();
+            assert_eq!(shell.feed_ex(VK_LWIN, true, false, false, false, true), WinOutcome::Nothing);
+            assert_eq!(shell.feed_ex(vk, true, false, false, false, true), WinOutcome::Combo(expected), "vk={vk:#x}");
+            let mut beside = WinMachine::new();
+            assert_eq!(beside.feed_ex(VK_LWIN, true, false, false, false, false), WinOutcome::Nothing);
+            assert_eq!(beside.feed_ex(vk, true, false, false, false, false), WinOutcome::Nothing, "beside explorer vk={vk:#x}");
+        }
+        assert_eq!(WinMachine::shift_shell_combo(VK_LEFT), Some(Combo::MoveMonitorLeft));
+        assert_eq!(WinMachine::shift_shell_combo(VK_RIGHT), Some(Combo::MoveMonitorRight));
+        assert_eq!(WinMachine::shift_shell_combo(VK_UP), Some(Combo::StretchVertical));
+        assert_eq!(WinMachine::shift_shell_combo(VK_DOWN), Some(Combo::RestoreOrMinimize));
+        assert_eq!(WinMachine::shift_shell_combo(VK_M), Some(Combo::UndoMinimizeAll));
+        assert_eq!(WinMachine::shift_shell_combo(VK_S), None);
     }
 }

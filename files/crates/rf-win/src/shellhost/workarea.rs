@@ -110,23 +110,24 @@ impl WorkAreaKeeper {
     }
 
     pub fn apply_on(&mut self, state: &dyn ShellState, setter: &mut dyn WorkAreaSetter, thickness: Option<i32>, monitor: Rect, work: Rect, edge: DockEdge) -> Done {
+        let want = thickness.map(|t| target_on(monitor, t, edge));
+        self.apply_rect(state, setter, want, monitor, work)
+    }
+
+    /// Sets an exact combined work-area rectangle (shell bands + all registered appbars) through the
+    /// same shell-absence lock (#19). `None` restores the area saved before the first change.
+    pub fn apply_rect(&mut self, state: &dyn ShellState, setter: &mut dyn WorkAreaSetter, target: Option<Rect>, monitor: Rect, work: Rect) -> Done {
         // lock 1: the shell is looked at now, not remembered
         let shell = state.shell();
         if shell != Shell::Nobody {
-            // (Explorer has come back or is there: it sets the work area itself. Whatever we changed is its to redo; we forget it.)
             self.before = None;
             self.applied = None;
             self.last_held = Some(Held::ShellPresent(shell));
             return Done::Nothing;
         }
-        match thickness {
-            Some(t) => {
-                let want = target_on(monitor, t, edge);
+        match target {
+            Some(want) => {
                 if work == want {
-                    // Already as wanted. When it is not from this keeper (a host that ran before set it and was restarted: the work
-                    // area outlives the process), it is adopted: the band is ours, or the islands would be placed from the shrunken
-                    // area and sit ABOVE their own band (seen on a real PC after a restart of the dock with no Explorer). What was
-                    // there before is not known then; with no shell the whole monitor is what is given back.
                     if self.applied.is_none() {
                         self.applied = Some(want);
                         if self.before.is_none() {

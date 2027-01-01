@@ -5,23 +5,32 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::{LazyLock, mpsc};
+use std::sync::{LazyLock, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result, bail};
 use futures::channel::oneshot;
 use gpui::{App, BorrowAppContext as _};
-use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
-use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, PostMessageW, WM_CLOSE};
-use windows::core::w;
+use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, WPARAM};
+use windows::core::BOOL;
+use windows::Win32::System::Threading::{GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE, TerminateProcess};
+use windows::Win32::UI::WindowsAndMessaging::{EnumWindows, GetWindowThreadProcessId, PostMessageW, WM_CLOSE};
 
 use crate::settings::{DockLook, Settings};
 use crate::t;
 
 const DOCK_EXE: &str = "kimpors-dock.exe";
+#[cfg(kimpor_dock_embedded)]
 const DOCK_BYTES: &[u8] = include_bytes!(env!("KIMPOR_DOCK_BINARY"));
+#[cfg(not(kimpor_dock_embedded))]
+const DOCK_BYTES: &[u8] = &[];
 const WAIT_LIMIT: Duration = Duration::from_secs(15);
 const POLL_INTERVAL: Duration = Duration::from_millis(50);
+
+/// True when the macOS Dock binary is embedded or sitting beside the Files executable.
+pub(crate) fn dock_available(files_exe: &Path) -> bool {
+    !DOCK_BYTES.is_empty() || files_exe.with_file_name(DOCK_EXE).is_file()
+}
 
 /// What the Dock is to be from now on, and who hears whether it worked.
 struct Job {
@@ -133,27 +142,77 @@ pub(crate) fn stop_for_update() -> Result<()> {
     stop()
 }
 
-fn dock_window() -> Option<HWND> {
-    unsafe { FindWindowW(w!("KimporsDock"), w!("KimporsDockMain")).ok().filter(|window| !window.is_invalid()) }
+static CHILD_PID: Mutex<Option<u32>> = Mutex::new(None);
+
+fn tracked_pid() -> Option<u32> {
+    *CHILD_PID.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn process_alive(pid: u32) -> bool {
+    const STILL_ACTIVE: u32 = 259;
+    unsafe {
+        let Ok(h) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else { return false };
+        let mut code = 0u32;
+        let ok = GetExitCodeProcess(h, &mut code).is_ok();
+        let _ = CloseHandle(h);
+        ok && code == STILL_ACTIVE
+    }
+}
+
+fn windows_of_pid(pid: u32) -> Vec<HWND> {
+    struct Ctx {
+        pid: u32,
+        found: Vec<HWND>,
+    }
+    unsafe extern "system" fn cb(hwnd: HWND, lp: LPARAM) -> BOOL {
+        let ctx = unsafe { &mut *(lp.0 as *mut Ctx) };
+        let mut wpid = 0u32;
+        unsafe { GetWindowThreadProcessId(hwnd, Some(&mut wpid)) };
+        if wpid == ctx.pid {
+            ctx.found.push(hwnd);
+        }
+        BOOL(1)
+    }
+    let mut ctx = Ctx { pid, found: Vec::new() };
+    unsafe {
+        let _ = EnumWindows(Some(cb), LPARAM(&mut ctx as *mut Ctx as isize));
+    }
+    ctx.found
 }
 
 fn start() -> Result<()> {
-    if dock_window().is_some() {
+    if tracked_pid().is_some_and(process_alive) {
         return Ok(());
     }
+    let test_env = crate::shell::managed_dock::dock_profile_env(
+        crate::is_test_profile(),
+        crate::shell::managed_dock::files_config_dir().as_deref(),
+        std::process::id(),
+    )
+    .map_err(|e| anyhow::anyhow!(e))?;
     let files_exe = std::env::current_exe()?;
     let dock_exe = dock_executable(&files_exe)?;
-    let mut child = Command::new(dock_exe)
-        .arg("--autostart")
-        .env("KIMPORS_FILES_EXE", &files_exe)
-        .spawn()
-        .context("start the Dock")?;
+    let mut cmd = Command::new(dock_exe);
+    cmd.arg("--autostart").env("KIMPORS_FILES_EXE", &files_exe);
+    if let Some((dock_dir, win_class, win_title)) = &test_env {
+        fs::create_dir_all(dock_dir).context("create dock config dir")?;
+        cmd.env("KIMPOR_CONFIG_DIR", dock_dir)
+            .env("KIMPOR_WINDOW_CLASS", win_class)
+            .env("KIMPOR_WINDOW_TITLE", win_title);
+    }
+    let mut child = cmd.spawn().context("start the Dock")?;
+    let pid = child.id();
+    *CHILD_PID.lock().unwrap_or_else(|e| e.into_inner()) = Some(pid);
     let deadline = Instant::now() + WAIT_LIMIT;
-    while dock_window().is_none() {
+    while windows_of_pid(pid).is_empty() {
         if let Some(status) = child.try_wait()? {
+            *CHILD_PID.lock().unwrap_or_else(|e| e.into_inner()) = None;
             bail!("Dock exited before opening its window ({status})");
         }
         if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            *CHILD_PID.lock().unwrap_or_else(|e| e.into_inner()) = None;
             bail!("Dock did not open its window in time");
         }
         std::thread::sleep(POLL_INTERVAL);
@@ -162,20 +221,38 @@ fn start() -> Result<()> {
 }
 
 fn stop() -> Result<()> {
-    let Some(window) = dock_window() else { return Ok(()) };
-    unsafe { PostMessageW(Some(window), WM_CLOSE, WPARAM(0), LPARAM(0)) }.context("ask the Dock to quit")?;
+    let Some(pid) = tracked_pid() else { return Ok(()) };
+    if !process_alive(pid) {
+        *CHILD_PID.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        return Ok(());
+    }
+    for hwnd in windows_of_pid(pid) {
+        let _ = unsafe { PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)) };
+    }
     let deadline = Instant::now() + WAIT_LIMIT;
-    while dock_window() == Some(window) {
+    while process_alive(pid) {
         if Instant::now() >= deadline {
+            if let Ok(h) = unsafe { OpenProcess(PROCESS_TERMINATE, false, pid) } {
+                let _ = unsafe { TerminateProcess(h, 1) };
+                let _ = unsafe { CloseHandle(h) };
+            }
+            *CHILD_PID.lock().unwrap_or_else(|e| e.into_inner()) = None;
             bail!("Dock did not quit in time");
         }
         std::thread::sleep(POLL_INTERVAL);
     }
+    *CHILD_PID.lock().unwrap_or_else(|e| e.into_inner()) = None;
     Ok(())
 }
 
-fn dock_executable(files_exe: &Path) -> Result<PathBuf> {
+pub(crate) fn dock_executable(files_exe: &Path) -> Result<PathBuf> {
     let installed = files_exe.with_file_name(DOCK_EXE);
+    if DOCK_BYTES.is_empty() {
+        if installed.is_file() {
+            return Ok(installed);
+        }
+        bail!("Kimpor's Dock is not included in this build");
+    }
     if fs::read(&installed).is_ok_and(|bytes| bytes == DOCK_BYTES) {
         return Ok(installed);
     }

@@ -99,6 +99,8 @@ pub enum SkipReason {
     /// A shortcut with "run as administrator": starting it would show a UAC prompt.
     NeedsElevation,
     AlreadyRunning,
+    /// This entry was already marked started earlier in this sign-in session (host restart recovery).
+    AlreadyStartedInSession,
     /// The same program with the same arguments is already going to start: this is the index (into the list) of that entry.
     Duplicate(usize),
 }
@@ -117,6 +119,7 @@ impl SkipReason {
             SkipReason::UnexpandedVariable => "unexpanded-variable",
             SkipReason::NeedsElevation => "needs-elevation",
             SkipReason::AlreadyRunning => "already-running",
+            SkipReason::AlreadyStartedInSession => "already-started",
             SkipReason::Duplicate(_) => "duplicate",
         }
     }
@@ -327,7 +330,7 @@ pub enum Names {
 }
 
 /// A text for a line of a log: control characters (a NUL, a line break in a value name) become `?`, so that one entry is one line.
-pub(crate) fn clean(s: &str) -> String {
+pub fn clean(s: &str) -> String {
     s.chars().map(|c| if c.is_control() { '?' } else { c }).collect()
 }
 
@@ -372,6 +375,7 @@ pub fn reason_text(r: SkipReason, entries: &[StartupEntry], names: Names) -> Str
         SkipReason::UnexpandedVariable => "command holds a %VARIABLE% that is not expanded".into(),
         SkipReason::NeedsElevation => "shortcut asks to run as administrator".into(),
         SkipReason::AlreadyRunning => "already running".into(),
+        SkipReason::AlreadyStartedInSession => "already started earlier in this sign-in".into(),
         SkipReason::Duplicate(i) => match entries.get(i) {
             Some(e) => format!("same command as {}", describe(e, names)),
             None => "same command as an earlier entry".into(),

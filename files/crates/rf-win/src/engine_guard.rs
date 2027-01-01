@@ -159,13 +159,13 @@ thread_local! {
     static FORCED: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
-/// Whether a shell window exists right now (`GetShellWindow`, one read, nothing is messaged).
+/// Whether Windows Explorer itself owns the shell window right now.
+/// Checking `GetShellWindow()` alone is wrong in shell mode because `ShellAppRuntime.exe` owns it without Explorer.
 pub fn shell_present() -> bool {
     if let Some(v) = FORCED.with(|f| f.get()) {
         return v;
     }
-    use windows::Win32::UI::WindowsAndMessaging::GetShellWindow;
-    !unsafe { GetShellWindow() }.0.is_null()
+    crate::shell_switch::explorer_is_shell()
 }
 
 /// Runs `f` with this thread believing there is no shell window (or that there is). For tests of the no-shell paths.

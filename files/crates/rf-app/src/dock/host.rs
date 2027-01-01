@@ -1707,8 +1707,14 @@ fn on_system_event(ev: SystemEvent, cx: &mut App) {
         SystemEvent::ThemeChanged => {
             let scale = cx.try_global::<Env>().map_or(1.0, |e| e.scale);
             publish_env(scale, cx);
+            if let Some(env) = cx.try_global::<Env>() {
+                crate::shell::managed_dock::send_theme(env.dark);
+            }
         }
         SystemEvent::Fullscreen(on) => {
+            if is_shell_session() {
+                rf_win::trayhost::win::notify_appbar_fullscreen(on);
+            }
             // Windows says a full-screen program is in front again while a panel or a menu of the dock is open over it (the click
             // that opened the tray handed the game the foreground back): the dock stays for a moment, and the look at the moment's end
             // ([`end_peek`]) keeps it as long as something of it is open, then hides it (issue 4790)
@@ -1809,6 +1815,10 @@ fn sync_docks_at_new_edge(cx: &mut App) {
 }
 
 fn sync_docks_inner(cx: &mut App, force_refresh: bool) -> Vec<MonId> {
+    if is_shell_session() && !WIN11_BAR_SHOWN.load(std::sync::atomic::Ordering::Relaxed) {
+        rf_win::dock::system::watch_all_monitors(false);
+        return Vec::new();
+    }
     let Some(host) = cx.try_global::<Host>() else { return Vec::new() };
     let switch = host.prefs.all_monitors;
     let have_any = host.has_secondary();
@@ -2754,9 +2764,10 @@ fn apply_reloaded(fresh: Option<Settings>, stamp: Option<SystemTime>, cx: &mut A
         }
         return;
     };
-    // the switch first: a host that is switched off has nothing else to apply
+    // the switch first: a host that is switched off has nothing else to apply (never stop in a shell session)
+    let as_shell = is_shell_session();
     let was_on = host_mut(cx).map(|h| std::mem::replace(&mut h.switch_on, fresh.dock_enabled));
-    if was_on.is_some_and(|was_on| switch_stops(was_on, fresh.dock_enabled)) {
+    if !as_shell && was_on.is_some_and(|was_on| switch_stops(was_on, fresh.dock_enabled)) {
         log::info!("dock: the switch is off in the settings file; stopping");
         crate::shell::exits::log_exit(crate::shell::exits::Exit::SwitchOff, "");
         crate::shell::taskbar_hide::release_autohide_now();
@@ -2974,6 +2985,9 @@ fn apply_reloaded(fresh: Option<Settings>, stamp: Option<SystemTime>, cx: &mut A
     super::bin_feed::on_settings(cx);
     super::band_backdrop::on_settings(cx);
     super::hyperisland::on_settings(cx);
+    if as_shell {
+        sync_shell_bar(cx);
+    }
     if repaint {
         cx.refresh_windows();
     }
@@ -3060,10 +3074,331 @@ pub fn restart_requested() -> bool {
     RESTART.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// Whether this host process was started by the shell guard (Files is the Windows shell for this session).
+pub fn is_shell_session() -> bool {
+    std::env::var_os(rf_win::shellhost::ready::VAR).is_some_and(|v| !v.is_empty())
+}
+
+/// Which bar is shown inside a session host.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SessionBar {
+    Win11,
+    MacOsManaged,
+}
+
+/// Chooses which bar runs. Beside Explorer the host only ever runs the Windows 11 bar; as the shell,
+/// `MacOs` runs `kimpors-dock.exe --managed` unless it failed over or no Dock binary is present.
+pub fn choose_session_bar(as_shell: bool, look: crate::settings::DockLook, failed_over: bool) -> SessionBar {
+    choose_session_bar_with(as_shell, look, failed_over, true)
+}
+
+pub fn choose_session_bar_with(
+    as_shell: bool,
+    look: crate::settings::DockLook,
+    failed_over: bool,
+    dock_available: bool,
+) -> SessionBar {
+    if as_shell && look == crate::settings::DockLook::MacOs && !failed_over && dock_available {
+        SessionBar::MacOsManaged
+    } else {
+        SessionBar::Win11
+    }
+}
+
+fn dock_binary_available() -> bool {
+    std::env::current_exe().is_ok_and(|p| crate::kimpor_dock::dock_available(&p))
+}
+
+/// As the shell, the session host never exits just because no bar islands are open.
+pub fn should_quit_when_no_islands(as_shell: bool) -> bool {
+    !as_shell
+}
+
+static WIN11_BAR_SHOWN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static BAR_HEALTHY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+static UI_BEAT_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static UI_EPOCH: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+static TRAY_VIEW_FOR_ALIVE: std::sync::Mutex<Option<rf_win::trayhost::TrayView>> = std::sync::Mutex::new(None);
+static ALIVE_STOP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn current_tray_beat_age() -> Option<Duration> {
+    TRAY_VIEW_FOR_ALIVE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .and_then(|v| v.beat_age())
+}
+
+fn beat_ui() {
+    let epoch = UI_EPOCH.get_or_init(Instant::now);
+    UI_BEAT_MS.store(epoch.elapsed().as_millis() as u64, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn start_alive_pulse() {
+    beat_ui();
+    ALIVE_STOP.store(false, std::sync::atomic::Ordering::Relaxed);
+    BAR_HEALTHY.store(true, std::sync::atomic::Ordering::Relaxed);
+    let _ = std::thread::Builder::new().name("rf-shell-alive".into()).spawn(|| {
+        while !ALIVE_STOP.load(std::sync::atomic::Ordering::Relaxed) {
+            std::thread::sleep(rf_win::shellhost::ready::ALIVE_INTERVAL);
+            if ALIVE_STOP.load(std::sync::atomic::Ordering::Relaxed) {
+                break;
+            }
+            if !BAR_HEALTHY.load(std::sync::atomic::Ordering::Relaxed) {
+                continue;
+            }
+            let ui_age = UI_EPOCH.get().map_or(Duration::MAX, |e| {
+                Duration::from_millis(
+                    (e.elapsed().as_millis() as u64).saturating_sub(UI_BEAT_MS.load(std::sync::atomic::Ordering::Relaxed)),
+                )
+            });
+            let tray_age = current_tray_beat_age().unwrap_or(Duration::MAX);
+            if rf_win::shellhost::ready::alive_is_fresh(ui_age, tray_age, rf_win::shellhost::ready::ALIVE_MAX_AGE) {
+                let _ = rf_win::shellhost::ready::signal_alive_if_asked();
+            }
+        }
+    });
+}
+
+fn show_failover_notice(cx: &mut App) {
+    let dark = cx.try_global::<Env>().is_some_and(|e| e.dark);
+    let (bg, border, fg, muted) = if dark {
+        (rgb(0x202124), rgba(0xffffff28), rgb(0xf4f4f5), rgb(0xb4b4bb))
+    } else {
+        (rgb(0xf8f8fa), rgba(0x00000024), rgb(0x18181b), rgb(0x52525b))
+    };
+    let bounds = Bounds::centered(None, size(px(420.0), px(108.0)), cx);
+    let options = WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(bounds)),
+        kind: WindowKind::PopUp,
+        titlebar: None,
+        focus: false,
+        show: true,
+        is_movable: false,
+        is_resizable: false,
+        ..Default::default()
+    };
+    let title = SharedString::from(crate::t!("Kimpor's Dock"));
+    // (why it ended is for the log)
+    let body = SharedString::from(crate::t!("macOS görünümlü Dock birkaç kez kapandı. Oturumu yeniden açana dek Windows 11 görev çubuğu kullanılacak."));
+    let opened = cx.open_window(options, move |_, cx| {
+        cx.new(move |_| FailoverNotice { title, body, bg, border, fg, muted })
+    });
+    cx.spawn(async move |cx| {
+        if let Ok(handle) = opened.await {
+            cx.background_executor().timer(Duration::from_secs(10)).await;
+            let _ = handle.update(cx, |_, window, _| window.remove_window());
+        }
+    })
+    .detach();
+}
+
+struct FailoverNotice {
+    title: SharedString,
+    body: SharedString,
+    bg: Rgba,
+    border: Rgba,
+    fg: Rgba,
+    muted: Rgba,
+}
+
+impl Render for FailoverNotice {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .id("failover-notice")
+            .size_full()
+            .px_4()
+            .py_3()
+            .bg(self.bg)
+            .border_1()
+            .border_color(self.border)
+            .rounded(px(10.0))
+            .flex()
+            .flex_col()
+            .justify_center()
+            .gap_1()
+            .on_mouse_down(MouseButton::Left, |_, window, _| window.remove_window())
+            .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).text_color(self.fg).child(self.title.clone()))
+            .child(div().text_xs().text_color(self.muted).child(self.body.clone()))
+    }
+}
+
+fn stop_win11_bar(cx: &mut App) {
+    if !WIN11_BAR_SHOWN.swap(false, std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
+    super::corners::stop(cx);
+    super::gaps::stop(cx);
+    super::bin_feed::stop(cx);
+    super::band_backdrop::stop(cx);
+    super::hyperisland::stop(cx);
+    super::thin::shutdown(cx);
+    super::lang_hint::shutdown(cx);
+    super::tray_strip::shutdown(cx);
+    super::panel::shutdown(cx);
+    rf_win::dock::system::watch_all_monitors(false);
+    let mut docks = if let Some(host) = host_mut(cx) {
+        host.secondary_watch = None;
+        host.tone_watch = None;
+        std::mem::take(&mut host.docks)
+    } else {
+        Vec::new()
+    };
+    for d in &mut docks {
+        close_windows(d, cx);
+    }
+    if let Some(mut home) = docks.into_iter().next() {
+        home.placed.clear();
+        home.left = None;
+        home.middle = None;
+        home.right = None;
+        home.told_bands.clear();
+        if let Some(host) = host_mut(cx) {
+            host.docks.push(home);
+        }
+    }
+    // Clear Windows 11 bar reservations so only the managed Dock's bands remain.
+    crate::shell::taskbar_hide::band_changed(None, cx);
+    crate::shell::taskbar_hide::other_bands_changed(Vec::new(), cx);
+    rf_win::dock::system::set_own_band(None);
+    crate::shell::live::layout_changed(cx);
+    log::info!("shell: Windows 11 bar removed (keeping session alive)");
+}
+
+fn start_win11_bar(cx: &mut App) {
+    if WIN11_BAR_SHOWN.load(std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
+    let Some((monitor, area, prefs)) = cx.try_global::<Host>().and_then(|h| {
+        let (m, a) = h.area()?;
+        Some((m, a, h.prefs.clone()))
+    }) else {
+        log::error!("shell: no monitor available to start Windows 11 bar");
+        return;
+    };
+    let scale = monitor.scale();
+    let size = fitted_factor(&prefs, &monitor, true);
+    let side_size = fitted_side_factor(&prefs, &monitor, true);
+    let env = Env::read_sized(scale, size);
+    let dark = env.dark;
+    cx.set_global(env);
+    let lines = super::right::clock_lines(super::right::clock_seconds_on(cx), cx);
+    let widths = Widths { left: plan::left_width(None), middle: plan::middle_width_at_rest(2, 0), right: plan::right_width(&lines) };
+    let geo = geo_for(&monitor, area, widths, size, side_size, prefs.side_tall, prefs.apps_left, prefs.left_centre, prefs.position);
+    let Some(host) = host_mut(cx) else { return };
+    if host.docks.is_empty() {
+        host.docks.push(Dock {
+            id: MonId::HOME,
+            name: None,
+            monitor,
+            placed: Vec::new(),
+            left: None,
+            middle: None,
+            right: None,
+            widths,
+            geo: Some(geo),
+            content: Content::HOME,
+            left_pins: 0,
+            fullscreen: false,
+            peek_until: None,
+            tucked: false,
+            slide_gen: 0,
+            sliding: false,
+            slide_each: Vec::new(),
+            inside_at: None,
+            edge_since: None,
+            region: None,
+            side_drop: 0,
+            told_bands: Vec::new(),
+        });
+    }
+    let mut home = std::mem::replace(&mut host.docks[0], Dock {
+        id: MonId::HOME, name: None, monitor, placed: Vec::new(), left: None, middle: None, right: None,
+        widths, geo: Some(geo), content: Content::HOME, left_pins: 0, fullscreen: false, peek_until: None,
+        tucked: false, slide_gen: 0, sliding: false, slide_each: Vec::new(), inside_at: None, edge_since: None,
+        region: None, side_drop: 0, told_bands: Vec::new(),
+    });
+    home.monitor = monitor;
+    home.widths = widths;
+    home.geo = Some(geo);
+    let (city, locate) = (prefs.city.clone(), prefs.location);
+    let opened = make_islands(&mut home, &geo, scale, &lines, &city, locate, cx);
+    let panel_left = home.left.clone();
+    let sys_right = home.right.clone();
+    let tray_right = home.right.clone();
+    let panel_glass = home.placed_of(Kind::Left).map(|p| p.glass.clone());
+    let panel_right_glass = home.placed_of(Kind::Right).map(|p| p.glass.clone());
+    let setup = setup_jobs(&home, &geo);
+    if let Some(host) = host_mut(cx) {
+        host.docks[0] = home;
+        host.clock_width = plan::clock_width(&lines);
+    }
+    if !opened {
+        log::error!("shell: could not open Windows 11 bar islands");
+        return;
+    }
+    WIN11_BAR_SHOWN.store(true, std::sync::atomic::Ordering::Relaxed);
+    cx.refresh_windows();
+    let display = cx.primary_display().map(|d| d.id());
+    if let (Some(left), Some(glass)) = (panel_left, panel_glass) {
+        super::panel::init(glass, left, display, scale, geo.placements.left.glass, cx);
+    }
+    if let Some(glass) = panel_right_glass {
+        super::panel::init_control_centre(glass, display, scale, geo.placements.right.glass, cx);
+    }
+    super::panel::init_extra(cx);
+    if let Some(right) = sys_right {
+        super::notif_state::init(right.clone(), cx);
+        super::sysstate::start(right, cx);
+    }
+    on_message_loop(cx, move || start_windows(setup, dark));
+    apply_reserve(cx);
+    sync_autohide(cx);
+    sync_tone_watch(cx);
+    super::corners::start(cx);
+    super::gaps::on_settings(cx);
+    super::hyperisland::on_settings(cx);
+    super::bin_feed::on_settings(cx);
+    super::thin::start(cx);
+    super::band_backdrop::start(cx);
+    super::lang_hint::start(cx);
+    if let Some(right) = tray_right {
+        super::tray_strip::start(right, cx);
+    }
+    sync_docks(cx);
+    log::info!("shell: Windows 11 bar shown");
+}
+
+fn sync_shell_bar(cx: &mut App) {
+    if !is_shell_session() {
+        return;
+    }
+    let look = cx.try_global::<Settings>().map_or(crate::settings::DockLook::MacOs, |s| s.kimpor_dock_look);
+    let want = choose_session_bar_with(true, look, crate::shell::managed_dock::failed_over(), dock_binary_available());
+    match want {
+        SessionBar::MacOsManaged => {
+            // Keep the old Windows 11 bar visible until the managed Dock reports Ready (#1).
+            if !crate::shell::managed_dock::is_active() {
+                let tray = crate::shell::trayhost::view_and_events(cx);
+                let dark = cx.try_global::<Env>().is_some_and(|e| e.dark);
+                crate::shell::managed_dock::start(tray, dark, None);
+            }
+        }
+        SessionBar::Win11 => {
+            start_win11_bar(cx);
+            crate::shell::managed_dock::stop();
+            BAR_HEALTHY.store(WIN11_BAR_SHOWN.load(std::sync::atomic::Ordering::Relaxed), std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+}
+
 pub fn shutdown(cx: &mut App) {
     if !cx.has_global::<Host>() {
         return;
     }
+    ALIVE_STOP.store(true, std::sync::atomic::Ordering::Relaxed);
+    crate::shell::managed_dock::stop();
+    WIN11_BAR_SHOWN.store(false, std::sync::atomic::Ordering::Relaxed);
     super::corners::stop(cx);
     super::gaps::stop(cx);
     super::bin_feed::stop(cx);
@@ -3084,6 +3419,7 @@ pub fn shutdown(cx: &mut App) {
     crate::shell::cover::stop(cx);
     super::thin::shutdown(cx);
     super::lang_hint::shutdown(cx);
+    super::tray_strip::shutdown(cx);
     super::panel::shutdown(cx);
     rf_win::dock::system::watch_all_monitors(false);
     host.secondary_watch = None;
@@ -3185,7 +3521,18 @@ pub fn run(messages: Option<UnboundedReceiver<String>>, cx: &mut App) {
         }
     };
     let area = system.as_ref().and_then(|s| s.placement_area()).or_else(|| rf_win::dock::primary_monitor().map(|m| (m, m.work)));
+    let as_shell = is_shell_session();
     let Some((monitor, area)) = area else {
+        if as_shell {
+            // No screen yet during sign-in: keep waiting and retry instead of exiting the shell session (#4).
+            log::warn!("dock: no monitor available yet in shell mode; retrying in 500 ms");
+            cx.spawn(async move |cx| {
+                cx.background_executor().timer(Duration::from_millis(500)).await;
+                let _ = cx.update(|cx| run(messages, cx));
+            })
+            .detach();
+            return;
+        }
         log::error!("dock: this session has no monitor to put the dock on");
         crate::shell::exits::log_exit(crate::shell::exits::Exit::NoMonitor, "");
         cx.quit();
@@ -3225,14 +3572,26 @@ pub fn run(messages: Option<UnboundedReceiver<String>>, cx: &mut App) {
         side_drop: 0,
         told_bands: Vec::new(),
     };
-    let (city, locate) = (prefs.city.clone(), prefs.location);
-    if !make_islands(&mut home, &geo, scale, &lines, &city, locate, cx) {
-        log::error!("dock: no island could be opened");
-        crate::shell::exits::log_exit(crate::shell::exits::Exit::NoIsland, "");
-        drop(system);
-        cx.quit();
-        return;
+    if as_shell && !rf_win::shellhost::mode::end_last() {
+        log::warn!("dock: SetProcessShutdownParameters(0x101, 0) failed");
     }
+    let initial_look = cx.try_global::<Settings>().map_or(crate::settings::DockLook::Windows11, |s| s.kimpor_dock_look);
+    let initial_bar = choose_session_bar_with(as_shell, initial_look, false, dock_binary_available());
+    let (city, locate) = (prefs.city.clone(), prefs.location);
+    let opened = match initial_bar {
+        SessionBar::Win11 => make_islands(&mut home, &geo, scale, &lines, &city, locate, cx),
+        SessionBar::MacOsManaged => false,
+    };
+    if initial_bar == SessionBar::Win11 && !opened {
+        log::error!("dock: no island could be opened");
+        if !as_shell {
+            crate::shell::exits::log_exit(crate::shell::exits::Exit::NoIsland, "");
+            drop(system);
+            cx.quit();
+            return;
+        }
+    }
+    WIN11_BAR_SHOWN.store(opened, std::sync::atomic::Ordering::Relaxed);
     // (one line per start, for reading a slow sign-in from the log: see `dock::control::start_early`)
     log::info!(
         target: "rustyfiles::start",
@@ -3291,43 +3650,45 @@ pub fn run(messages: Option<UnboundedReceiver<String>>, cx: &mut App) {
     if let Some(glass) = panel_right_glass {
         super::panel::init_control_centre(glass, display, scale, geo.placements.right.glass, cx);
     }
-    // the clock's panel and the bell's panel (each only when its setting is on)
-    super::panel::init_extra(cx);
-    // what the right island's symbols follow all the time (sound, network)
-    if let Some(right) = sys_right {
-        // (the bell's badge: a count of the notifications, followed only with the setting on)
-        super::notif_state::init(right.clone(), cx);
-        super::sysstate::start(right, cx);
-    }
     let dark = env.dark;
-    on_message_loop(cx, move || start_windows(setup, dark));
-    if fullscreen {
-        apply_visibility(MonId::HOME, cx);
-    }
-    apply_reserve(cx);
-    // auto-hide's watch (nothing runs while the setting is off)
-    sync_autohide(cx);
-    // adaptive tone's watch (nothing runs while the setting is off)
-    sync_tone_watch(cx);
-    // the screen's bottom corners: Start and Show desktop
-    super::corners::start(cx);
-    // the room between the islands as a right-click target (nothing runs while the setting is off)
-    super::gaps::on_settings(cx);
-    // HyperIsland (nothing runs while the setting is off)
-    super::hyperisland::on_settings(cx);
-    // the Recycle Bin's icon follows the bin (nothing runs while the bin is hidden)
-    super::bin_feed::on_settings(cx);
-    // the thin dock first so `ThinHost` is ready before `band_backdrop::start` reads its state (issue 1065)
-    super::thin::start(cx);
-    // the full-edge backdrop strip behind the Dock (nothing runs while the setting is off)
-    super::band_backdrop::start(cx);
-    // the input language at the caret when it is switched (the setting's switch; nothing runs when it is off)
-    super::lang_hint::start(cx);
-    // The other programs' tray icons (nothing at all without a tray source: see tray_source.rs). After the setup job above has been queued:
-    // the strip asks for a wider right island at once, and that placement must come after the first one, which was worked out for the
-    // island without a strip and would otherwise be the last word.
-    if let Some(right) = tray_right {
-        super::tray_strip::start(right, cx);
+    if initial_bar == SessionBar::Win11 {
+        // the clock's panel and the bell's panel (each only when its setting is on)
+        super::panel::init_extra(cx);
+        // what the right island's symbols follow all the time (sound, network)
+        if let Some(right) = sys_right {
+            // (the bell's badge: a count of the notifications, followed only with the setting on)
+            super::notif_state::init(right.clone(), cx);
+            super::sysstate::start(right, cx);
+        }
+        on_message_loop(cx, move || start_windows(setup, dark));
+        if fullscreen {
+            apply_visibility(MonId::HOME, cx);
+        }
+        apply_reserve(cx);
+        // auto-hide's watch (nothing runs while the setting is off)
+        sync_autohide(cx);
+        // adaptive tone's watch (nothing runs while the setting is off)
+        sync_tone_watch(cx);
+        // the screen's bottom corners: Start and Show desktop
+        super::corners::start(cx);
+        // the room between the islands as a right-click target (nothing runs while the setting is off)
+        super::gaps::on_settings(cx);
+        // HyperIsland (nothing runs while the setting is off)
+        super::hyperisland::on_settings(cx);
+        // the Recycle Bin's icon follows the bin (nothing runs while the bin is hidden)
+        super::bin_feed::on_settings(cx);
+        // the thin dock first so `ThinHost` is ready before `band_backdrop::start` reads its state (issue 1065)
+        super::thin::start(cx);
+        // the full-edge backdrop strip behind the Dock (nothing runs while the setting is off)
+        super::band_backdrop::start(cx);
+        // the input language at the caret when it is switched (the setting's switch; nothing runs when it is off)
+        super::lang_hint::start(cx);
+        // The other programs' tray icons (nothing at all without a tray source: see tray_source.rs). After the setup job above has been queued:
+        // the strip asks for a wider right island at once, and that placement must come after the first one, which was worked out for the
+        // island without a strip and would otherwise be the last word.
+        if let Some(right) = tray_right {
+            super::tray_strip::start(right, cx);
+        }
     }
     // the parts the one switch brings (`parts.rs`): the desktop cover, the keyboard layer, the tray host, Explorer's taskbar. The tray
     // host and the keyboard layer come before the taskbar is hidden, so that no icon and no key is lost in between.
@@ -3350,7 +3711,46 @@ pub fn run(messages: Option<UnboundedReceiver<String>>, cx: &mut App) {
     // that the callback can hold it whether or not this host was started by the guard (a dock the file manager started sends on
     // nothing: there is no receiver).
     let (startup_ready_tx, startup_ready_rx) = std::sync::mpsc::channel::<()>();
-    if std::env::var_os(rf_win::shellhost::ready::VAR).is_some() {
+    if as_shell {
+        // Store tray view so the 3s life-sign pulse thread can inspect its heartbeat.
+        *TRAY_VIEW_FOR_ALIVE.lock().unwrap_or_else(|e| e.into_inner()) = crate::shell::trayhost::view(cx);
+        let (ready_tx, mut ready_rx) = futures::channel::mpsc::unbounded::<()>();
+        let (failover_tx, mut failover_rx) = futures::channel::mpsc::unbounded::<String>();
+        crate::shell::managed_dock::set_callbacks(
+            move || {
+                let _ = ready_tx.unbounded_send(());
+            },
+            move |reason| {
+                let _ = failover_tx.unbounded_send(reason);
+            },
+        );
+        cx.spawn(async move |cx| {
+            while ready_rx.next().await.is_some() {
+                cx.update(|cx| {
+                    let look = cx.try_global::<Settings>().map_or(crate::settings::DockLook::MacOs, |s| s.kimpor_dock_look);
+                    if choose_session_bar_with(true, look, crate::shell::managed_dock::failed_over(), dock_binary_available()) == SessionBar::MacOsManaged {
+                        stop_win11_bar(cx);
+                        BAR_HEALTHY.store(true, std::sync::atomic::Ordering::Relaxed);
+                    }
+                });
+            }
+        })
+        .detach();
+        cx.spawn(async move |cx| {
+            while let Some(reason) = failover_rx.next().await {
+                cx.update(|cx| {
+                    log::error!("shell: managed Dock failed over to Windows 11 bar: {reason}");
+                    sync_shell_bar(cx);
+                    // Non-blocking notice of our own, shown after the fallback bar is open (#6).
+                    show_failover_notice(cx);
+                });
+            }
+        })
+        .detach();
+        if initial_bar == SessionBar::MacOsManaged {
+            let tray = crate::shell::trayhost::view_and_events(cx);
+            crate::shell::managed_dock::start(tray, dark, None);
+        }
         // and the programs set to start with Windows, once per sign-in (issues 812 and 1285: nobody started them).
         // The programs that do not go first wait for the sender below: a program that starts in the tray finds the shell there,
         // as Explorer starts them after the tray is up (issue 2952).
@@ -3366,18 +3766,84 @@ pub fn run(messages: Option<UnboundedReceiver<String>>, cx: &mut App) {
                 }
             }
         });
-    }
-    on_message_loop(cx, move || {
-        let _ = startup_ready_tx.send(());
-        match rf_win::shellhost::ready::signal_if_asked() {
-            Ok(true) => {
-                crate::shell::timing::mark("the guard was told the desktop is ready");
-                log::info!("shell: the guard was told the desktop is ready")
+        // Life sign: UI thread beats every 1 s; background pulse thread sets `<ready>-alive` every 3 s
+        // only when both UI thread and tray thread ticked within the last 5 s and a bar is usable.
+        start_alive_pulse();
+        cx.spawn(async move |cx| {
+            let mut bar_retries = 0u32;
+            loop {
+                cx.background_executor().timer(Duration::from_secs(1)).await;
+                let alive = cx.update(|cx| {
+                    beat_ui();
+                    if !cx.has_global::<Host>() {
+                        return false;
+                    }
+                    // If the Windows 11 bar is wanted and missing (no screen yet, or lost later), retry opening it (#4).
+                    let look = cx.try_global::<Settings>().map_or(crate::settings::DockLook::Windows11, |s| s.kimpor_dock_look);
+                    let want = choose_session_bar_with(true, look, crate::shell::managed_dock::failed_over(), dock_binary_available());
+                    if want == SessionBar::Win11 && !WIN11_BAR_SHOWN.load(std::sync::atomic::Ordering::Relaxed) {
+                        start_win11_bar(cx);
+                        if WIN11_BAR_SHOWN.load(std::sync::atomic::Ordering::Relaxed) {
+                            bar_retries = 0;
+                            BAR_HEALTHY.store(true, std::sync::atomic::Ordering::Relaxed);
+                        } else {
+                            bar_retries = bar_retries.saturating_add(1);
+                            if bar_retries >= 5 {
+                                BAR_HEALTHY.store(false, std::sync::atomic::Ordering::Relaxed);
+                            }
+                        }
+                    }
+                    true
+                });
+                if !alive {
+                    break;
+                }
             }
-            Ok(false) => {}
-            Err(e) => log::warn!("shell: the guard could not be told the desktop is ready: {e}"),
-        }
-    });
+        })
+        .detach();
+        // Ready gate: only signal once desktop cover is shown, tray thread actually ticked, and a usable bar is shown (#4, #5).
+        let startup_tx = startup_ready_tx;
+        cx.spawn(async move |cx| {
+            let mut gate = rf_win::shellhost::ready::ReadinessGate::new();
+            loop {
+                let done = cx.update(|cx| {
+                    if !cx.has_global::<Host>() {
+                        return true;
+                    }
+                    gate.desktop_shown = !crate::shell::cover::window_ids(cx).is_empty();
+                    if crate::shell::trayhost::is_running(cx) {
+                        *TRAY_VIEW_FOR_ALIVE.lock().unwrap_or_else(|e| e.into_inner()) = crate::shell::trayhost::view(cx);
+                    }
+                    gate.tray_ready = current_tray_beat_age().is_some_and(|age| age <= rf_win::shellhost::ready::ALIVE_MAX_AGE);
+                    gate.bar_ready = WIN11_BAR_SHOWN.load(std::sync::atomic::Ordering::Relaxed)
+                        || crate::shell::managed_dock::is_ready();
+                    if gate.should_signal_now() {
+                        let _ = startup_tx.send(());
+                        match rf_win::shellhost::ready::signal_if_asked() {
+                            Ok(true) => {
+                                crate::shell::timing::mark("the guard was told the desktop is ready");
+                                log::info!("shell: the guard was told the desktop is ready");
+                            }
+                            Ok(false) => {}
+                            Err(e) => log::warn!("shell: the guard could not be told the desktop is ready: {e}"),
+                        }
+                        true
+                    } else {
+                        false
+                    }
+                });
+                if done {
+                    break;
+                }
+                cx.background_executor().timer(Duration::from_millis(150)).await;
+            }
+        })
+        .detach();
+    } else {
+        on_message_loop(cx, move || {
+            let _ = startup_ready_tx.send(());
+        });
+    }
     // the other monitors' docks (nothing at all with the switch off and no secondary dock: no list of monitors is even read)
     sync_docks(cx);
 
@@ -3471,9 +3937,9 @@ pub fn run(messages: Option<UnboundedReceiver<String>>, cx: &mut App) {
     })
     .detach();
 
-    // all islands gone for some other reason: nothing left to run
+    // all islands gone for some other reason: nothing left to run (never quit in a shell session)
     cx.on_window_closed(|cx, _| {
-        if super::panel::only_panels_left(cx) {
+        if should_quit_when_no_islands(is_shell_session()) && super::panel::only_panels_left(cx) {
             crate::shell::exits::log_exit(crate::shell::exits::Exit::IslandsClosed, "");
             shutdown(cx);
         }
@@ -3487,6 +3953,17 @@ mod tests {
     use super::DockEdge;
 
     /// A dock hides for a full-screen program, except in the moment after it was brought up over one for the Start panel.
+    #[test]
+    fn session_bar_choice_and_lifetime_respect_shell_mode() {
+        use crate::settings::DockLook;
+        assert_eq!(super::choose_session_bar(false, DockLook::MacOs, false), super::SessionBar::Win11);
+        assert_eq!(super::choose_session_bar(true, DockLook::Windows11, false), super::SessionBar::Win11);
+        assert_eq!(super::choose_session_bar(true, DockLook::MacOs, false), super::SessionBar::MacOsManaged);
+        assert_eq!(super::choose_session_bar(true, DockLook::MacOs, true), super::SessionBar::Win11, "failover forces Win11 bar");
+        assert!(super::should_quit_when_no_islands(false));
+        assert!(!super::should_quit_when_no_islands(true));
+    }
+
     #[test]
     fn a_dock_brought_up_for_start_stays_up_for_its_moment() {
         use std::time::{Duration, Instant};

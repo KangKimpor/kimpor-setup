@@ -65,6 +65,7 @@ fn valid(s: &Session, cx: &App) -> bool {
     let enabled = match s.origin {
         View::Emoji => keylayer::emoji_enabled(cx) && s.shared.emoji_on(),
         View::Clipboard => clip_panel::status(cx) == clip_panel::Status::Ready,
+        View::Dictation => false,
     };
     enabled && s.language == rf_i18n::active().code() && !s.shared.standing_down()
         && rf_win::window::foreground() == s.target

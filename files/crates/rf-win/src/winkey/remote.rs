@@ -19,8 +19,33 @@ use std::sync::Mutex;
 /// The browsers Chrome Remote Desktop can run in.
 const BROWSERS: &[&str] = &["chrome.exe", "msedge.exe", "brave.exe", "vivaldi.exe", "opera.exe", "chromium.exe"];
 
-/// Remote-desktop clients known by their program's file name alone.
-const CLIENTS: &[&str] = &["mstsc.exe", "msrdc.exe", "msrdcw.exe"];
+/// Remote-desktop and virtual-machine clients known by their program's file name alone.
+/// While any of these holds the foreground, Windows chords, Ctrl+Esc, Print Screen and Win+arrows
+/// pass through so they reach the remote PC or guest VM instead of being taken locally (#12):
+/// - `mstsc.exe`, `msrdc.exe`, `msrdcw.exe`: Microsoft Remote Desktop / RDP clients
+/// - `vmware.exe`, `vmware-vmx.exe`, `vmplayer.exe`: VMware Workstation / Player guest consoles
+/// - `virtualboxvm.exe`, `virtualbox.exe`: Oracle VirtualBox guest consoles
+/// - `vmconnect.exe`: Hyper-V Virtual Machine Connection
+/// - `parsecd.exe`: Parsec remote desktop client
+/// - `anydesk.exe`: AnyDesk remote desktop client
+/// - `teamviewer.exe`, `teamviewer_desktop.exe`: TeamViewer remote desktop client
+/// - `rustdesk.exe`: RustDesk remote desktop client
+const CLIENTS: &[&str] = &[
+    "mstsc.exe",
+    "msrdc.exe",
+    "msrdcw.exe",
+    "vmware.exe",
+    "vmware-vmx.exe",
+    "vmplayer.exe",
+    "virtualboxvm.exe",
+    "virtualbox.exe",
+    "vmconnect.exe",
+    "parsecd.exe",
+    "anydesk.exe",
+    "teamviewer.exe",
+    "teamviewer_desktop.exe",
+    "rustdesk.exe",
+];
 
 /// The part of a tab's title that marks a Chrome Remote Desktop session or its page.
 const CRD_TITLE: &str = "chrome remote desktop";
@@ -180,6 +205,21 @@ mod tests {
         assert!(is_remote_client(r"C:\Windows\System32\mstsc.exe", ""));
         assert!(is_remote_client(r"C:\Program Files\Remote Desktop\msrdc.exe", "PC - Remote Desktop"));
         assert!(is_remote_client("MSRDCW.EXE", ""));
+        for exe in [
+            "vmware.exe",
+            "vmware-vmx.exe",
+            "vmplayer.exe",
+            "VirtualBoxVM.exe",
+            "VirtualBox.exe",
+            "vmconnect.exe",
+            "parsecd.exe",
+            "AnyDesk.exe",
+            "TeamViewer.exe",
+            "TeamViewer_Desktop.exe",
+            "rustdesk.exe",
+        ] {
+            assert!(is_remote_client(exe, ""), "{exe} should pass shell keys through");
+        }
     }
 
     #[test]

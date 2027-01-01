@@ -13,7 +13,7 @@ impl Tab {
 
     pub fn shortcut(view: View) -> Self {
         match view {
-            View::Emoji => Self::Emoji,
+            View::Emoji | View::Dictation => Self::Emoji,
             View::Clipboard => Self::Clipboard,
         }
     }

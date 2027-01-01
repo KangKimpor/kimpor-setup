@@ -423,7 +423,20 @@ pub fn net_command_line(c: NetCmd) -> (&'static str, &'static [&'static str]) {
 }
 
 /// Starts `c` and returns at once: the program runs on its own, a thread only waits for it to end (so it is not left a zombie).
+/// Settings URIs open through `shell::open` instead of spawning `explorer.exe` directly.
 pub fn run_net_command(c: NetCmd) {
+    if matches!(c, NetCmd::Settings | NetCmd::AdvancedSharing) {
+        let (_, args) = net_command_line(c);
+        if let Some(uri) = args.first() {
+            let uri = (*uri).to_string();
+            std::thread::spawn(move || {
+                if let Err(e) = crate::shell::open(Path::new(&uri)) {
+                    log::warn!("network menu: open {uri}: {e:#}");
+                }
+            });
+            return;
+        }
+    }
     let (program, args) = net_command_line(c);
     std::thread::spawn(move || match std::process::Command::new(program).args(args).spawn() {
         Ok(mut child) => {

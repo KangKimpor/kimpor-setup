@@ -41,7 +41,10 @@
 
 use std::sync::Arc;
 
-use super::machine::{VK_D, VK_E, VK_F4, VK_I, VK_LEFT, VK_LWIN, VK_X, VK_OEM_PERIOD, VK_R, VK_RIGHT, VK_RWIN, VK_S, VK_SPACE, VK_V, WinMachine, WinOutcome};
+use super::machine::{
+    VK_B, VK_D, VK_DOWN, VK_E, VK_F4, VK_H, VK_HOME, VK_I, VK_K, VK_LEFT, VK_LWIN, VK_M, VK_OEM_PERIOD, VK_P, VK_R,
+    VK_RIGHT, VK_RWIN, VK_S, VK_SNAPSHOT, VK_SPACE, VK_T, VK_UP, VK_V, VK_X, WinMachine, WinOutcome,
+};
 use super::mask::MaskSender;
 use super::shared::PanelMode;
 use super::queue::{ClipKey, EmojiKey, Posted};
@@ -83,7 +86,7 @@ pub struct KeyLayer {
     /// None while up, otherwise whether we took the first press. Repeats and release follow it.
     remote_keys: [Option<bool>; 2],
     /// The keys whose press was swallowed and whose release is still to come, indexed by `combo_slot`.
-    combo_down: [bool; 26],
+    combo_down: [bool; 35],
     /// The mask key was sent for the current Windows-key hold because a chord of ours took a key.
     combo_masked: bool,
     /// The clipboard panel's keys whose press was swallowed and whose release is still to come, indexed by `ClipKey::index`.
@@ -93,6 +96,10 @@ pub struct KeyLayer {
     lock_down: [bool; 2],
     /// The Esc of Ctrl+Shift+Esc was swallowed and its release is still to come (rule 10).
     task_manager_down: bool,
+    /// The Esc of Ctrl+Esc in shell mode was swallowed and its release is still to come.
+    ctrl_esc_down: bool,
+    /// Bare Print Screen in shell mode was swallowed and its release is still to come.
+    print_screen_down: bool,
     /// The keyboard's own state, asked once at the press of E or D (see `on_event`); `None` in the layer's unit tests that do not need it.
     probe: Option<Arc<dyn KeyProbe>>,
 }
@@ -110,13 +117,15 @@ impl KeyLayer {
             held: Held { lwin: win_left, rwin: win_right, ..Held::default() },
             remote_win: [false; 2],
             remote_keys: [None; 2],
-            combo_down: [false; 26],
+            combo_down: [false; 35],
             combo_masked: false,
             clip_down: [None; ClipKey::ALL.len()],
             text_down: [0; 256],
             locks: [false; 2],
             lock_down: [false; 2],
             task_manager_down: false,
+            ctrl_esc_down: false,
+            print_screen_down: false,
             probe: None,
         }
     }
@@ -251,8 +260,9 @@ impl KeyLayer {
             if !self.win.any_down() {
                 self.combo_masked = false;
             }
-        } else if (win_key || self.shared.win_e_on() || self.shared.emoji_on() || self.shared.history_on()) && !stale && !self.shared.remote_in_front() {
-            let shell_combos = win_key && self.shared.combos_on();
+        } else if (win_key || self.shared.combos_on() || self.shared.win_e_on() || self.shared.emoji_on() || self.shared.history_on()) && !stale && !self.shared.remote_in_front() {
+            // Explorer's chords work whenever Files is the shell, even if the Start-key option is off (#9).
+            let shell_combos = self.shared.combos_on();
             // A permission for one key must never enable the other, Win+Tab or Win+Space.
             use crate::shellhost::input_panel::View;
             let own_panel = match k.vk {
@@ -287,15 +297,30 @@ impl KeyLayer {
                 && let Some(c) = WinMachine::ctrl_desktop_combo(k.vk)
             {
                 let _ = self.win.feed_ex(k.vk, true, false, true, false, true);
-                if !self.combo_masked {
-                    self.combo_masked = true;
-                    self.send_mask(log_only);
+                if self.shared.try_post(Posted::WinCombo(c)) {
+                    if !self.combo_masked {
+                        self.combo_masked = true;
+                        self.send_mask(log_only);
+                    }
+                    if let Some(slot) = combo_slot(k.vk) {
+                        self.combo_down[slot] = true;
+                    }
+                    taken = true;
                 }
-                if let Some(slot) = combo_slot(k.vk) {
-                    self.combo_down[slot] = true;
+            } else if shell_combos && k.down && !k.injected() && self.win.one_down() && shift_only
+                && let Some(c) = WinMachine::shift_shell_combo(k.vk)
+            {
+                let _ = self.win.feed_ex(k.vk, true, false, true, true, true);
+                if self.shared.try_post(Posted::WinCombo(c)) {
+                    if !self.combo_masked {
+                        self.combo_masked = true;
+                        self.send_mask(log_only);
+                    }
+                    if let Some(slot) = combo_slot(k.vk) {
+                        self.combo_down[slot] = true;
+                    }
+                    taken = true;
                 }
-                self.shared.post(Posted::WinCombo(c));
-                taken = true;
             } else {
                 match self.win.feed_ex(k.vk, k.down, k.injected(), modifier_held, shift_only, panel_key) {
                     WinOutcome::Tap if win_key => {
@@ -313,10 +338,17 @@ impl KeyLayer {
                             || (c == super::machine::Combo::Search && win_key && self.shared.search_on())
                             || (win_key && self.shared.panel_on(c)) =>
                     {
-                        // A failed post must leave both halves of the shortcut to Windows.
+                        // Swallow a chord only if its action actually entered the queue (#12).
                         let panel = matches!(c, super::machine::Combo::InputPanel(_));
-                        if panel && !self.shared.try_post_with_mask(Posted::WinCombo(c), !self.combo_masked) {
-                            self.shared.revoke_emoji(self.shared.emoji_session());
+                        let queued = if panel {
+                            self.shared.try_post_with_mask(Posted::WinCombo(c), !self.combo_masked)
+                        } else {
+                            self.shared.try_post(Posted::WinCombo(c))
+                        };
+                        if !queued {
+                            if panel {
+                                self.shared.revoke_emoji(self.shared.emoji_session());
+                            }
                             return false;
                         }
                         // one mask for the hold: the system will see the Windows key go down and up with nothing between
@@ -326,9 +358,6 @@ impl KeyLayer {
                         }
                         if let Some(slot) = combo_slot(k.vk) {
                             self.combo_down[slot] = true;
-                        }
-                        if !panel {
-                            self.shared.post(Posted::WinCombo(c));
                         }
                         taken = true;
                     }
@@ -365,6 +394,16 @@ impl KeyLayer {
 
         // ---- Ctrl+Shift+Esc
         if let Some(taken) = self.task_manager_step(k, stand_down, log_only) {
+            return taken;
+        }
+
+        // ---- Ctrl+Esc (Start menu fallback, only while no Explorer is the shell)
+        if let Some(taken) = self.ctrl_esc_step(k, stale, log_only) {
+            return taken;
+        }
+
+        // ---- bare Print Screen (screen snip, only while no Explorer is the shell)
+        if let Some(taken) = self.print_screen_step(k, stale, log_only) {
             return taken;
         }
 
@@ -490,6 +529,72 @@ impl KeyLayer {
         Some(!log_only)
     }
 
+    /// Ctrl+Esc in shell mode: opens our Start panel, as Explorer's Start fallback does.
+    fn ctrl_esc_step(&mut self, k: &RawKey, stale: bool, log_only: bool) -> Option<bool> {
+        if k.vk != VK_ESCAPE {
+            return None;
+        }
+        if !k.down {
+            if self.ctrl_esc_down && !k.injected() {
+                self.ctrl_esc_down = false;
+                return Some(!log_only);
+            }
+            return None;
+        }
+        if k.injected() || k.late {
+            return None;
+        }
+        if self.ctrl_esc_down {
+            return Some(!log_only);
+        }
+        let alt = k.flags & LLKHF_ALTDOWN != 0;
+        if stale || self.shared.remote_in_front() || !self.shared.combos_on() || !k.mods.ctrl() || k.mods.shift() || alt || self.win.any_down() {
+            return None;
+        }
+        if !self.shared.try_post(Posted::StartTap) {
+            return None;
+        }
+        self.ctrl_esc_down = true;
+        Some(!log_only)
+    }
+
+    /// Bare Print Screen in shell mode: starts our screen snip unless the user left snipping to another program.
+    fn print_screen_step(&mut self, k: &RawKey, stale: bool, log_only: bool) -> Option<bool> {
+        if k.vk != VK_SNAPSHOT {
+            return None;
+        }
+        if !k.down {
+            if self.print_screen_down && !k.injected() {
+                self.print_screen_down = false;
+                return Some(!log_only);
+            }
+            return None;
+        }
+        if k.injected() || k.late {
+            return None;
+        }
+        if self.print_screen_down {
+            return Some(!log_only);
+        }
+        let alt = k.flags & LLKHF_ALTDOWN != 0;
+        if stale
+            || self.shared.remote_in_front()
+            || !self.shared.combos_on()
+            || self.shared.snip_left()
+            || k.mods.ctrl()
+            || k.mods.shift()
+            || alt
+            || self.win.any_down()
+        {
+            return None;
+        }
+        if !self.shared.try_post(Posted::WinCombo(super::machine::Combo::Snip)) {
+            return None;
+        }
+        self.print_screen_down = true;
+        Some(!log_only)
+    }
+
     fn chord_step(&mut self, k: &RawKey, stand_down: bool, log_only: bool) -> bool {
         let mut input = translate(k.vk, k.scan, k.flags, k.down, k.mods);
         // Alt+` left to the program in front (a setting, issue 4712): its press opens nothing and is not swallowed. Only the press of a
@@ -611,6 +716,16 @@ fn combo_slot(vk: u32) -> Option<usize> {
         VK_F4 => Some(23),
         VK_LEFT => Some(24),
         VK_RIGHT => Some(25),
+        // (shell-mode hotkeys: snap, minimize all, cycle apps, tray focus, project, cast, dictation, minimize others)
+        VK_UP => Some(26),
+        VK_DOWN => Some(27),
+        VK_M => Some(28),
+        VK_T => Some(29),
+        VK_B => Some(30),
+        VK_P => Some(31),
+        VK_K => Some(32),
+        VK_H => Some(33),
+        VK_HOME => Some(34),
         _ => None,
     }
 }
@@ -1775,13 +1890,14 @@ mod tests {
         r.win_up(VK_LWIN);
         assert_eq!(r.mask.sent(), 0);
         assert_eq!(r.posted(), vec![]);
-        // and with the Windows-key setting off altogether, the chords are not looked at either
+        // in shell mode (combos_on = true), Explorer's chords work even when the Start-key option is off (#9)
         let mut r = rig_with(false, true, false);
         r.shared.set_combos(true);
         r.win_down(VK_LWIN);
-        assert!(!r.feed.push_raw(KEY_E, SCAN_E, 0, true));
+        assert!(r.feed.push_raw(KEY_E, SCAN_E, 0, true));
+        assert!(r.feed.push_raw(KEY_E, SCAN_E, 0, false));
         r.win_up(VK_LWIN);
-        assert_eq!(r.posted(), vec![]);
+        assert_eq!(r.posted(), vec![Posted::WinCombo(crate::winkey::machine::Combo::Explorer)]);
     }
 
     #[test]
@@ -1794,8 +1910,8 @@ mod tests {
         r.feed.push_raw(KEY_E, SCAN_E, 0, false);
         r.feed.push_raw(VK_LSHIFT, 0x2A, 0, false);
         r.win_up(VK_LWIN);
-        // Win+L, Win+K (Win+Tab is ours with no Explorer since issue 2731: see `win_and_tab_opens_the_switcher_only_with_no_explorer`)
-        for key in [0x4C, 0x4B] {
+        // Win+L (winlogon) and an unbound key (Win+J); Win+Tab and Win+K are ours with no Explorer
+        for key in [0x4C, 0x4A] {
             r.win_down(VK_LWIN);
             assert!(!r.feed.push_raw(key, 0x1E, 0, true));
             r.feed.push_raw(key, 0x1E, 0, false);
@@ -1979,13 +2095,16 @@ mod tests {
         r.win_up(VK_LWIN);
         assert_eq!(r.mask.sent(), 0);
         assert_eq!(r.posted(), vec![]);
-        // and with the Windows-key setting off altogether it is not looked at either
-        let mut off = rig_with(false, false, false);
-        off.shared.set_combos(true);
-        off.win_down(VK_LWIN);
-        off.feed.push_raw(VK_LSHIFT, SCAN_SHIFT, 0, true);
-        assert!(!off.feed.push_raw(KEY_S, SCAN_S, 0, true));
-        assert_eq!(off.posted(), vec![]);
+        // in shell mode (combos_on = true), Win+Shift+S works even when the Start-key option is off (#9)
+        let mut shell = rig_with(false, false, false);
+        shell.shared.set_combos(true);
+        shell.win_down(VK_LWIN);
+        shell.feed.push_raw(VK_LSHIFT, SCAN_SHIFT, 0, true);
+        assert!(shell.feed.push_raw(KEY_S, SCAN_S, 0, true));
+        assert!(shell.feed.push_raw(KEY_S, SCAN_S, 0, false));
+        shell.feed.push_raw(VK_LSHIFT, SCAN_SHIFT, 0, false);
+        shell.win_up(VK_LWIN);
+        assert_eq!(shell.posted(), vec![Posted::WinCombo(crate::winkey::machine::Combo::Snip)]);
     }
 
     #[test]
@@ -2673,5 +2792,158 @@ mod tests {
             r.win_up(VK_LWIN);
             assert_eq!(r.posted(), vec![Posted::WinCombo(expected)]);
         }
+    }
+
+    #[test]
+    fn win_shift_snap_and_minimize_chords_are_taken_only_without_explorer() {
+        use crate::winkey::Combo;
+        let cases = [
+            (VK_LEFT, 0x4B, Combo::MoveMonitorLeft),
+            (VK_RIGHT, 0x4D, Combo::MoveMonitorRight),
+            (VK_UP, 0x48, Combo::StretchVertical),
+            (VK_DOWN, 0x50, Combo::RestoreOrMinimize),
+            (VK_M, 0x32, Combo::UndoMinimizeAll),
+        ];
+
+        let mut beside = rig();
+        beside.shared.set_combos(false);
+        for (vk, scan, _) in cases {
+            beside.win_down(VK_LWIN);
+            beside.feed.push_raw(VK_LSHIFT, 0x2A, 0, true);
+            assert!(!beside.feed.push_raw(vk, scan, 0, true), "beside Explorer must pass");
+            beside.feed.push_raw(vk, scan, 0, false);
+            beside.feed.push_raw(VK_LSHIFT, 0x2A, 0, false);
+            beside.win_up(VK_LWIN);
+        }
+        assert!(beside.posted().is_empty());
+
+        for (vk, scan, expected) in cases {
+            let mut r = rig();
+            r.shared.set_combos(true);
+            r.win_down(VK_LWIN);
+            assert!(!r.feed.push_raw(VK_LSHIFT, 0x2A, 0, true), "Shift passes");
+            assert!(r.feed.push_raw(vk, scan, 0, true), "press swallowed");
+            assert!(r.feed.push_raw(vk, scan, 0, true), "repeat swallowed");
+            assert!(r.feed.push_raw(vk, scan, 0, false), "release swallowed");
+            assert!(!r.feed.push_raw(VK_LSHIFT, 0x2A, 0, false), "Shift up passes");
+            r.win_up(VK_LWIN);
+            assert_eq!(r.posted(), vec![Posted::WinCombo(expected)]);
+        }
+    }
+
+    #[test]
+    fn ctrl_esc_opens_start_only_without_explorer() {
+        let mut beside = rig();
+        beside.shared.set_combos(false);
+        beside.feed.push_raw(VK_LCONTROL, 0x1D, 0, true);
+        assert!(!beside.feed.push_raw(VK_ESCAPE, 0x01, 0, true));
+        assert!(!beside.feed.push_raw(VK_ESCAPE, 0x01, 0, false));
+        beside.feed.push_raw(VK_LCONTROL, 0x1D, 0, false);
+        assert!(beside.posted().is_empty());
+
+        let mut r = rig();
+        r.shared.set_combos(true);
+        assert!(!r.feed.push_raw(VK_LCONTROL, 0x1D, 0, true), "Ctrl passes");
+        assert!(r.feed.push_raw(VK_ESCAPE, 0x01, 0, true), "Esc press swallowed");
+        assert!(r.feed.push_raw(VK_ESCAPE, 0x01, 0, true), "Esc repeat swallowed");
+        assert!(r.feed.push_raw(VK_ESCAPE, 0x01, 0, false), "Esc release swallowed");
+        assert!(!r.feed.push_raw(VK_LCONTROL, 0x1D, 0, false), "Ctrl up passes");
+        assert_eq!(r.posted(), vec![Posted::StartTap]);
+    }
+
+    #[test]
+    fn bare_print_screen_starts_snip_only_without_explorer_and_when_not_left() {
+        use crate::winkey::Combo;
+        // Beside Explorer: passes untouched.
+        let mut beside = rig();
+        beside.shared.set_combos(false);
+        assert!(!beside.feed.push_raw(VK_SNAPSHOT, 0x37, 0, true));
+        assert!(!beside.feed.push_raw(VK_SNAPSHOT, 0x37, 0, false));
+        assert!(beside.posted().is_empty());
+
+        // Left to another program: passes untouched.
+        let mut left = rig();
+        left.shared.set_combos(true);
+        left.shared.set_chords_left(true, false);
+        assert!(!left.feed.push_raw(VK_SNAPSHOT, 0x37, 0, true));
+        assert!(!left.feed.push_raw(VK_SNAPSHOT, 0x37, 0, false));
+        assert!(left.posted().is_empty());
+
+        // Alt+PrintScreen is not bare Print Screen: passes untouched.
+        let mut alt = rig();
+        alt.shared.set_combos(true);
+        alt.alt_down();
+        assert!(!alt.key(VK_SNAPSHOT, 0x37, true, true));
+        assert!(!alt.key(VK_SNAPSHOT, 0x37, false, true));
+        alt.alt_up();
+        assert!(alt.posted().is_empty());
+
+        // Shell mode bare Print Screen: swallowed, posted once, release swallowed.
+        let mut r = rig();
+        r.shared.set_combos(true);
+        assert!(r.feed.push_raw(VK_SNAPSHOT, 0x37, 0, true));
+        assert!(r.feed.push_raw(VK_SNAPSHOT, 0x37, 0, true));
+        assert!(r.feed.push_raw(VK_SNAPSHOT, 0x37, 0, false));
+        assert_eq!(r.posted(), vec![Posted::WinCombo(Combo::Snip)]);
+    }
+
+    #[test]
+    fn win_arrows_and_shell_keys_are_swallowed_only_without_explorer() {
+        use crate::shellhost::input_panel::View;
+        use crate::winkey::Combo;
+        let cases = [
+            (VK_LEFT, 0x4B, Combo::SnapLeft),
+            (VK_RIGHT, 0x4D, Combo::SnapRight),
+            (VK_UP, 0x48, Combo::SnapUp),
+            (VK_DOWN, 0x50, Combo::SnapDown),
+            (VK_M, 0x32, Combo::MinimizeAll),
+            (VK_T, 0x14, Combo::CycleApps),
+            (VK_B, 0x30, Combo::FocusTray),
+            (VK_HOME, 0x47, Combo::MinimizeOthers),
+            (VK_P, 0x19, Combo::Project),
+            (VK_K, 0x25, Combo::Cast),
+            (VK_H, 0x23, Combo::InputPanel(View::Dictation)),
+        ];
+        for (vk, scan, expected) in cases {
+            let mut beside = rig();
+            beside.shared.set_combos(false);
+            beside.win_down(VK_LWIN);
+            assert!(!beside.feed.push_raw(vk, scan, 0, true), "beside Explorer vk={vk:#x}");
+            beside.feed.push_raw(vk, scan, 0, false);
+            beside.win_up(VK_LWIN);
+            assert!(beside.posted().is_empty());
+
+            let mut r = rig();
+            r.shared.set_combos(true);
+            r.win_down(VK_LWIN);
+            assert!(r.feed.push_raw(vk, scan, 0, true), "shell mode vk={vk:#x}");
+            assert!(r.feed.push_raw(vk, scan, 0, true), "repeat swallowed vk={vk:#x}");
+            assert!(r.feed.push_raw(vk, scan, 0, false), "release swallowed vk={vk:#x}");
+            r.win_up(VK_LWIN);
+            assert_eq!(r.posted(), vec![Posted::WinCombo(expected)]);
+        }
+    }
+
+    #[test]
+    fn shell_combos_work_even_when_win_tap_is_off_and_pass_when_queue_is_full() {
+        // #9: Explorer's chords fire whenever combos_on is true, even if win_on is false.
+        let mut r = rig_with(false, false, false);
+        r.shared.set_combos(true);
+        r.win_down(VK_LWIN);
+        assert!(r.feed.push_raw(VK_LEFT, 0x4B, 0, true), "Win+Left swallowed with win_on=false");
+        assert!(r.feed.push_raw(VK_LEFT, 0x4B, 0, false));
+        r.win_up(VK_LWIN);
+        assert_eq!(r.posted(), vec![Posted::WinCombo(crate::winkey::Combo::SnapLeft)]);
+
+        // #12: When the queue is full, Ctrl+Esc and Print Screen must NOT be swallowed.
+        let mut full = rig();
+        full.shared.set_combos(true);
+        for _ in 0..crate::winkey::queue::CAPACITY {
+            full.shared.post(Posted::StartTap);
+        }
+        assert!(!full.feed.push_raw(VK_SNAPSHOT, 0x37, 0, true), "full queue must not swallow Print Screen");
+        full.feed.push_raw(VK_LCONTROL, 0x1D, 0, true);
+        assert!(!full.feed.push_raw(VK_ESCAPE, 0x01, 0, true), "full queue must not swallow Ctrl+Esc");
+        full.feed.push_raw(VK_LCONTROL, 0x1D, 0, false);
     }
 }
