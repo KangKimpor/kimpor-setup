@@ -518,6 +518,23 @@ fn place(data: &[u8]) -> Option<isize> {
     }
 }
 
+/// Tells the app that its icon was activated from the keyboard (`Enter`/`Space` or `Menu`/`Shift+F10`).
+pub fn key_action(key: u32, context: bool, x: i32, y: i32) {
+    if crate::managed::active() {
+        let id = MANAGED_IDS.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|(k, _)| *k == key).map(|(_, id)| *id);
+        if let Some(id) = id {
+            let kind = if context {
+                crate::managed::proto::TrayClickKind::KeyContext
+            } else {
+                crate::managed::proto::TrayClickKind::KeySelect
+            };
+            crate::managed::send_icon_click(id, kind, x, y);
+        }
+        return;
+    }
+    click(key, context, x, y);
+}
+
 /// Tells the app that its icon was clicked, the way Explorer would. `x, y` is on the icon.
 pub fn click(key: u32, right: bool, x: i32, y: i32) {
     if crate::managed::active() {

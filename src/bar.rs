@@ -37,6 +37,8 @@ pub struct Bar {
     pub win: RECT,
     spots: Vec<(Spot, f32, f32)>,
     hover: Option<Spot>,
+    /// Notification icon focused by Win+B keyboard navigation.
+    pub tray_focus: Option<u32>,
     pub down: Option<Spot>,
     pub app: String,
     clock: String,
@@ -58,7 +60,7 @@ pub struct Bar {
 
 impl Bar {
     pub fn new() -> Result<Self> {
-        Ok(Self { hwnd: wnd::create(Id::Bar)?, back: Backdrop::new(1, 1), win: RECT::default(), spots: vec![], hover: None, down: None, app: String::new(), clock: String::new(), power: power::status(), control_open: false, dirty: true, visible: false, shown: false, slide: Spring::new(0.0, 30.0, 1.0), solid: false, roof: false, #[cfg(feature = "snapshot")] shot: None })
+        Ok(Self { hwnd: wnd::create(Id::Bar)?, back: Backdrop::new(1, 1), win: RECT::default(), spots: vec![], hover: None, tray_focus: None, down: None, app: String::new(), clock: String::new(), power: power::status(), control_open: false, dirty: true, visible: false, shown: false, slide: Spring::new(0.0, 30.0, 1.0), solid: false, roof: false, #[cfg(feature = "snapshot")] shot: None })
     }
 
     pub fn resize(&mut self, ctx: &Ctx) {
@@ -143,6 +145,52 @@ impl Bar {
         Some((key, (self.win.left as f32 + (s.1 + s.2) * 0.5, self.win.bottom as f32)))
     }
 
+    /// Puts keyboard focus on the menu bar's notification icons. Returns `false` if none are shown.
+    pub fn focus_tray(&mut self) -> bool {
+        let keys = icon_keys_lr(&self.spots);
+        let next = match self.tray_focus {
+            Some(k) if keys.contains(&k) => Some(k),
+            _ => keys.last().copied(),
+        };
+        if next != self.tray_focus {
+            self.tray_focus = next;
+            self.dirty = true;
+        }
+        next.is_some()
+    }
+
+    pub fn clear_tray_focus(&mut self) {
+        if self.tray_focus.take().is_some() {
+            self.dirty = true;
+        }
+    }
+
+    pub fn move_tray_focus(&mut self, dir: i32) {
+        let keys = icon_keys_lr(&self.spots);
+        let next = step_tray_key(&keys, self.tray_focus, dir);
+        if next != self.tray_focus {
+            self.tray_focus = next;
+            self.dirty = true;
+        }
+    }
+
+    pub fn sync_tray_focus(&mut self) {
+        if let Some(cur) = self.tray_focus {
+            let keys = icon_keys_lr(&self.spots);
+            if !keys.contains(&cur) {
+                self.tray_focus = keys.last().copied();
+                self.dirty = true;
+            }
+        }
+    }
+
+    /// The keyboard-focused notification icon, and the point below its middle.
+    pub fn focused_tray_spot(&self) -> Option<(u32, (f32, f32))> {
+        let key = self.tray_focus?;
+        let s = self.spots.iter().find(|s| s.0 == Spot::Icon(key))?;
+        Some((key, (self.win.left as f32 + (s.1 + s.2) * 0.5, self.win.bottom as f32)))
+    }
+
     /// Where a button begins, in screen px: its menu lines up with that.
     pub fn left_of(&self, spot: Spot) -> f32 {
         self.win.left as f32 + self.spots.iter().find(|s| s.0 == spot).map_or(0.0, |s| s.1)
@@ -188,9 +236,11 @@ impl Bar {
         }
 
         let hover = self.hover;
+        let tray_focus = self.tray_focus;
         let open = self.control_open;
         let glow = |q: &mut Paper, spot: Spot, x0: f32, x1: f32, c: Color| {
-            let on = if spot == Spot::Control && open { 0.24 } else if hover == Some(spot) { 0.15 } else { 0.0 };
+            let focused = matches!(spot, Spot::Icon(k) if tray_focus == Some(k));
+            let on = if (spot == Spot::Control && open) || focused { 0.24 } else if hover == Some(spot) { 0.15 } else { 0.0 };
             q.pill(x0, x1, 3.0 * s, c, on);
         };
 
@@ -283,6 +333,56 @@ impl Bar {
             });
         }
         tray::placed(places);
+        if let Some(cur) = self.tray_focus {
+            let keys = icon_keys_lr(&self.spots);
+            if !keys.contains(&cur) {
+                self.tray_focus = keys.last().copied();
+            }
+        }
+    }
+}
+
+/// Notification icon keys ordered left-to-right on screen.
+fn icon_keys_lr(spots: &[(Spot, f32, f32)]) -> Vec<u32> {
+    let mut icons: Vec<(f32, u32)> = spots
+        .iter()
+        .filter_map(|(s, x0, _)| match s {
+            Spot::Icon(k) => Some((*x0, *k)),
+            _ => None,
+        })
+        .collect();
+    icons.sort_by(|a, b| a.0.total_cmp(&b.0));
+    icons.into_iter().map(|(_, k)| k).collect()
+}
+
+/// Steps keyboard focus across `keys` (wrapping around). Returns `None` if `keys` is empty.
+fn step_tray_key(keys: &[u32], current: Option<u32>, dir: i32) -> Option<u32> {
+    if keys.is_empty() {
+        return None;
+    }
+    let idx = current.and_then(|k| keys.iter().position(|x| *x == k)).unwrap_or(keys.len() - 1);
+    let next = (idx as i32 + dir).rem_euclid(keys.len() as i32) as usize;
+    Some(keys[next])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tray_focus_orders_left_to_right_and_wraps() {
+        let spots = vec![
+            (Spot::Clock, 900.0, 960.0),
+            (Spot::Icon(3), 800.0, 826.0),
+            (Spot::Icon(1), 748.0, 774.0),
+            (Spot::Icon(2), 774.0, 800.0),
+        ];
+        let keys = icon_keys_lr(&spots);
+        assert_eq!(keys, vec![1, 2, 3]);
+        assert_eq!(step_tray_key(&keys, None, -1), Some(2));
+        assert_eq!(step_tray_key(&keys, Some(1), -1), Some(3));
+        assert_eq!(step_tray_key(&keys, Some(3), 1), Some(1));
+        assert_eq!(step_tray_key(&[], Some(1), 1), None);
     }
 }
 

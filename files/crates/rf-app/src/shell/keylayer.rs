@@ -779,6 +779,9 @@ impl Actions for GpuiActions<'_> {
     }
 
     fn focus_tray(&mut self) -> bool {
+        if crate::shell::managed_dock::is_running() {
+            return crate::shell::managed_dock::send_key(rf_win::managed_proto::KeyAction::FocusTray);
+        }
         crate::dock::focus_tray_strip(self.cx)
     }
 
