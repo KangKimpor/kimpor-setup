@@ -1,10 +1,10 @@
 <#
-Publishes dist\kimporfiles.exe as a new version in the public downloads repository. Every installed copy finds it there.
-Run build-bundle.ps1 first. -DryRun checks everything and writes the update list without publishing.
+Publishes dist\kimporfiles.exe as a new version in the project's public repository. Every installed copy finds it there.
+Push the commit and run build-bundle.ps1 first. -DryRun checks everything and writes the update list without publishing.
 #>
 param(
     [Parameter(Mandatory)][string]$Notes,
-    [string]$Repo = 'KangKimpor/kimpors-files-downloads',
+    [string]$Repo = 'KangKimpor/kimpor-setup',
     [switch]$DryRun
 )
 
@@ -36,8 +36,17 @@ $feed = [ordered]@{
 # (not Set-Content: the PowerShell that comes with Windows has no UTF-8 without a mark at the start)
 [IO.File]::WriteAllText($list, $feed)
 Get-Content -LiteralPath $list
-if ($DryRun) { return }
+
+# The version's tag names the commit it was built from, so GitHub has to have that commit.
+$head = git -C $PSScriptRoot rev-parse HEAD
+$onGitHub = gh api "repos/$Repo/commits/$head" --jq .sha
+$pushed = $LASTEXITCODE -eq 0 -and $onGitHub -eq $head
+if ($DryRun) {
+    if (-not $pushed) { Write-Warning 'This commit is not on GitHub yet. Push it before publishing.' }
+    return
+}
+if (-not $pushed) { throw 'This commit is not on GitHub yet. Push it first.' }
 
 # gh publishes the release only once both files are there.
-gh release create "v$version" $exe $list --repo $Repo --title "Kimpor's Files $version" --notes-file $Notes --latest
+gh release create "v$version" $exe $list --repo $Repo --title "Kimpor's Files $version" --notes-file $Notes --target $head --latest
 if ($LASTEXITCODE) { throw 'The release was not published.' }

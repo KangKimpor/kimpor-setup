@@ -30,19 +30,16 @@ pub(crate) enum Filter {
     New,
     /// The experimental ones: an experimental page's, or a row marked so.
     Experimental,
-    /// The ones that ask Windows for administrator rights ([`NEEDS_ADMIN`]).
-    Admin,
 }
 
 impl Filter {
-    pub(crate) const ALL: [Filter; 4] = [Filter::Changed, Filter::New, Filter::Experimental, Filter::Admin];
+    pub(crate) const ALL: [Filter; 3] = [Filter::Changed, Filter::New, Filter::Experimental];
 
     pub(crate) fn label(self) -> &'static str {
         match self {
             Filter::Changed => t!("Değiştirilenler"),
             Filter::New => t!("Yeni"),
             Filter::Experimental => t!("Deneysel"),
-            Filter::Admin => t!("Yönetici izni isteyenler"),
         }
     }
 
@@ -52,7 +49,6 @@ impl Filter {
             Filter::Changed => t!("Varsayılandan farklı ayarlar"),
             Filter::New => t!("Bu sürümde yeni"),
             Filter::Experimental => t!("Deneysel ayarlar"),
-            Filter::Admin => t!("Yönetici izni isteyen ayarlar"),
         }
     }
 
@@ -70,10 +66,6 @@ impl Filter {
         self != Filter::New || !crate::settings_overview::NEW_IN.is_empty()
     }
 }
-
-/// The titles (Turkish sources) of the settings that ask Windows for administrator rights (design 1.11 Permissions: the one switch
-/// for them, and USB force stop, which needs it).
-pub(crate) const NEEDS_ADMIN: &[&str] = &["Yönetici izni gereken özellikler", "USB sürücüyü zorla durdurma ya da yeniden bağlama kısayolu"];
 
 /// One row of the Changed view.
 #[derive(Debug, Clone, PartialEq)]
@@ -152,7 +144,7 @@ pub(crate) fn titled(filter: Filter, s: &Settings, page: Option<Sub>) -> Option<
     match filter {
         Filter::Changed => Some(changed_now(s).into_iter().filter(|c| page.is_none_or(|p| p == c.sub)).filter_map(|c| Some((c.sub, c.title?))).collect()),
         Filter::New => Some(crate::settings_overview::NEW_IN.iter().filter_map(|(f, _)| crate::settings_view::row_of_id(f)).filter_map(|(sub, t)| Some((sub, t?))).collect()),
-        Filter::Experimental | Filter::Admin => None,
+        Filter::Experimental => None,
     }
 }
 
@@ -162,11 +154,10 @@ pub(crate) fn keeps(filter: Filter, sub: Sub, title: &str, experimental: bool, t
     match filter {
         Filter::Changed | Filter::New => titled.is_some_and(|t| t.contains(&(sub, title.to_string()))),
         Filter::Experimental => experimental || title.contains(&format!("({})", t!("deneysel"))),
-        Filter::Admin => sub == Sub::Admin || NEEDS_ADMIN.iter().any(|x| crate::i18n::t(x) == title),
     }
 }
 
-/// The filter segmented control: "All" first, then Changed, [New if offered], Experimental, Needs admin.
+/// The filter segmented control: "All" first, then Changed, [New if offered], Experimental.
 pub(crate) fn chips(p: &Palette, active: Option<Filter>, page: Option<Sub>) -> AnyElement {
     let seg_bg = p.finder_segment();
     let hover_text = p.text;
@@ -376,8 +367,6 @@ mod tests {
         assert!(!keeps(Filter::Changed, Sub::DockGeneral, "x", false, Some(&set)));
         assert!(!keeps(Filter::New, Sub::DockAltTab, "y", false, Some(&set)));
         assert!(keeps(Filter::Experimental, Sub::Tabs, "any", true, None));
-        assert!(keeps(Filter::Admin, Sub::Admin, "any", false, None));
-        assert!(!keeps(Filter::Admin, Sub::Tabs, "any", false, None));
         // ("New" is offered only while the table holds something)
         assert_eq!(Filter::New.offered(), !crate::settings_overview::NEW_IN.is_empty());
     }

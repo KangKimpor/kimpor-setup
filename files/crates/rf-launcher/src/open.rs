@@ -108,7 +108,7 @@ fn explorer() -> PathBuf {
 /// (rf-app `installer::before_uninstall`); settings in %APPDATA% stay.
 ///
 /// ONLY WHAT IS OURS. The GitHub edition writes the same keys (and shares the dialog folder, the sign-in task's name, the add-ons'
-/// folder, the taskbar note and the administrator helper): a registration is taken away only when it names this launcher or the
+/// folder, the taskbar note): a registration is taken away only when it names this launcher or the
 /// package, and what both editions share is left alone while the GitHub edition is installed.
 fn undo_everything(local: &Path) {
     let me = std::env::current_exe().unwrap_or_default();
@@ -137,8 +137,6 @@ fn undo_everything(local: &Path) {
     // the add-ons: HyperDownload's browser and "Open with" entries go while its program is there, then the add-ons' folder and
     // their Start menu entries
     addons_away(local);
-    // the helper for the jobs that need administrator rights: Windows asks once more, as it did when it was set up
-    helper_away();
 }
 
 /// Whether `text` (a registry command, a task's definition, a sidecar file) names this launcher, the app execution alias or the
@@ -246,27 +244,6 @@ fn addons_away(local: &Path) {
         }
     }
     let _ = std::fs::remove_dir_all(&root);
-}
-
-fn helper_away() {
-    let Some(pf) = std::env::var_os("ProgramW6432").or_else(|| std::env::var_os("ProgramFiles")) else { return };
-    let helper = PathBuf::from(pf).join(r"rustyfiles-helper\rustyfiles-elevated.exe");
-    let Some(sid) = user_sid().filter(|_| helper.exists()) else { return };
-    use windows::Win32::UI::Shell::ShellExecuteW;
-    use windows::Win32::UI::WindowsAndMessaging::SW_HIDE;
-    use windows::core::{HSTRING, w};
-    let file = HSTRING::from(helper.as_os_str());
-    let params = HSTRING::from(format!("uninstall --user {sid}"));
-    // Windows' own prompt (UAC); a "no" leaves the helper, which starts only when rustyfiles asks for it
-    unsafe { ShellExecuteW(None, w!("runas"), &file, &params, None, SW_HIDE) };
-}
-
-/// The user's SID ("S-1-5-21-..."), as `whoami` prints it: the helper's task carries it in its name.
-fn user_sid() -> Option<String> {
-    let out = Command::new(windows_dir().join(r"System32\whoami.exe")).args(["/user", "/fo", "csv", "/nh"]).creation_flags(CREATE_NO_WINDOW).output().ok()?;
-    let text = String::from_utf8_lossy(&out.stdout);
-    let sid = text.trim().rsplit(',').next()?.trim().trim_matches('"').to_string();
-    sid.starts_with("S-1-").then_some(sid)
 }
 
 fn tell_the_user() {
