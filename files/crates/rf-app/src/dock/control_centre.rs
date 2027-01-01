@@ -317,6 +317,38 @@ pub fn ask_detail(detail: Detail, cx: &mut App) {
     cx.set_global(DetailAsk(Some((detail, Instant::now()))));
 }
 
+/// Exact height of the Windows 11 Quick Settings panel (plus separate floating Media card when present),
+/// computed strictly from the sections that are drawn — no guesswork padding.
+pub fn win11_qs_height(tile_count: usize, in_use: bool, media: bool, sound: bool, brightness: bool) -> f32 {
+    let mut parts = 0usize;
+    let mut inner_h = 20.0 + 16.0; // pt(20) + pb(16)
+    if in_use {
+        inner_h += cc_model::IN_USE_H;
+        parts += 1;
+    }
+    if tile_count > 0 {
+        let rows = tile_count.div_ceil(3);
+        // Each row: 48 dip tile + 5 dip gap + 14 dip label line = 67 dip; 12 dip gap between rows; scrolls past 240 dip.
+        let tiles_h = ((rows as f32) * 67.0 + (rows.saturating_sub(1) as f32) * 12.0).min(240.0);
+        inner_h += tiles_h;
+        parts += 1;
+    }
+    if brightness {
+        inner_h += 36.0;
+        parts += 1;
+    }
+    if sound {
+        inner_h += 36.0;
+        parts += 1;
+    }
+    if parts > 1 {
+        inner_h += ((parts - 1) as f32) * 14.0;
+    }
+    let footer_h = 48.0;
+    let media_h = if media { cc_model::MEDIA_H + super::skin::FLYOUT_GAP } else { 0.0 };
+    inner_h + footer_h + media_h
+}
+
 impl CcView {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         // the sound and the network change under the open panel (the keyboard's volume keys, a cable pulled): redraw
@@ -566,22 +598,11 @@ impl CcView {
     /// Give the host one destination, even when a snapshot arrives halfway through the motion.
     pub fn height(&self, cx: &App) -> f32 {
         let shown = self.shown_now(cx);
-        let base_h = self.unfold.host_height(&shown, super::grow_host::active_for(PanelId::CONTROL_CENTRE, cx), self.now_ms());
         if super::skin::win11() {
-            // B-FIX D: Windows 11 Quick Settings renders 3-col 96×48 tiles (+ label below = 70 dip/row) including
-            // all `quick_now` switches, direct sliders without card padding, a flush 48 dip bottom band, and a
-            // separate Media card floating 12 dip above the main panel.
             let tile_count = shown.tiles + self.quick_now(cx).len();
-            let tile_rows = tile_count.div_ceil(3);
-            let win11_tiles_h = if tile_rows == 0 { 0.0 } else { tile_rows as f32 * 70.0 + (tile_rows - 1) as f32 * 12.0 };
-            let tiles_h = win11_tiles_h.min(240.0);
-            let sliders_h = if shown.brightness > 0 { 36.0 + 12.0 } else { 0.0 } + if shown.sound { 36.0 + 12.0 } else { 0.0 };
-            let in_use_h = if shown.in_use { cc_model::IN_USE_H + 12.0 } else { 0.0 };
-            let media_h = if shown.media { cc_model::MEDIA_H + super::skin::FLYOUT_GAP } else { 0.0 };
-            let qs_h = (20.0 + in_use_h + tiles_h + 16.0 + sliders_h + 12.0 + 48.0).max(base_h * 0.85);
-            return qs_h + media_h;
+            return win11_qs_height(tile_count, shown.in_use, shown.media, shown.sound, shown.brightness > 0);
         }
-        base_h
+        self.unfold.host_height(&shown, super::grow_host::active_for(PanelId::CONTROL_CENTRE, cx), self.now_ms())
     }
 
     /// Tells the panel when what is shown wants another height.
@@ -2906,5 +2927,21 @@ mod tests {
         assert_eq!(mixer_slider_width(544.0), 424.0);
         assert_eq!(mixer_slider_width(656.0), 536.0);
         assert_eq!(mixer_slider_width(120.0), MIXER_MIN_SLIDER_W);
+    }
+
+    #[test]
+    fn win11_qs_height_comes_strictly_from_drawn_parts() {
+        let minimal = super::win11_qs_height(0, false, false, false, false);
+        assert_eq!(minimal, 20.0 + 16.0 + 48.0, "empty panel: padding + 48 dip footer only");
+
+        let no_battery_no_bright_no_media = super::win11_qs_height(2, false, false, true, false);
+        assert_eq!(no_battery_no_bright_no_media, 20.0 + 16.0 + 67.0 + 14.0 + 36.0 + 48.0);
+
+        let with_media = super::win11_qs_height(2, false, true, true, false);
+        assert_eq!(with_media, no_battery_no_bright_no_media + cc_model::MEDIA_H + super::super::skin::FLYOUT_GAP);
+
+        let many_switches = super::win11_qs_height(15, false, false, true, true);
+        // 5 rows would be 383 dip, capped at 240 dip scrollable tile area.
+        assert_eq!(many_switches, 20.0 + 16.0 + 240.0 + 14.0 + 36.0 + 14.0 + 36.0 + 48.0);
     }
 }
