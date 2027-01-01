@@ -9612,7 +9612,7 @@ impl Workspace {
                 .when(windows_theme, |d| {
                     let d = d.h(px(43.)).pt(px(4.)).justify_center().text_size(px(12.));
                     match id {
-                        "cb-new" => d.w(px(96.)).gap_1p5().font_weight(FontWeight::MEDIUM),
+                        "cb-new" => d.w(px(88.)).gap_1p5().font_weight(FontWeight::MEDIUM),
                         "cb-sort" => d.w(px(84.)).pr(px(4.)).gap_1p5(),
                         "cb-view" => d.w(px(90.)).pr(px(4.)).gap_1p5(),
                         "cb-more" => d.w(px(44.)).pr(px(4.)),
@@ -9639,7 +9639,7 @@ impl Workspace {
                 })
                 .child(canvas(move |b, _, _| reported.set(b), |_, _, _, _| ()).absolute().top_0().left_0().size_full())
         };
-        let sep = || div().w(px(1.)).h(px(20.)).when(windows_theme, |d| d.mx(px(5.))).when(!windows_theme, |d| d.mx_1()).bg(p.divider);
+        let sep = || div().w(px(1.)).h(px(20.)).when(windows_theme, |d| d.mx(px(3.5))).when(!windows_theme, |d| d.mx_1()).bg(p.divider);
         // which buttons the user wants (Settings > Appearance > Toolbar buttons)
         let (hidden, extras, commands) = {
             let st = cx.global::<crate::settings::Settings>();
@@ -12379,7 +12379,7 @@ impl Workspace {
             .h(if finder_footer { finder::FOOTER_ROW } else if explorer_status { theme::explorer_status_bar_h() } else { px(28.) })
             .when(explorer_status, |d| d.bg(p.bar_bg))
             .flex_shrink_0()
-            .when(explorer_status, |d| d.pl(px(21.)).pr(px(4.))).when(!explorer_status, |d| d.px(if finder_footer { px(20.) } else { px(12.) }))
+            .when(explorer_status, |d| d.pl(px(13.8)).pr(px(4.))).when(!explorer_status, |d| d.px(if finder_footer { px(20.) } else { px(12.) }))
             .items_center()
             .justify_between()
             .when(!explorer_status, |d| d.border_t_1().border_color(if finder_footer { p.finder_edge() } else { p.divider }))

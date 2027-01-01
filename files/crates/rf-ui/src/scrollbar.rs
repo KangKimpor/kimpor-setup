@@ -215,7 +215,7 @@ impl Element for Scrollbar {
         })?;
         let bounds = self.handle.bounds();
         let track = self.track(bounds, layout);
-        let inset = if self.classic.is_some() { scroll::CLASSIC_INSET } else if self.explorer_thin { px(16.) } else { scroll::INSET };
+        let inset = if self.classic.is_some() { scroll::CLASSIC_INSET } else { scroll::INSET };
         let Some(thumb) = Thumb::new(track, self.axis, bounds.size.along(self.axis), extent, offset, inset) else {
             // A resize can remove the track before the pointer is released.
             state.release(&self.handle);
@@ -388,6 +388,8 @@ impl State {
             let mut bounds = thumb.bounds(hit.bounds, width, bar.classic.is_some());
             if bar.explorer_thin && thumb.axis == Axis::Vertical {
                 bounds.origin.x = hit.bounds.right() - right_inset - width;
+                bounds.origin.y += px(14.);
+                bounds.size.height = (bounds.size.height - px(14.)).max(px(12.));
             }
             let ink = if let Some(colors) = bar.classic {
                 let mut ink = colors.thumb;

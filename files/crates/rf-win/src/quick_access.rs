@@ -81,6 +81,18 @@ fn is_home_pinned(item: &IShellItem, key: &PROPERTYKEY) -> bool {
     }
 }
 
+fn is_namespace_folder(item: &IShellItem, sfgao_key: Option<&PROPERTYKEY>) -> bool {
+    use windows::Win32::System::SystemServices::SFGAO_FOLDER;
+    if let Some(key) = sfgao_key {
+        if let Ok(item2) = item.cast::<IShellItem2>() {
+            if let Ok(flags) = unsafe { item2.GetUInt32(key) } {
+                return (flags & SFGAO_FOLDER.0) != 0;
+            }
+        }
+    }
+    true
+}
+
 fn folder_path(item: &IShellItem) -> Option<PathBuf> {
     unsafe {
         let raw = item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
@@ -97,6 +109,8 @@ fn folder_path(item: &IShellItem) -> Option<PathBuf> {
 fn read_pins() -> windows::core::Result<Vec<QuickAccessPin>> {
     let mut pinned_key = PROPERTYKEY::default();
     unsafe { PSGetPropertyKeyFromName(w!("System.Home.IsPinned"), &mut pinned_key)? };
+    let mut sfgao_key = PROPERTYKEY::default();
+    let sfgao_key = unsafe { PSGetPropertyKeyFromName(w!("System.SFGAOFlags"), &mut sfgao_key) }.ok().map(|_| sfgao_key);
     let root: IShellItem = unsafe {
         SHCreateItemFromParsingName(w!("shell:::{679f85cb-0220-4080-b29b-5540cc05aab6}"), None)
             .or_else(|_| SHCreateItemFromParsingName(w!("::{679f85cb-0220-4080-b29b-5540cc05aab6}"), None))?
@@ -114,8 +128,10 @@ fn read_pins() -> windows::core::Result<Vec<QuickAccessPin>> {
             }
             if is_recycle_bin(&item) {
                 pins.push(QuickAccessPin::RecycleBin);
-            } else if let Some(path) = folder_path(&item) {
-                pins.push(QuickAccessPin::Folder(path));
+            } else if is_namespace_folder(&item, sfgao_key.as_ref()) {
+                if let Some(path) = folder_path(&item) {
+                    pins.push(QuickAccessPin::Folder(path));
+                }
             }
         }
         if end {
