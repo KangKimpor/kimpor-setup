@@ -14,7 +14,7 @@
 use std::cell::RefCell;
 use std::collections::HashSet;
 
-use super::model::{Source, StartupEntry};
+use super::model::{Source, SourceKind, StartupEntry};
 use super::plan::{DeleteWhen, Plan, SkipReason, Step, clean};
 
 /// What the launcher is asked to start.
@@ -245,7 +245,8 @@ pub fn run_session(
                     report.stopped_early = true;
                     break;
                 }
-                let stop = || pacer.stop_requested();
+                let pacer_ref = RefCell::new(&mut *pacer);
+                let stop = || pacer_ref.borrow_mut().stop_requested();
                 let outcome = match launcher.launch(&LaunchRequest { entry: &recovered, wait_exit_ms: None, stop: &stop }) {
                     Ok(LaunchOutcome::Started) => Outcome::Launched,
                     Ok(LaunchOutcome::Exited(c)) => Outcome::LaunchedAndEnded(c),
