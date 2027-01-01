@@ -429,6 +429,23 @@ pub fn sync_process(s: &Settings) {
     }
 }
 
+/// [`sync_process`], and then waits until the dock is there, or gone. False when it is not within `limit`.
+pub fn sync_and_wait(s: &Settings, limit: Duration) -> bool {
+    sync_process(s);
+    // (nothing was started or stopped here: another process owns the dock, or none may run)
+    if crate::background::side_process() || disabled_by_environment() || shell_session_owns_the_dock() {
+        return true;
+    }
+    let deadline = Instant::now() + limit;
+    while is_running() != s.dock_enabled {
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    true
+}
+
 /// Tells the dock to stop, and says it again for up to two seconds while the dock still answers and the word did not get through
 /// (issue 18: a `stop` sent right after the `ping` that found the dock was dropped by a busy pipe, and nothing said it twice).
 /// True when the word was written to the dock's pipe.
@@ -508,11 +525,6 @@ pub fn start_early(s: &Settings) -> bool {
     }
 }
 
-/// Whether the Winlogon Shell value names this installation's guard (rustyfiles as the Windows shell).
-fn shell_switch_on() -> bool {
-    std::env::current_exe().ok().and_then(|e| rf_win::shell_switch::guard_next_to(&e)).is_some_and(|g| rf_win::shell_switch::is_on(&g))
-}
-
 /// Whether the shell host started by rustyfiles' guard owns the dock in this session, so that the sign-in start must not start one
 /// too: the shell switch is on and Explorer is not the shell (at sign-in no shell window exists yet, which counts as "not Explorer").
 /// Pure.
@@ -535,7 +547,7 @@ pub fn shell_session_owns_the_dock() -> bool {
     if rf_win::shellhost::mode::detect() != rf_win::shellhost::ShellMode::Shell {
         return false;
     }
-    let switch_on = shell_switch_on();
+    let switch_on = rf_win::shell_switch::is_on();
     shell_session(switch_on, true, switch_on || rf_win::shell_switch::guard_running())
 }
 

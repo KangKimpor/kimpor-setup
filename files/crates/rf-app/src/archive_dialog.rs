@@ -507,7 +507,7 @@ impl Render for Form {
             if wrong(field).is_some() {
                 p.danger
             } else if i.read(cx).focus_handle(cx).is_focused(window) {
-                p.accent
+                p.ring()
             } else {
                 p.border
             }

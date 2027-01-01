@@ -193,7 +193,7 @@ impl Palette {
             hover: hexa(0x000000, 0.045),
             pressed: hexa(0x000000, 0.085),
             selection: hexa(accent, 0.15),
-            selection_border: hexa(accent, 0.45),
+            selection_border: hexa(0x000000, 0.10),
             tab_active: hexa(0xFFFFFF, 0.88),
             danger: hex(0xCC2B21),
             liquid: false,
@@ -262,7 +262,7 @@ impl Palette {
             hover: hexa(0xFFFFFF, 0.07),
             pressed: hexa(0xFFFFFF, 0.12),
             selection: hexa(accent, 0.24),
-            selection_border: hexa(accent, 0.55),
+            selection_border: hexa(0xFFFFFF, 0.14),
             tab_active: hexa(0xFFFFFF, 0.12),
             danger: hex(0xFF6961),
             liquid: false,
@@ -335,7 +335,6 @@ impl Palette {
                 let col = if p.dark { a.light2() } else { a.dark1() };
                 p.accent = hex(col);
                 p.accent_text = if p.dark { hexa(0x000000, 0.90) } else { hex(0xFFFFFF) };
-                p.selection_border = hexa(col, 0.55);
                 p.selection = if p.dark { hexa(0xFFFFFF, 0.085) } else { hexa(0x000000, 0.06) };
             }
             // Classic sharp black text only when solid Explorer mode asks for it.
@@ -699,10 +698,15 @@ impl Palette {
         }
     }
 
+    /// The edge of what is chosen, has the keyboard, or takes a drop. Never the accent: no blue outlines anywhere in this program.
+    pub fn ring(&self) -> Hsla {
+        Hsla { a: 0.5, ..self.text }
+    }
+
     pub(crate) fn toggle_colors(&self, idle: Hsla) -> rf_ui::toggle::Colors {
         rf_ui::toggle::Colors {
             idle, disabled: self.text_tertiary, accent: self.accent, selection: self.selection,
-            selection_border: self.selection_border, hover: self.hover, pressed: self.pressed,
+            hover: self.hover, pressed: self.pressed,
         }
     }
 

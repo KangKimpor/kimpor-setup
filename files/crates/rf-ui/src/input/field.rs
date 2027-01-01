@@ -93,7 +93,7 @@ impl RenderOnce for Input {
         let mut frame = frame(&state, self.menu, cx)
             .gap(space::BADGE_X).px(input::FIELD_X).py(input::FIELD_Y).h(input::FIELD_HEIGHT)
             .when(self.frame, |d| d.rounded(radius::SMALL).bg(theme.card).border(BORDER)
-                .border_color(if focused { theme.accent } else { theme.border })
+                .border_color(if focused { theme.ring() } else { theme.border })
                 .when(!focused, |d| d.hover(|d| d.border_color(theme.text_secondary))))
             .children(self.prefix)
             .child(state.clone());

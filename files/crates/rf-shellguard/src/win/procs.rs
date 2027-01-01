@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT};
 use windows::Win32::System::Threading::{
-    CreateEventW, INFINITE, OpenProcess, PROCESS_NAME_FORMAT, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE, QueryFullProcessImageNameW, TerminateProcess,
+    CreateEventW, INFINITE, ResetEvent, OpenProcess, PROCESS_NAME_FORMAT, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE, QueryFullProcessImageNameW, TerminateProcess,
     WaitForMultipleObjects, WaitForSingleObject,
 };
 use windows::Win32::UI::WindowsAndMessaging::{EnumWindows, GetShellWindow, GetWindowThreadProcessId, IsHungAppWindow, IsWindowVisible, SW_HIDE, ShowWindowAsync};
@@ -27,6 +27,10 @@ pub struct RealProcesses {
     child: Option<Child>,
     ready: Option<isize>,
     ready_seen: bool,
+    /// The host sets this event every few seconds while its interface thread and its tray thread both run (`-alive`): a window that is
+    /// hidden or a thread without one is not seen by [`hung_cb`]. Nothing is concluded from it before the host has set it once.
+    alive: Option<isize>,
+    alive_known: bool,
     /// `--test-shell --test-explorer <exe>`: this program stands in for Explorer, and "Explorer is up" means it is running.
     explorer_stand_in: Option<PathBuf>,
     /// The explorer.exe (or stand-in) this process started. Kept so that a second `start_explorer` does not start another
@@ -42,7 +46,7 @@ pub struct RealProcesses {
 
 impl RealProcesses {
     pub fn new(explorer_stand_in: Option<PathBuf>) -> RealProcesses {
-        RealProcesses { child: None, ready: None, ready_seen: false, explorer_stand_in, explorer_child: None, explorer_starts: 0, adopted: None, no_window: false }
+        RealProcesses { child: None, ready: None, ready_seen: false, alive: None, alive_known: false, explorer_stand_in, explorer_child: None, explorer_starts: 0, adopted: None, no_window: false }
     }
 
     /// How many times `start_explorer` really started a program (for tests).
@@ -57,7 +61,7 @@ impl RealProcesses {
     }
 
     fn close_ready(&mut self) {
-        if let Some(h) = self.ready.take() {
+        for h in self.ready.take().into_iter().chain(self.alive.take()) {
             // SAFETY: created in `spawn_host`, closed once.
             unsafe {
                 let _ = CloseHandle(HANDLE(h as *mut _));
@@ -93,6 +97,45 @@ fn image_name(pid: u32) -> Option<String> {
         let _ = CloseHandle(h);
         path?.file_name().map(|n| n.to_string_lossy().into_owned())
     }
+}
+
+fn is_program(exe: &Path) -> bool {
+    use std::io::Read;
+    let mut magic = [0u8; 2];
+    std::fs::File::open(exe).and_then(|mut f| f.read_exact(&mut magic)).is_ok() && &magic == b"MZ"
+}
+
+/// Runs `host --shell-check`, which ends at once with 0 in a Files that can be the shell.
+fn host_answers(host: &Path) -> Result<(), String> {
+    let mut child = Command::new(host).arg("--shell-check").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().map_err(|e| format!("Files does not start: {e}"))?;
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        match child.try_wait() {
+            Ok(Some(s)) if s.success() => return Ok(()),
+            Ok(Some(s)) => return Err(format!("Files ended with {s}")),
+            _ if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(50)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err("Files did not answer in time".into());
+            }
+        }
+    }
+}
+
+/// `--check`, asked before the Shell value is written: everything a sign-in with this guard needs, tried for real.
+pub fn check(dir: &Path, host: &Path) -> Result<(), String> {
+    let probe = dir.join(format!("shell-check-{}.tmp", std::process::id()));
+    let written = std::fs::create_dir_all(dir).and_then(|()| std::fs::write(&probe, b"ok"));
+    let _ = std::fs::remove_file(&probe);
+    written.map_err(|e| format!("the settings folder cannot be written: {e}"))?;
+    if !host.is_absolute() || !is_program(host) {
+        return Err(format!("{} is not there", host.display()));
+    }
+    if !explorer_path().is_file() {
+        return Err("explorer.exe is not there to come back to".into());
+    }
+    host_answers(host)
 }
 
 /// Do two paths name the same file? Case does not matter on Windows; a path that cannot be resolved (the file moved)
@@ -341,6 +384,10 @@ impl Processes for RealProcesses {
         // SAFETY: `name` is NUL-terminated. Manual reset, not signalled; the host opens it by name from the environment.
         let ev = unsafe { CreateEventW(None, true, false, PCWSTR(name.as_ptr())) }.map_err(|e| format!("the ready event: {e}"))?;
         self.ready = Some(ev.0 as isize);
+        self.alive_known = false;
+        let name = wide(&format!("{}-alive", launch.ready_event));
+        // SAFETY: as above. Without it only the host's windows are looked at.
+        self.alive = unsafe { CreateEventW(None, true, false, PCWSTR(name.as_ptr())) }.ok().map(|h| h.0 as isize);
         let mut cmd = Command::new(&launch.exe);
         cmd.args(&launch.args).env("RUSTYFILES_SHELL_READY_EVENT", &launch.ready_event).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
         if self.no_window {
@@ -423,6 +470,15 @@ impl Processes for RealProcesses {
 
     fn host_hung(&mut self) -> bool {
         let Some(c) = &self.child else { return false };
+        if let Some(h) = self.alive {
+            let h = HANDLE(h as *mut _);
+            // SAFETY: the event made in `spawn_host`, open until `close_ready`.
+            let (said, _) = unsafe { (WaitForSingleObject(h, 0) == WAIT_OBJECT_0, ResetEvent(h)) };
+            self.alive_known |= said;
+            if self.alive_known && !said {
+                return true;
+            }
+        }
         let mut s = HungSearch { pid: c.id(), hung: false };
         // SAFETY: `s` outlives the call; the callback only reads and writes it.
         unsafe {
@@ -451,12 +507,10 @@ impl Processes for RealProcesses {
         self.explorer_stand_in.is_none() && explorer_owns_shell_window()
     }
 
-    /// The host binary is a file that starts like a program. It is not run: the host has no `--check` yet, and
-    /// asking an unknown program to start "to see if it works" could open a window.
+    /// The host binary is a file that starts like a program. It is not run here: a version of Files from before [`host_answers`] would
+    /// open a window.
     fn host_self_test(&mut self, launch: &HostLaunch) -> bool {
-        use std::io::Read;
-        let mut magic = [0u8; 2];
-        std::fs::File::open(&launch.exe).and_then(|mut f| f.read_exact(&mut magic)).is_ok() && &magic == b"MZ"
+        is_program(&launch.exe)
     }
 
     fn start_explorer(&mut self) -> Result<(), String> {
@@ -472,7 +526,7 @@ impl Processes for RealProcesses {
         // the Store apps' host the guard started at sign-in holds the shell window, and Explorer would not take the desktop over
         // (issue 812); not for a stand-in, whose runs know nothing of it
         if self.explorer_stand_in.is_none() && end_shell_app_runtime() {
-            eprintln!("rustyfiles-shellguard: ended ShellAppRuntime, which held the shell window, so Explorer can take the desktop");
+            eprintln!("kimpors-shellguard: ended ShellAppRuntime, which held the shell window, so Explorer can take the desktop");
         }
         let mut cmd = Command::new(&path);
         cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());

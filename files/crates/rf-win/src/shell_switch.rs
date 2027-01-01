@@ -1,18 +1,16 @@
-//! Settings › Advanced › "rustyfiles as the Windows shell" (experimental): the per-user Winlogon `Shell` value, which Windows reads at
-//! sign-in instead of starting Explorer. It names `rustyfiles-shellguard.exe`, the watchdog that starts rustyfiles' shell and gives the
-//! user Explorer back when it cannot (a crash loop, Safe Mode, Shift held at sign-in: see rf-shellguard's `machine`).
+//! Settings › General › "Replace Windows Explorer": the per-user Winlogon `Shell` value, which Windows reads at sign-in instead of
+//! starting Explorer. It names our guard, the watchdog that starts Files as the shell and gives the user Explorer back when it cannot (a
+//! crash loop, Safe Mode, the host missing: see rf-shellguard's `machine`).
 //!
-//! Only `HKCU\Software\Microsoft\Windows NT\CurrentVersion\Winlogon\Shell` is written or deleted: one value of the user's own, no
-//! administrator rights, nothing machine-wide. It takes effect at the next sign-in; switching it off and signing out again brings
-//! Explorer back. A running Explorer is never closed from here (on this PC, closing Explorer could hang its process: notes of
-//! 2026-11-12).
+//! Only that one value of the user's own is written: no administrator rights, nothing machine-wide. It takes effect at the next sign-in;
+//! switching it off and signing out again brings Explorer back. A running Explorer is never closed from here. A test copy works on a key of
+//! its own (`rf_shellguard::winro::winlogon_key`).
 
 use std::path::{Path, PathBuf};
 
-const WINLOGON: &str = r"Software\Microsoft\Windows NT\CurrentVersion\Winlogon";
-
-/// The guard's file name, next to rustyfiles.exe in an installed copy.
-pub const GUARD_FILE: &str = "rustyfiles-shellguard.exe";
+use rf_shellguard::statefile::{self, ShellStateFile};
+use rf_shellguard::winro::winlogon_key;
+pub use rf_shellguard::{GUARD_FILE, is_ours};
 
 /// Path to Windows' `ShellAppRuntime.exe` (present on Windows 11 22H2+; absent on Windows 10),
 /// matching `rf-shellguard`'s lookup.
@@ -27,49 +25,74 @@ pub fn has_shell_app_runtime() -> bool {
     shell_app_runtime_path_in(std::env::var_os("SystemRoot").as_deref()).is_file()
 }
 
-/// The guard next to `exe` (rustyfiles.exe), when there is one: a build without it (a development build) cannot offer the switch.
-pub fn guard_next_to(exe: &Path) -> Option<PathBuf> {
-    Some(exe.parent()?.join(GUARD_FILE)).filter(|g| g.is_file())
-}
-
 /// The value written for `guard`: its path in quotes (a path with spaces is one program to Winlogon then).
 pub fn value_for(guard: &Path) -> String {
     format!("\"{}\"", guard.display())
 }
 
-/// Whether `value` (the `Shell` value as read) names `guard`, quoted or not, in any letter case.
-pub fn names_guard(value: &str, guard: &Path) -> bool {
-    let v = value.trim().trim_matches('"');
-    v.eq_ignore_ascii_case(&guard.display().to_string())
-}
-
 /// The user's `Shell` value now, when there is one.
 pub fn current() -> Option<String> {
-    windows_registry::CURRENT_USER.open(WINLOGON).ok()?.get_string("Shell").ok().filter(|v| !v.trim().is_empty())
+    windows_registry::CURRENT_USER.open(winlogon_key()).ok()?.get_string("Shell").ok().filter(|v| !v.trim().is_empty())
 }
 
-/// Whether the switch is on: the user's `Shell` value names this guard.
-pub fn is_on(guard: &Path) -> bool {
-    current().is_some_and(|v| names_guard(&v, guard))
+/// Whether the switch is on: the user's `Shell` value names a guard of ours.
+pub fn is_on() -> bool {
+    current().is_some_and(|v| is_ours(&v))
 }
 
-/// Turns it on (from the next sign-in) or off (Explorer at the next sign-in). Off deletes the value only when it names a guard of
-/// ours: a shell the user set up some other way is left alone.
-pub fn set(guard: &Path, on: bool) -> windows::core::Result<()> {
-    let key = windows_registry::CURRENT_USER.create(WINLOGON)?;
-    if on {
-        key.set_string("Shell", value_for(guard))
-    } else {
-        match key.get_string("Shell") {
-            Ok(v) if v.to_ascii_lowercase().contains(&GUARD_FILE.to_ascii_lowercase()) => key.remove_value("Shell"),
-            _ => Ok(()),
-        }
+/// The guard's own word that a sign-in with it would work (its `--check`), tried before the value is written.
+fn check(guard: &Path, state_dir: &Path) -> Result<(), String> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let out = std::process::Command::new(guard)
+        .arg("--check")
+        .arg("--state-dir")
+        .arg(state_dir)
+        .stdin(std::process::Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .map_err(|e| format!("{}: {e}", guard.display()))?;
+    if out.status.success() { Ok(()) } else { Err(String::from_utf8_lossy(&out.stdout).trim().to_string()) }
+}
+
+/// Turns it on from the next sign-in: `guard` will start `host` (this Files program). The value is written last, when the guard said that
+/// it can do its work, and the one that was there before is kept for the way back. Blocking; an error leaves everything as it was.
+pub fn turn_on(guard: &Path, host: &Path, state_dir: &Path) -> Result<(), String> {
+    let path = statefile::path_in(state_dir);
+    let before = current();
+    let mut state = ShellStateFile::load(&path);
+    state.set_host_exe(&host.display().to_string());
+    if !before.as_deref().is_some_and(is_ours) {
+        state.set_previous_shell(before.as_deref());
     }
+    state.forget_fallback();
+    state.save(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    check(guard, state_dir)?;
+    let value = value_for(guard);
+    windows_registry::CURRENT_USER.create(winlogon_key()).and_then(|k| k.set_string("Shell", &value)).map_err(|e| e.to_string())?;
+    if current().as_deref() == Some(value.as_str()) { Ok(()) } else { Err("Windows did not keep the setting".into()) }
 }
 
-/// Whether a `Shell` value (as read) is one of ours: it names the guard, wherever that copy was installed. Pure.
-pub fn is_ours(value: &str) -> bool {
-    value.to_ascii_lowercase().contains(&GUARD_FILE.to_ascii_lowercase())
+/// Turns it off: Explorer, or whatever was the shell before ours, at the next sign-in. A value that is not ours is left alone.
+pub fn turn_off(state_dir: &Path) -> Result<(), String> {
+    use rf_shellguard::sys::Registry as _;
+    let state = ShellStateFile::peek(&statefile::path_in(state_dir));
+    rf_shellguard::win::registry::RealRegistry.take_shell_value_back(state.previous_shell()).map(|_| ())
+}
+
+/// Why the shell went back to Explorer since this was last asked, for a notice; `None` too for the ways back the user chose.
+pub fn take_failure(state_dir: &Path) -> Option<&'static str> {
+    use rf_shellguard::machine::Reason;
+    let path = statefile::path_in(state_dir);
+    let mut state = ShellStateFile::peek(&path);
+    let reason = state.take_untold_fallback()?;
+    state.save(&path).ok()?;
+    matches!(reason, Reason::CrashLoop | Reason::SelfTestFailed).then(|| reason.as_str())
+}
+
+/// The program the guard starts at sign-in, as it stands in its state.
+pub fn host(state_dir: &Path) -> Option<PathBuf> {
+    ShellStateFile::peek(&statefile::path_in(state_dir)).host_exe().map(PathBuf::from)
 }
 
 /// Whether Explorer is this session's shell right now: the shell's window is a visible window of an explorer.exe process.
@@ -95,9 +118,9 @@ pub fn explorer_is_shell() -> bool {
 }
 
 /// The event a guard watching this session's shell keeps open for its whole life (its escape chord's, see rf-shellguard's `main`).
-pub const GUARD_EVENT: &str = "Local\\rustyfiles-shellguard-escape";
+pub const GUARD_EVENT: &str = "Local\\kimpors-shellguard-escape";
 
-/// Whether a guard may be watching this session's shell: its event can be opened, or any `rustyfiles-shellguard.exe` runs in this
+/// Whether a guard may be watching this session's shell: its event can be opened, or any `kimpors-shellguard.exe` runs in this
 /// session. The process counts too because a guard Winlogon has just started makes its event only after it has started the app in
 /// the background (the sign-in of 2026-12-11: that app saw no event, started a second guard, the two shell hosts met, and the first
 /// guard fell back to Explorer with the Shell value deleted). After an update none runs at all: Velopack ends them all.
@@ -170,18 +193,18 @@ pub fn start_guard(guard: &Path) -> std::io::Result<()> {
 
 /// At uninstall: Windows gets Explorer back. Returns whether the switch was on.
 ///
-/// WHY (issue 1086: "Uninstall leaves HKCU\...\Winlogon\Shell pointing to deleted rustyfiles-shellguard.exe"). The uninstall took
+/// WHY (issue 1086: "Uninstall leaves HKCU\...\Winlogon\Shell pointing to deleted kimpors-shellguard.exe"). The uninstall took
 /// every other change in Windows back but not this one, so the next sign-in tried to start a file that was gone and the user had
 /// no desktop and no taskbar until the value was deleted by hand. The value goes first, which is what the next sign-in reads. And
 /// when rustyfiles is the shell of THIS session, Explorer is started so that the session is not left with no shell either: with
 /// the value gone and no shell running, a started explorer.exe becomes the shell. When Explorer is the shell already (the switch
 /// was only set for the next sign-in) nothing is started: a second explorer.exe would just open a folder window.
 /// NOT tried on a session whose shell is rustyfiles (the real shell is never switched on this PC).
-pub fn undo_for_uninstall() -> bool {
-    if !current().is_some_and(|v| is_ours(&v)) {
+pub fn undo_for_uninstall(state_dir: &Path) -> bool {
+    if !is_on() {
         return false;
     }
-    if let Err(e) = set(Path::new(""), false) {
+    if let Err(e) = turn_off(state_dir) {
         log::warn!("uninstall: the Winlogon Shell value could not be removed: {e}");
     }
     if !explorer_is_shell() {
@@ -199,8 +222,8 @@ mod tests {
 
     #[test]
     fn a_shell_value_is_ours_when_it_names_the_guard_wherever_it_was_installed() {
-        assert!(is_ours(r#""C:\Users\Me\AppData\Local\rustyfiles\current\rustyfiles-shellguard.exe""#));
-        assert!(is_ours(r"D:\Apps\RUSTYFILES-SHELLGUARD.EXE"));
+        assert!(is_ours(r#""C:\Users\Me\AppData\Local\rustyfiles\current\kimpors-shellguard.exe""#));
+        assert!(is_ours(r"D:\Apps\KIMPORS-SHELLGUARD.EXE"));
         assert!(!is_ours("explorer.exe"));
         assert!(!is_ours(r"C:\Program Files\OtherShell\shell.exe"));
     }
@@ -214,11 +237,9 @@ mod tests {
 
     #[test]
     fn the_value_is_the_guard_in_quotes_and_is_recognised_either_way() {
-        let g = Path::new(r"C:\Users\Me\AppData\Local\rustyfiles\current\rustyfiles-shellguard.exe");
-        assert_eq!(value_for(g), r#""C:\Users\Me\AppData\Local\rustyfiles\current\rustyfiles-shellguard.exe""#);
-        assert!(names_guard(&value_for(g), g));
-        assert!(names_guard(r"c:\users\me\appdata\local\rustyfiles\current\RUSTYFILES-SHELLGUARD.EXE", g));
-        assert!(!names_guard("explorer.exe", g));
+        let g = Path::new(r"C:\Users\Me\AppData\Local\rustyfiles\current\kimpors-shellguard.exe");
+        assert_eq!(value_for(g), r#""C:\Users\Me\AppData\Local\rustyfiles\current\kimpors-shellguard.exe""#);
+        assert!(is_ours(&value_for(g)) && is_ours(r"c:\users\me\KIMPORS-SHELLGUARD.EXE"));
     }
 
     #[test]

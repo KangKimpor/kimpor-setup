@@ -188,7 +188,10 @@ mod quick_jump;
 mod quick_search;
 mod quicklook;
 mod glass_preset;
-mod run_mode;
+#[cfg(windows)]
+mod bundled;
+#[cfg(windows)]
+mod shell_guard;
 #[cfg(windows)]
 mod seer;
 mod run_names;
@@ -1978,14 +1981,10 @@ pub(crate) fn activate_main_services(cx: &mut App) {
     if std::env::var_os("RUSTYFILES_CONFIG_DIR").is_none() || std::env::var_os("RUSTYFILES_STATE_API").is_some() {
         state_api::apply(s.state_api, cx);
     }
-    // Upstream's dock and desktop cover are disabled in Kimpor's Files: Kimpor's Dock owns the shell.
-    if false {
-        dock::control::start_if_wanted(&s);
-    }
     #[cfg(all(windows, kimpor_dock_embedded))]
-    if s.kimpor_dock_enabled {
-        kimpor_dock::set_enabled(true);
-    }
+    kimpor_dock::start_if_wanted(cx);
+    #[cfg(windows)]
+    shell_guard::at_start(cx);
     // Enable Open / Save dialogs by default once the user has made Files the default file manager,
     // without touching another program's COM registration or overriding a manual opt-out.
     #[cfg(windows)]
@@ -2706,8 +2705,10 @@ pub fn main() {
     // Not for a test copy that runs beside the real app.
     if std::env::args().nth(1).as_deref() == Some(background::START_ARG) && std::env::var_os("RUSTYFILES_MULTI_INSTANCE").is_none() {
         let age = rf_win::process_age_ms();
-        // Upstream's dock and desktop cover are disabled in Kimpor's Files: Kimpor's Dock owns the shell.
-        let started = if false { dock::control::start_early(&settings::Settings::load()) } else { false };
+        // (the Windows 11 look only: Kimpor's Dock has a start of its own at sign-in)
+        let mut s = settings::Settings::load();
+        s.follow_dock_look();
+        let started = dock::control::start_early(&s);
         let after_explorer = rf_win::explorer_age_ms().map(|e| e.saturating_sub(rf_win::process_age_ms()));
         log::info!(
             target: "rustyfiles::start",
@@ -2721,7 +2722,7 @@ pub fn main() {
     // rustyfiles is this session's shell but its guard is gone (an update ends it): started again first (see `shell::lost_guard`).
     // Only a start the user means (Velopack starts the app with no argument): never the background start, which a guard (or
     // Explorer) makes, and never a test copy.
-    if std::env::var_os("RUSTYFILES_CONFIG_DIR").is_none() && std::env::var_os("RUSTYFILES_MULTI_INSTANCE").is_none() && shell::lost_guard::looks_at_start(std::env::args().nth(1).as_deref()) {
+    if !is_test_profile() && std::env::var_os("RUSTYFILES_MULTI_INSTANCE").is_none() && shell::lost_guard::looks_at_start(std::env::args().nth(1).as_deref()) {
         std::thread::spawn(shell::lost_guard::restart_if_lost);
     }
 

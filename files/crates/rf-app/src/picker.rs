@@ -2041,7 +2041,7 @@ pub(crate) fn finder_footer(
         .rounded(px(8.))
         .bg(p.finder_track())
         .border_1()
-        .border_color(if focused { p.accent } else { transparent_black() })
+        .border_color(if focused { p.ring() } else { transparent_black() })
         .key_context(crate::actions::PICK_NAME_CTX)
         .child(div().flex_1().min_w_0().child(
             match prefix {

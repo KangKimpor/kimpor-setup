@@ -26,7 +26,6 @@ pub fn make_facts(
     file: &ShellStateFile,
     build: Option<String>,
     safe_mode: bool,
-    shift_held: bool,
     panic: bool,
     panic_delegated: bool,
     another_guard: bool,
@@ -36,7 +35,6 @@ pub fn make_facts(
     Facts {
         safe_mode,
         explorer_is_shell,
-        shift_held,
         panic,
         panic_delegated,
         another_guard,
@@ -58,10 +56,10 @@ pub fn gather_facts(sys: &mut Sys, cfg: &RunConfig, file: &ShellStateFile) -> Fa
     // --panic never yields to another guard (if the running guard is hung, --panic must fall back itself).
     let another_guard = !cfg.panic && !sys.session.claim_guard_instance();
     let value_present = sys.registry.read_shell_value().ok().map(|v| v.is_some());
-    let (safe_mode, shift_held) = (sys.session.safe_mode(), sys.session.shift_held());
+    let safe_mode = sys.session.safe_mode();
     // --panic wants Explorer whatever is running, and a duplicate guard exits immediately without probing.
     let explorer_is_shell = !cfg.panic && !another_guard && sys.procs.explorer_owns_shell_window();
-    make_facts(file, build, safe_mode, shift_held, cfg.panic, panic_delegated, another_guard, value_present, explorer_is_shell)
+    make_facts(file, build, safe_mode, cfg.panic, panic_delegated, another_guard, value_present, explorer_is_shell)
 }
 
 struct Runner<'s, 'a> {
@@ -127,13 +125,13 @@ impl Runner<'_, '_> {
                 self.sys.session.release_identity();
                 true
             }
-            Action::ClearShellValue => match self.sys.registry.delete_shell_value() {
+            Action::ClearShellValue => match self.sys.registry.take_shell_value_back(self.sys.store.load().previous_shell()) {
                 Ok(was_there) => {
-                    (self.log)(if was_there { "the Shell value is deleted" } else { "there was no Shell value" });
+                    (self.log)(if was_there { "our Shell value is taken back" } else { "there was no Shell value of ours" });
                     true
                 }
                 Err(e) => {
-                    (self.log)(&format!("the Shell value could not be deleted: {e}"));
+                    (self.log)(&format!("the Shell value could not be taken back: {e}"));
                     false
                 }
             },
@@ -201,7 +199,7 @@ pub fn run_guard(sys: &mut Sys, cfg: &RunConfig, log: &mut dyn FnMut(&str)) -> R
     let facts = gather_facts(sys, cfg, &file);
     (log)(&format!("facts: {facts:?}"));
     if !cfg.panic && !facts.another_guard && let Err(e) = sys.hotkey.arm() {
-        // Not fatal: the Shift-at-sign-in route and --panic remain.
+        // Not fatal: --panic remains.
         (log)(&format!("the escape chord could not be armed: {e}"));
     }
 

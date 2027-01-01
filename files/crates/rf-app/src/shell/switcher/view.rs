@@ -675,7 +675,7 @@ impl Render for SwitcherView {
                     .child(row)
                     // (the ring is a layer of its own: a border on the card would move its children, and the live pictures sit at
                     // the layout's positions)
-                    .child(div().absolute().top_0().left_0().size_full().rounded(px(12.)).border_2().border_color(if is_selected { theme.accent } else { transparent_black() })),
+                    .child(div().absolute().top_0().left_0().size_full().rounded(px(12.)).border_2().border_color(if is_selected { theme.ring() } else { transparent_black() })),
             );
         }
         root.into_any_element()

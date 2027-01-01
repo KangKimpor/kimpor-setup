@@ -14,13 +14,14 @@ pub trait Clock {
 }
 
 /// The one registry value the guard is about: `HKCU\Software\Microsoft\Windows NT\CurrentVersion\Winlogon\Shell`.
-/// The guard only ever reads or deletes it. Writing it is the Settings switch's job, in another program.
+/// The guard only reads it and takes it back. Turning it on is the Settings switch's job, in another program.
 pub trait Registry {
     fn read_shell_value(&mut self) -> Result<Option<String>, String>;
     /// The machine policy `WindowsLogon/OverrideShellProgram` (Some(1) beats the user's value).
     fn read_override_policy(&mut self) -> Result<Option<u32>, String>;
-    /// `Ok(true)` when it was there and is gone, `Ok(false)` when it was not there.
-    fn delete_shell_value(&mut self) -> Result<bool, String>;
+    /// Takes our value back: `previous`, the value from before ours, is written again, without one the value is deleted. A value that is
+    /// not ours ([`crate::is_ours`]) is left alone. `Ok(true)` when ours was there and is gone.
+    fn take_shell_value_back(&mut self, previous: Option<&str>) -> Result<bool, String>;
 }
 
 /// How to start the shell host.
@@ -95,7 +96,6 @@ pub trait Hotkey {
 pub trait Session {
     /// `GetSystemMetrics(SM_CLEANBOOT)` is not zero.
     fn safe_mode(&mut self) -> bool;
-    fn shift_held(&mut self) -> bool;
     /// "26300.9974" (build and update revision).
     fn build(&mut self) -> Option<String>;
     /// Creates the session's `ShellReadyEvent`, not signalled. A second call is harmless.

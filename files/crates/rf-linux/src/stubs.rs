@@ -1279,10 +1279,6 @@ pub mod share {
 }
 
 pub mod shell_switch {
-    use std::path::{Path, PathBuf};
-    pub fn is_on(_guard: &Path) -> bool { false }
-    pub fn set(_guard: &Path, _on: bool) -> anyhow::Result<()> { Ok(()) }
-    pub fn guard_next_to(_exe: &Path) -> Option<PathBuf> { None }
     pub fn has_shell_app_runtime() -> bool { false }
 }
 

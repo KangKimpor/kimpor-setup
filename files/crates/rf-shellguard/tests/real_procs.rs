@@ -100,12 +100,11 @@ fn a_missing_explorer_stand_in_is_reported_and_nothing_is_started() {
 
 #[test]
 fn the_read_only_queries_run() {
-    // These only read: two metrics, a key state, and registry values with the query right.
+    // These only read: a metric, and registry values with the query right.
     assert!(rf_shellguard::winro::read_shell_value().is_ok());
     assert!(rf_shellguard::winro::read_override_policy().is_ok());
     assert!(rf_shellguard::winro::build().is_some());
     let _ = rf_shellguard::winro::safe_mode();
-    let _ = rf_shellguard::winro::shift_held();
 }
 
 // ---- ending a host this process did not start (the standalone --panic) --------------------------

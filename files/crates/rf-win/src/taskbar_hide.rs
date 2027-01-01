@@ -38,8 +38,6 @@ use windows::Win32::Graphics::Gdi::{EnumDisplayMonitors, GetMonitorInfoW, HDC, H
 use windows::Win32::System::Threading::{CreateEventW, SetEvent, WaitForSingleObject};
 use windows::core::{BOOL, PCWSTR};
 
-/// The guard program's file name, next to the host's.
-pub const GUARD_FILE: &str = "rustyfiles-shellguard.exe";
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 /// Lets the guard leave the host's job object, if the job allows it: a job that is closed with kill-on-close (a launcher, a
 /// terminal, a tool that ends "everything it started") would otherwise end the guard together with the host, and then nobody is
@@ -87,7 +85,7 @@ fn create_new_event(name: &str) -> Result<isize, String> {
 pub struct Config {
     /// The folder with `shell-state.json` (the guard is given the same one).
     pub state_dir: PathBuf,
-    /// `rustyfiles-shellguard.exe`.
+    /// `kimpors-shellguard.exe`.
     pub guard_exe: PathBuf,
     /// The thickness of the dock's band in device px (`None`: the dock reserves none, `dock_reserve` is off), as far as it is known at
     /// the start. It changes through [`TaskbarHider::set_band`]. Session only, never saved.
@@ -95,11 +93,6 @@ pub struct Config {
     /// The dock has already said what its band is (`band_px` is its word, `None` included). When it has not, the bottom edge is not
     /// taken until it does (`TaskbarHider::set_band`): no band yet is not the same as no band wanted.
     pub band_known: bool,
-}
-
-/// Where the guard is expected: next to the running program.
-pub fn guard_next_to_exe() -> PathBuf {
-    std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.join(GUARD_FILE))).unwrap_or_else(|| PathBuf::from(GUARD_FILE))
 }
 
 fn now_ms() -> u64 {
@@ -675,7 +668,7 @@ fn run_thread(ctx: Box<Ctx>, tx: Sender<Result<isize, String>>) {
 /// the situation ("Explorer does not own the shell window", "Explorer has no visible taskbar right now") are not faults.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Fault {
-    /// `rustyfiles-shellguard.exe` was not found next to the program.
+    /// `kimpors-shellguard.exe` was not found next to the program.
     GuardMissing,
     /// The guard was started and did not confirm in time.
     GuardNotConfirmed,
@@ -828,12 +821,6 @@ pub fn stale_record_present(state_dir: &std::path::Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn the_guard_is_expected_next_to_the_program() {
-        let p = guard_next_to_exe();
-        assert_eq!(p.file_name().and_then(|n| n.to_str()), Some(GUARD_FILE));
-    }
 
     /// The sources of this file are scanned: the only calls that change a window or the work area go through `rf_shellguard`
     /// (`tbwin::set_visible`, `workarea::set_work_area`) and run only on the worker thread's controller. No test here starts it.

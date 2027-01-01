@@ -1179,8 +1179,6 @@ impl MediaView {
                 // the view's own art: the accent's tint with a note, quiet enough to sit beside any title
                 None => d
                     .bg(accent.opacity(0.16))
-                    .border_1()
-                    .border_color(accent.opacity(0.28))
                     .child(Icon::new(L::Music).size(px(48.)).text_color(accent))
                     .into_any_element(),
             });

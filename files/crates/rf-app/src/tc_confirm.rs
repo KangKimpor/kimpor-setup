@@ -52,7 +52,7 @@ impl Render for Confirm {
         let p = Palette::for_window(window);
         let target = self.target.as_ref().map(|i| {
             let focused = i.read(cx).focus_handle(cx).is_focused(window);
-            div().w_full().child(text_box(i, false, None, if focused { p.accent } else { p.border }, &p))
+            div().w_full().child(text_box(i, false, None, if focused { p.ring() } else { p.border }, &p))
         });
         let mut list = v_flex()
             .id("tc-confirm-list")

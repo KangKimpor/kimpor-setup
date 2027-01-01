@@ -125,7 +125,7 @@ pub fn row(
                         .rounded(theme::RADIUS_SM)
                         .bg(p.content_bg)
                         .border_1()
-                        .border_color(if state.message.is_some() { p.danger } else if focused { p.accent } else { p.border })
+                        .border_color(if state.message.is_some() { p.danger } else if focused { p.ring() } else { p.border })
                         .cursor_pointer()
                         .when(dim, |d| d.text_color(p.text_tertiary))
                         .child(shown)

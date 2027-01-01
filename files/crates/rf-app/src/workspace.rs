@@ -61,8 +61,8 @@ mod finder_toolbar;
 
 /// The thin edge of what follows the pointer in a drag: neutral in the Finder look, which has no accent outlines, the accent in the
 /// Explorer look.
-fn drag_ghost_edge(p: &Palette, cx: &App) -> Hsla {
-    if cx.global::<crate::settings::Settings>().windows_file_explorer_theme { p.border } else { p.finder_edge() }
+fn drag_ghost_edge(p: &Palette) -> Hsla {
+    p.finder_edge()
 }
 
 /// Payload while a pinned sidebar entry is dragged (reordering).
@@ -83,7 +83,7 @@ impl Render for PinDrag {
             .rounded(theme::RADIUS)
             .bg(p.card_bg)
             .border_1()
-            .border_color(drag_ghost_edge(&p, cx))
+            .border_color(drag_ghost_edge(&p))
             .text_sm()
             .text_color(p.text)
             .shadow_md()
@@ -110,7 +110,7 @@ struct RecyclePinDrag {
 impl Render for RecyclePinDrag {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = Palette::for_window(window);
-        div().px_3().py_1p5().rounded(theme::RADIUS).bg(p.card_bg).border_1().border_color(drag_ghost_edge(&p, cx))
+        div().px_3().py_1p5().rounded(theme::RADIUS).bg(p.card_bg).border_1().border_color(drag_ghost_edge(&p))
             .text_sm().text_color(p.text).shadow_md().child(t!("Geri Dönüşüm Kutusu"))
     }
 }
@@ -169,7 +169,7 @@ impl Render for TabDragPopupView {
             .rounded(if finder { px(8.) } else { theme::RADIUS })
             .bg(if finder { p.finder_segment() } else { p.tab_active })
             .border_1()
-            .border_color(drag_ghost_edge(&p, cx))
+            .border_color(drag_ghost_edge(&p))
             .text_sm()
             .when(finder, |d| d.font_weight(FontWeight::SEMIBOLD))
             .text_color(p.text)
@@ -7110,7 +7110,7 @@ impl Workspace {
                     })
                     // the ring of Tab's round on the tab bar: laid over the tab, not a border of it, so nothing in it moves
                     .when(ringed == Some(i), |d| {
-                        d.child(div().absolute().inset_0().rounded(if finder_tabs { px(8.) } else { theme::RADIUS }).border_2().border_color(p.accent))
+                        d.child(div().absolute().inset_0().rounded(if finder_tabs { px(8.) } else { theme::RADIUS }).border_2().border_color(p.ring()))
                     })
                     // a narrow tab gives its icon's room to its name (issue 279: at the narrowest a tab showed only its icon and "…";
                     // the path is in its tip)
@@ -9158,7 +9158,7 @@ impl Workspace {
                 let base = if finder_mode { p.finder_control() } else { p.address_bar_fill() };
                 if !finder_mode && cx.global::<crate::settings::Settings>().accent_address_bar { theme::wash(base, p.accent, theme::accent_wash_amount(p)) } else { base }
             })
-            .when(!finder_mode, |d| d.border_1().border_color(if if explorer_search_box { self.editing_address } else { focused } { p.accent } else { p.border }))
+            .when(!finder_mode, |d| d.border_1().border_color(if if explorer_search_box { self.editing_address } else { focused } { p.ring() } else { p.border }))
             .relative()
             // the New Year's frost (seasonal.rs)
             .when(crate::seasonal::on(cx), |d| d.child(crate::seasonal::frost(f32::from(theme::RADIUS), p.dark)))
@@ -9246,7 +9246,7 @@ impl Workspace {
                 .rounded(theme::explorer_radius())
                 .bg(p.address_bar_fill())
                 .border_1()
-                .border_color(if searching { p.accent } else { p.border })
+                .border_color(if searching { p.ring() } else { p.border })
                 .relative()
                 .cursor_text()
                 .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
@@ -10693,7 +10693,7 @@ impl Workspace {
         let spring_to = target.clone();
         let drop_dir = target.path().map(Path::to_path_buf);
         let drop_bg = p.selection;
-        let drop_border = p.accent;
+        let drop_border = p.ring();
         // on the rail only the icon; hovering the rail opens the full sidebar over the content
         let rail = self.sidebar_rail;
         // a pinned place takes dragged folders at its top or bottom edge as new pins there (a line shows where)
@@ -10863,7 +10863,7 @@ impl Workspace {
                     .when(windows_theme, |d| d.child(theme::selection_pill(p)))
                     .when(!windows_theme, |d| d.font_weight(FontWeight::MEDIUM))
             })
-            .when(kb_ringed, |d| d.child(div().absolute().inset_0().rounded(if finder { finder::ROW_RADIUS } else { theme::RADIUS_SM }).border_2().border_color(p.accent)))
+            .when(kb_ringed, |d| d.child(div().absolute().inset_0().rounded(if finder { finder::ROW_RADIUS } else { theme::RADIUS_SM }).border_2().border_color(p.ring())))
             // while the row moves (the sidebar scrolls) the scene paints the pill itself: the engine's lens would trail the row
             .when(lens_key.is_some() && crate::glass::lens_phase(self.glass_hwnd, crate::glass::SLOT_SIDEBAR) != crate::glass::LensPhase::Rest, |d| {
                 d.child(crate::glass::lens_stand_in(p.dark, if extra_compact { row_h } else { 32. }))
@@ -11311,7 +11311,7 @@ impl Workspace {
             self.pin_header_drop = None;
         }
         let ext_drag = self.sidebar_ext_drag;
-        let (drop_bg, drop_border) = (p.selection, p.accent);
+        let (drop_bg, drop_border) = (p.selection, p.ring());
         let metrics = crate::settings::explorer_metrics();
         let mut col = v_flex()
             .id(if rail { "sidebar-rail" } else { "sidebar" })

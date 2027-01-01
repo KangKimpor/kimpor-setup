@@ -296,7 +296,7 @@ fn pill(id: &'static str, label: impl Into<SharedString>, glyph: L, active: bool
     h_flex().id(id).role(Role::Button).aria_label(label.clone())
         .flex_shrink_0().h(px(25.)).px_2().gap_1().items_center().rounded(theme::RADIUS)
         .text_xs().text_color(if active { p.accent } else { p.text })
-        .border_1().border_color(if active { p.accent } else { p.border })
+        .border_1().border_color(if active { p.ring() } else { p.border })
         .when(active, |d| d.bg(p.selection)).hover(|style| style.bg(p.hover))
         .cursor_pointer()
         .child(Icon::new(glyph).size(icon::XS))

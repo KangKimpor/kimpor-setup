@@ -51,12 +51,12 @@ impl Registry for MemRegistry {
     fn read_override_policy(&mut self) -> Result<Option<u32>, String> {
         Ok(self.policy)
     }
-    fn delete_shell_value(&mut self) -> Result<bool, String> {
-        self.rec.borrow_mut().push("registry.delete_shell_value".into());
+    fn take_shell_value_back(&mut self, previous: Option<&str>) -> Result<bool, String> {
+        self.rec.borrow_mut().push("registry.take_shell_value_back".into());
         if self.fail_delete {
             return Err("access denied".into());
         }
-        Ok(self.shell.take().is_some())
+        Ok(std::mem::replace(&mut self.shell, previous.map(str::to_owned)).is_some())
     }
 }
 
@@ -202,7 +202,6 @@ impl Hotkey for NoHotkey {
 
 pub struct FakeSession {
     pub safe_mode: bool,
-    pub shift: bool,
     pub build: Option<String>,
     pub delegate_ok: bool,
     /// Whether `claim_guard_instance` succeeds (`false` simulates another guard already holding the session mutex).
@@ -214,16 +213,13 @@ pub struct FakeSession {
 
 impl FakeSession {
     pub fn new(rec: Rec) -> FakeSession {
-        FakeSession { safe_mode: false, shift: false, build: Some("26300.9974".into()), delegate_ok: false, guard_claimed: true, ending: VecDeque::new(), ready_event_ok: true, rec }
+        FakeSession { safe_mode: false, build: Some("26300.9974".into()), delegate_ok: false, guard_claimed: true, ending: VecDeque::new(), ready_event_ok: true, rec }
     }
 }
 
 impl Session for FakeSession {
     fn safe_mode(&mut self) -> bool {
         self.safe_mode
-    }
-    fn shift_held(&mut self) -> bool {
-        self.shift
     }
     fn build(&mut self) -> Option<String> {
         self.build.clone()

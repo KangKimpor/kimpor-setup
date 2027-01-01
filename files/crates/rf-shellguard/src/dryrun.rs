@@ -21,7 +21,6 @@ pub struct Inputs {
     pub shell_value: Result<Option<String>, String>,
     pub override_policy: Result<Option<u32>, String>,
     pub safe_mode: bool,
-    pub shift_held: bool,
     pub build: Option<String>,
     pub state: ShellStateFile,
     pub state_path: PathBuf,
@@ -40,7 +39,6 @@ pub fn gather(args: &Args) -> Inputs {
         shell_value: winro::read_shell_value(),
         override_policy: winro::read_override_policy(),
         safe_mode: winro::safe_mode(),
-        shift_held: winro::shift_held(),
         build: winro::build(),
         state,
         state_path,
@@ -57,7 +55,7 @@ fn program_name(command: &str) -> String {
 
 pub fn render(inp: &Inputs, args: &Args, now: Millis) -> Vec<String> {
     let mut out = vec![
-        "rustyfiles-shellguard --dry-run".to_string(),
+        "kimpors-shellguard --dry-run".to_string(),
         "Nothing is written, no window is created, no program is started, no hotkey or hook is registered.".to_string(),
         String::new(),
     ];
@@ -92,7 +90,7 @@ pub fn render(inp: &Inputs, args: &Args, now: Millis) -> Vec<String> {
         Ok(None) => "  OverrideShellProgram policy: not set".into(),
         Err(e) => format!("  OverrideShellProgram policy: could not be read ({e})"),
     });
-    out.push(format!("  Safe Mode: {}   Shift held now: {}   Windows build: {}", inp.safe_mode, inp.shift_held, inp.build.as_deref().unwrap_or("unknown")));
+    out.push(format!("  Safe Mode: {}   Windows build: {}", inp.safe_mode, inp.build.as_deref().unwrap_or("unknown")));
     out.push(format!("  State file: {:?}", inp.state.status));
     out.push(format!(
         "  Shell host program: {} ({})",
@@ -108,7 +106,7 @@ pub fn render(inp: &Inputs, args: &Args, now: Millis) -> Vec<String> {
         Ok(v) => Some(v.is_some()),
         Err(_) => None,
     };
-    let facts = make_facts(&inp.state, inp.build.clone(), inp.safe_mode, inp.shift_held, args.panic, false, false, value_present, false);
+    let facts = make_facts(&inp.state, inp.build.clone(), inp.safe_mode, args.panic, false, false, value_present, false);
     out.push("Plan, step by step (every step assumed to succeed; Explorer assumed not to be up yet):".into());
     if args.panic {
         out.push("  (--panic first asks a running guard to do this itself and starts nothing if one answers)".into());

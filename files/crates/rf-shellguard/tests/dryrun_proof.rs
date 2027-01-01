@@ -78,7 +78,6 @@ fn inputs(shell: Option<&str>) -> Inputs {
         shell_value: Ok(shell.map(str::to_owned)),
         override_policy: Ok(None),
         safe_mode: false,
-        shift_held: false,
         build: Some("26300.9974".into()),
         state: ShellStateFile::empty(),
         state_path: PathBuf::from("shell-state.json"),
@@ -109,7 +108,7 @@ fn the_default_plan_starts_the_host_and_then_waits() {
     assert!(line_of(&lines, "create the session's ShellReadyEvent") < line_of(&lines, "start the shell host"));
     assert!(line_of(&lines, "start the shell host") < line_of(&lines, "signal ShellReadyEvent"));
     assert!(all.contains("then: the guard waits on the host's process handle"));
-    assert!(!all.contains("delete the Winlogon Shell value"), "a plain run deletes nothing");
+    assert!(!all.contains("take our Winlogon Shell value"), "a plain run deletes nothing");
     assert!(all.contains("Would the host be started by a real run at sign-in: yes"));
 }
 
@@ -133,27 +132,24 @@ fn a_policy_that_overrides_the_shell_is_called_out() {
 #[test]
 fn panic_plan_deletes_the_value_before_it_starts_explorer() {
     let lines = render(&inputs(Some("guard.exe")), &Args { panic: true, ..args() }, 0);
-    assert!(line_of(&lines, "release the shell identity") < line_of(&lines, "delete the Winlogon Shell value"));
-    assert!(line_of(&lines, "delete the Winlogon Shell value") < line_of(&lines, "start explorer.exe by its full path"));
+    assert!(line_of(&lines, "release the shell identity") < line_of(&lines, "take our Winlogon Shell value"));
+    assert!(line_of(&lines, "take our Winlogon Shell value") < line_of(&lines, "start explorer.exe by its full path"));
     assert!(text(&lines).contains("exit the guard with code 0"));
 }
 
 #[test]
-fn safe_mode_and_shift_plans_leave_the_value() {
-    for (safe, shift) in [(true, false), (false, true)] {
-        let mut i = inputs(Some("guard.exe"));
-        i.safe_mode = safe;
-        i.shift_held = shift;
-        let all = text(&render(&i, &args(), 0));
-        assert!(!all.contains("delete the Winlogon Shell value"));
-        assert!(all.contains("start explorer.exe by its full path"));
-    }
+fn the_safe_mode_plan_leaves_the_value() {
+    let mut i = inputs(Some("guard.exe"));
+    i.safe_mode = true;
+    let all = text(&render(&i, &args(), 0));
+    assert!(!all.contains("take our Winlogon Shell value"));
+    assert!(all.contains("start explorer.exe by its full path"));
 }
 
 #[test]
 fn scenarios_show_the_whole_way_back() {
     let crash = text(&render(&inputs(Some("guard.exe")), &Args { simulate: Some(Simulation::CrashLoop), ..args() }, 1_000_000));
-    assert!(crash.contains("fall-back reason: crash_loop") && crash.contains("delete the Winlogon Shell value") && crash.contains("exit the guard with code 0"), "{crash}");
+    assert!(crash.contains("fall-back reason: crash_loop") && crash.contains("take our Winlogon Shell value") && crash.contains("exit the guard with code 0"), "{crash}");
     let escape = text(&render(&inputs(Some("guard.exe")), &Args { simulate: Some(Simulation::Escape), ..args() }, 0));
     assert!(escape.contains("fall-back reason: escape") && escape.contains("exit the guard with code 0"));
     let leave = text(&render(&inputs(Some("guard.exe")), &Args { simulate: Some(Simulation::UserExit), ..args() }, 0));

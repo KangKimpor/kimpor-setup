@@ -62,7 +62,7 @@ impl Render for BookmarkDrag {
             .rounded(theme::RADIUS_SM)
             .bg(p.card_bg)
             .border_1()
-            .border_color(super::drag_ghost_edge(&p, cx))
+            .border_color(super::drag_ghost_edge(&p))
             .shadow_md()
             .text_size(self.m.text)
             .text_color(p.text)
@@ -380,7 +380,7 @@ impl Workspace {
         // (the name being edited: a text field in its place, with the bar's text, in a box that shows it, as a name edited in the list)
         let renaming = self.bookmark_rename.as_ref().is_some_and(|(at, _, _)| *at == i);
         let label: AnyElement = match &self.bookmark_rename {
-            Some((at, input, _)) if *at == i => rename_frame(p.card_bg, p.accent)
+            Some((at, input, _)) if *at == i => rename_frame(p.card_bg, p.ring())
                 .w(px(180.))
                 .h(m.button - px(4.))
                 .flex()
