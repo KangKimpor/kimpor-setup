@@ -188,9 +188,6 @@ impl App {
         let (monitor, scale) = primary_monitor();
         wnd::create(Id::Main)?;
         let (dock, bar) = (Dock::new()?, Bar::new()?);
-        if cfg.first_run {
-            cfg.pins = apps::default_pins();
-        }
         if apps::files().is_some_and(|p| cfg.pair_files(p)) && !cfg.first_run {
             cfg.save();
         }
@@ -264,8 +261,17 @@ impl App {
         self.load_icons(false);
         self.check_trash();
         if self.ctx.cfg.first_run {
-            self.ctx.cfg.first_run = false;
-            self.ctx.cfg.save();
+            // Resolve first-run taskbar pins off the message-loop thread with COM initialized.
+            let out = self.out.clone();
+            let _ = std::thread::Builder::new().name("default-pins".into()).spawn(move || {
+                use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
+                let init = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+                let pins = apps::default_pins();
+                if init.is_ok() {
+                    unsafe { CoUninitialize() };
+                }
+                out.send(Reply::DefaultPins(pins));
+            });
         }
         self.bar.update();
         self.st.dark = crate::sys::theme::is_dark();
@@ -2202,6 +2208,25 @@ impl App {
                             self.dock.items[i].asked = false;
                             self.load_icons(false);
                         }
+                    }
+                    continue;
+                }
+                Reply::DefaultPins(pins) => {
+                    if self.ctx.cfg.first_run {
+                        let clear = self.ctx.cfg.clear_icons;
+                        self.ctx.cfg.pins = pins;
+                        self.ctx.cfg.first_run = false;
+                        self.ctx.cfg.save();
+                        let trash_at = self.dock.items.iter().position(|i| matches!(i.kind, Kind::Trash)).unwrap_or(self.dock.items.len());
+                        let items: Vec<Item> = self.ctx.cfg.pins.iter().filter_map(|p| apps::pinned(p, clear)).map(|info| Item::new(Kind::App(info), true)).collect();
+                        let count = items.len();
+                        self.dock.items.splice(trash_at..trash_at, items);
+                        for i in 0..trash_at + count {
+                            self.dock.revive(i);
+                        }
+                        self.sync_windows();
+                        self.load_icons(false);
+                        let _ = self.layout();
                     }
                     continue;
                 }

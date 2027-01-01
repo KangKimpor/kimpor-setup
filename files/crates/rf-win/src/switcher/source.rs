@@ -279,14 +279,16 @@ pub fn is_on_current_virtual_desktop(h: isize) -> bool {
 }
 
 /// Whether a folder opened from outside may go into the window `h`: it is on the desktop in front, so the launch does not jump to
-/// another one. On Windows 10 with no Explorer running nobody answers that (`REGDB_E_CLASSNOTREG`); the window is used then (issue 6943).
+/// another one. When Windows' desktop service is missing (`REGDB_E_CLASSNOTREG`), only a visible window may be reused (a hidden
+/// window may belong to another desktop managed by the shell host, issue 6943).
 pub fn launch_may_use(h: isize) -> bool {
-    may_use(ask_desktop(h))
+    let visible = h != 0 && unsafe { windows::Win32::UI::WindowsAndMessaging::IsWindowVisible(hwnd(h)).as_bool() };
+    may_use(ask_desktop(h), visible)
 }
 
 /// Any other error is a window whose desktop is unknown, and that one is left alone. Pure.
-fn may_use(answer: Result<bool, windows::core::HRESULT>) -> bool {
-    answer.unwrap_or_else(|code| code == windows::Win32::Foundation::REGDB_E_CLASSNOTREG)
+fn may_use(answer: Result<bool, windows::core::HRESULT>, visible: bool) -> bool {
+    answer.unwrap_or_else(|code| code == windows::Win32::Foundation::REGDB_E_CLASSNOTREG && visible)
 }
 
 fn ask_desktop(h: isize) -> Result<bool, windows::core::HRESULT> {
@@ -353,8 +355,9 @@ mod tests {
     #[test]
     fn a_launch_uses_an_open_window_when_there_is_no_explorer_to_ask() {
         use windows::Win32::Foundation::{E_FAIL, REGDB_E_CLASSNOTREG};
-        assert!(may_use(Err(REGDB_E_CLASSNOTREG)));
-        assert!(!may_use(Err(E_FAIL)), "unknown stays unknown");
-        assert!(may_use(Ok(true)) && !may_use(Ok(false)));
+        assert!(may_use(Err(REGDB_E_CLASSNOTREG), true));
+        assert!(!may_use(Err(REGDB_E_CLASSNOTREG), false), "a hidden window is never reused when desktop service is missing");
+        assert!(!may_use(Err(E_FAIL), true), "unknown stays unknown");
+        assert!(may_use(Ok(true), false) && !may_use(Ok(false), true));
     }
 }

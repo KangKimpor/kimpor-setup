@@ -27,6 +27,9 @@ pub fn start(launch: &Launch) -> anyhow::Result<()> {
     let_it_come_forward();
     match launch {
         Launch::Link(p) => open_with_shell(p.as_os_str(), "", None),
+        Launch::Exe { path, args } if args.trim().eq_ignore_ascii_case(crate::shellfolder::NETWORK) && crate::shell_switch::explorer_is_shell() => {
+            open_with_shell(std::ffi::OsStr::new("explorer.exe"), args, None)
+        }
         Launch::Exe { path, args } => open_with_shell(path.as_os_str(), args, path.parent()),
         Launch::Packaged(id) => start_packaged(id),
     }

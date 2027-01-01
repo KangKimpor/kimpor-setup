@@ -2408,14 +2408,6 @@ fn explorer_e_arg(args: &[String]) -> Option<Vec<String>> {
 }
 
 fn select_arg(args: &[String]) -> Option<String> {
-    let stripped;
-    let args = match explorer_e_arg(args) {
-        Some(rest) => {
-            stripped = rest;
-            &stripped
-        }
-        None => args,
-    };
     let clean = |s: &str| Some(decode_file_uri_arg(s.trim().trim_matches('"'))).filter(|s| !s.is_empty());
     let first = args.first()?;
     let lower = first.to_ascii_lowercase();
@@ -2461,7 +2453,9 @@ mod fork_tests {
 #[cfg(test)]
 mod select_arg_tests {
     fn sel(args: &[&str]) -> Option<String> {
-        super::select_arg(&args.iter().map(|a| a.to_string()).collect::<Vec<_>>())
+        let raw: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+        let norm = super::explorer_e_arg(&raw).unwrap_or(raw);
+        super::select_arg(&norm)
     }
 
     #[test]
@@ -2477,8 +2471,11 @@ mod select_arg_tests {
         assert_eq!(sel(&["--select"]), None, "no path");
         assert_eq!(sel(&[r"C:\work"]), None, "a folder alone is not a selection");
         assert_eq!(sel(&[]), None);
+        // Normalized once via explorer_e_arg before calling select_arg.
         assert_eq!(sel(&[r"/e,/select,C:\work\a b.txt"]), want);
         assert_eq!(sel(&["/e,", r"/select,C:\work\a b.txt"]), want);
+        // select_arg itself does not strip /e a second time.
+        assert_eq!(super::select_arg(&["/e,".to_string(), r"/select,C:\work\a b.txt".to_string()]), None);
         assert_eq!(
             super::explorer_e_arg(&[r"/e,C:\work".to_string()]),
             Some(vec![r"C:\work".to_string()])

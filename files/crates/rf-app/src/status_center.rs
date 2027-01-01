@@ -2509,18 +2509,24 @@ fn delete_now(cx: &mut App, paths: Vec<std::path::PathBuf>, permanent: bool, his
                 Ok(true)
             } else {
                 retitle_if_refused(&rest, &t, refused);
-                let res = fileops::delete_tracked(&rest, false, t.clone());
-                match res {
-                    Err(e) if e.downcast_ref::<rf_win::engine_guard::NoShellEngine>().is_some_and(|n| n.op == rf_win::engine_guard::Op::RecycleDelete) => {
-                        let moved = t.results.lock().unwrap().len();
-                        if moved > 0 {
-                            Err(crate::shellless::PartlyRecycled { moved, left: rest.len() }.into())
-                        } else {
-                            Err(e)
+                #[cfg(windows)]
+                let res = {
+                    let res = fileops::delete_tracked(&rest, false, t.clone());
+                    match res {
+                        Err(e) if e.downcast_ref::<rf_win::engine_guard::NoShellEngine>().is_some_and(|n| n.op == rf_win::engine_guard::Op::RecycleDelete) => {
+                            let moved = t.results.lock().unwrap().len();
+                            if moved > 0 {
+                                Err(crate::shellless::PartlyRecycled { moved, left: rest.len() }.into())
+                            } else {
+                                Err(e)
+                            }
                         }
+                        other => other,
                     }
-                    other => other,
-                }
+                };
+                #[cfg(not(windows))]
+                let res = fileops::delete_tracked(&rest, false, t.clone());
+                res
             }
         } else {
             if !permanent {

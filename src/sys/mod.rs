@@ -63,6 +63,8 @@ pub enum Reply {
     Apps,
     /// Whether there is something in the Recycle Bin.
     Trash(bool),
+    /// First-run pins resolved off the message-loop thread with COM.
+    DefaultPins(Vec<String>),
 }
 
 #[derive(Clone)]
