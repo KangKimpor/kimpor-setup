@@ -7040,7 +7040,7 @@ impl Workspace {
                     // tab actions button on its left, issue 168: "the tabs should have some more space to the top, so the icons ... align")
                     .h(px(tab_h))
                     .w(px(tab_w))
-                    .when(windows_theme, |d| d.pl(px(8.)).pr(px(4. + end_room)).text_size(px(12.)))
+                    .when(windows_theme, |d| d.relative().pl(px(10.)).pr(px(4. + end_room)).gap(px(10.)).text_size(px(12.)).font_weight(FontWeight::SEMIBOLD))
                     .when(!windows_theme, |d| d.pl_3().pr(px(4. + end_room)).text_sm())
                     .gap_2()
                     .items_center()
@@ -7088,6 +7088,10 @@ impl Workspace {
                     // the active tab names its colour too: an inherited one is the platform's default, white on Linux (the title
                     // of the active tab was not seen there)
                     .when(active, |d| d.text_color(p.text).when(!windows_theme, |d| d.font_weight(if finder_tabs { FontWeight::SEMIBOLD } else { FontWeight::MEDIUM })))
+                    .when(active && windows_theme, |d| {
+                        d.child(div().absolute().left(px(-6.)).bottom_0().size(px(6.)).child(crate::icons::explorer_svg_icon(crate::icons::ExplorerSvg::TabFootLeft, px(6.), p.dark)))
+                            .child(div().absolute().right(px(-6.)).bottom_0().size(px(6.)).child(crate::icons::explorer_svg_icon(crate::icons::ExplorerSvg::TabFootRight, px(6.), p.dark)))
+                    })
                     // subtle separation between inactive tabs stays behind hover fill so hovering still stands out clearly
                     .when(!active, |d| {
                         d.when_some(tab_paint.bg, |d, bg| d.bg(bg))
@@ -7125,12 +7129,13 @@ impl Workspace {
                             .child(places::finder_sidebar_icon(icon, if active { p.text } else { p.text_secondary }, icon::SM)))
                     })
                     .when(!finder_tabs && roomy, |d| {
+                        let tab_icon_sz = if windows_theme { px(16.) } else { icon::SM };
                         d.child(match shell_tab_icon {
                             // an animated pack icon plays only with an element id (scoped to this tab's id)
-                            Some(image) if image.frame_count() > 1 => img(image).size(icon::SM).flex_shrink_0().id("anim-icon").into_any_element(),
-                            Some(image) => img(image).size(icon::SM).flex_shrink_0().into_any_element(),
-                            None if windows_home_tab => crate::icons::windows_home_icon(icon::SM),
-                            None => Icon::new(icon).size(icon::SM).text_color(if active { p.accent } else { p.text_secondary }).into_any_element(),
+                            Some(image) if image.frame_count() > 1 => img(image).size(tab_icon_sz).flex_shrink_0().id("anim-icon").into_any_element(),
+                            Some(image) => img(image).size(tab_icon_sz).flex_shrink_0().into_any_element(),
+                            None if windows_home_tab => crate::icons::windows_home_icon(tab_icon_sz),
+                            None => Icon::new(icon).size(tab_icon_sz).text_color(if active { p.accent } else { p.text_secondary }).into_any_element(),
                         })
                     })
                     .child(
@@ -7226,7 +7231,7 @@ impl Workspace {
                             .group_hover("tab", |s| s.visible())
                             .hover(|s| s.bg(if finder_tabs { p.finder_control_strong() } else { p.pressed }))
                             .when(finder_tabs, |d| d.active(|s| s.bg(p.finder_control_pressed())))
-                            .child(Icon::new(L::X).size(icon::XS))
+                            .child(if windows_theme && cfg!(target_os = "windows") { crate::icons::windows_theme_glyph("\u{E8BB}", px(9.)) } else { Icon::new(L::X).size(icon::XS).into_any_element() })
                             // the press stays with the x: the tab's own press would bring the tab forward first, so closing a tab in the
                             // back showed it for a moment (#145)
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -7347,7 +7352,7 @@ impl Workspace {
             .role(Role::Button)
             .aria_label(t!("Yeni sekme"))
             .flex_shrink_0()
-            .ml(px(control_margin))
+            .ml(px(if windows_theme { control_margin + 6. } else { control_margin }))
             .tooltip(|_, cx| rf_ui::tooltip::label(t!("Yeni sekme  (Ctrl+T) · sağ tık: tüm sekmeler"), cx))
             .when(windows_theme, |d| d.w(px(32.)).h(px(24.)))
             .when(!windows_theme, |d| d.size(px(TITLEBAR_NEW_TAB_SIZE)))
@@ -7538,7 +7543,7 @@ impl Workspace {
                         }))
                     });
         if windows_theme {
-            p.explorer_title_bar(titlebar_h, px(46.), px(32.), bar_body).into_any_element()
+            p.explorer_title_bar(titlebar_h, px(46.), px(32.), window.is_window_active(), bar_body).into_any_element()
         } else {
             p.title_bar(titlebar_h, bar_body).into_any_element()
         }
@@ -9024,12 +9029,12 @@ impl Workspace {
         f: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
     ) -> AnyElement {
         #[cfg(target_os = "windows")]
-        let windows_nav_icon = cx
-            .global::<crate::settings::Settings>()
-            .windows_file_explorer_theme
+        let explorer_nav = cx.global::<crate::settings::Settings>().windows_file_explorer_theme;
+        #[cfg(target_os = "windows")]
+        let windows_nav_icon = explorer_nav
             .then(|| crate::icons::windows_theme_icon_glyph(icon))
             .flatten()
-            .map(|glyph| crate::icons::windows_theme_glyph(glyph, icon::MD));
+            .map(|glyph| crate::icons::windows_theme_glyph(glyph, px(12.5)));
         #[cfg(not(target_os = "windows"))]
         let windows_nav_icon = None;
         div()
@@ -9043,7 +9048,7 @@ impl Workspace {
             .items_center()
             .justify_center()
             .rounded(px(7.))
-            .text_color(if enabled { p.text } else { p.text_tertiary })
+            .text_color(if enabled { p.text } else if explorer_nav && p.dark { rgb(0x767676).into() } else { p.text_tertiary })
             .when(enabled, |d| {
                 d.hover(|s| s.bg(p.hover))
                     .active(|s| s.bg(p.pressed))
@@ -9475,7 +9480,7 @@ impl Workspace {
         let toolbar_icon = |icon: L| {
             if windows_theme {
                 match icon {
-                    L::CirclePlus => return Icon::new(L::CirclePlus).size(px(16.)).into_any_element(),
+                    L::CirclePlus => return crate::icons::explorer_svg_icon(crate::icons::ExplorerSvg::New, px(16.), p.dark),
                     L::ArrowUpDown => return crate::icons::explorer_svg_icon(crate::icons::ExplorerSvg::Sort, px(16.), p.dark),
                     L::LayoutGrid => return crate::icons::explorer_svg_icon(crate::icons::ExplorerSvg::View, px(16.), p.dark),
                     L::Info => return crate::icons::explorer_svg_icon(crate::icons::ExplorerSvg::Details, px(16.), p.dark),
@@ -9503,11 +9508,20 @@ impl Workspace {
             // (the word is the tooltip's, without its key: "Kes  (Ctrl+X)" is "Kes")
             let word = look.word_shown(false).then(|| crate::i18n::t_tip(tip).split("  ").next().unwrap_or_default().to_string());
             let disabled_color = if windows_theme { theme::explorer_disabled_icon(p) } else { p.text_tertiary };
+            let win_disabled_svg = (windows_theme && !enabled && word.is_none()).then_some(match icon {
+                L::Scissors => Some(crate::icons::ExplorerSvg::CutDisabled),
+                L::Copy => Some(crate::icons::ExplorerSvg::CopyDisabled),
+                L::ClipboardPaste => Some(crate::icons::ExplorerSvg::PasteDisabled),
+                L::TextCursorInput => Some(crate::icons::ExplorerSvg::RenameDisabled),
+                L::Share2 => Some(crate::icons::ExplorerSvg::ShareDisabled),
+                L::Trash => Some(crate::icons::ExplorerSvg::DeleteDisabled),
+                _ => None,
+            }).flatten();
             div()
                 .id(id)
                 .role(Role::Button)
                 .aria_label(accessible_name(&crate::i18n::t_tip(tip)))
-                .when(windows_theme && word.is_none(), |d| d.h(px(43.)).w(px(40.)).mr(px(4.)).justify_center())
+                .when(windows_theme && word.is_none(), |d| d.h(px(43.)).w(px(40.)).mr(px(6.)).justify_center())
                 .when(!windows_theme || word.is_some(), |d| d.h(px(theme::command_button_px())))
                 .when(!windows_theme && word.is_none(), |d| d.w(command_width).justify_center())
                 .when(word.is_some(), |d| d.px_2().gap_1p5().text_sm())
@@ -9522,7 +9536,7 @@ impl Workspace {
                         .active(|s| s.bg(p.pressed))
                         .on_click(cx.listener(move |this, _, window, cx| run(this, window, cx)))
                 })
-                .when(look.icon(), |d| d.child(div().flex().when(accent_icons && enabled, |d| d.text_color(p.accent)).child(toolbar_icon(icon))))
+                .when(look.icon(), |d| d.child(div().flex().when(accent_icons && enabled, |d| d.text_color(p.accent)).child(match win_disabled_svg { Some(svg) => crate::icons::explorer_svg_icon(svg, px(16.), p.dark), None => toolbar_icon(icon) })))
                 .children(word.map(|w| div().whitespace_nowrap().child(w)))
         };
         let hidden_shown = self.active_tab().read(cx).filter.show_hidden;
@@ -9584,7 +9598,7 @@ impl Workspace {
                 .role(Role::Button)
                 .aria_label(accessible_name(crate::i18n::t(tip)))
                 .when(windows_theme, |d| {
-                    let d = d.h(px(43.)).justify_center().text_size(px(12.));
+                    let d = d.h(px(43.)).pt(px(2.)).justify_center().text_size(px(12.));
                     match id {
                         "cb-new" => d.w(px(88.)).gap_1p5().font_weight(FontWeight::MEDIUM),
                         "cb-sort" => d.w(px(86.)).gap_1p5(),
@@ -9807,7 +9821,12 @@ impl Workspace {
                     let (undo, redo) = crate::undo::next_labels();
                     !crate::ctx_menu::more_all_disabled(cx.global::<crate::settings::Settings>(), undo.is_some(), redo.is_some(), has_sel)
                 })
-                .then(|| drop("cb-more", L::Ellipsis, None, "Diğer", in_folder, look("more"), cx, |_, _| crate::ctx_menu::BarMenu::More).into_any_element()),
+                .then(|| {
+                    if windows_theme {
+                        slots.push(None);
+                    }
+                    drop("cb-more", L::Ellipsis, None, "Diğer", in_folder, look("more"), cx, |_, _| crate::ctx_menu::BarMenu::More).into_any_element()
+                }),
                 // (in the Explorer look only: in the other one they stand in the right group)
                 "sort" => on("sort").then(|| drop("cb-sort", L::ArrowUpDown, sort_label, "Sırala ve gruplandır", can_organize, look("sort"), cx, |_, _| crate::ctx_menu::BarMenu::Sort).into_any_element()),
                 "view" => on("view").then(|| {
@@ -10221,6 +10240,7 @@ impl Workspace {
                 }
             }).sum::<f32>()
         };
+        let windows_trunc = !finder_bar && cx.global::<crate::settings::Settings>().windows_file_explorer_theme;
         if finder_bar {
             // Only reserve room for "…" once the full path actually overflows.
             if sum_crumbs(&crumbs) + pc_w > budget {
@@ -10229,6 +10249,16 @@ impl Workspace {
                     let (_, removed) = crumbs.remove(1);
                     hidden = Some(removed);
                 }
+            }
+        } else if windows_trunc {
+            // Windows 11 File Explorer drops leading segments (including the drive) behind "..."
+            // so nothing stands between the computer icon and "..." once the path overflows.
+            let win_sum = |cs: &[(String, Location)]| -> f32 {
+                cs.iter().enumerate().map(|(i, (l, _))| est_text(l, i + 1 == cs.len()) + 34.).sum()
+            };
+            while crumbs.len() > 1 && win_sum(&crumbs) + 56. > budget {
+                let (_, removed) = crumbs.remove(0);
+                hidden = Some(removed);
             }
         } else {
             while crumbs.len() > 2 && sum_crumbs(&crumbs) + 60. > budget {
@@ -10239,10 +10269,12 @@ impl Workspace {
         // In a very narrow Finder bar, fold "This PC" into "…" too so the current folder stays visible.
         let mut folded_first = false;
         let ellipsis_w = if hidden.is_some() { 38. } else { 0. };
-        if under_this_pc && crumbs.len() == 2 && sum_crumbs(&crumbs) + pc_w + ellipsis_w > budget {
-            let (_, removed) = crumbs.remove(0);
-            if hidden.is_none() {
-                hidden = Some(removed);
+        if (under_this_pc && crumbs.len() == 2 && sum_crumbs(&crumbs) + pc_w + ellipsis_w > budget) || (windows_trunc && hidden.is_some()) {
+            if under_this_pc {
+                let (_, removed) = crumbs.remove(0);
+                if hidden.is_none() {
+                    hidden = Some(removed);
+                }
             }
             folded_first = true;
         }
@@ -10257,9 +10289,10 @@ impl Workspace {
                 .items_center()
                 .justify_center()
                 .when(finder_bar, |d| d.w(px(18.)).flex_shrink_0().rounded(seg_radius).cursor_pointer())
-                .when(!finder_bar, |d| d.px_0p5().rounded(theme::RADIUS_SM))
+                .when(!finder_bar && !windows_theme, |d| d.px_0p5().rounded(theme::RADIUS_SM))
+                .when(!finder_bar && windows_theme, |d| d.px(px(6.)).rounded(theme::explorer_radius()))
                 .hover(move |s| s.bg(if in_pair { part_hover } else { p.hover }).text_color(p.text)).active(move |s| s.bg(part_pressed))
-                .child(Icon::new(L::ChevronRight).size(icon::XS).text_color(p.text_tertiary))
+                .child(Icon::new(L::ChevronRight).size(if windows_theme { px(12.) } else { icon::XS }).text_color(if windows_theme { p.text_secondary } else { p.text_tertiary }))
                 .on_hover({
                     let dir = dir.clone();
                     cx.listener(move |this, hovered: &bool, window, cx| {
@@ -10416,7 +10449,7 @@ impl Workspace {
                                 .rounded(theme::RADIUS_SM)
                                 .text_color(p.text_secondary)
                                 .hover(|s| s.bg(p.hover).text_color(p.text))
-                                .child("…")
+                                .child(if windows_theme { Icon::new(L::Ellipsis).size(px(14.)).text_color(p.text).into_any_element() } else { div().child("…").into_any_element() })
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     cx.stop_propagation();
                                     this.navigate(h.clone(), window, cx);
@@ -10783,11 +10816,11 @@ impl Workspace {
             let icon_px = icon_px as u32;
             match &target {
                 Location::Home if windows_theme => self.images.update(cx, |images, cx| {
-                    images.shell_icon_ui("::{f874310e-b6b7-47dc-bc84-b9e6b38f5903}", icon_px, cx)
+                    images.shell_icon_ui("::{f874310e-b6b7-47dc-bc84-b9e6b38f5903}", icon_px as u32, cx)
                 }),
                 Location::Home => None,
                 Location::Gallery if windows_gallery => self.images.update(cx, |images, cx| {
-                    images.shell_icon_ui("::{e88865ea-0e1c-4e20-9aa6-edcd0212c87c}", icon_px, cx)
+                    images.shell_icon_ui("::{e88865ea-0e1c-4e20-9aa6-edcd0212c87c}", icon_px as u32, cx)
                 }),
                 Location::RecycleBin => {
                     let state = crate::places::recycle_icon_state(self.places.read(cx).recycle_full);
@@ -12267,6 +12300,11 @@ impl Workspace {
             let explorer = prefs.windows_file_explorer_theme;
             let button = |id, name: &'static str, glyph, selected, action: Box<dyn Action>| {
                 if explorer {
+                    let svg = if glyph == L::List {
+                        crate::icons::ExplorerSvg::StatusDetails
+                    } else {
+                        crate::icons::ExplorerSvg::StatusGrid
+                    };
                     div()
                         .id(id)
                         .role(Role::Button)
@@ -12275,13 +12313,15 @@ impl Workspace {
                         .flex()
                         .items_center()
                         .justify_center()
-                        .rounded(theme::explorer_radius())
                         .cursor_pointer()
-                        .text_color(if selected { p.text } else { p.text_secondary })
-                        .when(selected, |d| d.bg(theme::explorer_field_bg(p)))
+                        .when(selected, |d| {
+                            d.bg(if p.dark { rgb(0x4D4D4D).into() } else { rgb(0xDCDCDC).into() })
+                                .border_1()
+                                .border_color(if p.dark { rgb(0x636363).into() } else { rgb(0x8A8A8A).into() })
+                        })
                         .hover(|s| s.bg(p.hover))
                         .tooltip(move |_, cx| rf_ui::tooltip::label(name, cx))
-                        .child(Icon::new(glyph).size(px(14.)))
+                        .child(crate::icons::explorer_svg_icon(svg, px(16.), p.dark))
                         .on_click(move |_, window, cx| window.dispatch_action(action.boxed_clone(), cx))
                         .into_any_element()
                 } else {
