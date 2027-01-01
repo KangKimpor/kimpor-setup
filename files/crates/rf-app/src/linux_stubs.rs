@@ -467,31 +467,6 @@ pub mod shellless {
     pub fn op_failure_text(e: &anyhow::Error) -> String { e.to_string() }
 }
 
-pub mod admin_helper {
-    use std::path::Path;
-    use std::sync::atomic::AtomicBool;
-    use gpui::{App, SharedString};
-
-    pub const OFFERED: bool = false;
-    pub static ON: AtomicBool = AtomicBool::new(false);
-    pub static WOULD_HELP: AtomicBool = AtomicBool::new(false);
-    pub static OUTDATED: AtomicBool = AtomicBool::new(false);
-
-    pub fn refresh_state() {}
-    pub fn check_version() {}
-    pub fn note() -> Option<SharedString> { None }
-    pub fn busy() -> bool { false }
-    pub fn fast_tree(_root: &Path, _cancel: &AtomicBool, _progress: &rf_win::diskusage::Progress) -> Option<rf_win::diskusage::DiskTree> {
-        None
-    }
-    pub fn save_shortcut(_path: &Path, _d: &rf_win::shortcut::Details) -> Result<(), String> {
-        Err("elevated shortcut saving is Windows-only".into())
-    }
-    pub fn toggle(_on: bool, _cx: &mut App) {}
-    pub(crate) fn eject_fake() -> bool { false }
-    pub fn usb_stop(_letter: char) -> Result<String, String> { Err("not supported on Linux".into()) }
-    pub fn usb_resume(_device_id: &str) -> Result<(), String> { Err("not supported on Linux".into()) }
-}
 
 pub mod video_thumb {
     use std::path::Path;

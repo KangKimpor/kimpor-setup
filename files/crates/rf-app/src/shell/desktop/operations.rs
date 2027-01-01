@@ -367,39 +367,13 @@ impl DesktopView {
             }
             Ok(true) => {
                 let (shared, own): (Vec<PathBuf>, Vec<PathBuf>) = self.paths_of(&ids).into_iter().partition(|p| self.under_public(std::slice::from_ref(p)));
-                self.delete_shared(shared, own, permanent, window, cx);
+                self.ask_shared(shared, own, permanent, window, cx);
             }
         }
     }
 
     /// Items of the Public Desktop (with the user's own `own` selected beside them): every account on the PC has them and only an
-    /// administrator may delete them. With the administrator switch on, the helper deletes them after its own question and Windows asks
-    /// nothing (`admin_helper::delete_shared`); without it (or with an older helper), [`Self::ask_shared`].
-    fn delete_shared(&mut self, shared: Vec<PathBuf>, own: Vec<PathBuf>, permanent: bool, window: &mut Window, cx: &mut Context<Self>) {
-        if !crate::admin_helper::ON.load(std::sync::atomic::Ordering::Relaxed) {
-            return self.ask_shared(shared, own, permanent, window, cx);
-        }
-        // (the user's own items go the usual way, with their own question)
-        self.delete_paths(own, permanent, window, cx);
-        cx.spawn_in(window, async move |this, cx| {
-            let paths = shared.clone();
-            let out = cx.background_spawn(async move { crate::admin_helper::delete_shared(&paths) }).await;
-            log::info!("shared desktop: helper delete {out:?}");
-            use crate::admin_helper::SharedDelete;
-            match out {
-                SharedDelete::Done | SharedDelete::Declined => {}
-                SharedDelete::Failed => {
-                    let _ = this.update(cx, |v, cx| v.say(t!("Ortak masaüstündeki bazı öğeler silinemedi"), cx));
-                }
-                SharedDelete::Unavailable => {
-                    let _ = this.update_in(cx, |v, window, cx| v.ask_shared(shared, Vec::new(), permanent, window, cx));
-                }
-            }
-        })
-        .detach();
-    }
-
-    /// The way without the helper: the user is always asked, whatever "Confirm before deleting" says, and Windows asks for an
+    /// administrator may delete them. The user is always asked, whatever "Confirm before deleting" says, and Windows asks for an
     /// administrator next. With Explorer running, Windows' own copy engine moves them to the Recycle Bin (and asks for the rights
     /// itself); without it (rustyfiles as the shell, where that engine never finishes) an elevated copy of rustyfiles deletes them for
     /// good (`rf_win::desktop::shared_delete`), and the question says so. The user's own items go the usual way after the same answer.
@@ -741,7 +715,7 @@ impl DesktopView {
             }
             Accepts::RecycleBin => {
                 // Files of the Public Desktop dropped on the bin go the way Delete takes them (the question and Windows' administrator
-                // prompt, or the helper): `delete_paths` alone refused them with "not changed here" (#3205)
+                // prompt): `delete_paths` alone refused them with "not changed here" (#3205)
                 let public = self.public_dir();
                 let origins: Vec<Origin> = sources.iter().map(|p| policy::origin_of_path(p, public.as_deref())).collect();
                 match policy::delete_items(self.read_only(), self.is_scratch(), &origins) {
@@ -749,7 +723,7 @@ impl DesktopView {
                     Ok(false) => self.delete_paths(sources, false, window, cx),
                     Ok(true) => {
                         let (shared, own): (Vec<PathBuf>, Vec<PathBuf>) = sources.into_iter().partition(|p| self.under_public(std::slice::from_ref(p)));
-                        self.delete_shared(shared, own, false, window, cx);
+                        self.ask_shared(shared, own, false, window, cx);
                     }
                 }
             }
