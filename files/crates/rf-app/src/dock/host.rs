@@ -3421,6 +3421,15 @@ pub fn run(messages: Option<UnboundedReceiver<String>>, cx: &mut App) {
     }
     // the clock's panel and the bell's panel (each only when its setting is on)
     super::panel::init_extra(cx);
+    // Warm the Start menu app list in the background so the first opening does not sit on "Loading apps...".
+    if super::skin::win11() {
+        std::thread::Builder::new()
+            .name("dock-warm-apps".into())
+            .spawn(|| {
+                let _ = crate::quick_search::apps();
+            })
+            .ok();
+    }
     // what the right island's symbols follow all the time (sound, network)
     if let Some(right) = sys_right {
         // (the bell's badge: a count of the notifications, followed only with the setting on)

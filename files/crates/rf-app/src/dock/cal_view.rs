@@ -134,10 +134,12 @@ fn dot(colour: Hsla) -> Div {
 /// The panel's height, logical px: the same whatever the month, as the grid always has six rows; a line more for each of Windows'
 /// additional clocks that is on (issue 767).
 pub fn height() -> f32 {
+    if super::skin::win11() {
+        return 462.0 + 68.0 + 12.0;
+    }
     let others = clock::other_clocks().len() as f32;
     let agenda = if super::cal_feed::has_feed() { AGENDA_H + GAP } else { 0.0 };
-    let notif = if super::skin::win11() { 68.0 } else { 0.0 };
-    2.0 * PAD + DATE_H + NAV_H + HEAD_H + 6.0 * CELL_H + TIME_H + LINK_H + 4.0 * GAP + others * OTHER_H + agenda + notif
+    2.0 * PAD + DATE_H + NAV_H + HEAD_H + 6.0 * CELL_H + TIME_H + LINK_H + 4.0 * GAP + others * OTHER_H + agenda
 }
 
 pub fn size() -> (f32, f32) {
@@ -693,7 +695,26 @@ impl Render for CalView {
             .opacity(frame.opacity)
             .mt(px(frame.drop_px))
             .children(notif_header)
-            .child(div().h(px(DATE_H)).flex_shrink_0().flex().items_center().text_size(px(15.)).font_weight(FontWeight::SEMIBOLD).child(labels.long_date().to_owned()))
+            .child(
+                h_flex()
+                    .h(px(if win11 { 36.0 } else { DATE_H }))
+                    .flex_shrink_0()
+                    .items_center()
+                    .justify_between()
+                    .child(div().text_size(px(if win11 { 14.0 } else { 15.0 })).font_weight(FontWeight::SEMIBOLD).child(labels.long_date().to_owned()))
+                    .when(win11, |h| {
+                        h.child(
+                            div()
+                                .size(px(24.0))
+                                .rounded(px(4.0))
+                                .bg(if look.dark { hsla(0.0, 0.0, 1.0, 0.06) } else { hsla(0.0, 0.0, 0.0, 0.04) })
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(Icon::new(L::ChevronDown).size(px(12.0)).text_color(look.pal.text_secondary().hsla())),
+                        )
+                    }),
+            )
             .child(self.render_nav(&look, labels, cx))
             .child(self.render_grid(&look, labels, cx))
             .children(self.render_agenda(&look, window))

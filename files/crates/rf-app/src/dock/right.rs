@@ -1463,23 +1463,40 @@ impl Render for RightIsland {
                         .hover(move |s| s.bg(sys_hover))
                         .active(move |s| s.bg(sys_pressed))
                         .when(has_net, |d| {
+                            let partial_wifi = matches!(network_icon, L::WifiZero | L::WifiLow | L::WifiHigh);
+                            let glyph = px(18.0 * k);
+                            let net_el: AnyElement = if partial_wifi {
+                                div()
+                                    .relative()
+                                    .size(glyph)
+                                    .child(Icon::new(L::Wifi).size(glyph).text_color(pal.text().hsla().opacity(0.32)))
+                                    .child(div().absolute().top_0().left_0().child(Icon::new(network_icon).size(glyph).text_color(pal.text().hsla())))
+                                    .into_any_element()
+                            } else {
+                                Icon::new(network_icon).size(glyph).text_color(pal.text().hsla()).into_any_element()
+                            };
                             d.child(
                                 div()
                                     .w(px(super::skin::SYSTEM_NET_W * k))
                                     .flex()
                                     .items_center()
                                     .justify_center()
-                                    .child(Icon::new(network_icon).size(px(18.0 * k)).text_color(pal.text().hsla())),
+                                    .child(net_el),
                             )
                         })
                         .when(has_vol, |d| {
+                            // Windows 11 shows two speaker waves from 33% up (rather than 51%).
+                            let vol_icon = match super::sysstate::audio(cx) {
+                                Some(a) if a.available && !a.muted && a.volume >= 0.33 => L::Volume2,
+                                _ => volume_icon,
+                            };
                             d.child(
                                 div()
                                     .w(px(super::skin::SYSTEM_VOL_W * k))
                                     .flex()
                                     .items_center()
                                     .justify_center()
-                                    .child(Icon::new(volume_icon).size(px(18.0 * k)).text_color(pal.text().hsla())),
+                                    .child(Icon::new(vol_icon).size(px(18.0 * k)).text_color(pal.text().hsla())),
                             )
                         })
                         .when_some(bat_snap, |d, snap| {
