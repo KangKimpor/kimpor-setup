@@ -136,3 +136,10 @@ pub fn told_by_panel(access: Access, count: usize, cx: &mut App) {
 pub fn last_count(cx: &App) -> usize {
     cx.try_global::<NotifState>().map_or(0, |s| s.count)
 }
+
+/// Stops the notification badge watcher and releases its strong reference to the removed right island.
+pub fn shutdown(cx: &mut App) {
+    if cx.has_global::<NotifState>() {
+        let _ = cx.remove_global::<NotifState>();
+    }
+}

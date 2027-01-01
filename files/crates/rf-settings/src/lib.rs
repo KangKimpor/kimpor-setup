@@ -2298,6 +2298,12 @@ pub struct Settings {
     pub dock_own_calendar: bool,
     /// Show ISO week numbers beside the rows of the dock's own month grid.
     pub dock_calendar_weeks: bool,
+    /// Windows 11 look: whether the clock panel's month calendar is collapsed.
+    pub dock_win11_calendar_collapsed: bool,
+    /// Active Focus session end time (Unix epoch seconds) so Do not disturb is restored even after a Dock restart.
+    pub dock_focus_end_epoch: Option<u64>,
+    /// Previous Do not disturb state before the active Focus session started.
+    pub dock_focus_prev_dnd: Option<bool>,
     /// The dock's bell opens our own notification panel and wears a dot while there are notifications (on). Off: the old behaviour,
     /// it sends Win+N.
     pub dock_own_notifications: bool,
@@ -3222,6 +3228,9 @@ impl Default for Settings {
             dock_cc_hidden: Vec::new(),
             dock_own_calendar: true,
             dock_calendar_weeks: false,
+            dock_win11_calendar_collapsed: false,
+            dock_focus_end_epoch: None,
+            dock_focus_prev_dnd: None,
             dock_own_notifications: true,
             dock_status_order: Vec::new(),
             dock_status_hidden: Vec::new(),
@@ -4075,9 +4084,7 @@ impl Settings {
     /// another writer made meanwhile survives, a key this build does not know survives, a process that changed nothing writes nothing).
     /// The rule and its tests are in `merge.rs`.
     pub fn save(&self) {
-        // One writer at a time inside this process (saves come from several threads); other processes are kept apart by the file lock.
-        static LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
-        let _one = LOCK.lock();
+        let _one = SAVE_LOCK.lock();
         let Some(p) = path() else { return };
         let mine = match toml::Table::try_from(self) {
             Ok(t) => t,
@@ -4090,7 +4097,22 @@ impl Settings {
         // next one carries the same changes again)
         crate::merge::save_tracked(&BASELINE, &p, mine, || toml::Table::try_from(Settings::default()).unwrap_or_default());
     }
+
+    /// Writes ONLY the two Focus recovery fields directly to the settings file without touching any other setting or reverting
+    /// simultaneous changes by another process. Returns whether the record is confirmed on disk.
+    pub fn save_focus_fields(end_epoch: Option<u64>, prev_dnd: Option<bool>) -> crate::merge::Saved {
+        let _one = SAVE_LOCK.lock();
+        let Some(p) = path() else { return crate::merge::Saved::Failed };
+        let fields = [
+            ("dock_focus_end_epoch", end_epoch.map(|e| toml::Value::Integer(e.min(i64::MAX as u64) as i64))),
+            ("dock_focus_prev_dnd", prev_dnd.map(toml::Value::Boolean)),
+        ];
+        crate::merge::save_fields_tracked(&BASELINE, &p, &fields)
+    }
 }
+
+/// One writer at a time inside this process (saves come from several threads); other processes are kept apart by the file lock.
+static SAVE_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
 
 #[cfg(test)]
 #[test]

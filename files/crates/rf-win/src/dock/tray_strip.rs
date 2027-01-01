@@ -20,6 +20,16 @@ use super::tray_order::Dest;
 pub const ICON: f32 = 16.0;
 /// A cell of the strip: the picture and room around it. The cell's HEIGHT always; its width unless the tray is compact.
 pub const CELL: f32 = 24.0;
+/// A cell's width in the native Windows 11 taskbar look (measured from build 26300).
+pub const WIN11_CELL: f32 = 32.0;
+/// The chevron's cell width in the native Windows 11 taskbar look (measured from build 26300).
+pub const WIN11_CHEVRON_W: f32 = 32.0;
+/// Whether the Windows 11 tray strip currently shows its overflow chevron (on the left of the icons).
+static WIN11_CHEVRON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn set_win11_chevron(shown: bool) {
+    WIN11_CHEVRON.store(shown, std::sync::atomic::Ordering::Relaxed);
+}
 /// A cell's width in the compact tray: the 16 px picture and one px on each side (issue 34, with a picture of Windows' tray under a
 /// mod that sets "Tray icon width: 18": "Been using these mod and it makes tray compact").
 pub const CELL_COMPACT: f32 = 18.0;
@@ -40,7 +50,20 @@ pub fn set_compact(on: bool) -> bool {
 
 /// A cell's width now, logical px.
 pub fn cell_w() -> f32 {
+    if super::layout::win11() {
+        return WIN11_CELL;
+    }
     cell_width_for(COMPACT.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+/// The overflow chevron cell's width now, logical px.
+pub fn chevron_w() -> f32 {
+    if super::layout::win11() { WIN11_CHEVRON_W } else { CHEVRON_W }
+}
+
+/// Leading horizontal offset before the tray strip block inside the right island, logical px.
+pub fn side_pad() -> f32 {
+    if super::layout::win11() { 0.0 } else { SIDE_PAD }
 }
 
 // Two rows (issue 34: "compact is too small on a wide screen", two rows at the normal size, as Windows 7's taller taskbar had): the
@@ -90,11 +113,19 @@ pub fn cell_box_for(j: usize, rows: usize, cell_w: f32) -> [f32; 4] {
 
 /// Cell `j`'s box now.
 pub fn cell_box(j: usize) -> [f32; 4] {
-    cell_box_for(j, rows(), cell_w())
+    let mut b = cell_box_for(j, rows(), cell_w());
+    if super::layout::win11() && WIN11_CHEVRON.load(std::sync::atomic::Ordering::Relaxed) {
+        b[0] += WIN11_CHEVRON_W;
+    }
+    b
 }
 
 /// Where the chevron stands in the block (logical px from its left) after `visible` cells.
+/// In Windows 11 the chevron stands at the left end (`0.0`), before the tray icons.
 pub fn chevron_x(visible: usize) -> f32 {
+    if super::layout::win11() {
+        return 0.0;
+    }
     cols_for(visible, rows()) as f32 * cell_w()
 }
 /// The chevron's cell.
@@ -143,13 +174,21 @@ pub struct Layout {
 impl Layout {
     /// The strip block's width, logical px: the cells and the chevron.
     pub fn block_width(&self) -> f32 {
-        cols_for(self.visible.len(), rows()) as f32 * cell_w() + if self.chevron { CHEVRON_W } else { 0.0 }
+        cols_for(self.visible.len(), rows()) as f32 * cell_w() + if self.chevron { chevron_w() } else { 0.0 }
     }
 
-    /// What the strip adds to the right island's width: the block and the separator after it. Nothing without a strip (no icons and no
-    /// chevron).
+    /// What the strip adds to the right island's width: the block and the separator after it (no separator in Windows 11).
+    /// Nothing without a strip (no icons and no chevron).
     pub fn extra_width(&self) -> f32 {
-        if self.chevron || !self.visible.is_empty() { self.block_width() + 2.0 * SEP_GAP + SEP_W } else { 0.0 }
+        if self.chevron || !self.visible.is_empty() {
+            if super::layout::win11() {
+                self.block_width()
+            } else {
+                self.block_width() + 2.0 * SEP_GAP + SEP_W
+            }
+        } else {
+            0.0
+        }
     }
 }
 
@@ -178,18 +217,57 @@ pub fn layout(all: &[usize], hidden: &[bool], limit: f32) -> Layout {
 
 /// Cell `j` of the strip, device px, screen coordinates, in an island whose visible glass is `glass`: centred in the glass's height.
 pub fn cell_rect(glass: Rect, scale: f32, j: usize) -> Rect {
-    // (each cell rounded on its own and added up, as the strip always was)
+    mirrored(glass, cell_rect_ltr(glass, scale, j), super::layout::win11() && super::layout::rtl())
+}
+
+/// `r` at the other end of the island's glass when Windows runs right to left (the Windows 11 look only).
+fn mirrored(glass: Rect, r: Rect, rtl: bool) -> Rect {
+    if rtl { Rect::from_xywh(glass.left + glass.right - r.right, r.top, r.width(), r.height()) } else { r }
+}
+
+fn cell_rect_ltr(glass: Rect, scale: f32, j: usize) -> Rect {
+    let win11 = super::layout::win11();
+    let chevron = win11 && WIN11_CHEVRON.load(std::sync::atomic::Ordering::Relaxed);
+    cell_rect_ltr_for(glass, scale, j, win11, chevron)
+}
+
+fn cell_rect_ltr_for(glass: Rect, scale: f32, j: usize, win11: bool, chevron: bool) -> Rect {
     let r = rows();
-    let (w, h) = (px(cell_w(), scale), px(cell_height_for(r), scale));
-    let block_top = glass.top + (glass.height() - r as i32 * h) / 2;
-    Rect::from_xywh(glass.left + px(SIDE_PAD, scale) + (j / r) as i32 * w, block_top + (j % r) as i32 * h, w, h)
+    if win11 {
+        // Round absolute endpoints rather than multiplying an already-rounded cell width so fractional scaling never drifts.
+        let lead_u = if chevron { WIN11_CHEVRON_W } else { 0.0 };
+        let cw = cell_w();
+        let ch = cell_height_for(r);
+        let col = (j / r) as f32;
+        let row = (j % r) as f32;
+        let x0 = px(side_pad() + lead_u + col * cw, scale);
+        let x1 = px(side_pad() + lead_u + (col + 1.0) * cw, scale);
+        let total_h = px(r as f32 * ch, scale);
+        let block_top = glass.top + (glass.height() - total_h) / 2;
+        let y0 = block_top + px(row * ch, scale);
+        let y1 = block_top + px((row + 1.0) * ch, scale);
+        Rect::from_xywh(glass.left + x0, y0, x1 - x0, y1 - y0)
+    } else {
+        // Floating look keeps the exact original per-cell rounding so nothing shifts.
+        let (w, h) = (px(cell_w(), scale), px(cell_height_for(r), scale));
+        let block_top = glass.top + (glass.height() - r as i32 * h) / 2;
+        Rect::from_xywh(glass.left + px(side_pad(), scale) + (j / r) as i32 * w, block_top + (j % r) as i32 * h, w, h)
+    }
 }
 
 /// The chevron's cell when `visible` cells stand before it: one ordinary cell high, centred in the island.
+/// In Windows 11 the chevron stands on the left before the visible tray cells.
 pub fn chevron_rect(glass: Rect, scale: f32, visible: usize) -> Rect {
     let h = px(CELL, scale);
-    let left = glass.left + px(SIDE_PAD, scale) + cols_for(visible, rows()) as i32 * px(cell_w(), scale);
-    Rect::from_xywh(left, glass.top + (glass.height() - h) / 2, px(CHEVRON_W, scale), h)
+    let (x0, x1) = if super::layout::win11() {
+        let s = side_pad();
+        (px(s, scale), px(s + chevron_w(), scale))
+    } else {
+        let start = SIDE_PAD + cols_for(visible, rows()) as f32 * cell_w();
+        (px(start, scale), px(start + chevron_w(), scale))
+    };
+    let r = Rect::from_xywh(glass.left + x0, glass.top + (glass.height() - h) / 2, x1 - x0, h);
+    mirrored(glass, r, super::layout::win11() && super::layout::rtl())
 }
 
 /// Where a dragged icon would land.
@@ -232,10 +310,20 @@ pub fn drop_target(g: &Geometry, cursor: (i32, i32)) -> DropTarget {
         return DropTarget::Nowhere;
     }
     let cell = px(cell_w(), g.scale).max(1);
-    let origin = g.glass.left + px(SIDE_PAD, g.scale);
+    let win11 = super::layout::win11();
+    // (right to left the strip is the mirror image of itself: the pointer is looked at from the other end)
+    let x = if win11 && super::layout::rtl() { g.glass.left + g.glass.right - 1 - x } else { x };
+    let lead = if win11 && g.chevron { px(WIN11_CHEVRON_W, g.scale) } else { 0 };
+    let origin = g.glass.left + px(side_pad(), g.scale) + lead;
     let rows = rows();
     let end = origin + cols_for(g.visible, rows) as i32 * cell;
-    if x >= g.glass.left && x < end {
+    if win11 && g.chevron {
+        let chev_left = g.glass.left + px(side_pad(), g.scale);
+        if x >= chev_left && x < chev_left + lead {
+            return DropTarget::Chevron;
+        }
+    }
+    if x >= if win11 { origin } else { g.glass.left } && x < end {
         let raw = if rows == 1 {
             ((x - origin) as f32 / cell as f32 + 0.5).floor().max(0.0) as usize
         } else {
@@ -249,7 +337,7 @@ pub fn drop_target(g: &Geometry, cursor: (i32, i32)) -> DropTarget {
         };
         return DropTarget::Strip(raw.min(g.visible));
     }
-    if g.chevron && x >= end && x < end + px(CHEVRON_W, g.scale) {
+    if !win11 && g.chevron && x >= end && x < end + px(CHEVRON_W, g.scale) {
         return DropTarget::Chevron;
     }
     if x >= g.glass.left && x < g.glass.right {
@@ -883,6 +971,14 @@ pub fn take_keyboard(hwnd: isize) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn right_to_left_the_strip_is_its_mirror_image_in_the_glass() {
+        use super::Rect;
+        let glass = Rect::from_xywh(1000, 0, 300, 48);
+        let first = Rect::from_xywh(1000, 8, 32, 32);
+        assert_eq!(super::mirrored(glass, first, false), first);
+        assert_eq!(super::mirrored(glass, first, true), Rect::from_xywh(1268, 8, 32, 32), "the first cell ends at the glass's right edge");
+    }
 
     #[test]
     fn two_rows_fill_column_by_column_and_take_half_the_width() {
@@ -1440,6 +1536,24 @@ mod tests {
     }
 
     // ---- pictures
+
+    #[test]
+    fn cell_rects_share_exact_boundaries_without_drift_at_fractional_scale() {
+        let glass = Rect::from_xywh(100, 1020, 400, 60);
+        for scale in [1.25_f32, 1.5, 1.75] {
+            let mut prev_right = None;
+            for j in 0..6 {
+                let r = cell_rect_ltr_for(glass, scale, j, true, true);
+                if let Some(pr) = prev_right {
+                    assert_eq!(r.left, pr, "gap or overlap between cell {} and {j} at scale {scale}", j - 1);
+                }
+                prev_right = Some(r.right);
+            }
+            let total = prev_right.unwrap() - cell_rect_ltr_for(glass, scale, 0, true, true).left;
+            let expected = (6.0 * cell_w() * scale).round() as i32;
+            assert!((total - expected).abs() <= 1, "total={total} expected={expected} at scale {scale}");
+        }
+    }
 
     #[test]
     fn red_and_blue_change_places_and_alpha_stays() {

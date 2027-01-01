@@ -85,6 +85,12 @@ impl StartView {
                     this.open_folder(i, cx)
                 }
             }))
+            .on_mouse_down(MouseButton::Right, cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                if super::super::skin::win11() {
+                    cx.stop_propagation();
+                    this.open_folder_menu(i, ev.position, cx);
+                }
+            }))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
@@ -92,6 +98,107 @@ impl StartView {
                     this.drag_press(drag::Picked::Folder { name: held_name.clone(), slot: i }, ev.position, origin, cx)
                 }),
             )
+    }
+
+    /// Opens the right-click menu of a folder tile (Rename / Ungroup folder).
+    pub(super) fn open_folder_menu(&mut self, i: usize, at: Point<Pixels>, cx: &mut Context<Self>) {
+        if !self.live() || self.folder_at(i).is_none() {
+            return;
+        }
+        self.app_menu = None;
+        self.power = PowerMenu::Closed;
+        self.folder_menu = Some((i, at));
+        cx.notify();
+    }
+
+    /// Takes a folder apart so its pinned apps stand directly in the pinned grid again.
+    pub(super) fn dissolve_folder(&mut self, i: usize, cx: &mut Context<Self>) {
+        self.folder_menu = None;
+        if !self.live() || !self.pins_loaded {
+            return;
+        }
+        let Some(name) = self.folder_at(i).map(|f| f.name.clone()) else { return };
+        let mut changed = false;
+        for p in &mut self.pins.pins {
+            if p.folder.as_deref() == Some(name.as_str()) {
+                p.folder = None;
+                changed = true;
+            }
+        }
+        if changed {
+            self.rebuild_pin_cells();
+            save_pins(self.pins.clone());
+            if self.folder.as_ref().is_some_and(|f| f.name == name) {
+                self.folder = None;
+            }
+            cx.notify();
+        }
+    }
+
+    /// Renders the right-click menu for a folder tile in the pinned grid.
+    pub(super) fn render_folder_menu(&mut self, pal: Palette, view_w: f32, view_h: f32, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let Some((tile_i, at)) = self.folder_menu else { return Vec::new() };
+        if self.folder_at(tile_i).is_none() {
+            return Vec::new();
+        }
+        let dark = pal.mix < 0.5;
+        let plain = self.popup.as_ref().is_none_or(|g| g.fallback());
+        let fill = if super::super::skin::win11() { super::super::skin::panel_fill_win11(dark, plain).hsla() } else { glass_watch::dock_panel_fill(dark, plain) };
+        let (hover, border, text) = (pal.hover_fill().hsla(), pal.separator().hsla(), pal.text().hsla());
+        let menu_w = 180.0;
+        let h = 2.0 * MENU_ROW + 12.0;
+        let x = f32::from(at.x).min(view_w - menu_w - 8.0).max(8.0);
+        let y = f32::from(at.y).min(view_h - h - 8.0).max(8.0);
+        let backdrop = div()
+            .id("start-folder-menu-backdrop")
+            .absolute()
+            .inset_0()
+            .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                cx.stop_propagation();
+                this.folder_menu = None;
+                cx.notify();
+            }))
+            .on_mouse_down(MouseButton::Right, cx.listener(|this, _, _, cx| {
+                cx.stop_propagation();
+                this.folder_menu = None;
+                cx.notify();
+            }));
+        let row = |id: &'static str, icon: L, label: &'static str| {
+            h_flex()
+                .id(id)
+                .h(px(MENU_ROW))
+                .px(px(10.))
+                .gap(px(10.))
+                .items_center()
+                .rounded(px(6.))
+                .cursor_pointer()
+                .text_sm()
+                .text_color(text)
+                .hover(move |s| s.bg(hover))
+                .child(Icon::new(icon).size(icon::SM).text_color(text))
+                .child(label)
+        };
+        let card = v_flex()
+            .id("start-folder-menu")
+            .absolute()
+            .left(px(x))
+            .top(px(y))
+            .w(px(menu_w))
+            .p(px(6.))
+            .rounded(px(8.))
+            .bg(fill)
+            .border_1()
+            .border_color(border)
+            .shadow_lg()
+            .occlude()
+            .child(row("folder-menu-rename", L::Pencil, t!("Yeniden adlandır")).on_click(cx.listener(move |this, _, _, cx| {
+                this.folder_menu = None;
+                this.open_folder(tile_i, cx);
+            })))
+            .child(row("folder-menu-ungroup", L::FolderOpen, t!("Klasörü dağıt")).on_click(cx.listener(move |this, _, _, cx| {
+                this.dissolve_folder(tile_i, cx);
+            })));
+        vec![backdrop.into_any_element(), card.into_any_element()]
     }
 
     /// Opens the folder at tile `i` (a click, or Enter on it).

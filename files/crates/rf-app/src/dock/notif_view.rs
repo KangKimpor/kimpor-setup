@@ -548,7 +548,7 @@ impl NotifView {
     fn render_item(&self, t: &Toast, removable: bool, (now, today): (i64, i64), look: &Look, words: Words, cx: &mut Context<Self>) -> AnyElement {
         let id = t.id;
         let selected = self.cursor == Some(id);
-        let (hover, pressed, ring) = (look.pal.hover_fill().hsla(), look.pal.pressed_fill().hsla(), look.accent);
+        let (hover, pressed, ring) = (look.pal.hover_fill().hsla(), look.pal.pressed_fill().hsla(), look.pal.ring());
         let secondary = look.pal.text_secondary().hsla();
         // (a notification Windows gave no time has no age; it is not "1 January 1970")
         let when = toasts::age_of(t.created, now, today, || toasts::local_day(t.created)).map(|age| notif_model::time_text(age, &self.date_text(t.created), words)).unwrap_or_default();
@@ -645,7 +645,7 @@ impl NotifView {
         let focus = self.stop("notif-clear", 0, cx);
         let mute_focus = self.stop("notif-mute", 0, cx);
         let muted = self.muted;
-        let (hover, pressed, ring) = (look.pal.hover_fill().hsla(), look.pal.pressed_fill().hsla(), look.accent);
+        let (hover, pressed, ring) = (look.pal.hover_fill().hsla(), look.pal.pressed_fill().hsla(), look.pal.ring());
         h_flex()
             .h(px(notif_model::HEADER_H))
             .flex_shrink_0()
@@ -712,7 +712,7 @@ impl NotifView {
                 .into_any_element();
         };
         let focus = self.stop("notif-privacy", 0, cx);
-        let (hover, pressed, ring) = (look.pal.hover_fill().hsla(), look.pal.pressed_fill().hsla(), look.accent);
+        let (hover, pressed, ring) = (look.pal.hover_fill().hsla(), look.pal.pressed_fill().hsla(), look.pal.ring());
         v_flex()
             .flex_1()
             .items_center()
@@ -755,9 +755,16 @@ impl Render for NotifView {
         let words = Words::current();
         // The island's glass is growing into this panel (`grow_host.rs`): the motion decides what is seen, the 120 ms easing stays out of it.
         let grown = super::grow_host::view_frame(super::panel::NOTIFICATIONS, cx);
-        let fill = glass_watch::dock_panel_fill(look.dark, grown.map_or_else(|| self.popup.as_ref().is_none_or(|g| g.fallback()), |g| g.plain));
+        let win11 = super::skin::win11();
+        let fill = if win11 {
+            let fb = grown.map_or_else(|| self.popup.as_ref().is_none_or(|g| g.fallback()), |g| g.plain);
+            super::skin::panel_fill_win11(look.dark, fb).hsla()
+        } else {
+            glass_watch::dock_panel_fill(look.dark, grown.map_or_else(|| self.popup.as_ref().is_none_or(|g| g.fallback()), |g| g.plain))
+        };
         let frame = match (self.anim, grown) {
             (_, Some(_)) | (None, None) => geo::Frame { opacity: 1.0, drop_px: 0.0, done: true },
+            (Some((t, opening)), None) if super::skin::win11() => super::skin::flyout_frame(t.elapsed().as_millis() as u32, opening, crate::settings::animations()),
             (Some((t, opening)), None) => geo::frame(t.elapsed().as_millis() as u32, opening, crate::settings::animations()),
         };
         let now = Instant::now();
@@ -795,6 +802,12 @@ impl Render for NotifView {
             .relative()
             .size_full()
             .when(grown.is_none(), |d| d.bg(fill))
+            .when(win11, |d| {
+                d.font_family(super::skin::FONT_FAMILY)
+                    .rounded(px(super::skin::FLYOUT_RADIUS))
+                    .border_1()
+                    .border_color(super::skin::flyout_border(look.dark).hsla())
+            })
             .children(grown.map(|g| super::grow_view::wash(&g, fill)))
             .children(grown.and_then(|g| super::grow_view::hairline(&g, look.pal)))
             .text_color(look.pal.text().hsla())
@@ -840,7 +853,7 @@ impl Render for NotifView {
 }
 
 /// The window to bring forward for a notification of `app_id`: the first (frontmost) window of the running app with that id.
-fn window_of(groups: &[(String, Vec<rf_win::tasklist::Task>)], app_id: &str) -> Option<isize> {
+pub(super) fn window_of(groups: &[(String, Vec<rf_win::tasklist::Task>)], app_id: &str) -> Option<isize> {
     let id = app_id.trim();
     groups.iter().find(|(g, _)| g.eq_ignore_ascii_case(id)).and_then(|(_, tasks)| tasks.first()).map(|t| t.hwnd)
 }

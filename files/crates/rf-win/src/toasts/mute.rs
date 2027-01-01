@@ -32,28 +32,80 @@ fn with_settings<T>(f: impl FnOnce(&IQuietHoursSettings) -> windows::core::Resul
     }
 }
 
+/// One FIFO worker queue for all Do not disturb reads and writes in this process so rapid Start/Stop/Toggle calls
+/// strictly execute in submission order and never race.
+fn queue() -> &'static std::sync::mpsc::Sender<Box<dyn FnOnce() + Send>> {
+    static TX: std::sync::OnceLock<std::sync::mpsc::Sender<Box<dyn FnOnce() + Send>>> = std::sync::OnceLock::new();
+    TX.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::channel::<Box<dyn FnOnce() + Send>>();
+        let _ = std::thread::Builder::new().name("rf-mute-queue".into()).spawn(move || {
+            ON_QUEUE.with(|c| c.set(true));
+            while let Ok(job) = rx.recv() {
+                job();
+            }
+        });
+        tx
+    })
+}
+
+thread_local! {
+    static ON_QUEUE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// How long a caller waits. Longer than a save waits for the settings file; a Windows that does not answer must not keep the Dock from
+/// ending. The job itself still runs when its turn comes.
+const WAIT: std::time::Duration = std::time::Duration::from_secs(6);
+
+/// Runs `f` on the single ordered Do not disturb worker queue and waits for its result, `None` when it takes longer than [`WAIT`].
+/// Safe to call re-entrantly from within a queued job (executes inline).
+pub fn call<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> Option<T> {
+    if ON_QUEUE.with(|c| c.get()) {
+        return Some(f());
+    }
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    queue().send(Box::new(move || { let _ = tx.send(f()); })).ok()?;
+    rx.recv_timeout(WAIT).ok()
+}
+
+/// Whether the banners show ("Do not disturb" off). `None` when Windows cannot be asked.
+pub fn banners_enabled_checked() -> Option<bool> {
+    call(|| {
+        with_settings(|s| unsafe {
+            let mut id = PWSTR::null();
+            s.get_profile(&mut id).ok()?;
+            let off = !id.is_null() && id.as_wide() == OFF.as_wide();
+            CoTaskMemFree(Some(id.0 as *const _));
+            Ok(off)
+        })
+        .map_err(|e| log::warn!("toasts: cannot read Do not disturb: {e}"))
+        .ok()
+    })
+    .flatten()
+}
+
 /// Whether the banners show ("Do not disturb" off). True when Windows cannot be asked.
 pub fn banners_enabled() -> bool {
-    with_settings(|s| unsafe {
-        let mut id = PWSTR::null();
-        s.get_profile(&mut id).ok()?;
-        let off = !id.is_null() && id.as_wide() == OFF.as_wide();
-        CoTaskMemFree(Some(id.0 as *const _));
-        Ok(off)
-    })
-    .unwrap_or_else(|e| {
-        log::warn!("toasts: cannot read Do not disturb: {e}");
-        true
-    })
+    banners_enabled_checked().unwrap_or(true)
 }
 
 /// Turns the banners on (`true`) or off (`false`). Returns whether they are as asked afterwards.
 pub fn set_banners_enabled(on: bool) -> bool {
-    if let Err(e) = with_settings(|s| unsafe { s.set_profile(if on { OFF } else { ON }).ok() }) {
-        log::warn!("toasts: cannot change Do not disturb: {e}");
-        return false;
-    }
-    banners_enabled() == on
+    call(move || {
+        if let Err(e) = with_settings(|s| unsafe { s.set_profile(if on { OFF } else { ON }).ok() }) {
+            log::warn!("toasts: cannot change Do not disturb: {e}");
+            return false;
+        }
+        with_settings(|s| unsafe {
+            let mut id = PWSTR::null();
+            s.get_profile(&mut id).ok()?;
+            let off = !id.is_null() && id.as_wide() == OFF.as_wide();
+            CoTaskMemFree(Some(id.0 as *const _));
+            Ok(off)
+        })
+        .ok()
+        == Some(on)
+    })
+    .unwrap_or(false)
 }
 
 #[cfg(test)]

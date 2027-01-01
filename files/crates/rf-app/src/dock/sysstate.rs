@@ -35,6 +35,14 @@ enum Event {
 /// Generation counter so restarting `sysstate` retires any prior battery/event tasks (#25).
 static SYS_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// Stops the audio/network/battery subscriptions and retires the polling/event tasks.
+pub fn shutdown(cx: &mut App) {
+    SYS_GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    if cx.has_global::<SysState>() {
+        let _ = cx.remove_global::<SysState>();
+    }
+}
+
 /// Starts following the sound, network, and battery. Holds the island weakly and retires prior
 /// watchers when called again (e.g. after switching bar looks) (#25).
 pub fn start(right: Entity<RightIsland>, cx: &mut App) {

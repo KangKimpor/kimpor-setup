@@ -45,7 +45,8 @@ fn name(row: Hideable) -> String {
 }
 
 pub(crate) fn card(p: &Palette, s: &Settings, live: bool) -> Div {
-    let (accent, border, hover, pressed, secondary) = (p.accent, p.border, p.hover, p.pressed, p.text_secondary);
+    let (border, hover, pressed, secondary) = (p.border, p.hover, p.pressed, p.text_secondary);
+    let shown_edge = Hsla { a: 0.5, ..p.text };
     let chips = Hideable::ALL.into_iter().map(|row| {
         let shown = !s.dock_app_menu_hidden.iter().any(|h| h == row.key());
         h_flex()
@@ -56,7 +57,7 @@ pub(crate) fn card(p: &Palette, s: &Settings, live: bool) -> Div {
             .items_center()
             .rounded(crate::theme::RADIUS_SM)
             .border_1()
-            .border_color(if shown { accent } else { border })
+            .border_color(if shown { shown_edge } else { border })
             .bg(hover)
             .text_sm()
             .when(!shown, |d| d.text_color(secondary))

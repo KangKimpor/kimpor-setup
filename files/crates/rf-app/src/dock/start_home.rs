@@ -146,29 +146,34 @@ impl StartView {
     /// The search field at the top of the panel: a pill, 36 px high, with the keyboard in it. (While the island's glass has grown into
     /// the panel the field stands in the island's row instead and this room holds the header: `start_row.rs`.)
     pub(super) fn render_search_field(&mut self, pal: Palette, frost: bool, cx: &App) -> impl IntoElement {
+        let win11 = super::super::skin::win11();
+        let h = if win11 { 31.0 } else { page::SEARCH_H };
+        let rad = if win11 { 15.5 } else { page::SEARCH_RADIUS };
+        let px_side = if win11 { 32.0 } else { page::SIDE_PAD };
+        let pt_top = if win11 { 22.0 } else { page::TOP_PAD };
         let pill = h_flex()
-            .h(px(page::SEARCH_H))
+            .h(px(h))
             .w_full()
-            .px(px(14.))
+            .px(px(if win11 { 16. } else { 14. }))
             .gap_2()
             .items_center()
-            .rounded(px(page::SEARCH_RADIUS))
+            .rounded(px(rad))
             .bg(pal.field_fill().hsla())
             .border_1()
             .border_color(pal.separator().hsla())
             .relative()
             // the New Year's frost (seasonal.rs)
-            .children(frost.then(|| crate::seasonal::frost(page::SEARCH_RADIUS, pal.mix < 0.5)))
-            .child(Icon::new(L::Search).size(icon::MD).text_color(pal.text_secondary().hsla()))
-            .child(div().flex_1().min_w_0().text_size(px(14.)).child(crate::text_menu::input(&self.input).appearance(false).font_family(rf_ui::theme::system_font(cx))));
-        div().flex_shrink_0().px(px(page::SIDE_PAD)).pt(px(page::TOP_PAD)).child(pill)
+            .children((!win11 && frost).then(|| crate::seasonal::frost(page::SEARCH_RADIUS, pal.mix < 0.5)))
+            .child(Icon::new(L::Search).size(if win11 { px(16.) } else { icon::MD }).text_color(pal.text_secondary().hsla()))
+            .child(div().flex_1().min_w_0().text_size(px(if win11 { 13. } else { 14. })).child(crate::text_menu::input(&self.input).appearance(false).font_family(rf_ui::theme::system_font(cx))));
+        div().flex_shrink_0().px(px(px_side)).pt(px(pt_top)).child(pill)
     }
 
     // ------------------------------------------------------------------ the buttons that change the page
 
     /// "Tümü" (home to all apps) or "Geri" (back): a small soft button with a chevron and a keyboard stop.
-    fn page_button(&self, id: &'static str, label: &'static str, back: bool, pal: Palette, theme: ThemePalette, cx: &mut Context<Self>, activate: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static) -> Stateful<Div> {
-        let (hover, pressed, ring) = (pal.hover_fill().hsla(), pal.pressed_fill().hsla(), theme.accent);
+    fn page_button(&self, id: &'static str, label: &'static str, back: bool, pal: Palette, _theme: ThemePalette, cx: &mut Context<Self>, activate: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static) -> Stateful<Div> {
+        let (hover, pressed, ring) = (pal.hover_fill().hsla(), pal.pressed_fill().hsla(), pal.ring());
         let secondary = pal.text_secondary().hsla();
         h_flex()
             .id(id)
@@ -245,6 +250,9 @@ impl StartView {
             let text = if self.apps_failed && !self.loading { t!("Uygulama listesi okunamadı. Yeniden denemek için paneli kapatıp açın.") } else { t!("Uygulamalar yükleniyor…") };
             return div().px(px(PAD)).text_color(pal.text_secondary().hsla()).child(text).into_any_element();
         }
+        if super::super::skin::win11() {
+            return self.render_home_win11(pal, theme, cx);
+        }
         let secondary = pal.text_secondary().hsla();
         let text = pal.text().hsla();
         let (hover, sel_fill) = (pal.hover_fill().hsla(), theme.selection);
@@ -309,7 +317,7 @@ impl StartView {
             }
             // held on the middle of another tile: that tile is marked (the app goes into its folder); else the cell it would land in
             if let Some((col, row)) = self.onto_cell() {
-                grid = grid.child(div().absolute().left(px(col * self.dims.cell + 6.0)).top(px(row * page::TILE_H + 4.0)).w(px(self.dims.cell - 12.0)).h(px(page::TILE_H - 8.0)).rounded(px(10.)).border_2().border_color(theme.accent).bg(hover));
+                grid = grid.child(div().absolute().left(px(col * self.dims.cell + 6.0)).top(px(row * page::TILE_H + 4.0)).w(px(self.dims.cell - 12.0)).h(px(page::TILE_H - 8.0)).rounded(px(10.)).border_2().border_color(pal.ring()).bg(hover));
             } else if let Some((col, row)) = self.landing_cell() {
                 grid = grid.child(div().absolute().left(px(col * self.dims.cell)).top(px(row * page::TILE_H)).w(px(self.dims.cell)).h(px(page::TILE_H)).rounded(px(8.)).bg(hover));
             }
@@ -436,7 +444,464 @@ impl StartView {
             .into_any_element()
     }
 
-    // ------------------------------------------------------------------ the all-apps page
+    /// Single-page Windows 11 26300 Start menu measured from `native-start.txt` (`NATIVE.md`):
+    /// Pinned (2 rows of 6, 96×84 cells, Show all), Recommended (2×2, 268×56, 20 gap, Show all),
+    /// and All (Category / Grid / List view switcher 142×34; Category cards 156×104, 22 gap) on one scrolling page.
+    fn render_home_win11(&mut self, pal: Palette, _theme: ThemePalette, cx: &mut Context<Self>) -> AnyElement {
+        let dark = pal.mix < 0.5;
+        let text = pal.text().hsla();
+        let secondary = pal.text_secondary().hsla();
+        let hover = super::super::skin::plate_hover(dark).hsla();
+        let pressed = super::super::skin::plate_pressed(dark).hsla();
+        let card_bg = if dark { gpui::hsla(0.0, 0.0, 1.0, 0.045) } else { gpui::hsla(0.0, 0.0, 0.0, 0.03) };
+        let card_border = super::super::skin::flyout_border(dark).hsla();
+        let ring = pal.ring();
+
+        let toggle_btn = |id: &'static str, label: &'static str| {
+            h_flex()
+                .id(id)
+                .h(px(30.))
+                .px(px(12.))
+                .gap(px(4.))
+                .items_center()
+                .justify_center()
+                .rounded(px(4.))
+                .bg(card_bg)
+                .border_1()
+                .border_color(card_border)
+                .focus_visible(move |s| s.border_color(ring))
+                .cursor_pointer()
+                .text_size(px(12.))
+                .text_color(text)
+                .hover(move |s| s.bg(hover))
+                .active(move |s| s.bg(pressed))
+                .child(label)
+        };
+
+        // 1. Pinned (6 columns, 96 × 84 cells, 32 px icon, 12 dip name)
+        let pins_total = self.pin_cells.len();
+        let pins_limit = if self.win11_pins_all { pins_total } else { pins_total.min(12) };
+        let mut pin_rows = v_flex().w_full();
+        for row_idx in (0..pins_limit).step_by(6) {
+            let mut line = h_flex().w_full().h(px(84.));
+            for i in row_idx..(row_idx + 6).min(pins_limit) {
+                let Some(app) = self.pin_cells.get(i).and_then(|&a| self.apps.get(a)).cloned() else { continue };
+                // M11: folders open the folder overlay instead of launching their first app.
+                let folder_opt = self.pin_folders.get(i).and_then(Option::as_ref).cloned();
+                let (tile_icon, tile_name): (AnyElement, SharedString) = if let Some(f) = &folder_opt {
+                    let mut mini = v_flex().size(px(36.)).p(px(4.)).gap(px(2.)).rounded(px(6.)).bg(card_bg).border_1().border_color(card_border).items_center().justify_center();
+                    for pair in f.apps.iter().take(4).copied().collect::<Vec<_>>().chunks(2) {
+                        let mut mr = h_flex().gap(px(2.));
+                        for &ai in pair {
+                            if let Some(a) = self.apps.get(ai).cloned() {
+                                mr = mr.child(self.app_picture(&a, 12.0, pal, cx));
+                            }
+                        }
+                        mini = mini.child(mr);
+                    }
+                    (mini.into_any_element(), f.name.clone().into())
+                } else {
+                    (self.app_picture(&app, 32.0, pal, cx).into_any_element(), app.name.clone().into())
+                };
+                let (a1, a2) = (app.clone(), app.clone());
+                let is_folder = folder_opt.is_some();
+                line = line.child(
+                    v_flex()
+                        .id(("win11-pin", i))
+                        .w(px(96.))
+                        .h(px(84.))
+                        .flex_shrink_0()
+                        .items_center()
+                        .pt(px(12.))
+                        .gap(px(6.))
+                        .rounded(px(4.))
+                        .cursor_pointer()
+                        .border_2()
+                        .border_color(transparent_black())
+                        .focus_visible(move |s| s.border_color(ring))
+                        .hover(move |s| s.bg(hover))
+                        .active(move |s| s.bg(pressed))
+                        .child(tile_icon)
+                        .child(div().w_full().px(px(6.)).text_size(px(12.)).line_height(px(15.)).text_center().line_clamp(2).text_color(text).child(tile_name))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if this.click_allowed() {
+                                if is_folder {
+                                    this.open_folder(i, cx);
+                                } else {
+                                    this.launch_app(a1.clone(), cx);
+                                }
+                            }
+                        }))
+                        .on_mouse_down(MouseButton::Right, cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                            cx.stop_propagation();
+                            if is_folder {
+                                this.open_folder_menu(i, ev.position, cx);
+                            } else {
+                                this.open_menu(a2.clone(), ev.position, cx);
+                            }
+                        })),
+                );
+            }
+            pin_rows = pin_rows.child(line);
+        }
+
+        let pinned_section = v_flex()
+            .w_full()
+            .child(
+                h_flex()
+                    .h(px(36.))
+                    .pl(px(62.))
+                    .pr(px(52.))
+                    .items_center()
+                    .justify_between()
+                    .child(heading(t!("Sabitlenenler"), text))
+                    .when(pins_total > 12, |h| {
+                        let label = if self.win11_pins_all { t!("Daha az göster") } else { t!("Tümünü göster") };
+                        h.child(toggle_btn("win11-pins-more", label).on_click(cx.listener(|this, _, _, cx| {
+                            this.win11_pins_all = !this.win11_pins_all;
+                            cx.notify();
+                        })))
+                    }),
+            )
+            .child(div().pl(px(31.)).child(pin_rows));
+
+        // 2. Recommended (2 columns, 268 × 56 cells, 20 gap)
+        let recs_total = if self.recs_wanted && self.recs_loaded { self.recs.len() } else { 0 };
+        let recs_limit = if self.win11_recs_all { recs_total } else { recs_total.min(4) };
+        let mut rec_rows = v_flex().w_full().gap(px(4.));
+        if recs_limit > 0 {
+            let entries: Vec<RecEntry> = self.recs.iter().take(recs_limit).cloned().collect();
+            for (r, pair) in entries.chunks(2).enumerate() {
+                let mut line = h_flex().w_full().gap(px(20.));
+                for (c, entry) in pair.iter().enumerate() {
+                    let j = r * 2 + c;
+                    let icon = match &entry.pick.source {
+                        Source::File(path) => self.picture(rec_key(path), IconSource::File(path.clone()), &entry.pick.name, 32.0, pal, cx),
+                        Source::App(id) => self.app_picture(&AppEntry { id: id.clone(), name: entry.pick.name.clone() }, 32.0, pal, cx),
+                    };
+                    line = line.child(
+                        h_flex()
+                            .id(("win11-rec", j))
+                            .w(px(268.))
+                            .h(px(56.))
+                            .flex_shrink_0()
+                            .px(px(10.))
+                            .gap(px(12.))
+                            .items_center()
+                            .rounded(px(4.))
+                            .border_1()
+                            .border_color(transparent_black())
+                            .focus_visible(move |s| s.border_color(ring))
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(hover))
+                            .active(move |s| s.bg(pressed))
+                            .child(div().size(px(32.)).flex_shrink_0().flex().items_center().justify_center().child(icon))
+                            .child(
+                                v_flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(div().text_size(px(12.)).text_color(text).truncate().child(entry.pick.name.clone()))
+                                    .child(div().text_size(px(11.)).text_color(secondary).truncate().child(entry.line.clone())),
+                            )
+                            .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
+                                if this.click_allowed() {
+                                    this.activate_rec(j, if ev.modifiers().control { How::ShowInFolder } else { How::Open }, cx)
+                                }
+                            })),
+                    );
+                }
+                rec_rows = rec_rows.child(line);
+            }
+        }
+        let rec_section = self.recs_wanted.then(|| {
+            v_flex()
+                .w_full()
+                .mt(px(18.))
+                .child(
+                    h_flex()
+                        .h(px(36.))
+                        .pl(px(62.))
+                        .pr(px(52.))
+                        .items_center()
+                        .justify_between()
+                        .child(heading(t!("Önerilenler"), text))
+                        .when(recs_total > 4, |h| {
+                            let label = if self.win11_recs_all { t!("Daha az göster") } else { t!("Tümünü göster") };
+                            h.child(toggle_btn("win11-recs-more", label).on_click(cx.listener(|this, _, _, cx| {
+                                this.win11_recs_all = !this.win11_recs_all;
+                                cx.notify();
+                            })))
+                        }),
+                )
+                .when(recs_limit > 0, |d| d.child(div().pl(px(51.)).child(rec_rows)))
+        });
+
+        // 3. All section (view chooser: Category / Grid / List) — single page scroll virtualization (M12 / B-FIX3 #7):
+        // compute only the rows intersecting the outer scroll viewport, keeping exact top/bottom spacers.
+        let scroll_y = (-f32::from(self.win11_scroll.offset().y)).max(0.0);
+        let view_h = f32::from(self.win11_scroll.bounds().size.height).max(480.0);
+        let pins_rows_n = pins_limit.div_ceil(6);
+        let recs_rows_n = recs_limit.div_ceil(2);
+        let all_section_top = 36.0 + (pins_rows_n as f32) * 84.0
+            + if self.recs_wanted { 18.0 + 36.0 + (recs_rows_n as f32) * 60.0 } else { 0.0 }
+            + 18.0 + 40.0 + 6.0;
+        let view_label = self.win11_all_view.label();
+        let all_body: AnyElement = match self.win11_all_view {
+            Win11AllView::Category => {
+                let mut cats: Vec<(&'static str, Vec<AppEntry>)> = Vec::new();
+                for app in self.apps.iter() {
+                    let cat = win11_category(app);
+                    if let Some((_, list)) = cats.iter_mut().find(|(c, _)| *c == cat) {
+                        list.push(app.clone());
+                    } else {
+                        cats.push((cat, vec![app.clone()]));
+                    }
+                }
+                let chunks: Vec<&[(&'static str, Vec<AppEntry>)]> = cats.chunks(3).collect();
+                let row_h = 104.0 + 20.0 + 14.0;
+                let range = win11_visible_range(scroll_y, view_h, all_section_top, row_h, chunks.len(), 2);
+                let top_pad = (range.start as f32) * row_h;
+                let bot_pad = (chunks.len().saturating_sub(range.end) as f32) * row_h;
+                let mut grid = v_flex().w_full().pl(px(62.)).gap(px(14.));
+                if top_pad > 0.0 {
+                    grid = grid.child(div().h(px(top_pad)).flex_shrink_0());
+                }
+                for chunk in &chunks[range] {
+                    let mut row = h_flex().gap(px(22.));
+                    for (cat_name, apps) in *chunk {
+                        let big_n = apps.len().min(2);
+                        let small_n = apps.len().saturating_sub(2).min(4);
+                        let mut top_icons = h_flex().gap(px(8.)).items_center().justify_center();
+                        for app in apps.iter().take(big_n) {
+                            let ic = self.app_picture(app, 44.0, pal, cx);
+                            let (a1, a2) = (app.clone(), app.clone());
+                            top_icons = top_icons.child(
+                                div()
+                                    .id(SharedString::from(format!("w11c-{}", app.id)))
+                                    .size(px(54.))
+                                    .rounded(px(6.))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .cursor_pointer()
+                                    .hover(move |s| s.bg(hover))
+                                    .child(ic)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if this.click_allowed() {
+                                            this.launch_app(a1.clone(), cx)
+                                        }
+                                    }))
+                                    .on_mouse_down(MouseButton::Right, cx.listener(move |this, ev: &MouseDownEvent, _, cx| this.open_menu(a2.clone(), ev.position, cx))),
+                            );
+                        }
+                        let mut bot_icons = h_flex().gap(px(6.)).items_center().justify_center();
+                        for app in apps.iter().skip(2).take(small_n) {
+                            let ic = self.app_picture(app, 18.0, pal, cx);
+                            let a1 = app.clone();
+                            bot_icons = bot_icons.child(
+                                div()
+                                    .id(SharedString::from(format!("w11cs-{}", app.id)))
+                                    .size(px(22.))
+                                    .rounded(px(4.))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .cursor_pointer()
+                                    .hover(move |s| s.bg(hover))
+                                    .child(ic)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if this.click_allowed() {
+                                            this.launch_app(a1.clone(), cx)
+                                        }
+                                    })),
+                            );
+                        }
+                        row = row.child(
+                            v_flex()
+                                .w(px(156.))
+                                .gap(px(4.))
+                                .items_center()
+                                .child(
+                                    v_flex()
+                                        .w(px(156.))
+                                        .h(px(104.))
+                                        .rounded(px(8.))
+                                        .bg(card_bg)
+                                        .border_1()
+                                        .border_color(card_border)
+                                        .items_center()
+                                        .justify_center()
+                                        .gap(px(4.))
+                                        .child(top_icons)
+                                        .when(small_n > 0, |d| d.child(bot_icons)),
+                                )
+                                .child(div().text_size(px(12.)).text_color(secondary).truncate().child(*cat_name)),
+                        );
+                    }
+                    grid = grid.child(row);
+                }
+                if bot_pad > 0.0 {
+                    grid = grid.child(div().h(px(bot_pad)).flex_shrink_0());
+                }
+                grid.into_any_element()
+            }
+            Win11AllView::Grid => {
+                let apps: Vec<AppEntry> = self.apps.iter().cloned().collect();
+                let total_rows = apps.len().div_ceil(6);
+                let row_h = 84.0;
+                let range = win11_visible_range(scroll_y, view_h, all_section_top, row_h, total_rows, 2);
+                let top_pad = (range.start as f32) * row_h;
+                let bot_pad = (total_rows.saturating_sub(range.end) as f32) * row_h;
+                let mut grid = v_flex().w_full().pl(px(31.));
+                if top_pad > 0.0 {
+                    grid = grid.child(div().h(px(top_pad)).flex_shrink_0());
+                }
+                for r_i in range {
+                    let start_i = r_i * 6;
+                    let end_i = (start_i + 6).min(apps.len());
+                    let mut line = h_flex().w_full().h(px(row_h)).flex_shrink_0();
+                    for (c_i, app) in apps[start_i..end_i].iter().enumerate() {
+                        let ic = self.app_picture(app, 32.0, pal, cx);
+                        let (a1, a2) = (app.clone(), app.clone());
+                        line = line.child(
+                            v_flex()
+                                .id(("win11-allg", start_i + c_i))
+                                .w(px(96.))
+                                .h(px(row_h))
+                                .flex_shrink_0()
+                                .items_center()
+                                .pt(px(12.))
+                                .gap(px(6.))
+                                .rounded(px(4.))
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(hover))
+                                .active(move |s| s.bg(pressed))
+                                .child(ic)
+                                .child(div().w_full().px(px(6.)).text_size(px(12.)).line_height(px(15.)).text_center().line_clamp(2).text_color(text).child(app.name.clone()))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if this.click_allowed() {
+                                        this.launch_app(a1.clone(), cx)
+                                    }
+                                }))
+                                .on_mouse_down(MouseButton::Right, cx.listener(move |this, ev: &MouseDownEvent, _, cx| this.open_menu(a2.clone(), ev.position, cx))),
+                        );
+                    }
+                    grid = grid.child(line);
+                }
+                if bot_pad > 0.0 {
+                    grid = grid.child(div().h(px(bot_pad)).flex_shrink_0());
+                }
+                grid.into_any_element()
+            }
+            Win11AllView::List => {
+                // Single-page scroll virtualization (no nested scrolling container).
+                let row_h = 38.0;
+                let n = self.rows.len();
+                let range = win11_visible_range(scroll_y, view_h, all_section_top, row_h, n, 4);
+                let top_pad = (range.start as f32) * row_h;
+                let bot_pad = (n.saturating_sub(range.end) as f32) * row_h;
+                let rows_slice: Vec<(usize, Row)> = range.filter_map(|r| self.rows.get(r).cloned().map(|row| (r, row))).collect();
+                let mut list = v_flex().w_full().pl(px(48.)).pr(px(48.));
+                if top_pad > 0.0 {
+                    list = list.child(div().h(px(top_pad)).flex_shrink_0());
+                }
+                for (r, row) in rows_slice {
+                    let el = match row {
+                        Row::Header(h) => div()
+                            .h(px(row_h))
+                            .px(px(10.))
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(secondary)
+                            .child(h)
+                            .into_any_element(),
+                        Row::App(ai) => {
+                            let Some(app) = self.apps.get(ai).cloned() else { continue };
+                            let ic = self.app_picture(&app, 24.0, pal, cx);
+                            let (a1, a2) = (app.clone(), app.clone());
+                            h_flex()
+                                .id(("win11-alll", r))
+                                .h(px(row_h))
+                                .px(px(10.))
+                                .gap(px(12.))
+                                .flex_shrink_0()
+                                .items_center()
+                                .rounded(px(4.))
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(hover))
+                                .child(ic)
+                                .child(div().flex_1().min_w_0().truncate().text_size(px(13.)).text_color(text).child(app.name))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if this.click_allowed() {
+                                        this.launch_app(a1.clone(), cx)
+                                    }
+                                }))
+                                .on_mouse_down(MouseButton::Right, cx.listener(move |this, ev: &MouseDownEvent, _, cx| this.open_menu(a2.clone(), ev.position, cx)))
+                                .into_any_element()
+                        }
+                    };
+                    list = list.child(el);
+                }
+                if bot_pad > 0.0 {
+                    list = list.child(div().h(px(bot_pad)).flex_shrink_0());
+                }
+                list.into_any_element()
+            }
+        };
+
+        let all_section = v_flex()
+            .w_full()
+            .mt(px(18.))
+            .pb(px(16.))
+            .child(
+                h_flex()
+                    .h(px(40.))
+                    .pl(px(62.))
+                    .pr(px(52.))
+                    .items_center()
+                    .justify_between()
+                    .child(heading(t!("Tümü"), text))
+                    .child(
+                        h_flex()
+                            .id("win11-view-switch")
+                            .w(px(142.))
+                            .h(px(34.))
+                            .px(px(10.))
+                            .items_center()
+                            .justify_between()
+                            .rounded(px(4.))
+                            .bg(card_bg)
+                            .border_1()
+                            .border_color(card_border)
+                            .focus_visible(move |s| s.border_color(ring))
+                            .cursor_pointer()
+                            .text_size(px(12.))
+                            .text_color(text)
+                            .hover(move |s| s.bg(hover))
+                            .active(move |s| s.bg(pressed))
+                            .child(div().truncate().child(view_label))
+                            .child(Icon::new(L::ChevronDown).size(px(12.)).text_color(secondary))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.win11_all_view = this.win11_all_view.next();
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .child(div().mt(px(6.)).child(all_body));
+
+        v_flex()
+            .id("start-win11-scroll")
+            .track_scroll(&self.win11_scroll)
+            .size_full()
+            .overflow_y_scroll()
+            .child(pinned_section)
+            .children(rec_section)
+            .child(all_section)
+            .into_any_element()
+    }
 
     pub(super) fn render_all(&mut self, pal: Palette, theme: ThemePalette, cx: &mut Context<Self>) -> AnyElement {
         if !self.apps_ready {
@@ -563,11 +1028,54 @@ impl StartView {
     /// the island's glass has grown into the panel the panel has no bottom row of its own: the island's row is the glass's, and the same
     /// three stand in a header at the top of the panel, `start_row.rs`.)
     pub(super) fn render_footer(&mut self, pal: Palette, theme: ThemePalette, cx: &mut Context<Self>) -> impl IntoElement {
+        if super::super::skin::win11() {
+            let power_focus = self.power_focus.clone();
+            let power_on = self.power != PowerMenu::Closed;
+            let power = self.row_button("start-power", L::Power, power_on, &power_focus, t!("Güç"), 40.0, 18.0, 4.0, pal, theme).on_click(cx.listener(|this, _, _, cx| this.toggle_power(cx)));
+            return h_flex().h(px(60.)).flex_shrink_0().px(px(52.)).items_center().justify_between().child(self.account(AVATAR, 13.0, 10.0, pal)).child(power);
+        }
         let (settings_focus, power_focus) = (self.settings_focus.clone(), self.power_focus.clone());
         let power_on = self.power != PowerMenu::Closed;
         let gear = self.row_button("start-settings", L::Settings, false, &settings_focus, t!("Ayarlar"), 36.0, 18.0, 8.0, pal, theme).on_click(cx.listener(|this, _, _, cx| this.open_settings(cx)));
         let power = self.row_button("start-power", L::Power, power_on, &power_focus, t!("Güç"), 36.0, 18.0, 8.0, pal, theme).on_click(cx.listener(|this, _, _, cx| this.toggle_power(cx)));
         h_flex().h(px(BOTTOM_H)).flex_shrink_0().px(px(PAD)).gap_2().items_center().child(self.account(AVATAR, 14.0, 12.0, pal)).child(gear).child(power)
+    }
+}
+
+/// Computes the visible row range for a section inside the single-scrolling Windows 11 Start page,
+/// reserving full height with spacers so only rows near the viewport are built (no nested scroll container).
+pub(super) fn win11_visible_range(scroll_y: f32, view_h: f32, section_top: f32, row_h: f32, count: usize, overscan: usize) -> std::ops::Range<usize> {
+    if count == 0 || row_h <= 0.0 {
+        return 0..0;
+    }
+    let rel_top = (scroll_y - section_top).max(0.0);
+    let rel_bot = (scroll_y + view_h - section_top).max(0.0);
+    let first = (rel_top / row_h).floor() as usize;
+    let last = (rel_bot / row_h).ceil() as usize;
+    let start = first.saturating_sub(overscan).min(count);
+    let end = last.saturating_add(overscan).min(count);
+    start..end.max(start)
+}
+
+/// Simple deterministic category bucket for the Windows 11 26300 Start menu's Category view.
+pub(super) fn win11_category(app: &AppEntry) -> &'static str {
+    let name = app.name.to_lowercase();
+    let id = app.id.to_lowercase();
+    let has = |keys: &[&str]| keys.iter().any(|k| name.contains(k) || id.contains(k));
+    if has(&["code", "terminal", "git", "rust", "studio", "powershell", "cmd", "claude", "codex", "t3", "gemini", "python", "node"]) {
+        t!("Geliştirme")
+    } else if has(&["chrome", "firefox", "edge", "browser", "telegram", "whatsapp", "discord", "slack", "mail", "outlook", "linkedin", "facebook", "teams"]) {
+        t!("İnternet")
+    } else if has(&["office", "word", "excel", "powerpoint", "notepad", "note", "docs", "pdf", "calendar", "alarm", "clock", "mail", "onedrive"]) {
+        t!("Verimlilik")
+    } else if has(&["spotify", "music", "media", "video", "vlc", "itunes", "clipchamp", "photos", "camera", "paint", "xbox", "game", "solitaire", "snip", "sketch"]) {
+        t!("Medya")
+    } else if has(&["setting", "control panel", "explorer", "task manager", "defender", "security", "system", "registry", "store", "files"]) {
+        t!("Sistem")
+    } else if has(&["calculator", "calc", "zip", "archive", "compress", "magnifier", "map", "weather", "tool", "utility"]) {
+        t!("Yardımcı programlar")
+    } else {
+        t!("Diğer uygulamalar")
     }
 }
 
@@ -677,5 +1185,14 @@ mod tests {
         assert!(keep_icon_on_hide(&key(r"c:\A\new.DOCX"), &now), "the key is case-insensitive like the path");
         assert!(!keep_icon_on_hide(&key(r"C:\a\Old.docx"), &now), "a document that is no longer recommended is let go");
         assert!(!keep_icon_on_hide(r"file:c:\found.txt", &now), "a found file's picture is let go as before");
+    }
+
+    #[test]
+    fn win11_single_page_visible_range_clips_and_adds_overscan() {
+        // Section starts at y=400, 100 rows of 38 dip, viewport 500 dip scrolled to 0 -> rows 0..17 visible+overscan
+        assert_eq!(super::win11_visible_range(0.0, 500.0, 400.0, 38.0, 100, 2), 0..5);
+        // Scrolled deep into section: only visible window + 2 overscan above and below
+        assert_eq!(super::win11_visible_range(1000.0, 400.0, 400.0, 38.0, 100, 2), 13..29);
+        assert_eq!(super::win11_visible_range(0.0, 400.0, 400.0, 38.0, 0, 2), 0..0);
     }
 }

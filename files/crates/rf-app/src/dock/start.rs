@@ -167,6 +167,10 @@ impl AppMenu {
 /// The Start panel's measures at the size chosen in Settings (100 % where there are no settings: a test), a little narrower where the
 /// next island stands close (`grow_host::start_room`).
 pub(super) fn dims(cx: &App) -> page::Dims {
+    if super::skin::win11() {
+        let cell = (super::skin::START_W - 2.0 * page::SIDE_PAD) / page::COLS as f32;
+        return page::Dims { cols: page::COLS, cell, w: super::skin::START_W, max_h: page::PANEL_MAX_H, extra_rows: 0 };
+    }
     let d = cx.try_global::<Settings>().map_or(page::DIMS, |s| page::dims(s.dock_start_size));
     super::grow_host::start_room(cx).map_or(d, |room| page::narrowed(d, room))
 }
@@ -244,9 +248,15 @@ pub struct StartView {
     overview: bool,
     alphabet: Option<usize>,
     list_scroll: UniformListScrollHandle,
+    win11_scroll: ScrollHandle,
+    win11_pins_all: bool,
+    win11_recs_all: bool,
+    win11_all_view: Win11AllView,
     results_scroll: ScrollHandle,
     reveal_results: bool,
     app_menu: Option<AppMenu>,
+    /// Right-click menu for a folder tile in the pinned grid: `(tile_index, position)`.
+    folder_menu: Option<(usize, Point<Pixels>)>,
     /// The row of the app menu the keyboard is on.
     app_hi: usize,
     power: PowerMenu,
@@ -342,8 +352,14 @@ fn load_or_seed_pins(apps: &[AppEntry]) -> Option<PinFile> {
                     }
                 }
             }
-            let taskbar = rf_win::dock::pins::read_pins_checked();
-            let f = startpins::seeded_file(base, taskbar.as_deref(), apps)?;
+            // B-FIX B: in the Windows 11 look seed once from Windows' real Start layout (`Export-StartLayout`, read-only,
+            // only while Explorer is the shell). Falls back to the taskbar's pins on timeout or failure.
+            let source = if super::skin::win11() && rf_win::shell_switch::explorer_is_shell() {
+                startpins::export_win11_start_pins().or_else(rf_win::dock::pins::read_pins_checked)
+            } else {
+                rf_win::dock::pins::read_pins_checked()
+            };
+            let f = startpins::seeded_file(base, source.as_deref(), apps)?;
             save_pins(f.clone());
             Some(f)
         }
@@ -489,9 +505,14 @@ impl StartView {
             overview: false,
             alphabet: None,
             list_scroll: UniformListScrollHandle::new(),
+            win11_scroll: ScrollHandle::new(),
+            win11_pins_all: false,
+            win11_recs_all: false,
+            win11_all_view: Win11AllView::Category,
             results_scroll: ScrollHandle::new(),
             reveal_results: false,
             app_menu: None,
+            folder_menu: None,
             app_hi: 0,
             power: PowerMenu::Closed,
             power_hi: 0,
@@ -623,6 +644,7 @@ impl StartView {
     pub fn show_power_menu(&mut self, cx: &mut Context<Self>) {
         if self.open() && self.shown {
             self.app_menu = None;
+            self.folder_menu = None;
             self.power_hi = 0;
             self.set_power(PowerMenu::Open, cx);
         } else {
@@ -1528,6 +1550,7 @@ impl StartView {
             match key {
                 "escape" => {
                     self.app_menu = None;
+            self.folder_menu = None;
                     cx.stop_propagation();
                     cx.notify();
                 }
@@ -1845,6 +1868,7 @@ impl Render for StartView {
         let fill = glass_watch::dock_panel_fill(dark, plain);
         let frame = match (self.anim, grown) {
             (_, Some(_)) => geo::Frame { opacity: 1.0, drop_px: 0.0, done: true },
+            (Some((t, opening)), None) if super::skin::win11() => super::skin::flyout_frame(t.elapsed().as_millis() as u32, opening, crate::settings::animations()),
             (Some((t, opening)), None) => geo::frame(t.elapsed().as_millis() as u32, opening, crate::settings::animations()),
             (None, None) => geo::Frame { opacity: 1.0, drop_px: 0.0, done: true },
         };
@@ -1905,11 +1929,24 @@ impl Render for StartView {
         let ghost = self.render_ghost(pal, cx);
         let drag_listeners = self.drag_listeners(cx);
 
+        let win11 = super::skin::win11();
+        let dark = pal.mix < 0.5;
+        let fill = if win11 {
+            super::skin::panel_fill_win11(dark, plain).hsla()
+        } else {
+            fill
+        };
         div()
             .id("start-panel")
             .relative()
             .size_full()
             .when(grown.is_none(), |d| d.bg(fill))
+            .when(win11, |d| {
+                d.font_family(super::skin::FONT_FAMILY)
+                    .rounded(px(super::skin::FLYOUT_RADIUS))
+                    .border_1()
+                    .border_color(super::skin::flyout_border(dark).hsla())
+            })
             .text_color(pal.text().hsla())
             .text_size(px(13.))
             .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| this.on_key(ev, window, cx)))
@@ -1933,9 +1970,39 @@ fn field_at(cx: &App) -> FieldAt {
     startkeys::field_at(super::grow_host::field_in_row(cx))
 }
 
+/// Which "All" section view is shown in the Windows 11 26300 single-page Start menu.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub(super) enum Win11AllView {
+    #[default]
+    Category,
+    Grid,
+    List,
+}
+
+impl Win11AllView {
+    pub(super) fn next(self) -> Self {
+        match self {
+            Self::Category => Self::Grid,
+            Self::Grid => Self::List,
+            Self::List => Self::Category,
+        }
+    }
+
+    pub(super) fn label(self) -> &'static str {
+        match self {
+            Self::Category => t!("Görünüm: Kategori"),
+            Self::Grid => t!("Görünüm: Izgara"),
+            Self::List => t!("Görünüm: Liste"),
+        }
+    }
+}
+
 /// The empty field's text: the panel's own sentence at the top; in the island's row the island's own word (that row reads "Ara" with
 /// the panel closed, and the sentence is wider than the pill's room for text).
 fn placeholder_for(field: FieldAt) -> &'static str {
+    if super::skin::win11() && matches!(field, FieldAt::Top) {
+        return t!("Uygulama, ayar ve belgelerde ara");
+    }
     match field {
         FieldAt::Top => t!("Uygulama, dosya ya da web'de ara"),
         FieldAt::Bottom => t!("Ara"),
@@ -2162,6 +2229,7 @@ impl StartView {
 
         // ---- the open folder (under the app menu, which an app in it opens)
         out.extend(self.render_folder(pal, view_w, view_h, cx));
+        out.extend(self.render_folder_menu(pal, view_w, view_h, cx));
 
         // ---- the app menu
         if let Some(m) = &self.app_menu {
@@ -2171,6 +2239,8 @@ impl StartView {
             let label_of = |it: AppMenuItem| match it {
                 AppMenuItem::Pin if pinned => (L::PinOff, t!("Sabitlemeyi kaldır")),
                 AppMenuItem::Pin => (L::Pin, t!("Başlat'a sabitle")),
+                AppMenuItem::PinDock if dock_pinned && super::skin::win11() => (L::PinOff, t!("Görev çubuğundan kaldır")),
+                AppMenuItem::PinDock if super::skin::win11() => (L::Pin, t!("Görev çubuğuna sabitle")),
                 AppMenuItem::PinDock if dock_pinned => (L::PinOff, t!("Dock'tan kaldır")),
                 AppMenuItem::PinDock => (L::Pin, t!("Dock'a sabitle")),
                 AppMenuItem::Admin => (L::ShieldCheck, t!("Yönetici olarak çalıştır")),

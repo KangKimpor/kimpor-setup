@@ -66,6 +66,8 @@ pub struct RightIsland {
     tip_on: Option<OwnTip>,
     /// The icons of the IMEs the button has shown, by text service (`rf_win::inputlang::ImeTool::clsid`): read once each, on a worker.
     ime_icons: std::collections::HashMap<String, Option<std::sync::Arc<RenderImage>>>,
+    /// DirectWrite-measured logical width of the Windows 11 clock box (time/date lines + padding).
+    win11_clock_w: Option<f32>,
     /// A part of a wheel notch turned over the volume symbol and not used yet (a touchpad turns in small parts).
     vol_rest: f32,
 }
@@ -159,7 +161,7 @@ impl RightIsland {
             })
             .detach();
         }
-        let mut island = RightIsland { glass, mon, content, lines, seconds: clock_seconds_on(cx), clock_task: None, reported, tray_extra: 0.0, focus: None, drives_read: false, status_press: None, lang: Default::default(), vol_rest: 0.0, tip_on: None, ime_icons: Default::default() };
+        let mut island = RightIsland { glass, mon, content, lines, seconds: clock_seconds_on(cx), clock_task: None, reported, tray_extra: 0.0, focus: None, drives_read: false, status_press: None, lang: Default::default(), win11_clock_w: None, vol_rest: 0.0, tip_on: None, ime_icons: Default::default() };
         cx.observe_global::<super::sysstate::SysState>(|_, cx| cx.notify()).detach();
         island.start_clock(cx);
         island
@@ -279,7 +281,10 @@ impl RightIsland {
         }
         let (removable, languages, mode) = (!super::eject_view::drives(cx).is_empty(), self.lang.languages(), !self.lang.ime.is_empty() || self.ime_off());
         let list = match cx.try_global::<crate::settings::Settings>() {
-            Some(s) => status_order::drawn(&s.dock_status_order, &s.dock_status_hidden, removable, languages, mode, super::sysstate::has_battery(cx)),
+            Some(s) => {
+                let eff = super::skin::effective_settings(s);
+                status_order::drawn(&eff.dock_status_order, &eff.dock_status_hidden, removable, languages, mode, super::sysstate::has_battery(cx))
+            }
             None => status_order::drawn(&[], &[], removable, languages, mode, super::sysstate::has_battery(cx)),
         };
         // the tray strip leaves Windows' own icon out while its button is drawn here, and takes it back when the user hides the
@@ -409,17 +414,20 @@ impl RightIsland {
                         crate::settings::update(cx, move |s| s.dock_status_order = new);
                     }
                 } else if self.status_hit(sp.which, cursor, cx) {
-                    if sp.which == Status::Language {
-                        self.open_methods_menu(cx);
-                    } else if sp.which == Status::ImeMode {
-                        self.toggle_ime(cx);
-                    } else {
-                        run_status(sp.which, cx);
-                    }
+                    self.status_clicked(sp.which, cx);
                 }
                 cx.notify();
                 false
             }
+        }
+    }
+
+    /// One of the island's own buttons was clicked.
+    fn status_clicked(&mut self, which: Status, cx: &mut Context<Self>) {
+        match which {
+            Status::Language => self.open_methods_menu(cx),
+            Status::ImeMode => self.toggle_ime(cx),
+            _ => run_status(which, cx),
         }
     }
 
@@ -437,6 +445,16 @@ impl RightIsland {
     /// The width the content needs now (logical px). The primary monitor's: the symbols, the clock and the bell, and the tray strip's
     /// room; a secondary monitor's: the clock and, when there is room, the bell.
     fn wanted_width(&self, cx: &App) -> f32 {
+        if super::skin::win11() {
+            let (clock, show_bell, show_sd) = self.win11_ends(cx);
+            if !self.mon.is_home() {
+                return super::skin::right_group_width(0.0, 0.0, false, false, false, clock, show_bell, false);
+            }
+            let buttons = self.status_buttons(cx);
+            let has = |s| buttons.contains(&s);
+            let singles = buttons.iter().filter(|b| !super::skin::in_system_button(**b)).map(|b| super::skin::single_button_width(*b)).sum();
+            return super::skin::right_group_width(self.tray_extra, singles, has(Status::Network), has(Status::Volume), has(Status::Battery), clock, show_bell, show_sd);
+        }
         if super::host::vertical(cx) {
             let buttons = self.status_buttons(cx).len();
             let status = plan::status_block(buttons);
@@ -449,6 +467,33 @@ impl RightIsland {
         } else {
             plan::right_width_secondary(plan::clock_width(&self.lines), self.content.bell)
         }
+    }
+
+    /// The Windows 11 look's clock width, and whether the bell and the "Show desktop" strip stand after it.
+    fn win11_ends(&self, cx: &App) -> (f32, bool, bool) {
+        let strip = self.mon.is_home() && show_desktop_on(cx);
+        let bell = self.content.bell && super::notif_state::badge(cx).unwrap_or(0) > 0;
+        (self.win11_clock_w.unwrap_or_else(|| super::skin::clock_box_width_for(&self.lines.time, &self.lines.date, strip)), bell, strip)
+    }
+
+    /// The Windows 11 look's controls with their boxes, from the group's top left corner (`skin::right_controls`).
+    fn win11_controls(&self, cx: &App) -> Vec<(super::skin::RightControl, [f32; 4])> {
+        use super::skin::RightControl as C;
+        let (clock, bell, strip) = self.win11_ends(cx);
+        let mut tray = Vec::new();
+        if let Some(shape) = super::tray_strip::shape(cx).filter(|_| self.mon.is_home()) {
+            let top = |h: f32| (super::skin::BAR_H - h) / 2.0;
+            for j in 0..shape.visible {
+                let [x, y, w, h] = ts::cell_box(j);
+                tray.push((C::TrayIcon, [x, top(ts::strip_h()) + y, w, h]));
+            }
+            if shape.chevron {
+                tray.push((C::Chevron, [ts::chevron_x(shape.visible), top(ts::CELL), ts::chevron_w(), ts::CELL]));
+            }
+        }
+        let home = self.mon.is_home();
+        let buttons = if home { self.status_buttons(cx) } else { Vec::new() };
+        super::skin::right_controls(&tray, if home { self.tray_extra } else { 0.0 }, &buttons, clock, bell, strip, super::skin::is_rtl())
     }
 
     /// The vertical clock block's length along the edge (dock units): its packed lines' height, never less than the horizontal
@@ -591,6 +636,18 @@ impl RightIsland {
         let [ml, mt, ..] = super::host::insets_on(self.mon, Kind::Right, cx).margins;
         let point = ((f32::from(at.x) - ml) / k, (f32::from(at.y) - mt) / k);
         let point = if super::host::vertical(cx) { (point.1, point.0) } else { point };
+        if super::skin::win11() {
+            use super::skin::RightControl as C;
+            let hit = self.win11_controls(cx).into_iter().find(|(_, b)| point.0 >= b[0] && point.0 < b[0] + b[2] && point.1 >= b[1] && point.1 < b[1] + b[3]);
+            return match hit.map(|(c, _)| c) {
+                None => Some(Spot::Glass),
+                Some(C::TrayIcon) => None,
+                Some(C::Chevron | C::ShowDesktop) => for_menu.then_some(Spot::Glass),
+                Some(C::Status(s)) => Some(Spot::Status(s)),
+                Some(C::Clock) => Some(Spot::Clock),
+                Some(C::Bell) => Some(Spot::Bell),
+            };
+        }
         let (width, height) = (self.wanted_width(cx), super::host::side_height_on(self.mon, cx));
         let controls = self.controls(cx);
         if super::empty::side_is_empty(width, height, &controls, point) {
@@ -681,7 +738,17 @@ impl RightIsland {
             OwnTip::Bell => (clock_ix + 1, crate::t!("Bildirimler").to_string()),
             OwnTip::ShowDesktop => (clock_ix + 2, crate::t!("Masaüstünü göster").to_string()),
         };
-        let b = match (which, controls.get(ix).copied()) {
+        let win11 = super::skin::win11().then(|| {
+            use super::skin::RightControl as C;
+            let wanted = match which {
+                OwnTip::Status(s) => C::Status(s),
+                OwnTip::Clock => C::Clock,
+                OwnTip::Bell => C::Bell,
+                OwnTip::ShowDesktop => C::ShowDesktop,
+            };
+            self.win11_controls(cx).into_iter().find(|(c, _)| *c == wanted).map(|(_, b)| b)
+        });
+        let b = match (which, win11.unwrap_or_else(|| controls.get(ix).copied())) {
             (_, Some(b)) => b,
             // (the "Show desktop" strip is not among the controls: it stands after the bell, the island's full height)
             (OwnTip::ShowDesktop, None) => {
@@ -1023,16 +1090,22 @@ fn open_calendar(mon: MonId, cx: &mut App) {
 }
 
 /// What a click on the bell does: our notification panel, or Windows' notification centre (Win+N) as before.
+/// In the Windows 11 look, opens the combined notifications + calendar panel.
 fn open_notifications(mon: MonId, cx: &mut App) {
-    if own_notifications(cx) {
+    if super::skin::win11() && own_calendar(cx) {
+        super::panel::toggle_calendar_on(mon, cx);
+    } else if own_notifications(cx) {
         super::panel::toggle_notifications_on(mon, cx);
     } else {
         rf_win::dock::triggers::notification_center();
     }
 }
 
-/// The setting "Saatte saniyeleri göster".
+/// The setting "Saatte saniyeleri göster". In Windows 11 look, follows `ShowSecondsInSystemClock`.
 pub fn clock_seconds_on(cx: &App) -> bool {
+    if super::skin::win11() {
+        return super::skin::show_seconds();
+    }
     cx.try_global::<crate::settings::Settings>().is_some_and(|s| s.dock_clock_seconds)
 }
 
@@ -1040,7 +1113,7 @@ pub fn clock_seconds_on(cx: &App) -> bool {
 /// an empty date is a clock of one line).
 pub fn clock_lines(seconds: bool, cx: &App) -> ClockLines {
     let lines = clock::system_lines(seconds);
-    let hide_date = cx.try_global::<crate::settings::Settings>().is_some_and(|s| s.dock_clock_hide_date);
+    let hide_date = !super::skin::win11() && cx.try_global::<crate::settings::Settings>().is_some_and(|s| s.dock_clock_hide_date);
     without_date(lines, hide_date)
 }
 
@@ -1048,8 +1121,11 @@ fn without_date(lines: ClockLines, hide_date: bool) -> ClockLines {
     if hide_date { ClockLines { date: String::new(), ..lines } } else { lines }
 }
 
-/// The setting "Masaüstünü göster şeridi" (issue 127).
+/// The setting "Masaüstünü göster şeridi" (issue 127). In Windows 11 look, follows `TaskbarSd`.
 fn show_desktop_on(cx: &App) -> bool {
+    if super::skin::win11() {
+        return super::skin::show_desktop_strip();
+    }
     cx.try_global::<crate::settings::Settings>().is_some_and(|s| s.dock_show_desktop)
 }
 
@@ -1095,19 +1171,25 @@ impl OwnTip {
 
 /// The bell, wearing its badge while there are notifications: the count on an accent pill at the glyph's top-right corner, in the
 /// colour that goes on the accent, as macOS' dock badge (issue 1953, where it was an 8-unit dot and easy to miss).
-fn bell_button(pal: Palette, badge: Option<usize>, k: f32, on_click: impl Fn(&mut App) + 'static) -> impl IntoElement {
+fn bell_button(pal: Palette, badge: Option<usize>, k: f32, win11: bool, on_click: impl Fn(&mut App) + 'static) -> impl IntoElement {
     let (hover, pressed) = (pal.hover_fill().hsla(), pal.press_plate().hsla());
     // the accent the app wears (Settings > Appearance moves it, and the Windows accent is the default) with the colour that goes on
     // it, as the dock's panels take their pair: `Look`'s two colours.
     let look = super::panel_parts::Look::of(pal);
+    let (bw, bh, br) = if win11 {
+        (super::skin::BELL_BTN_W, super::skin::PLATE_SIZE, super::skin::PLATE_RADIUS)
+    } else {
+        (plan::BUTTON, plan::BUTTON, 8.0)
+    };
     div()
         .id("dock-bell")
         .relative()
-        .size(px(plan::BUTTON * k))
+        .w(px(bw * k))
+        .h(px(bh * k))
         .flex()
         .items_center()
         .justify_center()
-        .rounded(px(8. * k))
+        .rounded(px(br * k))
         .cursor_pointer()
         .hover(move |s| s.bg(hover))
         .active(move |s| s.bg(pressed))
@@ -1328,34 +1410,246 @@ impl Render for RightIsland {
         } else {
             (plan::CLOCK_H, vec![])
         };
+        let win11 = super::skin::win11();
+        let rtl = win11 && super::skin::is_rtl();
+        let dark = pal.mix < 0.5;
+        let show_sd = home && show_desktop_on(cx);
+        let show_bell = self.content.bell && (!win11 || badge.unwrap_or(0) > 0);
+        let plate_r = px(if win11 { super::skin::PLATE_RADIUS } else { 8.0 } * k);
+        let btn_h = px(if win11 { super::skin::PLATE_SIZE } else { plan::CLOCK_H } * k);
+        let clock_pad_r = if show_sd { super::skin::CLOCK_PAD_RIGHT_WITH_STRIP } else { super::skin::CLOCK_PAD_RIGHT_NO_STRIP };
+        let clock_w = if win11 && !vertical {
+            let font_px = px(super::skin::CLOCK_TEXT_SIZE * k);
+            let mut style = window.text_style();
+            style.font_family = super::skin::FONT_FAMILY.into();
+            let measure = |s: &str| -> f32 {
+                if s.is_empty() {
+                    return 0.0;
+                }
+                f32::from(window.text_system().layout_line(s, font_px, &[style.to_run(s.len())], None).width) / k.max(0.01)
+            };
+            let text_w = measure(&self.lines.time).max(measure(&self.lines.date));
+            let measured = (text_w + super::skin::CLOCK_PAD_LEFT + clock_pad_r + 1.0).max(super::skin::CLOCK_MIN_W).ceil();
+            if self.win11_clock_w.is_none_or(|prev| (prev - measured).abs() > 0.5) {
+                self.win11_clock_w = Some(measured);
+                let wanted = self.wanted_width(cx);
+                if (wanted - self.reported).abs() > 0.5 {
+                    cx.spawn(async move |this, cx| {
+                        let _ = this.update(cx, |me, cx| {
+                            let w = me.wanted_width(cx);
+                            if (w - me.reported).abs() > 0.5 {
+                                me.reported = w;
+                                super::host::set_width(me.mon, Kind::Right, w, cx);
+                            }
+                        });
+                    })
+                    .detach();
+                }
+            }
+            measured
+        } else {
+            super::skin::clock_box_width_for(&self.lines.time, &self.lines.date, show_sd)
+        };
         let clock = v_flex()
             .id("dock-clock")
             // (the gap after the separator that follows the buttons; without buttons there is no separator)
-            .when(!vertical, |d| d.ml(px(if buttons.is_empty() { 0.0 } else { plan::RIGHT_SEP_GAP } * k)).w(px(plan::clock_width(&self.lines) * k)))
+            .when(!vertical && !win11, |d| d.ml(px(if buttons.is_empty() { 0.0 } else { plan::RIGHT_SEP_GAP } * k)).w(px(plan::clock_width(&self.lines) * k)))
+            .when(!vertical && win11, |d| d.flex_shrink_0().w(px(clock_w * k)))
             .when(vertical, |d| d.mt(px(if buttons.is_empty() { 0.0 } else { plan::RIGHT_SEP_GAP } * k)).w_full())
-            .h(px(clock_h * k))
-            .px(px(plan::CLOCK_PAD / 2.0 * k))
+            .h(if win11 { btn_h } else { px(clock_h * k) })
+            .when(!win11, |d| d.px(px((plan::CLOCK_PAD / 2.0) * k)))
+            .when(win11, |d| d.pl(px(super::skin::CLOCK_PAD_LEFT * k)).pr(px(clock_pad_r * k)))
             .when(!vertical, |d| d.items_end()).when(vertical, |d| d.items_center())
             .justify_center()
-            .rounded(px(8. * k))
+            .rounded(plate_r)
             .cursor_pointer()
             .hover(move |s| s.bg(hover))
             .active(move |s| s.bg(pressed))
             .children(clock_lines)
             .when(!vertical, |d| {
-                d.child(div().text_size(px(plan::CLOCK_TIME_SIZE * k)).line_height(px(plan::CLOCK_TIME_LINE * k)).child(self.lines.time.clone()))
+                let ts = if win11 { super::skin::CLOCK_TEXT_SIZE } else { plan::CLOCK_TIME_SIZE };
+                let tl = if win11 { super::skin::CLOCK_LINE_H } else { plan::CLOCK_TIME_LINE };
+                let ds = if win11 { super::skin::CLOCK_TEXT_SIZE } else { plan::CLOCK_DATE_SIZE };
+                let dl = if win11 { super::skin::CLOCK_LINE_H } else { plan::CLOCK_DATE_LINE };
+                d.child(div().text_size(px(ts * k)).line_height(px(tl * k)).text_right().child(self.lines.time.clone()))
                     .when(!self.lines.date.is_empty(), |d| {
-                        d.child(div().text_size(px(plan::CLOCK_DATE_SIZE * k)).line_height(px(plan::CLOCK_DATE_LINE * k)).text_color(pal.text_secondary().hsla()).child(self.lines.date.clone()))
+                        d.child(div().text_size(px(ds * k)).line_height(px(dl * k)).text_right().text_color(if win11 { pal.text().hsla() } else { pal.text_secondary().hsla() }).child(self.lines.date.clone()))
                     })
             })
             .on_hover(cx.listener(|me, on: &bool, _, cx| me.own_hover(OwnTip::Clock, *on, cx)))
             .on_mouse_down(MouseButton::Left, |_, _, cx| super::tray_tip::press(cx))
             .on_click(move |_, _, cx| open_calendar(mon, cx));
 
-        // The island's own buttons with a gap between two of them. One that is being dragged is faint, and a thin mark in the accent
-        // colour stands where it would land (as in the tray strip beside them).
+        // The island's own buttons with a gap between two of them. In Windows 11 look, network + volume + battery
+        // are combined into ONE single Quick Settings button.
         let dragged = self.status_press.as_ref().filter(|p| p.press.dragging).map(|p| (p.which, p.target));
         let status_row = (!buttons.is_empty()).then(|| {
+            if win11 {
+                let mut row = h_flex().relative().flex_shrink_0().items_center().when(rtl, |d| d.flex_row_reverse());
+                let lang_hover = super::skin::plate_hover(dark).hsla();
+                let lang_press = super::skin::plate_pressed(dark).hsla();
+                for (i, which) in buttons.iter().copied().enumerate() {
+                    if matches!(which, Status::Network | Status::Volume | Status::Battery) {
+                        continue;
+                    }
+                    let button = match which {
+                        Status::Eject => icon_button("dock-eject", L::Eject, pal, k).into_any_element(),
+                        Status::Security => icon_button("dock-security", L::ShieldCheck, pal, k).into_any_element(),
+                        Status::Language if self.lang.ime_layout => ime_button(self.lang_icon(), pal, k),
+                        Status::Language => {
+                            let code = if self.lang.code.is_empty() { String::new() } else { self.lang.code.clone() };
+                            div()
+                                .id("dock-language")
+                                .w(px(super::skin::LANG_BTN_W * k))
+                                .h(px(super::skin::PLATE_SIZE * k))
+                                .flex_shrink_0()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .rounded(plate_r)
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(lang_hover))
+                                .active(move |s| s.bg(lang_press))
+                                .text_color(pal.text().hsla())
+                                .child(if code.is_empty() {
+                                    Icon::new(L::Languages).size(px(16.0 * k)).text_color(pal.text().hsla()).into_any_element()
+                                } else {
+                                    div().text_size(px(12.0 * k)).line_height(px(16.0 * k)).font_weight(gpui::FontWeight::MEDIUM).child(SharedString::from(code)).into_any_element()
+                                })
+                                .into_any_element()
+                        }
+                        Status::ImeMode if self.ime_off() => icon_button("dock-ime-mode", L::X, pal, k).into_any_element(),
+                        Status::ImeMode => lang_button("dock-ime-mode", &self.lang.ime, pal, k),
+                        _ => continue,
+                    };
+                    // (as wide as `skin::right_controls` says; Windows' own cannot be dragged to another place, so a click is a click)
+                    row = row.child(
+                        div()
+                            .id(("dock-status", i))
+                            .w(px(super::skin::single_button_width(which) * k))
+                            .flex_shrink_0()
+                            .flex()
+                            .justify_center()
+                            .on_hover(cx.listener(move |me, on: &bool, _, cx| me.own_hover(OwnTip::Status(which), *on, cx)))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| super::tray_tip::press(cx))
+                            .on_click(cx.listener(move |me, _, _, cx| me.status_clicked(which, cx)))
+                            .child(button),
+                    );
+                }
+                let has_net = buttons.contains(&Status::Network);
+                let has_vol = buttons.contains(&Status::Volume);
+                let has_bat = buttons.contains(&Status::Battery);
+                if has_net || has_vol || has_bat {
+                    let sys_hover = super::skin::plate_hover(dark).hsla();
+                    let sys_pressed = super::skin::plate_pressed(dark).hsla();
+                    // (each symbol with its share of the button's width, so that each has its own tip, as `skin::right_controls` says)
+                    let parts = super::skin::system_parts(&buttons);
+                    let part = |which: Status, cx: &mut Context<Self>| {
+                        let (_, before, w, after) = parts.iter().copied().find(|p| p.0 == which).unwrap_or((which, 0.0, 0.0, 0.0));
+                        let (left, right) = if rtl { (after, before) } else { (before, after) };
+                        div()
+                            .id(("dock-system-part", which as usize))
+                            .w(px((before + w + after) * k))
+                            .h_full()
+                            .pl(px(left * k))
+                            .pr(px(right * k))
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .on_hover(cx.listener(move |me, on: &bool, _, cx| me.own_hover(OwnTip::Status(which), *on, cx)))
+                    };
+                    let net_part = has_net.then(|| part(Status::Network, cx));
+                    let bat_part = has_bat.then(|| part(Status::Battery, cx));
+                    // (the volume's own: a right click with its menu switch off lists the output devices, and the wheel changes the volume)
+                    let vol_part = has_vol.then(|| {
+                        part(Status::Volume, cx)
+                            .on_mouse_up(MouseButton::Right, |ev: &MouseUpEvent, _, cx| {
+                                if !ev.modifiers.shift && !volume_right_click_opens_menu(cx) {
+                                    open_output_devices(cx);
+                                }
+                            })
+                            .on_scroll(cx.listener(|me, ev: &ScrollEvent, _, cx| me.volume_scrolled(ev, cx)))
+                    });
+                    let bat_snap = has_bat.then(|| cx.try_global::<super::sysstate::SysState>().map(|s| s.battery)).flatten();
+                    let combo = h_flex()
+                        .id("dock-win11-system")
+                        .flex_shrink_0()
+                        .h(px(super::skin::PLATE_SIZE * k))
+                        .when(rtl, |d| d.flex_row_reverse())
+                        .items_center()
+                        .justify_center()
+                        .rounded(plate_r)
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(sys_hover))
+                        .active(move |s| s.bg(sys_pressed))
+                        .when_some(net_part, |d, part| {
+                            // Use Windows 11's 4-level mapping (ConnectionProfile::GetSignalBars 0..=5 -> 4 bars lights at 4/5).
+                            let win11_net_icon = match super::sysstate::network(cx) {
+                                Some(n) if matches!(n.reach, rf_win::sysstatus::network::Reach::Local | rf_win::sysstatus::network::Reach::SignIn) => network_icon,
+                                Some(n) => match n.link {
+                                    rf_win::sysstatus::network::Link::WiFi { bars, .. } => match rf_win::sysstatus::network::win11_wifi_steps(bars) {
+                                        0 => L::WifiZero,
+                                        1 => L::WifiLow,
+                                        2 => L::WifiHigh,
+                                        _ => L::Wifi,
+                                    },
+                                    _ => network_icon,
+                                },
+                                None => network_icon,
+                            };
+                            let partial_wifi = matches!(win11_net_icon, L::WifiZero | L::WifiLow | L::WifiHigh);
+                            let glyph = px(16.5 * k);
+                            let net_el: AnyElement = if partial_wifi {
+                                div()
+                                    .relative()
+                                    .size(glyph)
+                                    .child(Icon::new(L::Wifi).size(glyph).text_color(pal.text().hsla().opacity(0.32)))
+                                    .child(div().absolute().top_0().left_0().child(Icon::new(win11_net_icon).size(glyph).text_color(pal.text().hsla())))
+                                    .into_any_element()
+                            } else {
+                                Icon::new(win11_net_icon).size(glyph).text_color(pal.text().hsla()).into_any_element()
+                            };
+                            d.child(part.child(net_el))
+                        })
+                        .when_some(vol_part, |d, part| {
+                            let fg = pal.text().hsla();
+                            let vol_el: AnyElement = match super::sysstate::audio(cx) {
+                                Some(a) if a.available && !a.muted => {
+                                    let pct = (a.volume * 100.0).round() as u32;
+                                    let active_waves: u8 = match pct {
+                                        0 => 0,
+                                        1..=32 => 1,
+                                        33..=65 => 2,
+                                        _ => 3,
+                                    };
+                                    win11_volume_canvas(active_waves, fg, k)
+                                }
+                                _ => Icon::new(volume_icon).size(px(16.0 * k)).text_color(fg).into_any_element(),
+                            };
+                            d.child(part.child(vol_el))
+                        })
+                        .when_some(bat_part.zip(bat_snap), |d, (part, snap)| {
+                            let pct = (snap.percent.unwrap_or(100) as f32).clamp(0.0, 100.0) / 100.0;
+                            let plugged = snap.charging || snap.on_ac;
+                            let fill_rgb = if plugged {
+                                if dark { 0x9FD89F } else { 0x0F7B0F }
+                            } else if snap.percent.unwrap_or(100) <= 20 {
+                                0xFF99A4
+                            } else if dark {
+                                0xFFFFFF
+                            } else {
+                                0x000000
+                            };
+                            let outline = pal.text().hsla();
+                            d.child(part.child(win11_battery_canvas(pct, plugged, fill_rgb, outline, k)))
+                        })
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| super::tray_tip::press(cx))
+                        .on_click(|_, _, cx| open_controls(cx));
+                    row = row.child(combo);
+                }
+                return row;
+            }
             let mut row = h_flex().relative().flex_shrink_0().items_center().when(vertical, |d| d.flex_col());
             for (i, which) in buttons.iter().copied().enumerate() {
                 let button = match which {
@@ -1412,9 +1706,10 @@ impl Render for RightIsland {
         // (keys are listened to, and focus tracked, only while a strip is drawn)
         let focus = tray.is_some().then(|| self.focus.get_or_insert_with(|| cx.focus_handle()).clone());
         // the New Year's snow on the island's glass (seasonal.rs; the box is exactly the glass), none while the merged bar has it
-        let snow = (grown.is_none() && crate::seasonal::on_dock(cx) && !self.glass.borrow().merged() && !super::snow_strip::covers(self.mon, cx))
+        let snow = (!win11 && grown.is_none() && crate::seasonal::on_dock(cx) && !self.glass.borrow().merged() && !super::snow_strip::covers(self.mon, cx))
             .then(|| crate::seasonal::snow_cap(None, rf_win::dock::layout::radius() * k, pal.mix < 0.5));
         super::host::island_box(pal, fallback, k)
+            .when(win11, |d| d.font_family(super::skin::FONT_FAMILY))
             .children(snow)
             // a right click: the island's menu for what is under the pointer (`island_menu`; Shift+Right-click always opens the full
             // glass menu; the controls are told from the glass by their boxes, `empty.rs::right_controls`, which mirror the row below
@@ -1432,26 +1727,31 @@ impl Render for RightIsland {
             .child(
             h_flex()
                 .size_full()
-                .when(!vertical, |d| d.px(px(plan::SIDE_PAD * k))).when(vertical, |d| d.flex_col().py(px(plan::SIDE_PAD * k)))
+                .when(!vertical && !win11, |d| d.px(px(plan::SIDE_PAD * k)))
+                .when(!vertical && win11, |d| d.pl(px(super::skin::RIGHT_PAD_START * k)).pr(px(0.0)).justify_end())
+                .when(vertical, |d| d.flex_col().py(px(plan::SIDE_PAD * k)))
+                .when(rtl, |d| d.flex_row_reverse())
                 .items_center()
                 .children(tray)
-                // the island's own buttons (`status_row` above), then the separator
+                // the island's own buttons (`status_row` above), then the separator (none in Windows 11)
                 .children(status_row)
-                .when(!buttons.is_empty(), |d| {
+                .when(!win11 && !buttons.is_empty(), |d| {
                     d.child(div().when(!vertical, |d| d.ml(px(plan::RIGHT_SEP_GAP * k)).w(px(rf_win::dock::layout::SEPARATOR_WIDTH * k)).h(px(plan::RIGHT_SEP_HEIGHT * k))).when(vertical, |d| d.mt(px(plan::RIGHT_SEP_GAP * k)).h(px(rf_win::dock::layout::SEPARATOR_WIDTH * k)).w(px(plan::RIGHT_SEP_HEIGHT * k))).bg(pal.separator().hsla()))
                 })
                 .child(clock)
-                .when(self.content.bell, |d| {
+                .when(show_bell, |d| {
                     d.child(
                         div()
                             .id("dock-bell-tip")
-                            .when(!vertical, |d| d.ml(px(plan::RIGHT_GAP * k))).when(vertical, |d| d.mt(px(plan::RIGHT_GAP * k)))
+                            .when(!vertical && !win11, |d| d.ml(px(plan::RIGHT_GAP * k)))
+                            .when(win11, |d| d.w(px(super::skin::BELL_BTN_W * k)).flex_shrink_0().flex().justify_center())
+                            .when(vertical, |d| d.mt(px(plan::RIGHT_GAP * k)))
                             .on_hover(cx.listener(|me, on: &bool, _, cx| me.own_hover(OwnTip::Bell, *on, cx)))
                             .on_mouse_down(MouseButton::Left, |_, _, cx| super::tray_tip::press(cx))
-                            .child(bell_button(pal, badge, k, move |cx| open_notifications(mon, cx))),
+                            .child(bell_button(pal, badge, k, win11, move |cx| open_notifications(mon, cx))),
                     )
                 })
-                .when(home && show_desktop_on(cx), |d| {
+                .when(show_sd, |d| {
                     d.child(
                         div()
                             .id("dock-show-desktop-tip")
@@ -1460,7 +1760,21 @@ impl Render for RightIsland {
                                 super::tray_tip::press(cx);
                                 cx.stop_propagation();
                             })
-                            .child(show_desktop_strip(pal, k, vertical)),
+                            .child(if win11 {
+                                div()
+                                    .id("dock-show-desktop")
+                                    .w(px(super::skin::SHOW_DESKTOP_W * k))
+                                    .h_full()
+                                    .flex_shrink_0()
+                                    .when(!rtl, |d| d.border_l_1())
+                                    .when(rtl, |d| d.border_r_1())
+                                    .border_color(gpui::hsla(0., 0., 0., 0.))
+                                    .hover(move |s| s.border_color(super::skin::bar_top_line(dark).hsla()).bg(super::skin::plate_hover(dark).hsla()))
+                                    .on_click(|_, _, _| crate::shell::keylayer::toggle_show_desktop())
+                                    .into_any_element()
+                            } else {
+                                show_desktop_strip(pal, k, vertical).into_any_element()
+                            }),
                     )
                 }),
         )
@@ -1481,6 +1795,177 @@ fn classify_home_hit(hit: usize, visible_tray: usize, has_chevron: bool, buttons
         // (the "Show desktop" strip)
         Some(_) => for_menu.then_some(Spot::Glass),
     }
+}
+
+/// Windows 11 taskbar speaker icon: outlined cone + 3 concentric sound waves, dimming waves above `active_waves`.
+fn win11_volume_canvas(active_waves: u8, fg: Hsla, k: f32) -> AnyElement {
+    let dim = fg.opacity(0.28);
+    let w = 18.0 * k;
+    let h = 16.0 * k;
+    canvas(
+        |_, _, _| (),
+        move |bounds, _, window, _| {
+            let ox = f32::from(bounds.origin.x);
+            let oy = f32::from(bounds.origin.y);
+            let p = |x: f32, y: f32| point(px(ox + x * k), px(oy + y * k));
+
+            // Outlined speaker cone (matches Segoe Fluent E767 proportions).
+            let mut cone = PathBuilder::stroke(px(1.25 * k));
+            cone.move_to(p(1.5, 6.0));
+            cone.line_to(p(3.8, 6.0));
+            cone.line_to(p(7.5, 2.8));
+            cone.line_to(p(7.5, 13.2));
+            cone.line_to(p(3.8, 10.0));
+            cone.line_to(p(1.5, 10.0));
+            cone.close();
+            if let Ok(path) = cone.build() {
+                window.paint_path(path, fg);
+            }
+
+            // Three concentric arcs anchored near the cone's centre (7.5, 8.0).
+            let radii = [2.6_f32, 5.2_f32, 7.8_f32];
+            let half_angles = [0.68_f32, 0.72_f32, 0.72_f32];
+            for (i, (&r, &ha)) in radii.iter().zip(half_angles.iter()).enumerate() {
+                let mut arc = PathBuilder::stroke(px(1.2 * k));
+                let steps = 10;
+                for s in 0..=steps {
+                    let a = -ha + (2.0 * ha) * (s as f32 / steps as f32);
+                    let pt = p(7.6 + r * a.cos(), 8.0 + r * a.sin());
+                    if s == 0 {
+                        arc.move_to(pt);
+                    } else {
+                        arc.line_to(pt);
+                    }
+                }
+                if let Ok(path) = arc.build() {
+                    window.paint_path(path, if (i as u8) < active_waves { fg } else { dim });
+                }
+            }
+        },
+    )
+    .w(px(w))
+    .h(px(h))
+    .flex_shrink_0()
+    .into_any_element()
+}
+
+/// Windows 11 taskbar battery icon: 16.8 × 10.4 dip body (2 px narrower than before), right terminal cap,
+/// grey-green fill (#9FD89F) while charging, and a white bolt breaking the top edge with a transparent cutout gap.
+fn win11_battery_canvas(pct: f32, plugged: bool, fill_rgb: u32, outline: Hsla, k: f32) -> AnyElement {
+    let w = 20.0 * k;
+    let h = 16.0 * k;
+    let fill_color: Hsla = gpui::rgb(fill_rgb).into();
+    canvas(
+        |_, _, _| (),
+        move |bounds, _, window, _| {
+            let ox = f32::from(bounds.origin.x);
+            let oy = f32::from(bounds.origin.y);
+            let p = |x: f32, y: f32| point(px(ox + x * k), px(oy + y * k));
+
+            let bx = 0.8_f32;
+            let by = 3.2_f32;
+            let bw = 16.8_f32;
+            let bh = 10.4_f32;
+            let r = 2.0_f32;
+            let sw = 1.2_f32;
+
+            // Inner fill (split around the bolt notch when charging so the gap stays truly transparent).
+            let pad = 1.8_f32;
+            let max_iw = bw - 2.0 * pad;
+            let iw = (max_iw * pct).max(1.8);
+            let ix0 = bx + pad;
+            let iy0 = by + pad;
+            let ih = bh - 2.0 * pad;
+            if plugged {
+                let notch_l = 7.4_f32;
+                let notch_r = 11.1_f32;
+                let notch_b = by + 6.4_f32;
+                let fill_r = ix0 + iw;
+                let mut f = PathBuilder::fill();
+                f.move_to(p(ix0, iy0));
+                if fill_r > notch_l {
+                    f.line_to(p(notch_l, iy0));
+                    f.line_to(p(notch_l, notch_b.min(iy0 + ih)));
+                    if fill_r > notch_r {
+                        f.line_to(p(notch_r, notch_b.min(iy0 + ih)));
+                        f.line_to(p(notch_r, iy0));
+                        f.line_to(p(fill_r, iy0));
+                    } else {
+                        f.line_to(p(fill_r, notch_b.min(iy0 + ih)));
+                    }
+                } else {
+                    f.line_to(p(fill_r, iy0));
+                }
+                f.line_to(p(fill_r, iy0 + ih));
+                f.line_to(p(ix0, iy0 + ih));
+                f.close();
+                if let Ok(path) = f.build() {
+                    window.paint_path(path, fill_color);
+                }
+            } else {
+                window.paint_quad(gpui::fill(
+                    Bounds::new(p(ix0, iy0), size(px(iw * k), px(ih * k))),
+                    fill_color,
+                ).corner_radii(px(0.8 * k)));
+            }
+
+            // Body outline (broken at the top edge when charging to leave a clean gap around the bolt).
+            if plugged {
+                let mut border = PathBuilder::stroke(px(sw * k));
+                border.move_to(p(7.1, by));
+                border.line_to(p(bx + r, by));
+                border.line_to(p(bx + 0.3, by + 0.6));
+                border.line_to(p(bx, by + r));
+                border.line_to(p(bx, by + bh - r));
+                border.line_to(p(bx + 0.3, by + bh - 0.6));
+                border.line_to(p(bx + r, by + bh));
+                border.line_to(p(bx + bw - r, by + bh));
+                border.line_to(p(bx + bw - 0.3, by + bh - 0.6));
+                border.line_to(p(bx + bw, by + bh - r));
+                border.line_to(p(bx + bw, by + r));
+                border.line_to(p(bx + bw - 0.3, by + 0.6));
+                border.line_to(p(bx + bw - r, by));
+                border.line_to(p(11.3, by));
+                if let Ok(path) = border.build() {
+                    window.paint_path(path, outline);
+                }
+            } else {
+                window.paint_quad(gpui::outline(
+                    Bounds::new(p(bx, by), size(px(bw * k), px(bh * k))),
+                    outline,
+                    gpui::BorderStyle::Solid,
+                ).corner_radii(px(r * k)).border_widths(px(sw * k)));
+            }
+
+            // Terminal cap on the right.
+            window.paint_quad(
+                gpui::fill(
+                    Bounds::new(p(bx + bw + 0.5, by + 3.0), size(px(1.5 * k), px(4.4 * k))),
+                    outline,
+                )
+                .corner_radii(gpui::Corners { top_left: px(0.0), top_right: px(0.8 * k), bottom_right: px(0.8 * k), bottom_left: px(0.0) }),
+            );
+
+            // White charging bolt rising above the top edge inside the transparent gap.
+            if plugged {
+                let mut bolt = PathBuilder::fill();
+                bolt.move_to(p(9.9, 0.8));
+                bolt.line_to(p(8.2, 4.3));
+                bolt.line_to(p(9.4, 4.3));
+                bolt.line_to(p(8.7, 8.6));
+                bolt.line_to(p(10.8, 3.8));
+                bolt.line_to(p(9.6, 3.8));
+                bolt.close();
+                if let Ok(path) = bolt.build() {
+                    window.paint_path(path, outline);
+                }
+            }
+        },
+    )
+    .w(px(w))
+    .h(px(h))
+    .flex_shrink_0()
+    .into_any_element()
 }
 
 #[cfg(test)]

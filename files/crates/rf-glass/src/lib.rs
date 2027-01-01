@@ -63,6 +63,9 @@
 // All the D3D / DXGI / DirectComposition calls are `unsafe`; a block around every single one inside the `unsafe fn`s adds noise, not safety.
 #![allow(unsafe_op_in_unsafe_fn)]
 
+pub mod win_acrylic;
+pub use win_acrylic::WinAcrylic;
+
 mod capture;
 #[doc(hidden)]
 pub mod check;
@@ -245,11 +248,13 @@ pub struct GlassEffects {
     /// Tone of the underlying `Style::Blur` bar in `0.0..=1.0` (`1.0` = dark Acrylic, `0.0` = light Acrylic; default `0.0`).
     /// Canonicalized to `0.0` when `blur_under == 0.0` so `Presented` equality never triggers redundant redraws.
     pub blur_under_dark: f32,
+    /// Opt-in Windows 11 Acrylic mode (`None`: disabled, every existing look bit-for-bit unchanged).
+    pub win_acrylic: Option<WinAcrylic>,
 }
 
 impl Default for GlassEffects {
     fn default() -> Self {
-        Self { rim_edges: [1.0; 4], clip_rect: None, opacity: 1.0, acrylic: 0.0, blur_under: 0.0, blur_under_dark: 0.0 }
+        Self { rim_edges: [1.0; 4], clip_rect: None, opacity: 1.0, acrylic: 0.0, blur_under: 0.0, blur_under_dark: 0.0, win_acrylic: None }
     }
 }
 
@@ -265,7 +270,8 @@ impl GlassEffects {
         } else {
             0.0
         };
-        Self { rim_edges, clip_rect, opacity, acrylic, blur_under, blur_under_dark }
+        let win_acrylic = self.win_acrylic.map(WinAcrylic::sanitized);
+        Self { rim_edges, clip_rect, opacity, acrylic, blur_under, blur_under_dark, win_acrylic }
     }
 }
 
@@ -994,6 +1000,19 @@ pub fn exclude_from_capture(hwnd: isize, on: bool) {
 pub fn render_offscreen(src_bgra: &[u8], src_w: u32, src_h: u32, rect: (i32, i32, u32, u32), radius_px: f32, scale: f32, dark: bool) -> Result<Vec<u8>, String> {
     let look = shot_look(dark, &LookParams::DEFAULT, true, rect.2.min(rect.3), scale);
     gpu::render(src_bgra, src_w, src_h, rect, radius_px, scale, &gpu::Opts { look, force_warp: false })
+}
+
+/// Draws the opt-in Windows 11 Acrylic mode offscreen over `src_bgra`, returning premultiplied BGRA pixels of `rect`.
+pub fn render_offscreen_win_acrylic(
+    src_bgra: &[u8],
+    src_w: u32,
+    src_h: u32,
+    rect: (i32, i32, u32, u32),
+    radius_px: f32,
+    scale: f32,
+    params: WinAcrylic,
+) -> Result<Vec<u8>, String> {
+    gpu::render_win_acrylic(src_bgra, src_w, src_h, rect, radius_px, scale, params.sanitized(), false)
 }
 
 /// The look of an offscreen picture: the settings' numbers, and for a small piece the bounded rim (`calm_small`; a window is above the

@@ -3226,6 +3226,8 @@ pub fn main() {
         // (an update may have written the shortcuts again: the chosen icon goes back on them)
         if !dock {
             app_icon::reapply(cx.global::<settings::Settings>().app_icon.clone());
+            // (a Focus session whose time ran out while no Dock ran restores notifications on Files startup too)
+            dock::restore_focus_if_expired(cx);
         }
         rf_core::sort::set_turkish_collation(rf_win::encoding::user_locale_is_turkish());
         // (names the way Explorer orders them: pinyin on a Chinese Windows, accents beside their

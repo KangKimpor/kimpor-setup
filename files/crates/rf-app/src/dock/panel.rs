@@ -366,6 +366,11 @@ pub fn is_open(cx: &App) -> bool {
     panel(cx).is_some_and(|p| p.open.is_some() || p.after.is_some())
 }
 
+/// Whether the Start panel specifically is open.
+pub fn is_start_open(cx: &App) -> bool {
+    panel(cx).is_some_and(|p| p.open == Some(PanelId::START))
+}
+
 /// Whether `hwnd` is one of the dock's panel windows.
 pub(super) fn is_panel_window(hwnd: isize, cx: &App) -> bool {
     hwnd != 0 && panel(cx).is_some_and(|p| p.slots.iter().any(|s| s.hwnd == hwnd))
@@ -565,6 +570,23 @@ fn centred_for_start(kind: Kind, rect: Rect, work: Rect, cx: &App) -> Rect {
 /// ordinary one also stands clear of the other islands. The middle island is taller than a side one. A wide panel placed from the
 /// side island alone overlapped its top (issue 2492).
 fn placed(kind: Kind, glass: Rect, size: (f32, f32), scale: f32, side: Side, work: Rect, grows: bool, cx: &App) -> Rect {
+    if super::skin::win11() {
+        let gap_px = rf_win::dock::layout::px(if kind == Kind::Left { super::skin::START_GAP } else { super::skin::FLYOUT_GAP }, scale);
+        let side_px = rf_win::dock::layout::px(super::skin::FLYOUT_GAP, scale);
+        let w = rf_win::dock::layout::px(size.0, scale).clamp(1, (work.width() - 2 * side_px).max(1));
+        let room = (glass.top - gap_px - work.top).max(1);
+        let h = rf_win::dock::layout::px(size.1, scale).clamp(1, room);
+        let top = (glass.top - gap_px - h).max(work.top);
+        let rtl = super::skin::is_rtl();
+        let left = if kind == Kind::Left {
+            (work.left + (work.width() - w) / 2).clamp(work.left, (work.right - w).max(work.left))
+        } else if rtl {
+            (work.left + side_px).clamp(work.left, (work.right - w).max(work.left))
+        } else {
+            (work.right - side_px - w).clamp(work.left, (work.right - w).max(work.left))
+        };
+        return Rect::from_xywh(left, top, w, h);
+    }
     let edge = host::dock_edge(cx);
     let rect = centred_for_start(kind, geo::place_on_edge(glass, size, scale, side, work, edge), work, cx);
     if grows {
@@ -654,7 +676,11 @@ fn open_panel(id: PanelId, cx: &mut App) {
     let size = hooks.size(cx);
     let panel_rect = centred_for_start(kind, geo::place_on_edge(glass, size, scale, side, work, host::dock_edge(cx)), work, cx);
     // (not where the grown glass would lie under another island: that screen opens the panel the ordinary way, see `grow_host::fits`)
-    let grow_cfg = grow_host::config(id, kind, cx).filter(|_| !host::vertical(cx)).filter(|cfg| grow_host::fits(*cfg, glass, panel_rect, scale, cx));
+    let grow_cfg = if super::skin::win11() {
+        None
+    } else {
+        grow_host::config(id, kind, cx).filter(|_| !host::vertical(cx)).filter(|cfg| grow_host::fits(*cfg, glass, panel_rect, scale, cx))
+    };
     // (a panel that grows gives up its own bottom row, the island's row is its bottom row: placed with the smaller height)
     let panel_rect = match grow_cfg {
         Some(cfg) => placed(kind, glass, grow_host::panel_size(cfg, size), scale, side, work, true, cx),

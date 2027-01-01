@@ -170,8 +170,13 @@ pub fn toggle_calendar_on(mon: MonId, cx: &mut App) {
 }
 
 /// The bell's click on this monitor's dock: opens the notifications there, closes them when they are the open panel there.
+/// In the Windows 11 look, notifications live in the upper card of the combined clock panel.
 pub fn toggle_notifications_on(mon: MonId, cx: &mut App) {
-    toggle_made(NOTIFICATIONS, mon, cx);
+    if crate::dock::skin::win11() {
+        toggle_made(CALENDAR, mon, cx);
+    } else {
+        toggle_made(NOTIFICATIONS, mon, cx);
+    }
 }
 
 /// The panels whose window is being made by a task that has not run yet: a second click before it runs must not start a second task

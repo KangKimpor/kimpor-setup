@@ -222,10 +222,14 @@ pub fn items(spot: Spot, right: bool, home: bool, offered: &[Status], tray: bool
             v.push(Item::Row(Row::ShowDesktop));
             v.push(Item::Separator);
             v.push(Item::Header(Head::Dock));
-            v.extend([Row::AutoHide, Row::LockIcons, Row::Labels].map(Item::Row));
-            v.push(Item::Separator);
-            v.push(Item::Header(Head::Magnify));
-            v.extend([DockMagnify::Off, DockMagnify::Highlight, DockMagnify::Subtle, DockMagnify::Full].map(|m| Item::Row(Row::Magnify(m))));
+            if super::skin::win11() {
+                v.extend([Row::AutoHide, Row::LockIcons].map(Item::Row));
+            } else {
+                v.extend([Row::AutoHide, Row::LockIcons, Row::Labels].map(Item::Row));
+                v.push(Item::Separator);
+                v.push(Item::Header(Head::Magnify));
+                v.extend([DockMagnify::Off, DockMagnify::Highlight, DockMagnify::Subtle, DockMagnify::Full].map(|m| Item::Row(Row::Magnify(m))));
+            }
             if right && home && !offered.is_empty() {
                 v.push(Item::Separator);
                 v.push(Item::Header(Head::Symbols));
@@ -233,10 +237,14 @@ pub fn items(spot: Spot, right: bool, home: bool, offered: &[Status], tray: bool
             }
             if right && home {
                 v.push(Item::Separator);
-                v.push(Item::Row(Row::DesktopStrip));
+                if !super::skin::win11() {
+                    v.push(Item::Row(Row::DesktopStrip));
+                }
                 if tray {
-                    v.push(Item::Row(Row::TrayCompact));
-                    v.push(Item::Row(Row::TrayTwoRows));
+                    if !super::skin::win11() {
+                        v.push(Item::Row(Row::TrayCompact));
+                        v.push(Item::Row(Row::TrayTwoRows));
+                    }
                     v.push(Item::Row(Row::TrayAllIcons));
                 }
             }

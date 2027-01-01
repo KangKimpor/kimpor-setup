@@ -317,6 +317,55 @@ pub fn ask_detail(detail: Detail, cx: &mut App) {
     cx.set_global(DetailAsk(Some((detail, Instant::now()))));
 }
 
+/// Exact height of the Windows 11 Quick Settings panel (plus separate floating Media card when present),
+/// computed strictly from the sections that are drawn — no guesswork padding.
+#[cfg(test)]
+pub fn win11_qs_height(tile_count: usize, in_use: bool, media: bool, sound: bool, brightness: bool) -> f32 {
+    win11_qs_height_with_detail(tile_count, in_use, media, sound, brightness, None)
+}
+
+/// Same as [`win11_qs_height`], taking the active expanded detail list height (if Wi-Fi / Bluetooth / Audio devices are open).
+pub fn win11_qs_height_with_detail(
+    tile_count: usize,
+    in_use: bool,
+    media: bool,
+    sound: bool,
+    brightness: bool,
+    detail_h: Option<f32>,
+) -> f32 {
+    let mut parts = 0usize;
+    let mut inner_h = 20.0 + 16.0; // pt(20) + pb(16)
+    if in_use {
+        inner_h += cc_model::IN_USE_H;
+        parts += 1;
+    }
+    if tile_count > 0 {
+        let rows = tile_count.div_ceil(3);
+        // Each row: 48 dip tile + 5 dip gap + 14 dip label line = 67 dip; 12 dip gap between rows; scrolls past 240 dip.
+        let tiles_h = ((rows as f32) * 67.0 + (rows.saturating_sub(1) as f32) * 12.0).min(240.0);
+        inner_h += tiles_h;
+        parts += 1;
+    }
+    if brightness {
+        inner_h += 36.0;
+        parts += 1;
+    }
+    if sound {
+        inner_h += 36.0;
+        parts += 1;
+    }
+    if let Some(dh) = detail_h {
+        inner_h += dh.max(0.0);
+        parts += 1;
+    }
+    if parts > 1 {
+        inner_h += ((parts - 1) as f32) * 14.0;
+    }
+    let footer_h = 48.0;
+    let media_h = if media { cc_model::MEDIA_H + super::skin::FLYOUT_GAP } else { 0.0 };
+    inner_h + footer_h + media_h
+}
+
 impl CcView {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         // the sound and the network change under the open panel (the keyboard's volume keys, a cable pulled): redraw
@@ -565,7 +614,27 @@ impl CcView {
 
     /// Give the host one destination, even when a snapshot arrives halfway through the motion.
     pub fn height(&self, cx: &App) -> f32 {
-        self.unfold.host_height(&self.shown_now(cx), super::grow_host::active_for(PanelId::CONTROL_CENTRE, cx), self.now_ms())
+        let shown = self.shown_now(cx);
+        if super::skin::win11() {
+            let layout = cc_model::layout(&shown);
+            let mut has_in_use = false;
+            let mut has_tiles = false;
+            let mut has_sound = false;
+            let mut has_brightness = false;
+            for s in layout.before.iter().chain(&layout.after) {
+                match s {
+                    Section::InUse => has_in_use = true,
+                    Section::Tiles(_) => has_tiles = true,
+                    Section::Sound => has_sound = true,
+                    Section::Brightness(_) => has_brightness = true,
+                    Section::Media | Section::Bottom | Section::Detail(..) => {}
+                }
+            }
+            let tile_count = if has_tiles { shown.tiles + self.quick_now(cx).len() } else { 0 };
+            let detail_h = layout.area.as_ref().map(|a| a.place(self.unfold.value(self.now_ms())));
+            return win11_qs_height_with_detail(tile_count, has_in_use, shown.media, has_sound, has_brightness, detail_h);
+        }
+        self.unfold.host_height(&shown, super::grow_host::active_for(PanelId::CONTROL_CENTRE, cx), self.now_ms())
     }
 
     /// Tells the panel when what is shown wants another height.
@@ -1397,7 +1466,7 @@ impl CcView {
     fn round_button(&self, id: impl Into<ElementId>, icon: L, size: f32, lit: bool, look: &Look, (focus, tip): (Option<&FocusHandle>, Option<&'static str>)) -> Stateful<Div> {
         let (hover, pressed) = (look.pal.hover_fill().hsla(), look.pal.pressed_fill().hsla());
         let glyph = if lit { look.on_accent } else { look.pal.text().hsla() };
-        let ring = if lit { look.on_accent } else { look.accent };
+        let ring = if lit { look.on_accent } else { look.pal.ring() };
         div()
             .id(id)
             .size(px(size))
@@ -1431,10 +1500,109 @@ impl CcView {
     #[allow(clippy::too_many_arguments)]
     fn tile(&self, id: &'static str, icon: L, text: cc_model::TileText, tag: Option<String>, look: &Look, act: TileAct, radio: Option<Switch>, cx: &mut Context<Self>) -> AnyElement {
         let pressed = look.pal.pressed_fill().hsla();
-        let ring = look.accent;
+        let ring = look.pal.ring();
         let secondary = look.pal.text_secondary().hsla();
         let focus = self.stop(id, 0, cx);
         let open = matches!(act, TileAct::Detail(d) if self.is_open(d));
+        let win11 = super::skin::win11();
+        if win11 {
+            let dark = look.pal.mix < 0.5;
+            let active_bg = look.accent;
+            let idle_bg = if dark { gpui::hsla(0., 0., 1., 0.06) } else { gpui::hsla(0., 0., 0., 0.04) };
+            let hover_bg = if dark { gpui::hsla(0., 0., 1., 0.10) } else { gpui::hsla(0., 0., 0., 0.07) };
+            let border = super::skin::plate_border(dark).hsla();
+            let fg = if text.active { look.on_accent } else { look.pal.text().hsla() };
+            let label_fg = look.pal.text().hsla();
+            let divider_col = if text.active { look.on_accent.opacity(0.28) } else { border };
+            let detail_target = match act {
+                TileAct::Detail(d) => Some(d),
+                TileAct::Page(_) => None,
+            };
+            // Split tile when the tile has a detail list (Wi-Fi networks, Bluetooth devices, Ethernet):
+            // left toggles the radio (wired Ethernet NEVER disables the adapter), right chevron opens the list.
+            let has_split = detail_target.is_some();
+            let main_focus = focus;
+            let arrow_focus = has_split.then(|| self.stop(id, 1, cx));
+            let tile_bg = if text.active { active_bg } else if open { hover_bg } else { idle_bg };
+            let tile_btn = h_flex()
+                .w_full()
+                .h(px(48.))
+                .rounded(px(6.))
+                .overflow_hidden()
+                .bg(tile_bg)
+                .border_1()
+                .border_color(border)
+                .child(
+                    div()
+                        .id((id, 0usize))
+                        .flex_1()
+                        .h_full()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor_pointer()
+                        .track_focus(&main_focus)
+                        .border_2()
+                        .border_color(transparent_black())
+                        .focus_visible(move |s| s.border_color(ring))
+                        .when(!text.active, |d| d.hover(move |s| s.bg(hover_bg)))
+                        .child(Icon::new(icon).size(icon::SM).text_color(fg))
+                        .on_click(cx.listener(move |this, _, _, cx| match (radio, detail_target) {
+                            (Some(Switch::Radio(kind)), _) => this.press_radio(kind, cx),
+                            // Wired Ethernet never disables the adapter from the Quick Settings tile: open its details.
+                            (Some(Switch::Wired), Some(d)) => this.toggle_detail(d, cx),
+                            (_, Some(d)) => this.toggle_detail(d, cx),
+                            (_, None) => {
+                                if let TileAct::Page(uri) = act {
+                                    this.open_settings(uri, cx);
+                                }
+                            }
+                        })),
+                )
+                .when_some(detail_target, |row, d| {
+                    let arrow_f = arrow_focus.unwrap();
+                    let arrow_hover = if text.active { look.on_accent.opacity(0.16) } else { hover_bg };
+                    row.child(div().w(px(1.)).h(px(24.)).bg(divider_col))
+                        .child(
+                            div()
+                                .id((id, 1usize))
+                                .w(px(30.))
+                                .h_full()
+                                .flex_shrink_0()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .cursor_pointer()
+                                .track_focus(&arrow_f)
+                                .border_2()
+                                .border_color(transparent_black())
+                                .focus_visible(move |s| s.border_color(ring))
+                                .hover(move |s| s.bg(arrow_hover))
+                                .child(Icon::new(if open { L::ChevronDown } else { L::ChevronRight }).size(icon::XS).text_color(fg))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.toggle_detail(d, cx);
+                                })),
+                        )
+                });
+            return v_flex()
+                .id(id)
+                .flex_1()
+                .min_w_0()
+                .gap(px(5.))
+                .items_center()
+                .child(tile_btn)
+                .child(
+                    div()
+                        .w_full()
+                        .text_xs()
+                        .text_center()
+                        .line_height(px(14.))
+                        .text_color(label_fg)
+                        .child(text.title),
+                )
+                .into_any_element();
+        }
         let button = match radio {
             Some(kind) => {
                 let stop = self.stop(id, 1, cx);
@@ -1460,8 +1628,8 @@ impl CcView {
             .items_center()
             .rounded(px(CARD_R))
             .border_2()
-            .border_color(if open { ring } else { transparent_black() })
-            .bg(look.pal.field_fill().hsla())
+            .border_color(transparent_black())
+            .bg(if open { pressed } else { look.pal.field_fill().hsla() })
             .cursor_pointer()
             .track_focus(&focus)
             .focus_visible(move |s| s.border_color(ring))
@@ -1524,11 +1692,83 @@ impl CcView {
                 }
             });
         }
-        // two to a row; a last one alone takes the row
+        // 3 per row in Windows 11 Quick Settings (96×48 tiles with label below, including extra quick switches); 2 per row otherwise.
+        let win11 = super::skin::win11();
+        if win11 {
+            let dark = look.pal.mix < 0.5;
+            let active_bg = look.accent;
+            let idle_bg = if dark { gpui::hsla(0., 0., 1., 0.06) } else { gpui::hsla(0., 0., 0., 0.04) };
+            let hover_bg = if dark { gpui::hsla(0., 0., 1., 0.10) } else { gpui::hsla(0., 0., 0., 0.07) };
+            let border = super::skin::plate_border(dark).hsla();
+            let ring = look.pal.ring();
+            let label_fg = look.pal.text().hsla();
+            let state = self.quick_state();
+            for q in self.quick_now(cx) {
+                let on = q.lit(&state);
+                let fg = if on { look.on_accent } else { label_fg };
+                let focus = self.stop("cc-quick", q as usize, cx);
+                let tile_bg = if on { active_bg } else { idle_bg };
+                let btn = div()
+                    .id(("cc-quick", q as usize))
+                    .w_full()
+                    .h(px(48.))
+                    .rounded(px(6.))
+                    .bg(tile_bg)
+                    .border_1()
+                    .border_color(border)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .track_focus(&focus)
+                    .focus_visible(move |s| s.border_2().border_color(ring))
+                    .when(!on, |d| d.hover(move |s| s.bg(hover_bg)))
+                    .child(Icon::new(q.icon(&state)).size(icon::SM).text_color(fg))
+                    .on_click(cx.listener(move |this, _, _, cx| this.press_quick(q, cx)));
+                items.push(
+                    v_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .gap(px(5.))
+                        .items_center()
+                        .child(btn)
+                        .child(div().w_full().text_xs().text_center().line_height(px(14.)).text_color(label_fg).child(q.name(words)))
+                        .into_any_element(),
+                );
+            }
+        }
+        let per_row = if win11 { 3 } else { 2 };
+        let gap = if win11 { 16.0 } else { cc_model::GAP };
         let mut rows = Vec::new();
         let mut it = items.into_iter();
         while let Some(first) = it.next() {
-            rows.push(h_flex().flex_shrink_0().gap(px(cc_model::GAP)).child(first).children(it.next()).into_any_element());
+            let mut row = h_flex().flex_shrink_0().gap(px(gap)).child(first);
+            let mut filled = 1usize;
+            for _ in 1..per_row {
+                if let Some(next) = it.next() {
+                    row = row.child(next);
+                    filled += 1;
+                }
+            }
+            if per_row == 3 {
+                for _ in filled..per_row {
+                    row = row.child(div().flex_1().min_w_0());
+                }
+            }
+            rows.push(row.into_any_element());
+        }
+        if win11 {
+            // Keep Quick Settings bounded by scrolling when extra quick switches add more rows (as Windows 11 24H2 does).
+            return vec![
+                v_flex()
+                    .id("cc-win11-tiles")
+                    .max_h(px(240.))
+                    .overflow_y_scroll()
+                    .gap(px(12.))
+                    .flex_shrink_0()
+                    .children(rows)
+                    .into_any_element(),
+            ];
         }
         rows
     }
@@ -1541,17 +1781,20 @@ impl CcView {
         let now = Instant::now();
         // more than one program plays: the first line says which this is, and a click on it turns to the next
         let several = media.sources > 1;
-        let source = div().id("cc-source").truncate().text_xs().text_color(secondary).child(cc_model::media_source_line(&app, media.source, media.sources)).when(several, |d| {
-            let (stop, ring, hover) = (self.stop("cc-source", 0, cx), look.accent, look.pal.text().hsla());
-            d.cursor_pointer()
-                .track_focus(&stop)
-                .rounded(px(4.))
-                .border_1()
-                .border_color(transparent_black())
-                .focus_visible(move |s| s.border_color(ring))
-                .hover(move |s| s.text_color(hover))
-                .tooltip(|_, cx| rf_ui::tooltip::label(t!("Sonraki kaynak"), cx))
-                .on_click(cx.listener(|this, _, _, _| this.next_source()))
+        // In both looks, omit the source line when no readable app name exists (no blank line).
+        let source = (!s.app.is_empty()).then(|| {
+            div().id("cc-source").truncate().text_xs().text_color(secondary).child(cc_model::media_source_line(&app, media.source, media.sources)).when(several, |d| {
+                let (stop, ring, hover) = (self.stop("cc-source", 0, cx), look.pal.ring(), look.pal.text().hsla());
+                d.cursor_pointer()
+                    .track_focus(&stop)
+                    .rounded(px(4.))
+                    .border_1()
+                    .border_color(transparent_black())
+                    .focus_visible(move |s| s.border_color(ring))
+                    .hover(move |s| s.text_color(hover))
+                    .tooltip(|_, cx| rf_ui::tooltip::label(t!("Sonraki kaynak"), cx))
+                    .on_click(cx.listener(|this, _, _, _| this.next_source()))
+            })
         });
         let time = media.timeline.map(|t| cc_model::media_time(&t, s.playing, now));
         let progress = media.timeline.map(|t| {
@@ -1581,7 +1824,7 @@ impl CcView {
         let button = |id: &'static str, icon: L, on: bool, t: Transport, tip: &'static str, cx: &mut Context<Self>| {
             let (hover, pressed) = (look.pal.hover_fill().hsla(), look.pal.pressed_fill().hsla());
             let c = if on { look.pal.text().hsla() } else { secondary.opacity(0.45) };
-            let ring = look.accent;
+            let ring = look.pal.ring();
             let focus = self.stop(id, 0, cx);
             div()
                 .id(id)
@@ -1598,8 +1841,9 @@ impl CcView {
                 .child(Icon::new(icon).size(icon::MD).text_color(c))
                 .when(on, |d| d.on_click(cx.listener(move |this, _, _, _| this.transport(t))))
         };
+        let card_base = if super::skin::win11() { div() } else { self.card(look) };
         Some(
-            self.card(look)
+            card_base
                 .relative()
                 .h(px(cc_model::MEDIA_H))
                 .flex()
@@ -1613,7 +1857,7 @@ impl CcView {
                         .flex_1()
                         .min_w_0()
                         .gap(px(1.))
-                        .child(source)
+                        .children(source)
                         .child(div().truncate().text_sm().font_weight(FontWeight::SEMIBOLD).child(title))
                         .child(
                             h_flex()
@@ -1668,7 +1912,7 @@ impl CcView {
         let (b_down, b_drag) = (bounds.clone(), bounds);
         let (track, lane) = crate::liquid::slider_parts(which + 40, group.clone(), &look.theme, width - 2.0 * crate::liquid::SL_BORDER, frac, dragging);
         let focus = self.stop("cc-slider", which, cx);
-        let ring = look.accent;
+        let ring = look.pal.ring();
         div()
             .id(("cc-slider", which))
             .group(group)
@@ -1798,6 +2042,24 @@ impl CcView {
         } else {
             mic.device.clone()
         };
+        if super::skin::win11() {
+            // B-FIX D: Windows 11 Quick Settings puts the volume slider directly on the panel (no card),
+            // speaker left, output chevron right.
+            let win11_row = h_flex()
+                .w_full()
+                .h(px(36.))
+                .px(px(4.))
+                .gap(px(cc_model::ROW_GAP))
+                .items_center()
+                .child(row.flex_1().min_w_0())
+                .children(has_mixer.then(|| {
+                    let stop = self.stop("cc-mixer", 0, cx);
+                    self.round_button("cc-mixer", L::AppWindow, cc_model::HEAD, self.is_open(Detail::Mixer), look, (Some(&stop), Some(t!("Uygulama sesleri"))))
+                        .on_click(cx.listener(|this, _, _, cx| this.toggle_detail(Detail::Mixer, cx)))
+                }))
+                .child(chevron);
+            return Some(win11_row.into_any_element());
+        }
         Some(
             self.card(look)
                 .flex_shrink_0()
@@ -1880,7 +2142,7 @@ impl CcView {
     fn detail_row_body(&self, id: (&'static str, usize), icon: Option<L>, body: impl IntoElement, note: Option<String>, mark: Option<L>, look: &Look, click: Option<RowClick>, cx: &mut Context<Self>) -> AnyElement {
         let (hover, pressed) = (look.pal.hover_fill().hsla(), look.pal.pressed_fill().hsla());
         let secondary = look.pal.text_secondary().hsla();
-        let ring = look.accent;
+        let ring = look.pal.ring();
         let row = h_flex()
             .id(id)
             .h(px(cc_model::DETAIL_ROW_H))
@@ -2336,7 +2598,7 @@ impl CcView {
             // its head: the sun for a lone display; with several, each display's number (the primary one is 1), lit on the one that
             // has the slider, and a press on another's gives it the slider
             let head = if several {
-                let (stop, ring) = (self.stop("cc-screen", i, cx), look.accent);
+                let (stop, ring) = (self.stop("cc-screen", i, cx), look.pal.ring());
                 let (hover, pressed) = (look.pal.hover_fill().hsla(), look.pal.pressed_fill().hsla());
                 div()
                     .id(("cc-screen", i))
@@ -2367,6 +2629,19 @@ impl CcView {
             }
             row = row.child(item);
         }
+        if super::skin::win11() {
+            // B-FIX D: brightness slider sits directly on the panel with no card wrapper.
+            return Some(
+                h_flex()
+                    .w_full()
+                    .h(px(36.))
+                    .px(px(4.))
+                    .gap(px(cc_model::ROW_GAP))
+                    .items_center()
+                    .child(row.flex_1().min_w_0())
+                    .into_any_element(),
+            );
+        }
         Some(self.card(look).flex_shrink_0().px(px(12.)).py(px(12.)).child(row).child(div().mt(px(4.)).h(px(16.)).pl(px(4.)).text_xs().text_color(secondary).child(t!("Parlaklık"))).into_any_element())
     }
 
@@ -2379,6 +2654,39 @@ impl CcView {
         words: Words,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        if super::skin::win11() {
+            // B-FIX D: darker bottom band with battery + percentage at left and settings gear at right (no small round buttons).
+            let dark = look.pal.mix < 0.5;
+            let band_bg = if dark { gpui::hsla(0.0, 0.0, 0.0, 0.22) } else { gpui::hsla(0.0, 0.0, 0.0, 0.05) };
+            let sep = super::skin::flyout_border(dark).hsla();
+            let focus = self.stop("cc-gear", 0, cx);
+            let bat_el = self.battery.filter(|b| b.present).map(|b| {
+                let pct = b.percent.map(|p| format!("{p}%")).unwrap_or_default();
+                h_flex()
+                    .gap(px(6.))
+                    .items_center()
+                    .text_xs()
+                    .text_color(look.pal.text().hsla())
+                    .child(Icon::new(cc_model::battery_icon(&b)).size(icon::SM).text_color(look.pal.text().hsla()))
+                    .child(pct)
+            });
+            return h_flex()
+                .h(px(48.))
+                .w_full()
+                .px(px(20.))
+                .flex_shrink_0()
+                .items_center()
+                .justify_between()
+                .bg(band_bg)
+                .border_t_1()
+                .border_color(sep)
+                .child(div().children(bat_el))
+                .child(
+                    self.round_button("cc-gear", L::Settings, 32.0, false, look, (Some(&focus), Some(t!("Ayarlar"))))
+                        .on_click(cx.listener(|this, _, _, cx| this.open_settings("ms-settings:", cx))),
+                )
+                .into_any_element();
+        }
         let (state, quick) = (self.quick_state(), self.quick_now(cx));
         // (where rustyfiles is the shell there is no Explorer, and nothing that would answer Win+A)
         let windows = self.windows_shell && cx.try_global::<crate::settings::Settings>().is_some_and(|s| s.dock_cc_windows_button);
@@ -2461,9 +2769,16 @@ impl Render for CcView {
         // seen (the glass's shape, the content's opacity) and the panel's own 120 ms easing stays out of it (`grow_host.rs`).
         let grown = super::grow_host::view_frame(PanelId::CONTROL_CENTRE, cx);
         let panel_width = grown.map_or(f32::from(window.viewport_size().width), |frame| frame.area[2]).max(0.0);
-        let fill = glass_watch::dock_panel_fill(dark, grown.map_or_else(|| self.popup.as_ref().is_none_or(|g| g.fallback()), |g| g.plain));
+        let win11 = super::skin::win11();
+        let fill = if win11 {
+            let fb = grown.map_or_else(|| self.popup.as_ref().is_none_or(|g| g.fallback()), |g| g.plain);
+            super::skin::panel_fill_win11(dark, fb).hsla()
+        } else {
+            glass_watch::dock_panel_fill(dark, grown.map_or_else(|| self.popup.as_ref().is_none_or(|g| g.fallback()), |g| g.plain))
+        };
         let frame = match (self.anim, grown) {
             (_, Some(_)) | (None, None) => geo::Frame { opacity: 1.0, drop_px: 0.0, done: true },
+            (Some((t, opening)), None) if super::skin::win11() => super::skin::flyout_frame(t.elapsed().as_millis() as u32, opening, crate::settings::animations()),
             (Some((t, opening)), None) => geo::frame(t.elapsed().as_millis() as u32, opening, crate::settings::animations()),
         };
         let now = self.now_ms();
@@ -2476,6 +2791,85 @@ impl Render for CcView {
             window.request_animation_frame();
         }
 
+        if win11 {
+            // B-FIX D: separate Media card floats 12 dip ABOVE the Quick Settings panel (two distinct cards).
+            // Exact 96×48 dip tile grid: 360 - 2*20 padding - 2*16 gap = 288 = 3*96.
+            let media_card = self.render_media(&look, words, cx);
+            let mut inner = v_flex().w_full().px(px(20.)).pt(px(20.)).pb(px(16.)).gap(px(14.));
+            let mut footer = None;
+            let layout = cc_model::layout(&self.shown_now(cx));
+            for s in layout.before {
+                if !matches!(s, Section::Media) {
+                    if matches!(s, Section::Bottom) {
+                        footer = Some(self.render_bottom(panel_width, &look, words, cx));
+                    } else {
+                        inner = inner.children(self.section(s, panel_width, &look, words, cx));
+                    }
+                }
+            }
+            if let Some(area) = &layout.area {
+                inner = inner.child(self.render_area(area, now, panel_width, &look, words, cx));
+            }
+            for s in layout.after {
+                if !matches!(s, Section::Media) {
+                    if matches!(s, Section::Bottom) {
+                        footer = Some(self.render_bottom(panel_width, &look, words, cx));
+                    } else {
+                        inner = inner.children(self.section(s, panel_width, &look, words, cx));
+                    }
+                }
+            }
+            let qs_body = v_flex()
+                .w_full()
+                .bg(fill)
+                .font_family(super::skin::FONT_FAMILY)
+                .rounded(px(super::skin::FLYOUT_RADIUS))
+                .border_1()
+                .border_color(super::skin::flyout_border(dark).hsla())
+                .overflow_hidden()
+                .child(inner)
+                .children(footer);
+            let media_wrapped = media_card.map(|m| {
+                div()
+                    .w_full()
+                    .mb(px(super::skin::FLYOUT_GAP))
+                    .bg(fill)
+                    .font_family(super::skin::FONT_FAMILY)
+                    .rounded(px(super::skin::FLYOUT_RADIUS))
+                    .border_1()
+                    .border_color(super::skin::flyout_border(dark).hsla())
+                    .overflow_hidden()
+                    .child(m)
+            });
+            return v_flex()
+                .id("control-centre")
+                .relative()
+                .size_full()
+                .justify_end()
+                .text_color(look.pal.text().hsla())
+                .text_size(px(13.))
+                .opacity(frame.opacity)
+                .mt(px(frame.drop_px))
+                .track_focus(&self.focus)
+                .on_key_down(cx.listener(|_, ev: &KeyDownEvent, window, cx| match ev.keystroke.key.as_str() {
+                    "escape" => {
+                        cx.stop_propagation();
+                        cx.defer(|cx| super::panel::close(CloseCause::Escape, cx));
+                    }
+                    "tab" => {
+                        cx.stop_propagation();
+                        if ev.keystroke.modifiers.shift {
+                            window.focus_prev(cx);
+                        } else {
+                            window.focus_next(cx);
+                        }
+                    }
+                    _ => {}
+                }))
+                .children(media_wrapped)
+                .child(qs_body)
+                .into_any_element();
+        }
         let mut body = v_flex().size_full().p(px(cc_model::PAD)).gap(px(cc_model::GAP)).opacity(frame.opacity).mt(px(frame.drop_px));
         let layout = cc_model::layout(&self.shown_now(cx));
         // Grown panels anchor to the island below, so bottom-aligning `body` keeps the lower cards stationary without flipping alignment between closed and open details (issue 3295).
@@ -2497,6 +2891,12 @@ impl Render for CcView {
             .size_full()
             // (an ordinary panel paints its fill over its whole window; a growing one over the glass's rectangle of the moment)
             .when(grown.is_none(), |d| d.bg(fill))
+            .when(win11, |d| {
+                d.font_family(super::skin::FONT_FAMILY)
+                    .rounded(px(super::skin::FLYOUT_RADIUS))
+                    .border_1()
+                    .border_color(super::skin::flyout_border(dark).hsla())
+            })
             .children(grown.map(|g| super::grow_view::wash(&g, fill)))
             .children(grown.and_then(|g| super::grow_view::hairline(&g, look.pal)))
             .text_color(look.pal.text().hsla())
@@ -2559,5 +2959,24 @@ mod tests {
         assert_eq!(mixer_slider_width(544.0), 424.0);
         assert_eq!(mixer_slider_width(656.0), 536.0);
         assert_eq!(mixer_slider_width(120.0), MIXER_MIN_SLIDER_W);
+    }
+
+    #[test]
+    fn win11_qs_height_comes_strictly_from_drawn_parts() {
+        let minimal = super::win11_qs_height(0, false, false, false, false);
+        assert_eq!(minimal, 20.0 + 16.0 + 48.0, "empty panel: padding + 48 dip footer only");
+
+        let no_battery_no_bright_no_media = super::win11_qs_height(2, false, false, true, false);
+        assert_eq!(no_battery_no_bright_no_media, 20.0 + 16.0 + 67.0 + 14.0 + 36.0 + 48.0);
+
+        let with_media = super::win11_qs_height(2, false, true, true, false);
+        assert_eq!(with_media, no_battery_no_bright_no_media + cc_model::MEDIA_H + super::super::skin::FLYOUT_GAP);
+
+        let many_switches = super::win11_qs_height(15, false, false, true, true);
+        // 5 rows would be 383 dip, capped at 240 dip scrollable tile area.
+        assert_eq!(many_switches, 20.0 + 16.0 + 240.0 + 14.0 + 36.0 + 14.0 + 36.0 + 48.0);
+
+        let with_detail = super::win11_qs_height_with_detail(4, false, false, false, false, Some(220.0));
+        assert_eq!(with_detail, 20.0 + 16.0 + (67.0 * 2.0 + 12.0) + 14.0 + 220.0 + 48.0);
     }
 }

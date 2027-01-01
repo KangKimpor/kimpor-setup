@@ -143,6 +143,10 @@ fn ensure_window(island: &Rc<RefCell<IslandGlass>>, cx: &mut App) -> Option<(Win
     let isl = island.clone();
     let handle = popup_win::open_hidden((model::WIDTH, 160.0), display, glass, scale, on_window_close, move |window, cx| MenuView::new(isl, window, cx), cx)?;
     let hwnd = handle.update(cx, |_, window, _| crate::look::window::hwnd_of(window)).ok().filter(|h| *h != 0)?;
+    // Keep the app menu frameless in the Windows 11 look while preserving normal keyboard activation.
+    if super::skin::win11() {
+        geo::prepare_panel_window(hwnd);
+    }
     host_g(cx).made = Some(Made { handle, hwnd, window: handle.window_id() });
     Some((handle, hwnd, true))
 }
@@ -409,21 +413,28 @@ impl MenuView {
     fn on_open(&mut self, app: DockApp, icon: Option<Arc<RenderImage>>, jump: JumpApp, _serial: u64, _window: &mut Window, cx: &mut Context<Self>) {
         let windows = winops::refs(&app.windows);
         // (whether there is a process of the app's own to end: a few fast questions about its windows, none of which waits for it)
+        let win11 = super::skin::win11();
         let can_end = !winops::end_task_processes(&windows).is_empty();
         let on_disk = app.launch.as_ref().is_some_and(|l| l.file().is_some());
-        let fixed = model::fixed_rows(app.launch.is_some(), on_disk, ownpins::pin_from_app(&app).is_some(), app.pinned, app.windows.len(), can_end);
-        // (the monitors the window used last is not on: two quick questions of Windows, none of which waits for the program. An app
-        // with no window is offered every monitor, if it is started from a file: its new window is told by its program)
-        let monitors = match windows.first() {
-            Some(w) => rf_win::dock::winmove::targets(&rf_win::dock::winmove::screens(), rf_win::dock::monitors::monitor_of_window(w.hwnd)),
-            None if on_disk => rf_win::dock::winmove::targets(&rf_win::dock::winmove::screens(), None),
-            None => Vec::new(),
+        let fixed = if win11 {
+            // B-FIX C: Windows 11 taskbar app menu matches Windows' own items and order; End task only when `TaskbarEndTask` is on.
+            let show_end = can_end && super::skin::os_settings().end_task;
+            model::fixed_rows_win11(app.launch.is_some(), ownpins::pin_from_app(&app).is_some(), app.pinned, app.windows.len(), show_end)
+        } else {
+            let fixed = model::fixed_rows(app.launch.is_some(), on_disk, ownpins::pin_from_app(&app).is_some(), app.pinned, app.windows.len(), can_end);
+            // (the monitors the window used last is not on: two quick questions of Windows, none of which waits for the program. An app
+            // with no window is offered every monitor, if it is started from a file: its new window is told by its program)
+            let monitors = match windows.first() {
+                Some(w) => rf_win::dock::winmove::targets(&rf_win::dock::winmove::screens(), rf_win::dock::monitors::monitor_of_window(w.hwnd)),
+                None if on_disk => rf_win::dock::winmove::targets(&rf_win::dock::winmove::screens(), None),
+                None => Vec::new(),
+            };
+            // rustyfiles' Start: the app's pin there too, when Start is ours and the app is in its "All apps" (issue 174)
+            let fixed = model::with_start_row(fixed, super::start::dock_pin_state(&app, cx));
+            let fixed = model::with_window_rows(fixed, &monitors);
+            // the rows the user took out of the menu, last: the ones above are placed by rows that may be hidden
+            model::without_hidden(fixed, &cx.global::<crate::settings::Settings>().dock_app_menu_hidden)
         };
-        // rustyfiles' Start: the app's pin there too, when Start is ours and the app is in its "All apps" (issue 174)
-        let fixed = model::with_start_row(fixed, super::start::dock_pin_state(&app, cx));
-        let fixed = model::with_window_rows(fixed, &monitors);
-        // the rows the user took out of the menu, last: the ones above are placed by rows that may be hidden
-        let fixed = model::without_hidden(fixed, &cx.global::<crate::settings::Settings>().dock_app_menu_hidden);
         self.active = Some(Active { app, windows, jump, icon, display_name: None, menu: Menu::new(fixed), sections: Vec::new() });
         self.shown = true;
         self.closing = false;
@@ -781,6 +792,8 @@ pub(super) fn fixed_label(f: Fixed, app_name: &str) -> (Option<L>, String) {
         Fixed::Properties => (Some(L::Wrench), t!("Özellikler").to_string()),
         Fixed::MoveToMonitor(n) => (Some(L::Monitor), format!("{}: {n}", t!("Monitörde aç"))),
         Fixed::FitToScreen => (Some(L::Maximize2), t!("Ekrana sığdır").to_string()),
+        Fixed::Pin if super::skin::win11() => (Some(L::Pin), t!("Görev çubuğuna sabitle").to_string()),
+        Fixed::Unpin if super::skin::win11() => (Some(L::PinOff), t!("Görev çubuğundan kaldır").to_string()),
         Fixed::Pin => (Some(L::Pin), t!("Dock'a sabitle").to_string()),
         Fixed::Unpin => (Some(L::PinOff), t!("Dock'tan kaldır").to_string()),
         Fixed::PinStart => (Some(L::Pin), t!("Başlat'a sabitle").to_string()),
@@ -799,8 +812,14 @@ impl Render for MenuView {
         }
         let (pal, _) = host::frame_palette(&self.island, window);
         let dark = pal.mix < 0.5;
-        let fill = glass_watch::dock_panel_fill(dark, self.popup.as_ref().is_none_or(|g| g.fallback()));
+        let win11 = super::skin::win11();
+        let fill = if win11 {
+            super::skin::panel_fill_win11(dark, self.popup.as_ref().is_none_or(|g| g.fallback())).hsla()
+        } else {
+            glass_watch::dock_panel_fill(dark, self.popup.as_ref().is_none_or(|g| g.fallback()))
+        };
         let frame = match self.anim {
+            Some((t, opening)) if super::skin::win11() => super::skin::flyout_frame(t.elapsed().as_millis() as u32, opening, crate::settings::animations()),
             Some((t, opening)) => geo::frame(t.elapsed().as_millis() as u32, opening, crate::settings::animations()),
             None => geo::Frame { opacity: 1.0, drop_px: 0.0, done: true },
         };
@@ -843,6 +862,12 @@ impl Render for MenuView {
             .relative()
             .size_full()
             .bg(fill)
+            .when(win11, |d| {
+                d.font_family(super::skin::FONT_FAMILY)
+                    .rounded(px(super::skin::FLYOUT_RADIUS))
+                    .border_1()
+                    .border_color(super::skin::flyout_border(dark).hsla())
+            })
             .text_color(pal.text().hsla())
             .text_size(px(13.))
             .track_focus(&self.focus)

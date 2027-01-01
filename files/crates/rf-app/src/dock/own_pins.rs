@@ -225,6 +225,49 @@ pub fn unpin_left_to_middle(app: DockApp, cx: &mut App) {
     .detach();
 }
 
+/// Files were dropped on the left/Start area while the Windows 11 look is active: pin them into the visible taskbar group
+/// instead of the hidden left-island list (H3). On a worker thread.
+pub fn pin_middle_paths(paths: Vec<PathBuf>, cx: &mut App) {
+    cx.spawn(async move |cx| {
+        let done = cx
+            .background_executor()
+            .spawn(async move {
+                let mut last = Ok(Changed::Same);
+                for path in paths {
+                    let name = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+                    let is_dir = path.is_dir();
+                    let is_link = !is_dir && path.extension().is_some_and(|e| e.eq_ignore_ascii_case("lnk"));
+                    let pin = if is_link {
+                        let (link, shown) = (path.clone(), name.clone());
+                        rf_win::sta::call(std::time::Duration::from_secs(15), move || rf_win::dock::pins::pinned_from_shortcut(&link, &shown))
+                            .flatten()
+                            .map(|p| ownpins::OwnPin::from_pinned(&p))
+                            .or_else(|| desktop_path_pin(&path, is_dir, name).ok().flatten())
+                    } else {
+                        desktop_path_pin(&path, is_dir, name).ok().flatten()
+                    };
+                    if let Some(pin) = pin {
+                        match apply_with(|f| f.pin_custom(pin)) {
+                            Ok(Changed::Written) => last = Ok(Changed::Written),
+                            Ok(Changed::Same) => {}
+                            Err(e) => {
+                                if !matches!(last, Ok(Changed::Written)) {
+                                    last = Err(e);
+                                }
+                            }
+                        }
+                    }
+                }
+                last
+            })
+            .await;
+        if let Ok(Changed::Written) = done {
+            let _ = cx.update(reload_islands);
+        }
+    })
+    .detach();
+}
+
 /// Files were dropped on the left island: every shortcut, program and folder among them becomes a launcher there (other files are
 /// not launchers and are left out). On a worker thread.
 pub fn pin_left_paths(paths: Vec<PathBuf>, cx: &mut App) {

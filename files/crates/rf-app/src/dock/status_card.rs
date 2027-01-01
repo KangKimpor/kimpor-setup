@@ -60,7 +60,7 @@ struct RowDrag {
 impl Render for RowDrag {
     fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         let p = Palette::for_window(window);
-        div().px_3().py_1p5().rounded(crate::theme::RADIUS).bg(p.card_bg).border_1().border_color(p.accent).text_sm().text_color(p.text).shadow_md().child(self.title.clone())
+        div().px_3().py_1p5().rounded(crate::theme::RADIUS).bg(p.card_bg).border_1().border_color(Hsla { a: 0.5, ..p.text }).text_sm().text_color(p.text).shadow_md().child(self.title.clone())
     }
 }
 
@@ -95,13 +95,13 @@ pub(crate) fn card(p: &Palette, s: &Settings, live: bool) -> Div {
             let at_end = if by < 0 { i == 0 } else { i == last };
             (live && !at_end).then(|| Box::new(move |cx: &mut App| settings::update(cx, |s| s.dock_status_order = status_order::moved(&s.dock_status_order, which, by))) as Box<dyn Fn(&mut App)>)
         };
-        let accent = p.accent;
+        let ring = p.ring();
         h_flex()
             .id(SharedString::from(format!("dock-status-row-{key}")))
             .when(live, |d| {
                 // drag a row onto another: it takes that row's place (the mark is under the row when it comes from above, over it otherwise)
                 d.on_drag(RowDrag { which, ix: i, title: name(which).into() }, |d: &RowDrag, _, _, cx| cx.new(|_| d.clone()))
-                    .drag_over::<RowDrag>(move |s, d: &RowDrag, _, _| if d.ix < i { s.border_b_2().border_color(accent) } else if d.ix > i { s.border_t_2().border_color(accent) } else { s })
+                    .drag_over::<RowDrag>(move |s, d: &RowDrag, _, _| if d.ix < i { s.border_b_2().border_color(ring) } else if d.ix > i { s.border_t_2().border_color(ring) } else { s })
                     .on_drop(move |d: &RowDrag, _, cx| {
                         let dragged = d.which;
                         settings::update(cx, move |s| s.dock_status_order = status_order::placed(&s.dock_status_order, dragged, i));

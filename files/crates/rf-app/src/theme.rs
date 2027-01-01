@@ -641,8 +641,9 @@ impl Palette {
     }
 
     /// The edge of what is chosen, has the keyboard, or takes a drop. Never the accent: no blue outlines anywhere in this program.
+    /// Pure white on dark or pure black on light at 50 % (never derived from text or accent colour).
     pub fn ring(&self) -> Hsla {
-        Hsla { a: 0.5, ..self.text }
+        if self.dark { gpui::hsla(0.0, 0.0, 1.0, 0.5) } else { gpui::hsla(0.0, 0.0, 0.0, 0.5) }
     }
 
     pub(crate) fn toggle_colors(&self, idle: Hsla) -> rf_ui::toggle::Colors {

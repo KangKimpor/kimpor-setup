@@ -613,6 +613,7 @@ struct Win {
     geo: Option<WinGeo>,
     target: Option<Target>,
     region: Option<Region>,
+    wa_surf: Option<gpu::WinAcrylicSurf>,
     dirty: bool,
     presented: Option<Presented>,
     stats: Stats,
@@ -656,6 +657,7 @@ impl Win {
             geo: None,
             target: None,
             region: None,
+            wa_surf: None,
             dirty: true,
             presented: None,
             stats: Stats::new(Instant::now()),
@@ -855,13 +857,15 @@ unsafe fn draw(gfx: &Gfx, mon: &Monitor, others: &[&Monitor], w: &mut Win) -> Re
         }
         Some(_) => {}
     }
-    // the backdrop pyramid: allocated generously, so a live resize does not make a new one at every step
-    let pad = region_pad(geo.scale());
-    if !w.region.as_ref().is_some_and(|r| r.fits(geo.w, geo.h, pad)) {
-        w.region = Some(Region::new(&gfx.r.g, geo.w, geo.h, pad).map_err(|e| ctx("creating the backdrop texture", e))?);
-        w.stale = true; // the new texture is empty
+    // M16: Windows 11 Acrylic uses its own quarter-res surface, so skip allocating the unused regular glass pyramid.
+    if w.effects.win_acrylic.is_none() {
+        let pad = region_pad(geo.scale());
+        if !w.region.as_ref().is_some_and(|r| r.fits(geo.w, geo.h, pad)) {
+            w.region = Some(Region::new(&gfx.r.g, geo.w, geo.h, pad).map_err(|e| ctx("creating the backdrop texture", e))?);
+            w.stale = true; // the new texture is empty
+        }
     }
-    let (Some(region), Some(target)) = (w.region.as_ref(), w.target.as_ref()) else { return Err(Fail::Window("lost its resources".into())) };
+    let Some(target) = w.target.as_ref() else { return Err(Fail::Window("lost its resources".into())) };
 
     let mrect = mon.rect();
     let mut g = Geometry {
@@ -887,6 +891,57 @@ unsafe fn draw(gfx: &Gfx, mon: &Monitor, others: &[&Monitor], w: &mut Win) -> Re
         apply_tint_opacity_override(&mut look, w.dark, op);
     }
     let lenses = w.lenses.draw_list();
+    if let Some(wa) = w.effects.win_acrylic {
+        let [_, _, gw, gh] = g.glass_rect();
+        let (gw_u, gh_u) = (gw.round().max(1.0) as u32, gh.round().max(1.0) as u32);
+        let need_new = w.wa_surf.as_ref().is_none_or(|s| !s.fits(gw_u, gh_u));
+        if need_new {
+            w.wa_surf = Some(gpu::WinAcrylicSurf::new(&gfx.r.g, gw_u, gh_u).map_err(|e| ctx("win_acrylic surface", e))?);
+            w.stale = true;
+        }
+        let surf = w.wa_surf.as_ref().unwrap();
+        let t0 = Instant::now();
+        // M16: reuse the prepared blurred surface when the backdrop behind has not changed.
+        let (cb, hash) = match w.presented.map(|p| p.hash) {
+            Some(hash) if !w.stale => {
+                w.stats.reused += 1;
+                (gpu::win_acrylic_cb(surf, &g, wa, w.effects), hash)
+            }
+            _ => {
+                let cb = gpu::prep_win_acrylic(&gfx.r, surf, mirror, &g, wa, w.effects);
+                let read = surf.read_back(&gfx.r.g).map_err(|e| ctx("reading win_acrylic backdrop back", e))?;
+                if let Some(luma) = read.luma {
+                    super::set_luma(w.hwnd, luma);
+                }
+                w.stale = false;
+                (cb, read.hash)
+            }
+        };
+        let t1 = Instant::now();
+        w.stats.prep += t1 - t0;
+        let now = Presented { hash, geo: g, look, lenses, effects: w.effects };
+        if w.presented == Some(now) {
+            gfx.r.unbind();
+            w.stats.skipped += 1;
+            return Ok(Drawn::Skipped);
+        }
+        let back: ID3D11Texture2D = target.sc.GetBuffer(0).map_err(|e| ctx("swap chain buffer", e))?;
+        let mut rtv = None;
+        gfx.r.g.dev.CreateRenderTargetView(&back, None, Some(&mut rtv)).map_err(|e| ctx("render target view", e))?;
+        let Some(rtv) = rtv else { return Err(Fail::Window("no render target view".into())) };
+        gpu::win_acrylic_pass(&gfx.r, surf, &cb, &g, &rtv);
+        target.sc.Present(0, DXGI_PRESENT(0)).ok().map_err(|e| ctx("Present", e))?;
+        super::bump_present_seq(w.hwnd);
+        w.stats.glass += t1.elapsed();
+        w.stats.presented += 1;
+        w.presented = Some(now);
+        w.had_picture = true;
+        if first_draw {
+            super::set_state(w.hwnd, GlassState::Running);
+        }
+        return Ok(Drawn::Presented);
+    }
+    let Some(region) = w.region.as_ref() else { return Err(Fail::Window("lost its resources".into())) };
     let t0 = Instant::now();
     let (mut prepared, hash) = match w.presented.map(|p| p.hash) {
         // only a lens moved: the region still holds the backdrop of the last draw, and its fingerprint is that draw's
@@ -1211,6 +1266,9 @@ impl Engine {
                 if let Some(w) = self.wins.get_mut(&hwnd)
                     && w.effects != effects
                 {
+                    if w.effects.win_acrylic != effects.win_acrylic {
+                        w.stale = true;
+                    }
                     w.effects = effects;
                     w.shape_changed = Some(Instant::now());
                     w.dirty = true;

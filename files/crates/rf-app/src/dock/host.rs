@@ -160,6 +160,13 @@ pub fn follows_app_theme(s: &Settings) -> bool {
 
 impl Prefs {
     pub fn of(s: &Settings) -> Prefs {
+        let eff_owned;
+        let s = if s.kimpor_dock_look == crate::settings::DockLook::Windows11 || super::skin::stands_in() {
+            eff_owned = super::skin::effective_settings(s);
+            &eff_owned
+        } else {
+            s
+        };
         let app_theme = follows_app_theme(s);
         // (the pop-ups above the icons leave room for the icon's growth: only as much as this setting lets it grow)
         rf_win::dock::preview::set_magnify_peak(s.dock_hover().strength().peak());
@@ -436,6 +443,8 @@ pub struct Host {
     /// The Dock's switch (`dock_enabled`) as this host last read it: a host that has seen it on stops when it reads it off
     /// ([`switch_stops`]).
     switch_on: bool,
+    /// Whether the running host is currently configured for the Windows 11 look (H1).
+    look_win11: bool,
     started: Instant,
     /// The size the Dock page's slider gives while it is dragged (see `rf_win::dock::size_live`): the dock follows the slider's messages
     /// and keeps the settings file from overruling it until the drag is over.
@@ -609,6 +618,7 @@ pub(crate) fn secondary_dock_monitors(cx: &App) -> Vec<String> {
 
 /// Start and search stand in the middle with the apps ("Start and search in the middle"): on a bottom dock, apps not on the left.
 pub fn start_in_middle(cx: &App) -> bool {
+    if super::skin::win11() { return true; }
     cx.try_global::<Host>().is_some_and(|h| h.prefs.left_centre.is_some() && !h.prefs.apps_left && h.prefs.position == DockEdge::Bottom)
 }
 
@@ -917,16 +927,22 @@ pub(super) fn force_active(mon: MonId, cx: &mut App) {
 /// rounded translucent fill, so the dock is never invisible. The colours are the island's palette at this moment (see `tone.rs`);
 /// `size` is the dock's size factor (the lengths here are dock units).
 pub fn island_box(pal: Palette, fallback: bool, size: f32) -> Div {
+    let win11 = super::skin::win11();
     div()
         .size_full()
         .text_size(px(13. * size))
         .text_color(pal.text().hsla())
-        .when(fallback, |d| d.bg(pal.fallback_fill().hsla()).rounded(px(radius() * size)))
+        .when(win11, |d| d.font_family(super::skin::FONT_FAMILY))
+        .when(fallback && !win11, |d| d.bg(pal.fallback_fill().hsla()).rounded(px(radius() * size)))
 }
 
 /// What a view needs of its island's glass for one frame: the palette now, and a request for another frame while the foreground is
 /// still turning from one look to the other.
 pub fn frame_palette(glass: &RefCell<IslandGlass>, window: &mut Window) -> (Palette, bool) {
+    if super::skin::win11() {
+        let dark = super::skin::is_dark();
+        return (Palette::of(dark), false);
+    }
     let now = backdrop::now_ms();
     let (pal, settled, fallback) = {
         let g = glass.borrow();
@@ -1126,9 +1142,10 @@ pub fn request_layout(cx: &mut App) {
             dock.geo = Some(geo);
             let drop = side_drop_for(tall, layout::edge_axes(geo.glass(Kind::Left), edge).height(), geo.unit, geo.side_unit, &sq);
             dock.side_drop = drop;
+            let win11 = super::skin::win11();
             for p in &dock.placed {
                 let pl = geo.placement(p.kind);
-                let own = p.kind != Kind::Middle;
+                let own = !win11 && p.kind != Kind::Middle;
                 if own {
                     p.glass.borrow_mut().set_shape(lowered_on_edge(pl.glass_in_window(), drop, edge));
                 }
@@ -1263,6 +1280,68 @@ fn apply_visibility(mon: MonId, cx: &mut App) {
 /// Returns `None` when the host is missing or the backdrop setting is `Off` so `refresh` can retract cleanly (issue 1065).
 pub(super) fn backdrop_inputs(cx: &App) -> Option<Vec<super::band_backdrop::MonInput>> {
     let host = cx.try_global::<Host>()?;
+    if super::skin::win11() {
+        let dark = cx.try_global::<Env>().is_none_or(|e| e.dark);
+        let transparent = super::skin::transparency_enabled() && crate::settings::glass_available();
+        let accent_opt = super::skin::accent_on_taskbar().then(rf_win::accent::color);
+        let (style, use_glass, win_acrylic) = if transparent {
+            (
+                rf_win::dock::band_backdrop::Style::Blur,
+                true,
+                Some(rf_win::glass::WinAcrylic::taskbar(dark, accent_opt)),
+            )
+        } else {
+            (rf_win::dock::band_backdrop::Style::Solid, false, None)
+        };
+        let solid_rgb = if let Some(accent) = accent_opt {
+            super::skin::bar_fill_rgb(dark, true, accent)
+        } else if dark {
+            rf_win::glass::WinAcrylic::SOLID_TASKBAR_DARK
+        } else {
+            rf_win::glass::WinAcrylic::SOLID_TASKBAR_LIGHT
+        };
+        let solid_theme = Some((solid_rgb, super::skin::bar_top_line_rgb(dark)));
+        let mons = host
+            .docks
+            .iter()
+            .filter_map(|d| {
+                let hwnds: Vec<isize> = d.placed.iter().map(|p| p.hwnd).collect();
+                let behind_hwnd = rf_win::dock::band_backdrop::lowest_island(&hwnds);
+                let middle_hwnd = d.placed_of(Kind::Middle).map_or(0, |p| p.hwnd);
+                let (mon, area) = host.area_of(d).unwrap_or((d.monitor, d.monitor.rect));
+                let (scale, size) = host.scale_size_of(d)?;
+                let unit = rf_win::dock::size::unit(scale, size);
+                let h = rf_win::dock::layout::reserved_thickness(unit);
+                let band = Rect::new(area.left, area.bottom - h, area.right, area.bottom);
+                let wanted = !d.fullscreen && !d.tucked;
+                Some(super::band_backdrop::MonInput {
+                    mon: d.id,
+                    wanted,
+                    fullscreen: d.fullscreen,
+                    tucked: d.tucked,
+                    monitor_rect: mon.rect,
+                    read_pending: false,
+                    style,
+                    dark,
+                    use_glass,
+                    edge: DockEdge::Bottom,
+                    band,
+                    left_glass: Some(band),
+                    middle_glass: Some(band),
+                    right_glass: Some(band),
+                    left_win: Some(band),
+                    middle_win: Some(band),
+                    right_win: Some(band),
+                    radius_px: 0.0,
+                    solid_theme,
+                    behind_hwnd,
+                    middle_hwnd,
+                    win_acrylic,
+                })
+            })
+            .collect();
+        return Some(mons);
+    }
     let plain = host.prefs.effective_plain();
     let style = match host.prefs.maximized_backdrop {
         crate::settings::DockMaximizedBackdrop::Off => return None,
@@ -1350,6 +1429,7 @@ pub(super) fn backdrop_inputs(cx: &App) -> Option<Vec<super::band_backdrop::MonI
                 solid_theme,
                 behind_hwnd,
                 middle_hwnd,
+                win_acrylic: None,
             })
         })
         .collect();
@@ -1479,7 +1559,7 @@ fn tone_watch_action(adaptive_on: bool, running: bool) -> ToneWatchAct {
 /// When toggled off, cancels the timer and polls once immediately so islands ease back to the system tone
 /// while preserving any active `backdrop_dark` lock.
 fn sync_tone_watch(cx: &mut App) {
-    let adaptive_on = cx.try_global::<Settings>().is_some_and(|s| s.dock_adaptive_tone);
+    let adaptive_on = cx.try_global::<Settings>().is_some_and(|s| super::skin::effective_settings(s).dock_adaptive_tone);
     let Some(host) = cx.try_global::<Host>() else { return };
     match tone_watch_action(adaptive_on, host.tone_watch.is_some()) {
         ToneWatchAct::Keep => {}
@@ -1594,6 +1674,9 @@ fn publish_env(scale: f32, cx: &mut App) {
 /// Reserved screen band thickness (device px): at least tall enough for the middle island's band, and also tall enough for independently
 /// enlarged side islands so maximized windows never overlap them.
 pub fn band_thickness_for(unit: f32, side_unit: f32, vertical: bool, thin: bool) -> i32 {
+    if super::skin::win11() {
+        return rf_win::dock::layout::reserved_thickness(unit);
+    }
     super::size_pref::band_thickness_for(unit, side_unit, vertical, thin)
 }
 
@@ -1705,8 +1788,13 @@ fn on_system_event(ev: SystemEvent, cx: &mut App) {
             crate::shell::live::layout_changed(cx);
         }
         SystemEvent::ThemeChanged => {
-            let scale = cx.try_global::<Env>().map_or(1.0, |e| e.scale);
-            publish_env(scale, cx);
+            rf_win::dock::win11_settings::refresh();
+            if super::skin::win11() {
+                apply_win11_os_settings(cx);
+            } else {
+                let scale = cx.try_global::<Env>().map_or(1.0, |e| e.scale);
+                publish_env(scale, cx);
+            }
             if let Some(env) = cx.try_global::<Env>() {
                 crate::shell::managed_dock::send_theme(env.dark);
             }
@@ -2025,21 +2113,25 @@ struct Setup {
 }
 
 fn setup_jobs(dock: &Dock, geo: &Geo) -> Vec<Setup> {
+    let win11 = super::skin::win11();
     dock.placed
         .iter()
         .map(|p| {
             let pl = geo.placement(p.kind);
             let unit = if p.kind == Kind::Middle { geo.unit } else { geo.side_unit };
             p.glass.borrow_mut().set_shape(pl.glass_in_window());
-            Setup { job: Job { hwnd: p.hwnd, window: pl.window, parts: Some(rest_parts(&pl, unit)) }, glass: p.glass.clone(), unit }
+            let parts = (!win11).then(|| rest_parts(&pl, unit));
+            Setup { job: Job { hwnd: p.hwnd, window: pl.window, parts }, glass: p.glass.clone(), unit }
         })
         .collect()
 }
 
 /// Styles, places and gives a region to the windows, then starts their glass. Called from the message loop.
 fn start_windows(setup: Vec<Setup>, dark: bool) {
+    let win11 = super::skin::win11();
     for s in &setup {
-        if let Err(e) = island::make_island(s.job.hwnd) {
+        let style_res = if win11 { island::make_popup(s.job.hwnd) } else { island::make_island(s.job.hwnd) };
+        if let Err(e) = style_res {
             log::warn!("dock: island style: {e:#}");
         }
         island::place(s.job.hwnd, s.job.window);
@@ -2047,13 +2139,22 @@ fn start_windows(setup: Vec<Setup>, dark: bool) {
             hit::set_region(s.job.hwnd, parts);
         }
     }
+    if win11 {
+        return;
+    }
     for s in &setup {
         s.glass.borrow_mut().start(s.job.hwnd, dark, s.unit, 0);
     }
 }
 
-/// Opens the three windows of a dock. The home dock gets the weather source; a secondary one has no weather. False when no island could
-/// be opened.
+/// A replacement Windows 11 bar is ready for handoff only when all three required islands opened
+/// (Start/left, apps/middle, tray/clock/right) — never a lone clock or partial bar.
+pub(crate) fn bar_ready(has_left: bool, has_middle: bool, has_right: bool) -> bool {
+    has_left && has_middle && has_right
+}
+
+/// Opens the three windows of a dock. The home dock gets the weather source; a secondary one has no weather.
+/// Returns whether all required islands opened for the Windows 11 bar, or any island for the floating look.
 fn make_islands(dock: &mut Dock, geo: &Geo, scale: f32, lines: &rf_win::dock::clock::ClockLines, city: &str, locate: bool, cx: &mut App) -> bool {
     let mon = dock.id;
     let content = dock.content;
@@ -2767,14 +2868,17 @@ fn apply_reloaded(fresh: Option<Settings>, stamp: Option<SystemTime>, cx: &mut A
         log::info!("dock: the switch is off in the settings file; stopping");
         crate::shell::exits::log_exit(crate::shell::exits::Exit::SwitchOff, "");
         crate::shell::taskbar_hide::release_autohide_now();
+        // Install fresh settings first so Focus cleanup sees the new state, and only touches its two recovery fields.
+        cx.set_global(fresh);
+        super::cal_view::end_focus_now(cx);
         shutdown(cx);
         return;
     }
     let mut fresh = fresh;
-    // (the compact tray: the strip is laid out again when the switch changed)
-    super::tray_strip::apply_compact(fresh.dock_tray_compact, fresh.dock_tray_two_rows, cx);
-    // (the same for "show all tray icons": the strip has no cap then, and the island grows to the left as far as its icons need)
-    super::tray_strip::apply_all_icons(fresh.dock_tray_all_icons, cx);
+    // (the compact tray and "show all tray icons" follow effective settings so Windows 11 ignores floating-look tray prefs)
+    let eff = super::skin::effective_settings(&fresh);
+    super::tray_strip::apply_compact(eff.dock_tray_compact, eff.dock_tray_two_rows, cx);
+    super::tray_strip::apply_all_icons(eff.dock_tray_all_icons, cx);
     // A size slider that is being dragged (or just was) is ahead of the file: the file may hold an earlier step of the same drag.
     let size_verdict = host_mut(cx).map(|h| h.live.file(Instant::now(), fresh.dock_size.permille()));
     if let Some(SizeFile::Keep { recheck }) = size_verdict
@@ -2797,6 +2901,8 @@ fn apply_reloaded(fresh: Option<Settings>, stamp: Option<SystemTime>, cx: &mut A
     }
     fresh.apply_side_effects();
     super::skin::follow(&fresh);
+    let now_win11 = super::skin::win11();
+    let look_changed = cx.try_global::<Host>().is_some_and(|h| h.look_win11 != now_win11);
     let new = Prefs::of(&fresh);
     rf_win::dock::attention::set_ignored(fresh.dock_ignore_attention);
     cx.set_global(fresh);
@@ -2813,8 +2919,9 @@ fn apply_reloaded(fresh: Option<Settings>, stamp: Option<SystemTime>, cx: &mut A
     }
     // the bell's badge follows its setting
     super::notif_state::sync(cx);
+    super::cal_view::watch_focus(cx);
     // (read by every island's next look at its backdrop)
-    super::backdrop::set_adaptive(cx.global::<Settings>().dock_adaptive_tone);
+    super::backdrop::set_adaptive(super::skin::effective_settings(cx.global::<Settings>()).dock_adaptive_tone);
     sync_tone_watch(cx);
     // the published calendar's events follow its address (fetched again only when it changed)
     super::cal_feed::sync(&cx.global::<Settings>().dock_calendar_url);
@@ -2840,8 +2947,12 @@ fn apply_reloaded(fresh: Option<Settings>, stamp: Option<SystemTime>, cx: &mut A
     super::look::set_popup_no_glass(new.popup_no_glass);
     super::look::set_text_color(new.text_color);
     host.prefs = new.clone();
+    host.look_win11 = now_win11;
     let left = host.home().left.clone();
     crate::settings::apply_window_theme(cx);
+    if look_changed {
+        on_look_changed(now_win11, cx);
+    }
     if popup_changed {
         // (an open panel keeps the surface it opened with: it opens again with the new one)
         let cause = rf_win::dock::panel::CloseCause::LayoutChanged;
@@ -3231,10 +3342,13 @@ fn stop_win11_bar(cx: &mut App) {
     super::thin::shutdown(cx);
     super::lang_hint::shutdown(cx);
     super::tray_strip::shutdown(cx);
+    super::notif_state::shutdown(cx);
+    super::sysstate::shutdown(cx);
     super::panel::shutdown(cx);
     rf_win::dock::system::watch_all_monitors(false);
     let mut docks = if let Some(host) = host_mut(cx) {
         host.secondary_watch = None;
+        host.autohide_watch = None;
         host.tone_watch = None;
         std::mem::take(&mut host.docks)
     } else {
@@ -3258,13 +3372,62 @@ fn stop_win11_bar(cx: &mut App) {
     crate::shell::taskbar_hide::other_bands_changed(Vec::new(), cx);
     rf_win::dock::system::set_own_band(None);
     crate::shell::live::layout_changed(cx);
+    follow_look(cx);
+    // The managed macOS Dock has taken over: end any active Focus session from the Windows 11 bar.
+    super::cal_view::end_focus_now(cx);
     log::info!("shell: Windows 11 bar removed (keeping session alive)");
+}
+
+/// Whether this process shows its own bar although the settings ask for the macOS Dock: only as the Windows shell, when that Dock is
+/// missing or has failed too often, and until it has taken over.
+pub(super) fn own_bar_stands_in(look: crate::settings::DockLook) -> bool {
+    is_shell_session()
+        && (WIN11_BAR_SHOWN.load(std::sync::atomic::Ordering::Relaxed)
+            || choose_session_bar_with(true, look, crate::shell::managed_dock::failed_over(), dock_binary_available()) == SessionBar::Win11)
+}
+
+/// The islands' widths before they have told their own, for the look that is on.
+fn first_widths(lines: &rf_win::dock::clock::ClockLines) -> Widths {
+    if super::skin::win11() {
+        let show_sd = super::skin::show_desktop_strip();
+        Widths {
+            left: super::skin::left_group_width(true, plan::shown_search(rf_win::dock::monitors::Search::Field)),
+            middle: super::skin::middle_group_width(2, super::skin::show_task_view()),
+            right: super::skin::right_group_width(0.0, super::skin::LANG_BTN_W, true, true, true, super::skin::clock_box_width_for(&lines.time, &lines.date, show_sd), false, show_sd),
+        }
+    } else {
+        Widths { left: plan::left_width(None), middle: plan::middle_width_at_rest(2, 0), right: plan::right_width(lines) }
+    }
+}
+
+/// Reads the Start menu's list of apps in the background, so that the first opening does not sit on "Loading apps...".
+fn warm_start_apps() {
+    if super::skin::win11() {
+        std::thread::Builder::new()
+            .name("dock-warm-apps".into())
+            .spawn(|| {
+                let _ = crate::quick_search::apps();
+            })
+            .ok();
+    }
+}
+
+/// The look this process draws in, and the islands' settings that go with it, after its own bar came or went.
+fn follow_look(cx: &mut App) {
+    let Some(settings) = cx.try_global::<Settings>() else { return };
+    super::skin::follow(settings);
+    let prefs = Prefs::of(settings);
+    if let Some(host) = host_mut(cx) {
+        host.look_win11 = super::skin::win11();
+        host.prefs = prefs;
+    }
 }
 
 fn start_win11_bar(cx: &mut App) {
     if WIN11_BAR_SHOWN.load(std::sync::atomic::Ordering::Relaxed) {
         return;
     }
+    follow_look(cx);
     let Some((monitor, area, prefs)) = cx.try_global::<Host>().and_then(|h| {
         let (m, a) = h.area()?;
         Some((m, a, h.prefs.clone()))
@@ -3279,7 +3442,7 @@ fn start_win11_bar(cx: &mut App) {
     let dark = env.dark;
     cx.set_global(env);
     let lines = super::right::clock_lines(super::right::clock_seconds_on(cx), cx);
-    let widths = Widths { left: plan::left_width(None), middle: plan::middle_width_at_rest(2, 0), right: plan::right_width(&lines) };
+    let widths = first_widths(&lines);
     let geo = geo_for(&monitor, area, widths, size, side_size, prefs.side_tall, prefs.apps_left, prefs.left_centre, prefs.position);
     let Some(host) = host_mut(cx) else { return };
     if host.docks.is_empty() {
@@ -3319,6 +3482,20 @@ fn start_win11_bar(cx: &mut App) {
     home.geo = Some(geo);
     let (city, locate) = (prefs.city.clone(), prefs.location);
     let opened = make_islands(&mut home, &geo, scale, &lines, &city, locate, cx);
+    let ready = bar_ready(home.left.is_some(), home.middle.is_some(), home.right.is_some());
+    if !opened || !ready {
+        log::error!(
+            "shell: could not open all Windows 11 bar islands (left={}, middle={}, right={}); keeping existing bar",
+            home.left.is_some(),
+            home.middle.is_some(),
+            home.right.is_some(),
+        );
+        close_windows(&mut home, cx);
+        if let Some(host) = host_mut(cx) {
+            host.docks[0] = home;
+        }
+        return;
+    }
     let panel_left = home.left.clone();
     let sys_right = home.right.clone();
     let tray_right = home.right.clone();
@@ -3328,10 +3505,6 @@ fn start_win11_bar(cx: &mut App) {
     if let Some(host) = host_mut(cx) {
         host.docks[0] = home;
         host.clock_width = plan::clock_width(&lines);
-    }
-    if !opened {
-        log::error!("shell: could not open Windows 11 bar islands");
-        return;
     }
     WIN11_BAR_SHOWN.store(true, std::sync::atomic::Ordering::Relaxed);
     cx.refresh_windows();
@@ -3343,6 +3516,10 @@ fn start_win11_bar(cx: &mut App) {
         super::panel::init_control_centre(glass, display, scale, geo.placements.right.glass, cx);
     }
     super::panel::init_extra(cx);
+    warm_start_apps();
+    if super::skin::win11() {
+        ensure_win11_os_watcher(cx);
+    }
     if let Some(right) = sys_right {
         super::notif_state::init(right.clone(), cx);
         super::sysstate::start(right, cx);
@@ -3359,6 +3536,11 @@ fn start_win11_bar(cx: &mut App) {
     super::band_backdrop::start(cx);
     super::lang_hint::start(cx);
     if let Some(right) = tray_right {
+        let eff = cx.try_global::<Settings>().map(super::skin::effective_settings);
+        if let Some(eff) = &eff {
+            super::tray_strip::apply_compact(eff.dock_tray_compact, eff.dock_tray_two_rows, cx);
+            super::tray_strip::apply_all_icons(eff.dock_tray_all_icons, cx);
+        }
         super::tray_strip::start(right, cx);
     }
     sync_docks(cx);
@@ -3382,8 +3564,12 @@ fn sync_shell_bar(cx: &mut App) {
         }
         SessionBar::Win11 => {
             start_win11_bar(cx);
-            crate::shell::managed_dock::stop();
-            BAR_HEALTHY.store(WIN11_BAR_SHOWN.load(std::sync::atomic::Ordering::Relaxed), std::sync::atomic::Ordering::Relaxed);
+            let ready = WIN11_BAR_SHOWN.load(std::sync::atomic::Ordering::Relaxed);
+            // Keep the managed macOS Dock running until all required Windows 11 bar islands are ready.
+            if ready {
+                crate::shell::managed_dock::stop();
+            }
+            BAR_HEALTHY.store(ready, std::sync::atomic::Ordering::Relaxed);
         }
     }
 }
@@ -3416,9 +3602,12 @@ pub fn shutdown(cx: &mut App) {
     super::thin::shutdown(cx);
     super::lang_hint::shutdown(cx);
     super::tray_strip::shutdown(cx);
+    super::notif_state::shutdown(cx);
+    super::sysstate::shutdown(cx);
     super::panel::shutdown(cx);
     rf_win::dock::system::watch_all_monitors(false);
     host.secondary_watch = None;
+    host.autohide_watch = None;
     host.tone_watch = None;
     for dock in &mut host.docks {
         close_windows(dock, cx);
@@ -3499,7 +3688,7 @@ pub fn run(messages: Option<UnboundedReceiver<String>>, cx: &mut App) {
     super::task_feed::set_all_desktops(prefs.all_desktops);
     super::look::set_opacity(prefs.opacity);
     rf_win::glass::set_tint_opacity_override(prefs.opacity.map(|v| f32::from(v) / 100.0));
-    super::backdrop::set_adaptive(cx.global::<Settings>().dock_adaptive_tone);
+    super::backdrop::set_adaptive(super::skin::effective_settings(cx.global::<Settings>()).dock_adaptive_tone);
     // the published calendar's events (`cal_feed.rs`): the cached copy at once, the network in the background
     super::cal_feed::sync(&cx.global::<Settings>().dock_calendar_url);
     // (before the islands are made: their widths depend on it)
@@ -3541,7 +3730,7 @@ pub fn run(messages: Option<UnboundedReceiver<String>>, cx: &mut App) {
     cx.set_global(env);
 
     let lines = super::right::clock_lines(super::right::clock_seconds_on(cx), cx);
-    let widths = Widths { left: plan::left_width(None), middle: plan::middle_width_at_rest(2, 0), right: plan::right_width(&lines) };
+    let widths = first_widths(&lines);
     let geo = geo_for(&monitor, area, widths, size, side_size, prefs.side_tall, prefs.apps_left, prefs.left_centre, prefs.position);
 
     let mut home = Dock {
@@ -3611,6 +3800,7 @@ pub fn run(messages: Option<UnboundedReceiver<String>>, cx: &mut App) {
         prefs: prefs.clone(),
         settings_stamp: file_stamp(),
         switch_on: cx.try_global::<Settings>().is_some_and(|s| s.dock_enabled),
+        look_win11: super::skin::win11(),
         started: Instant::now(),
         live: SizeLive::new(prefs.size.permille()),
         secondary_watch: None,
@@ -3633,6 +3823,10 @@ pub fn run(messages: Option<UnboundedReceiver<String>>, cx: &mut App) {
         })
         .detach();
     }
+    // Watch Windows 11's own taskbar settings (SearchboxTaskbarMode, ShowTaskViewButton, TaskbarAl, etc.) read-only.
+    if super::skin::win11() {
+        ensure_win11_os_watcher(cx);
+    }
     // the views were drawn once with the margins assumed before the layout was known
     cx.refresh_windows();
     // The panels (Start and search, the control centre, the calendar, the notifications): only the islands' glass is handed over now (for
@@ -3647,7 +3841,10 @@ pub fn run(messages: Option<UnboundedReceiver<String>>, cx: &mut App) {
         super::panel::init_control_centre(glass, display, scale, geo.placements.right.glass, cx);
     }
     let dark = env.dark;
+    // (a Focus session of the clock's panel that ran out while no Dock ran, or that still runs: whichever bar is shown)
+    super::cal_view::watch_focus(cx);
     if initial_bar == SessionBar::Win11 {
+        warm_start_apps();
         // the clock's panel and the bell's panel (each only when its setting is on)
         super::panel::init_extra(cx);
         // what the right island's symbols follow all the time (sound, network)
@@ -3877,12 +4074,37 @@ pub fn run(messages: Option<UnboundedReceiver<String>>, cx: &mut App) {
                     Command::Stop => {
                         crate::shell::exits::log_exit(crate::shell::exits::Exit::StopMessage, "");
                         crate::shell::taskbar_hide::release_autohide_now();
+                        // Permanent stop: restore notifications from any active Focus session (preserved across Restart).
+                        cx.update(super::cal_view::end_focus_now);
                         cx.update(shutdown);
                         break;
                     }
                     Command::Reload => cx.update(reload),
                     Command::ToggleNotifications => cx.update(|cx| super::panel::toggle_notifications_on(MonId::HOME, cx)),
                     Command::ToggleCalendar => cx.update(|cx| super::panel::toggle_calendar_on(MonId::HOME, cx)),
+                    Command::ToggleStart => cx.update(|cx| super::panel::toggle_start_on(MonId::HOME, cx)),
+                    Command::ToggleControls => cx.update(|cx| super::panel::toggle_control_centre_on(MonId::HOME, cx)),
+                    Command::ToggleMenu => cx.update(|cx| {
+                        if super::app_menu::is_open(cx) {
+                            super::app_menu::close(rf_win::dock::panel::CloseCause::Button, cx);
+                        } else if let Some(mid) = middle_island_on(MonId::HOME, cx) {
+                            if let Some((app, icon, _, anchor_x, glass)) = mid.read(cx).first_app_for_test(cx) {
+                                super::app_menu::open(super::app_menu::MenuRequest { app, icon, anchor_x, glass }, cx);
+                            }
+                        }
+                    }),
+                    Command::TogglePreview => cx.update(|cx| {
+                        if super::hover_preview::is_shown(cx) {
+                            super::hover_preview::clicked(cx);
+                        } else if let Some(mid) = middle_island_on(MonId::HOME, cx) {
+                            if let Some((app, icon, icon_small, anchor_x, glass)) = mid.read(cx).first_app_for_test(cx) {
+                                super::hover_preview::show_for_test(
+                                    super::hover_preview::IconInfo { app, icon, icon_small, anchor_x, reach: 0.0, glass },
+                                    cx,
+                                );
+                            }
+                        }
+                    }),
                     Command::Size(m) => cx.update(|cx| on_size_message(m, cx)),
                     Command::Nothing => {}
                 }
@@ -3891,11 +4113,15 @@ pub fn run(messages: Option<UnboundedReceiver<String>>, cx: &mut App) {
         .detach();
     }
 
-    // the glass of each island: looked at often until it runs, then now and then (a glass lost later is noticed)
+    // the glass of each island: looked at often until it runs, then now and then (a glass lost later is noticed).
+    // M7: Windows 11 look uses the single band backdrop rather than per-island glass, so do not poll at 10 Hz.
     cx.spawn(async move |cx| {
         loop {
             let wait = cx.update(|cx| {
                 let host = cx.try_global::<Host>()?;
+                if super::skin::win11() {
+                    return Some(Duration::from_secs(5));
+                }
                 let now = host.now_ms();
                 let mut changed = false;
                 let mut all_settled = true;
@@ -3943,12 +4169,171 @@ pub fn run(messages: Option<UnboundedReceiver<String>>, cx: &mut App) {
     .detach();
 }
 
+/// Actions required when switching between the macOS islands look and the Windows 11 taskbar look (H1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct LookTransition {
+    close_panels: bool,
+    stop_island_glass: bool,
+    start_island_glass: bool,
+    start_os_watcher: bool,
+    use_popup_style: bool,
+    clear_regions: bool,
+    sync_docks_and_layout: bool,
+    refresh_apps: bool,
+}
+
+fn plan_look_transition(from_win11: bool, to_win11: bool) -> Option<LookTransition> {
+    if from_win11 == to_win11 {
+        return None;
+    }
+    Some(LookTransition {
+        close_panels: true,
+        stop_island_glass: to_win11,
+        start_island_glass: !to_win11,
+        start_os_watcher: to_win11,
+        use_popup_style: to_win11,
+        clear_regions: to_win11,
+        sync_docks_and_layout: true,
+        refresh_apps: true,
+    })
+}
+
+/// Applies the cached Windows 11 taskbar settings to alignment, theme, clock timers (all monitors), layout, and backdrop.
+/// Shared by `ThemeChanged` and the registry watcher so whichever refreshes the cache first updates the clock cadence too.
+fn apply_win11_os_settings(cx: &mut App) {
+    if !super::skin::win11() {
+        return;
+    }
+    rf_win::dock::layout::set_win11_align_left(!super::skin::align_center());
+    let scale = cx.try_global::<Env>().map_or(1.0, |e| e.scale);
+    publish_env(scale, cx);
+    // M15: update seconds setting on ALL monitors' right islands, not just the home dock.
+    for right in right_islands(cx) {
+        right.update(cx, |r, cx| r.clock_setting_changed(cx));
+    }
+    request_layout(cx);
+    super::band_backdrop::refresh(cx);
+    cx.refresh_windows();
+}
+
+/// Ensures the read-only Windows 11 taskbar registry watcher is hooked up to this host (idempotent across look toggles).
+fn ensure_win11_os_watcher(cx: &mut App) {
+    static WIRED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if WIRED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
+    let (os_tx, mut os_rx) = futures::channel::mpsc::unbounded::<()>();
+    rf_win::dock::win11_settings::watch(move |_| {
+        let _ = os_tx.unbounded_send(());
+    });
+    cx.spawn(async move |cx| {
+        use futures::StreamExt;
+        while os_rx.next().await.is_some() {
+            let _ = cx.update(apply_win11_os_settings);
+        }
+    })
+    .detach();
+}
+
+/// Handles a live switch between the floating islands look and the Windows 11 taskbar look while the host keeps running (H1).
+fn on_look_changed(to_win11: bool, cx: &mut App) {
+    let Some(plan) = plan_look_transition(!to_win11, to_win11) else { return };
+    if plan.close_panels {
+        let cause = rf_win::dock::panel::CloseCause::LayoutChanged;
+        super::panel::close(cause, cx);
+        super::app_menu::close(cause, cx);
+        super::island_menu::close(cause, cx);
+        super::overflow_popup::close(cause, cx);
+        super::hover_preview::icon_hover(None, cx);
+    }
+    let dark = cx.try_global::<Env>().is_some_and(|e| e.dark);
+    let jobs: Vec<(isize, Rc<RefCell<IslandGlass>>, f32, Option<Vec<rf_win::dock::hit::Part>>)> = cx
+        .try_global::<Host>()
+        .map(|h| {
+            h.docks
+                .iter()
+                .flat_map(|d| {
+                    let geo = d.geo.as_ref();
+                    d.placed.iter().map(move |p| {
+                        let unit = geo.map_or(1.0, |g| if p.kind == Kind::Middle { g.unit } else { g.side_unit });
+                        let parts = geo.filter(|_| !plan.clear_regions).map(|g| {
+                            let pl = g.placement(p.kind);
+                            let drop = if p.kind == Kind::Middle { 0 } else { d.side_drop };
+                            side_parts(&pl, unit, drop, h.prefs.position)
+                        });
+                        (p.hwnd, p.glass.clone(), unit, parts)
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    if plan.stop_island_glass {
+        for (hwnd, glass, _, _) in &jobs {
+            glass.borrow_mut().release();
+            let _ = hit::clear_region(*hwnd);
+            let _ = island::make_popup(*hwnd);
+        }
+    }
+    if plan.start_island_glass {
+        for (hwnd, glass, unit, parts) in &jobs {
+            island::restore_island_frame(*hwnd);
+            let _ = island::make_island(*hwnd);
+            if let Some(parts) = parts {
+                hit::set_region(*hwnd, parts);
+            }
+            glass.borrow_mut().start(*hwnd, dark, *unit, 0);
+        }
+    }
+    if plan.start_os_watcher {
+        ensure_win11_os_watcher(cx);
+    }
+    if plan.sync_docks_and_layout {
+        let eff = cx.try_global::<Settings>().map(super::skin::effective_settings);
+        if let Some(eff) = &eff {
+            super::tray_strip::apply_compact(eff.dock_tray_compact, eff.dock_tray_two_rows, cx);
+            super::tray_strip::apply_all_icons(eff.dock_tray_all_icons, cx);
+        }
+        sync_tone_watch(cx);
+        super::bin_feed::on_settings(cx);
+        super::thin::on_settings(cx);
+        if let Some(left) = cx.try_global::<Host>().and_then(|h| h.home().left.clone()) {
+            let (city, loc) = cx.try_global::<Host>().map_or((String::new(), false), |h| (h.prefs.city.clone(), h.prefs.location));
+            left.update(cx, |v, cx| v.set_weather_source(&city, loc, cx));
+        }
+        sync_docks(cx);
+        request_layout(cx);
+        apply_reserve(cx);
+        super::band_backdrop::refresh(cx);
+    }
+    if plan.refresh_apps {
+        refresh_apps(cx);
+    }
+    cx.refresh_windows();
+}
+
 #[cfg(test)]
 mod tests {
     use super::{Changes, Geo, Kind, MonId, Prefs, Settings, changes, file_changed, lowered, lowered_rect, panel_is_hit, region_differs, side_drop, slide_at, slide_delay, slide_enters_other, slide_offset, spring, switch_stops, HIDE_FOR, SHOW_FOR, STAGGER};
     use super::DockEdge;
 
-    /// A dock hides for a full-screen program, except in the moment after it was brought up over one for the Start panel.
+    #[test]
+    fn switching_looks_three_times_rebuilds_glass_and_watchers_cleanly() {
+        let mut current = false;
+        for _ in 0..3 {
+            let to_w11 = super::plan_look_transition(current, true).expect("mac -> win11");
+            assert!(to_w11.close_panels && to_w11.stop_island_glass && !to_w11.start_island_glass);
+            assert!(to_w11.start_os_watcher && to_w11.use_popup_style && to_w11.clear_regions && to_w11.sync_docks_and_layout);
+            current = true;
+            assert_eq!(super::plan_look_transition(current, true), None);
+
+            let to_mac = super::plan_look_transition(current, false).expect("win11 -> mac");
+            assert!(to_mac.close_panels && to_mac.start_island_glass && !to_mac.stop_island_glass);
+            assert!(!to_mac.start_os_watcher && !to_mac.use_popup_style && !to_mac.clear_regions && to_mac.sync_docks_and_layout);
+            current = false;
+            assert_eq!(super::plan_look_transition(current, false), None);
+        }
+    }
+
     #[test]
     fn session_bar_choice_and_lifetime_respect_shell_mode() {
         use crate::settings::DockLook;
@@ -3960,6 +4345,7 @@ mod tests {
         assert!(!super::should_quit_when_no_islands(true));
     }
 
+    /// A dock hides for a full-screen program, except in the moment after it was brought up over one for the Start panel.
     #[test]
     fn a_dock_brought_up_for_start_stays_up_for_its_moment() {
         use std::time::{Duration, Instant};
@@ -4523,5 +4909,15 @@ mod tests {
         assert_eq!(tone_watch_action(true, false), ToneWatchAct::Start, "starts when turned on");
         assert_eq!(tone_watch_action(true, true), ToneWatchAct::Keep, "keeps running while on");
         assert_eq!(tone_watch_action(false, true), ToneWatchAct::StopAndRevert, "stops and reverts when turned off");
+    }
+
+    #[test]
+    fn bar_ready_requires_all_three_islands_for_handoff() {
+        assert!(super::bar_ready(true, true, true));
+        assert!(!super::bar_ready(false, false, true), "a lone clock island must not stop the managed Dock");
+        assert!(!super::bar_ready(true, false, true), "missing apps island must not stop the managed Dock");
+        assert!(!super::bar_ready(true, true, false), "missing tray/clock island must not stop the managed Dock");
+        assert!(!super::bar_ready(false, true, true), "missing Start/left island must not stop the managed Dock");
+        assert!(!super::bar_ready(false, false, false));
     }
 }

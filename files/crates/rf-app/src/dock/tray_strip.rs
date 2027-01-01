@@ -663,15 +663,21 @@ pub fn strip_element(pal: Palette, cx: &App) -> Option<AnyElement> {
     if st.snap.is_none() || (st.lay.visible.is_empty() && !st.lay.chevron) {
         return None;
     }
+    // Update the chevron flag BEFORE reporting screen rects so reported anchors never lag by one full cell.
+    ts::set_win11_chevron(st.lay.chevron);
     report_rects(cx);
     // every length below is a dock unit (the default size's logical px) times the side islands' size factor
     let k = host::side_size_on(host::MonId::HOME, cx);
-    let ring = accent(cx);
-    let (hover_bg, drop_bg) = (pal.hover_fill().hsla(), with_alpha(ring, 0.35));
+    let ring = pal.ring();
+    let insert_accent = accent(cx);
+    let (hover_bg, drop_bg) = (pal.hover_fill().hsla(), with_alpha(insert_accent, 0.35));
     // the cell a button is held on (until it turns into a drag, which has its own look): the press plate
     let press_bg = pal.press_plate().hsla();
     let pressed = st.press.as_ref().filter(|p| !p.press.dragging).map(|p| p.source);
     let n = st.lay.visible.len();
+    // (the Windows 11 look with Windows running right to left: the strip is its own mirror image, as `ts::cell_rect` says)
+    let (mirrored, block) = (super::skin::win11() && super::skin::is_rtl(), st.lay.block_width());
+    let at = move |x: f32, w: f32| if mirrored { block - x - w } else { x };
     let dragging = st.drag.as_ref().map(|d| d.key);
     let target = st.drag.as_ref().map(|d| d.target);
     let vertical = host::vertical(cx);
@@ -685,7 +691,7 @@ pub fn strip_element(pal: Palette, cx: &App) -> Option<AnyElement> {
         let cell = div()
             .id(("tray-cell", j))
             .absolute()
-            .when(!vertical, |d| d.left(px(bx * k)).top(px(by * k)).w(px(bw * k)).h(px(bh * k)))
+            .when(!vertical, |d| d.left(px(at(bx, bw) * k)).top(px(by * k)).w(px(bw * k)).h(px(bh * k)))
             .when(vertical, |d| d.top(px(bx * k)).left(px(by * k)).h(px(bw * k)).w(px(bh * k)))
             .flex()
             .items_center()
@@ -712,7 +718,7 @@ pub fn strip_element(pal: Palette, cx: &App) -> Option<AnyElement> {
         // (at the cell it goes before; after the last cell, at that cell's right edge)
         let [bx, by, bw, bh] = if drop_at < n { ts::cell_box(drop_at) } else { n.checked_sub(1).map(ts::cell_box).map_or([0.0, 0.0, 0.0, ts::CELL], |b| [b[0] + b[2], b[1], 0.0, b[3]]) };
         let _ = bw;
-        row = row.child(div().absolute().when(!vertical, |d| d.left(px(bx * k - 1.0)).top(px((by + 2.) * k)).w(px(2.)).h(px((bh - 4.) * k))).when(vertical, |d| d.top(px(bx * k - 1.0)).left(px((by + 2.) * k)).h(px(2.)).w(px((bh - 4.) * k))).rounded_full().bg(ring));
+        row = row.child(div().absolute().when(!vertical, |d| d.left(px(at(bx, 0.0) * k - 1.0)).top(px((by + 2.) * k)).w(px(2.)).h(px((bh - 4.) * k))).when(vertical, |d| d.top(px(bx * k - 1.0)).left(px((by + 2.) * k)).h(px(2.)).w(px((bh - 4.) * k))).rounded_full().bg(insert_accent));
     }
     // (the chevron stands only while the overflow panel holds something: with every icon on the strip there is nothing behind it)
     if st.lay.chevron {
@@ -721,8 +727,8 @@ pub fn strip_element(pal: Palette, cx: &App) -> Option<AnyElement> {
         let chevron = div()
             .id("tray-chevron")
             .absolute()
-            .when(!vertical, |d| d.left(px(ts::chevron_x(n) * k)).top(px((ts::strip_h() - ts::CELL) / 2.0 * k)).w(px(ts::CHEVRON_W * k)).h(px(ts::CELL * k)))
-            .when(vertical, |d| d.top(px(ts::chevron_x(n) * k)).left(px((ts::strip_h() - ts::CELL) / 2.0 * k)).h(px(ts::CHEVRON_W * k)).w(px(ts::CELL * k)))
+            .when(!vertical, |d| d.left(px(at(ts::chevron_x(n), ts::chevron_w()) * k)).top(px((ts::strip_h() - ts::CELL) / 2.0 * k)).w(px(ts::chevron_w() * k)).h(px(ts::CELL * k)))
+            .when(vertical, |d| d.top(px(ts::chevron_x(n) * k)).left(px((ts::strip_h() - ts::CELL) / 2.0 * k)).h(px(ts::chevron_w() * k)).w(px(ts::CELL * k)))
             .flex()
             .items_center()
             .justify_center()
@@ -742,7 +748,9 @@ pub fn strip_element(pal: Palette, cx: &App) -> Option<AnyElement> {
             .items_center()
             .flex_shrink_0()
             .child(row)
-            .child(div().when(!vertical, |d| d.mx(px(ts::SEP_GAP * k)).w(px(ts::SEP_W * k)).h(px(super::plan::RIGHT_SEP_HEIGHT * k))).when(vertical, |d| d.my(px(ts::SEP_GAP * k)).h(px(ts::SEP_W * k)).w(px(super::plan::RIGHT_SEP_HEIGHT * k))).bg(pal.separator().hsla()))
+            .when(!super::skin::win11(), |d| {
+                d.child(div().when(!vertical, |d| d.mx(px(ts::SEP_GAP * k)).w(px(ts::SEP_W * k)).h(px(super::plan::RIGHT_SEP_HEIGHT * k))).when(vertical, |d| d.my(px(ts::SEP_GAP * k)).h(px(ts::SEP_W * k)).w(px(super::plan::RIGHT_SEP_HEIGHT * k))).bg(pal.separator().hsla()))
+            })
             .into_any_element(),
     )
 }

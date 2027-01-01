@@ -329,15 +329,27 @@ mod tests {
     /// Never more than the limit of files at once, and a place comes back even when the holder panics.
     #[test]
     fn the_gate_lets_in_no_more_than_the_limit_and_gives_places_back() {
+        use std::sync::{Arc, Condvar, Mutex};
         use std::sync::atomic::{AtomicUsize, Ordering};
-        let (inside, peak) = (std::sync::Arc::new(AtomicUsize::new(0)), std::sync::Arc::new(AtomicUsize::new(0)));
+        let inside = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        // Hold the first two entrants until both are simultaneously inside (with a safety timeout so a broken gate fails instead of hanging).
+        let both = Arc::new((Mutex::new(0usize), Condvar::new()));
         let handles: Vec<_> = (0..8)
             .map(|_| {
-                let (inside, peak) = (inside.clone(), peak.clone());
+                let (inside, peak, both) = (inside.clone(), peak.clone(), both.clone());
                 std::thread::spawn(move || {
                     let _p = Place::take(2);
                     let now = inside.fetch_add(1, Ordering::SeqCst) + 1;
                     peak.fetch_max(now, Ordering::SeqCst);
+                    let (lock, cv) = &*both;
+                    let mut entered = lock.lock().unwrap();
+                    *entered += 1;
+                    if *entered < 2 {
+                        let _ = cv.wait_timeout_while(entered, std::time::Duration::from_secs(2), |n| *n < 2).unwrap();
+                    } else {
+                        cv.notify_all();
+                    }
                     std::thread::sleep(std::time::Duration::from_millis(20));
                     inside.fetch_sub(1, Ordering::SeqCst);
                 })

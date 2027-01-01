@@ -15,6 +15,7 @@ pub struct KeyStep {
 }
 
 pub const VK_LWIN: u16 = 0x5B;
+pub const VK_TAB: u16 = 0x09;
 pub const VK_A: u16 = 0x41;
 pub const VK_N: u16 = 0x4E;
 
@@ -51,6 +52,11 @@ pub fn is_balanced(steps: &[KeyStep]) -> bool {
 /// The Start menu: a tap of the Windows key.
 pub fn start_menu_steps() -> Vec<KeyStep> {
     win_chord(None)
+}
+
+/// Windows' own Task View: Win+Tab.
+pub fn task_view_steps() -> Vec<KeyStep> {
+    win_chord(Some(VK_TAB))
 }
 
 /// Quick settings: Win+A. On Windows 10 the same chord opens Action Center and the quick action tiles live there.
@@ -115,6 +121,11 @@ pub fn notification_center() -> bool {
     send(&notification_center_steps())
 }
 
+/// The user clicked Task View while Explorer owns the shell: open Windows' Task View (Win+Tab).
+pub fn task_view() -> bool {
+    send(&task_view_steps())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -131,6 +142,7 @@ mod tests {
     #[test]
     fn quick_settings_and_notifications_are_win_chords_released_in_reverse() {
         assert_eq!(quick_settings_steps(), vec![k(VK_LWIN, false), k(VK_A, false), k(VK_A, true), k(VK_LWIN, true)]);
+        assert_eq!(task_view_steps(), vec![k(VK_LWIN, false), k(VK_TAB, false), k(VK_TAB, true), k(VK_LWIN, true)]);
         assert_eq!(notification_center_steps_for_build(22631), vec![k(VK_LWIN, false), k(VK_N, false), k(VK_N, true), k(VK_LWIN, true)]);
     }
 

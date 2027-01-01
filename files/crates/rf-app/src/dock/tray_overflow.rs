@@ -206,7 +206,7 @@ impl Render for OverflowView {
         }
         tray_strip::report_rects(cx);
         let data = tray_strip::overflow_data(cx);
-        let (hover, ring) = (look.pal.hover_fill().hsla(), look.accent);
+        let (hover, ring) = (look.pal.hover_fill().hsla(), look.pal.ring());
         let press_bg = look.pal.press_plate().hsla();
 
         let mut body = div().relative().size_full().opacity(frame.opacity).mt(px(frame.drop_px));
