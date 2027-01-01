@@ -73,24 +73,9 @@ pub fn try_activate_main_services() -> bool {
     PROMOTABLE_PRIMARY.load(Ordering::Relaxed) && !MAIN_SERVICES_ACTIVE.swap(true, Ordering::AcqRel)
 }
 
-/// Pure decision: whether `sync_explorer_catch` may start/keep the Explorer window hook for this process.
-/// A `--pick` launch starts without it, unless the process has been promoted into the primary main process.
-pub(crate) fn explorer_catch_allowed(side: bool, is_pick: bool, main_active: bool) -> bool {
-    !side && (!is_pick || main_active)
-}
-
 /// Tray residency matters only when the last window closes (#1955).
 pub(crate) fn should_activate_main_services_at_start(is_pick: bool, quick_search: bool) -> bool {
     !is_pick && !quick_search
-}
-
-/// Kimpor's Files is an on-demand Dock companion and never closes or intercepts Windows Explorer windows.
-pub fn sync_explorer_catch(_on: bool) {
-    let is_pick = std::env::args().nth(1).as_deref() == Some("--pick");
-    if !explorer_catch_allowed(side_process() || one_shot(), is_pick, MAIN_SERVICES_ACTIVE.load(Ordering::Relaxed)) {
-        return;
-    }
-    rf_win::explorer_catch::set(false, |_| {});
 }
 
 /// Pure decision: whether the main app should show its notification-area (tray) icon (issue 2504).
@@ -242,7 +227,7 @@ pub fn op_finished(ops: &Entity<Ops>, id: u64, cx: &mut App) {
 
 #[cfg(test)]
 mod tests {
-    use super::{explorer_catch_allowed, should_activate_main_services_at_start, tray_icon_visible};
+    use super::{should_activate_main_services_at_start, tray_icon_visible};
 
     #[test]
     fn tray_icon_visibility_respects_background_hide_setting_and_side_process() {
@@ -252,16 +237,6 @@ mod tests {
         assert!(!tray_icon_visible(false, true, false));
         assert!(!tray_icon_visible(true, false, true));
         assert!(!tray_icon_visible(true, true, true));
-    }
-
-    #[test]
-    fn explorer_catch_skips_side_and_unpromoted_pick_but_runs_when_promoted() {
-        assert!(explorer_catch_allowed(false, false, false));
-        assert!(explorer_catch_allowed(false, false, true));
-        assert!(!explorer_catch_allowed(false, true, false));
-        assert!(explorer_catch_allowed(false, true, true));
-        assert!(!explorer_catch_allowed(true, false, true));
-        assert!(!explorer_catch_allowed(true, true, true));
     }
 
     #[test]

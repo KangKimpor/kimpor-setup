@@ -194,25 +194,191 @@ pub fn startup_marker_path(session: u32, marker: &str) -> String {
 /// ShellAppRuntime as their parent). The host's own start-up run (`rf_win::startup`) starts them, the switches honoured. Explorer
 /// writes both markers before its two passes (Run keys and Startup folder), and a Windows component that checks which pass has
 /// run may look for either name, so both are written here. The keys are volatile: they go with the session, as Explorer's own do.
-pub fn mark_startup_run() -> bool {
-    use windows::Win32::System::Registry::{HKEY, HKEY_CURRENT_USER, KEY_WRITE, REG_OPTION_VOLATILE, RegCloseKey, RegCreateKeyExW};
-    use windows::Win32::System::RemoteDesktop::ProcessIdToSessionId;
-    let mut session = 0u32;
-    let mut all = true;
-    // SAFETY: plain queries and key handles closed below.
-    unsafe {
-        if ProcessIdToSessionId(std::process::id(), &mut session).is_err() {
-            return false;
+/// Bitmask of `STARTUP_MARKERS` that THIS guard process created itself (`REG_CREATED_NEW_KEY`).
+static CREATED_MARKERS_MASK: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+static MARKED_AT: std::sync::OnceLock<std::time::SystemTime> = std::sync::OnceLock::new();
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StartupFileState {
+    /// Confirmed empty or missing (no entry lines in a readable file, or missing in a writable folder).
+    Empty,
+    /// Host started at least one entry and did not finish (or still owes a pending delete).
+    Partial,
+    /// Whole list already finished (`DONE` with no open `ENDED`).
+    Done,
+    /// Unreadable, unwritable, or unknown: markers must NOT be cleared.
+    Unknown,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FallbackStartupAction {
+    /// Nothing was started: clear only the markers this guard created itself so Explorer runs the lists.
+    ClearCreatedMarkers,
+    /// Half-done list: keep markers set so Explorer skips both lists and spawn `host --finish-startup` without waiting.
+    FinishWithHost,
+    /// Nothing to clear and nothing to spawn.
+    Nothing,
+}
+
+/// Pure classifier for `shell-startup-session.txt`.
+pub fn classify_startup_file(contents: &str) -> StartupFileState {
+    let mut lines = contents.lines().map(str::trim).filter(|l| !l.is_empty());
+    let Some(_key) = lines.next() else {
+        return StartupFileState::Empty;
+    };
+    let rest: Vec<&str> = lines.collect();
+    if rest.is_empty() {
+        // Legacy single-line marker means the whole session already ran.
+        return StartupFileState::Done;
+    }
+    let has_done = rest.iter().any(|l| *l == "DONE");
+    let has_ended = rest.iter().any(|l| l.starts_with("ENDED "));
+    let has_progress = rest.iter().any(|l| {
+        l.starts_with("STARTED ") || l.starts_with("ABOUT ") || l.starts_with("ENDED ") || l.starts_with("ENTRY ")
+    });
+    if has_ended || (has_progress && !has_done) {
+        StartupFileState::Partial
+    } else if has_done {
+        StartupFileState::Done
+    } else {
+        StartupFileState::Empty
+    }
+}
+
+/// Pure decision on Explorer fallback: only clear markers this guard created when nothing started and the file state is known.
+pub fn fallback_startup_action(file_state: StartupFileState, created_mask: u8) -> FallbackStartupAction {
+    match file_state {
+        StartupFileState::Empty if created_mask != 0 => FallbackStartupAction::ClearCreatedMarkers,
+        StartupFileState::Partial => FallbackStartupAction::FinishWithHost,
+        StartupFileState::Empty | StartupFileState::Done | StartupFileState::Unknown => FallbackStartupAction::Nothing,
+    }
+}
+
+/// Inspects `shell-startup-session.txt` in `state_dir`. Treats unreadable files or missing/unwritable directories as `Unknown`.
+fn inspect_startup_file(state_dir: &Path) -> StartupFileState {
+    let marker_file = state_dir.join("shell-startup-session.txt");
+    match std::fs::read_to_string(&marker_file) {
+        Ok(text) => {
+            // Confirm modification time is not from an earlier sign-in if we know when we marked.
+            if let Ok(meta) = std::fs::metadata(&marker_file)
+                && let (Ok(m), Some(started)) = (meta.modified(), MARKED_AT.get())
+                && m < *started
+            {
+                return StartupFileState::Empty;
+            }
+            classify_startup_file(&text)
         }
-        for marker in STARTUP_MARKERS {
-            let path = wide(&startup_marker_path(session, marker));
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            // Only treat a missing file as "nothing started" when the directory exists and is writable.
+            let probe = state_dir.join(format!(".startup-probe-{}", std::process::id()));
+            match std::fs::OpenOptions::new().create_new(true).write(true).open(&probe) {
+                Ok(_) => {
+                    let _ = std::fs::remove_file(&probe);
+                    StartupFileState::Empty
+                }
+                Err(_) => StartupFileState::Unknown,
+            }
+        }
+        Err(_) => StartupFileState::Unknown,
+    }
+}
+
+/// Creates volatile `STARTUP_MARKERS` under `parent` and returns `(all_ok, created_mask)` where bit `i` is set only for keys
+/// newly created by this call (`REG_CREATED_NEW_KEY`).
+fn create_markers_under(parent: &str) -> (bool, u8) {
+    use windows::Win32::System::Registry::{HKEY, HKEY_CURRENT_USER, KEY_WRITE, REG_CREATED_NEW_KEY, REG_OPTION_VOLATILE, RegCloseKey, RegCreateKeyExW};
+    let mut all = true;
+    let mut created_mask = 0u8;
+    unsafe {
+        for (i, marker) in STARTUP_MARKERS.iter().enumerate() {
+            let path = wide(&format!(r"{parent}\{marker}"));
             let mut key = HKEY::default();
-            if RegCreateKeyExW(HKEY_CURRENT_USER, PCWSTR(path.as_ptr()), None, PCWSTR::null(), REG_OPTION_VOLATILE, KEY_WRITE, None, &mut key, None).is_err() {
+            let mut disp = windows::Win32::System::Registry::REG_CREATE_KEY_DISPOSITION::default();
+            if RegCreateKeyExW(
+                HKEY_CURRENT_USER,
+                PCWSTR(path.as_ptr()),
+                None,
+                PCWSTR::null(),
+                REG_OPTION_VOLATILE,
+                KEY_WRITE,
+                None,
+                &mut key,
+                Some(&mut disp),
+            )
+            .is_err()
+            {
                 all = false;
                 continue;
             }
+            if disp == REG_CREATED_NEW_KEY {
+                created_mask |= 1 << i;
+            }
             let _ = RegCloseKey(key);
         }
+    }
+    (all, created_mask)
+}
+
+/// Removes only the volatile start-up marker keys selected by `mask` under `parent`. Returns true if no delete failed.
+fn delete_markers_under(parent: &str, mask: u8) -> bool {
+    use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS};
+    use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RegDeleteKeyW};
+    let mut ok = true;
+    for (i, marker) in STARTUP_MARKERS.iter().enumerate() {
+        if mask & (1 << i) == 0 {
+            continue;
+        }
+        let path = wide(&format!(r"{parent}\{marker}"));
+        let rc = unsafe { RegDeleteKeyW(HKEY_CURRENT_USER, PCWSTR(path.as_ptr())) };
+        if rc != ERROR_SUCCESS && rc != ERROR_FILE_NOT_FOUND {
+            ok = false;
+        }
+    }
+    ok
+}
+
+/// Handles start-up programs when falling back to Explorer:
+/// - Nothing started and state known: clears only markers this guard created itself so Explorer runs the lists.
+/// - Half-done list: keeps markers set (Explorer skips both lists) and starts `host_exe --finish-startup` without waiting.
+/// - Done or unknown: leaves markers alone.
+pub fn handle_startup_on_explorer_fallback(state_dir: &Path, host_exe: &Path) -> FallbackStartupAction {
+    use windows::Win32::System::RemoteDesktop::ProcessIdToSessionId;
+    let file_state = inspect_startup_file(state_dir);
+    let mask = CREATED_MARKERS_MASK.load(std::sync::atomic::Ordering::Acquire);
+    let action = fallback_startup_action(file_state, mask);
+    match action {
+        FallbackStartupAction::ClearCreatedMarkers => {
+            let mut session = 0u32;
+            if unsafe { ProcessIdToSessionId(std::process::id(), &mut session) }.is_err() {
+                return FallbackStartupAction::Nothing;
+            }
+            let parent = format!(r"Software\Microsoft\Windows\CurrentVersion\Explorer\SessionInfo\{session}");
+            if delete_markers_under(&parent, mask) {
+                CREATED_MARKERS_MASK.store(0, std::sync::atomic::Ordering::Release);
+            }
+            FallbackStartupAction::ClearCreatedMarkers
+        }
+        FallbackStartupAction::FinishWithHost => {
+            let _ = std::process::Command::new(host_exe).arg("--finish-startup").spawn();
+            FallbackStartupAction::FinishWithHost
+        }
+        FallbackStartupAction::Nothing => FallbackStartupAction::Nothing,
+    }
+}
+
+pub fn mark_startup_run() -> bool {
+    use windows::Win32::System::RemoteDesktop::ProcessIdToSessionId;
+    let mut session = 0u32;
+    if unsafe { ProcessIdToSessionId(std::process::id(), &mut session) }.is_err() {
+        return false;
+    }
+    let parent = format!(r"Software\Microsoft\Windows\CurrentVersion\Explorer\SessionInfo\{session}");
+    let (all, created_mask) = create_markers_under(&parent);
+    if created_mask != 0 {
+        CREATED_MARKERS_MASK.fetch_or(created_mask, std::sync::atomic::Ordering::AcqRel);
+    }
+    if all {
+        let _ = MARKED_AT.set(std::time::SystemTime::now());
     }
     all
 }
@@ -570,6 +736,61 @@ impl Drop for RealProcesses {
 
 #[cfg(test)]
 mod startup_mark_tests {
+    #[test]
+    fn startup_file_fallback_handles_partial_empty_unknown_and_preexisting_markers() {
+        use super::{FallbackStartupAction, StartupFileState, classify_startup_file, create_markers_under, delete_markers_under, fallback_startup_action};
+        use windows::Win32::Foundation::ERROR_SUCCESS;
+        use windows::Win32::System::Registry::{HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, REG_OPTION_VOLATILE, RegCloseKey, RegCreateKeyExW, RegDeleteKeyW, RegOpenKeyExW};
+        use windows::core::PCWSTR;
+
+        assert_eq!(classify_startup_file(""), StartupFileState::Empty);
+        assert_eq!(classify_startup_file("1a-2b@99\nPARTIAL\n"), StartupFileState::Empty);
+        assert_eq!(classify_startup_file("1a-2b@99\n"), StartupFileState::Done);
+        assert_eq!(classify_startup_file("1a-2b@99\nPARTIAL\nABOUT k 1 1 0 - - - -\n"), StartupFileState::Partial);
+        assert_eq!(classify_startup_file("1a-2b@99\nPARTIAL\nSTARTED k\n"), StartupFileState::Partial);
+        assert_eq!(classify_startup_file("1a-2b@99\nDONE\nENDED k 41\n"), StartupFileState::Partial);
+        assert_eq!(classify_startup_file("1a-2b@99\nDONE\n"), StartupFileState::Done);
+
+        // S4 decision table: half a list, nothing started, unknown/unwritable, pre-existing marker.
+        assert_eq!(fallback_startup_action(StartupFileState::Partial, 0b11), FallbackStartupAction::FinishWithHost);
+        assert_eq!(fallback_startup_action(StartupFileState::Partial, 0), FallbackStartupAction::FinishWithHost);
+        assert_eq!(fallback_startup_action(StartupFileState::Empty, 0b10), FallbackStartupAction::ClearCreatedMarkers);
+        assert_eq!(fallback_startup_action(StartupFileState::Empty, 0), FallbackStartupAction::Nothing);
+        assert_eq!(fallback_startup_action(StartupFileState::Unknown, 0b11), FallbackStartupAction::Nothing);
+        assert_eq!(fallback_startup_action(StartupFileState::Done, 0b11), FallbackStartupAction::Nothing);
+
+        // Unwritable path is classified as Unknown (must not clear markers).
+        let bad_dir = std::env::temp_dir().join(format!("rf-guard-bad-{}", std::process::id()));
+        let _ = std::fs::write(&bad_dir, b"not-a-dir");
+        assert_eq!(super::inspect_startup_file(&bad_dir), StartupFileState::Unknown);
+        let _ = std::fs::remove_file(&bad_dir);
+
+        // Scratch registry key: pre-create marker 0, let create_markers_under create marker 1,
+        // and verify delete_markers_under removes ONLY marker 1 and leaves pre-existing marker 0.
+        let parent = format!(r"Software\KimporsDock\TestScratch-{}", std::process::id());
+        let pre = super::wide(&format!(r"{parent}\{}", super::STARTUP_MARKERS[0]));
+        let mut key = HKEY::default();
+        assert_eq!(unsafe { RegCreateKeyExW(HKEY_CURRENT_USER, PCWSTR(pre.as_ptr()), None, PCWSTR::null(), REG_OPTION_VOLATILE, KEY_WRITE, None, &mut key, None) }, ERROR_SUCCESS);
+        unsafe { let _ = RegCloseKey(key); }
+
+        let (all, mask) = create_markers_under(&parent);
+        assert!(all);
+        assert_eq!(mask, 0b10, "only marker 1 was newly created");
+        assert!(delete_markers_under(&parent, mask));
+
+        let mut check0 = HKEY::default();
+        assert_eq!(unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, PCWSTR(pre.as_ptr()), None, KEY_READ, &mut check0) }, ERROR_SUCCESS, "pre-existing marker 0 must stay");
+        unsafe { let _ = RegCloseKey(check0); }
+        let m1 = super::wide(&format!(r"{parent}\{}", super::STARTUP_MARKERS[1]));
+        let mut check1 = HKEY::default();
+        assert_ne!(unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, PCWSTR(m1.as_ptr()), None, KEY_READ, &mut check1) }, ERROR_SUCCESS, "created marker 1 must be deleted");
+
+        // Clean up scratch keys completely.
+        let _ = unsafe { RegDeleteKeyW(HKEY_CURRENT_USER, PCWSTR(pre.as_ptr())) };
+        let p_wide = super::wide(&parent);
+        let _ = unsafe { RegDeleteKeyW(HKEY_CURRENT_USER, PCWSTR(p_wide.as_ptr())) };
+    }
+
     #[test]
     fn the_mark_is_explorers_key_for_the_session_and_it_is_there_afterwards() {
         assert_eq!(super::startup_marker_path(4, "RunStuffHasBeenRun"), r"Software\Microsoft\Windows\CurrentVersion\Explorer\SessionInfo\4\RunStuffHasBeenRun");

@@ -44,6 +44,12 @@ impl ShellModeToken {
         Ok(ShellModeToken(()))
     }
 
+    /// Authorizes `--finish-startup` only when a partial session file for this sign-in proves the host already started the list
+    /// while Windows' start-up markers stayed set (so Explorer skipped both lists during fallback).
+    pub fn for_partial_session(marker: &super::system::FileSessionMarker) -> Option<ShellModeToken> {
+        marker.has_partial_session().then_some(ShellModeToken(()))
+    }
+
     /// For the tests of the acting types, which are run over fakes and never touch the machine.
     #[cfg(test)]
     pub(crate) fn for_tests() -> ShellModeToken {

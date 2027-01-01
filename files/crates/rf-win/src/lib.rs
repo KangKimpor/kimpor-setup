@@ -79,7 +79,6 @@ pub mod sftp;
 pub mod keys;
 #[path = "../../../../shared/managed_proto.rs"]
 pub mod managed_proto;
-pub mod explorer_catch;
 pub mod look;
 pub mod listing;
 pub mod localized;

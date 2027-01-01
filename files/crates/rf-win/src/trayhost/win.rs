@@ -71,6 +71,8 @@ use crate::tray_wire::TRAY_CLASS;
 pub const FORWARD_TIMEOUT_MS: u32 = 4000;
 
 const TIMER_TICK: usize = 1;
+/// Posted to our own tray window so deferred relay jobs reach the worker thread only after our WndProc returns its answer.
+const WM_APP_FLUSH_DEFERRED: u32 = 0x8000 + 0x51;
 
 fn hwnd_of(h: isize) -> HWND {
     HWND(h as *mut c_void)
@@ -150,6 +152,7 @@ fn first_tray_hwnd() -> Option<isize> {
 
 pub struct Win32Sender {
     pub timeout_ms: u32,
+    deferred: Arc<DeferredQueue>,
 }
 
 impl MsgSender for Win32Sender {
@@ -173,22 +176,298 @@ impl MsgSender for Win32Sender {
 
     fn send_without_waiting(&self, target: isize, raw: Raw) -> Outcome {
         let h = hwnd_of(target);
-        unsafe {
-            if !IsWindow(Some(h)).as_bool() {
-                return Outcome::TargetGone;
-            }
-            // A time limit of 0: the message is queued with its data copied and nothing is waited for; no answer is read.
-            let _ = SendMessageTimeoutW(h, raw.msg, WPARAM(raw.wparam), LPARAM(raw.lparam), SMTO_ABORTIFHUNG, 0, None);
-            if IsWindow(Some(h)).as_bool() {
-                Outcome::Posted
-            } else {
-                Outcome::TargetGone
-            }
+        if !unsafe { IsWindow(Some(h)).as_bool() } {
+            return Outcome::TargetGone;
         }
+        // Copy WM_COPYDATA payload and icon handles BEFORE returning so the original sender can destroy them safely.
+        let Some(job) = DeferredSend::capture(target, raw, self.timeout_ms) else {
+            log::warn!("tray host: deferred relay payload too large; message {:#x} to {target:#x} was not sent", raw.msg);
+            return Outcome::TimedOut;
+        };
+        if !self.deferred.reserve(job.sender_hwnd) {
+            log::warn!("tray host: deferred relay queue full or stopped; message {:#x} to {target:#x} was not sent", raw.msg);
+            return Outcome::TimedOut;
+        }
+        PENDING_DEFERRED.with(|p| p.borrow_mut().push(job));
+        if let Some(me) = HOST_HWND.with(Cell::get) {
+            let _ = unsafe { PostMessageW(Some(hwnd_of(me)), WM_APP_FLUSH_DEFERRED, WPARAM(0), LPARAM(0)) };
+        }
+        Outcome::Posted
+    }
+
+    fn is_from(&self, target: isize, raw: Raw) -> bool {
+        // `raw.wparam` is the sender window handle for `WM_COPYDATA`; if it lives on the same thread as `target`,
+        // sending synchronously back to `target` deadlocks both threads until timeout (issue 2195).
+        if raw.msg != WM_COPYDATA || raw.wparam == 0 {
+            return false;
+        }
+        let sender_tid = unsafe { GetWindowThreadProcessId(hwnd_of(raw.wparam as isize), None) };
+        let target_tid = unsafe { GetWindowThreadProcessId(hwnd_of(target), None) };
+        sender_tid != 0 && sender_tid == target_tid
+    }
+
+    fn has_waiting_for(&self, raw: Raw) -> bool {
+        raw.msg == WM_COPYDATA && raw.wparam != 0 && self.deferred.has_waiting_for(raw.wparam as isize)
+    }
+
+    fn discard_waiting(&self) {
+        PENDING_DEFERRED.with(|p| p.borrow_mut().clear());
+        self.deferred.discard_all();
     }
 
     fn post(&self, target: isize, raw: Raw) -> bool {
         unsafe { PostMessageW(Some(hwnd_of(target)), raw.msg, WPARAM(raw.wparam), LPARAM(raw.lparam)) }.is_ok()
+    }
+}
+
+/// Upper bound on copied `WM_COPYDATA` bytes for deferred relay (shell tray payloads are a few KB).
+const MAX_DEFERRED_COPYDATA_BYTES: usize = 4 * 1024 * 1024;
+const MAX_DEFERRED_QUEUE: usize = 256;
+
+thread_local! {
+    /// Our own `Shell_TrayWnd` handle, set once created so `send_without_waiting` can post `WM_APP_FLUSH_DEFERRED`.
+    static HOST_HWND: Cell<Option<isize>> = const { Cell::new(None) };
+    /// Jobs captured during the current `WndProc` call, pushed to the worker only after our answer has been returned.
+    static PENDING_DEFERRED: RefCell<Vec<DeferredSend>> = const { RefCell::new(Vec::new()) };
+    /// The active tray host's deferred relay queue.
+    static HOST_DEFERRED: RefCell<Option<Arc<DeferredQueue>>> = const { RefCell::new(None) };
+}
+
+#[derive(Debug)]
+struct DeferredSend {
+    target: isize,
+    sender_hwnd: isize,
+    msg: u32,
+    wparam: usize,
+    lparam: isize,
+    copydata: Option<(usize, Vec<u8>)>,
+    /// Owned icon duplicates created with `CopyIcon`; destroyed automatically on drop (after send or on discard).
+    copied_icons: Vec<isize>,
+    timeout_ms: u32,
+}
+
+impl Drop for DeferredSend {
+    fn drop(&mut self) {
+        for h in self.copied_icons.drain(..) {
+            unsafe {
+                let _ = windows::Win32::UI::WindowsAndMessaging::DestroyIcon(HICON(h as *mut c_void));
+            }
+        }
+    }
+}
+
+/// Duplicates `hIcon` (and `hBalloonIcon` when `NIIF_USER`) in a `dwData = 1` `NOTIFYICONDATAW` wire block, patching the
+/// copied handles into `bytes` so they stay valid until the deferred send finishes.
+fn clone_notify_icons(dw_data: usize, bytes: &mut [u8]) -> Vec<isize> {
+    use crate::tray_wire::NOTIFY_SIGNATURE;
+    use crate::tray_wire::notify::{HEADER_LEN, nif, niif, off};
+    let mut owned = Vec::new();
+    if dw_data != 1 || bytes.len() < HEADER_LEN + off::ICON + 4 {
+        return owned;
+    }
+    if bytes[..4] != NOTIFY_SIGNATURE.to_le_bytes() {
+        return owned;
+    }
+    let flags = u32::from_le_bytes(bytes[HEADER_LEN + off::FLAGS..HEADER_LEN + off::FLAGS + 4].try_into().unwrap());
+    let copy_balloon = flags & nif::INFO != 0
+        && bytes.len() >= HEADER_LEN + off::BALLOON_ICON + 4
+        && (u32::from_le_bytes(bytes[HEADER_LEN + off::INFO_FLAGS..HEADER_LEN + off::INFO_FLAGS + 4].try_into().unwrap()) & niif::ICON_MASK == niif::USER);
+    let mut copy_at = |offset: usize| {
+        let pos = HEADER_LEN + offset;
+        if bytes.len() < pos + 4 {
+            return;
+        }
+        let raw_h = i32::from_le_bytes(bytes[pos..pos + 4].try_into().unwrap()) as isize;
+        if raw_h == 0 {
+            return;
+        }
+        if let Ok(dup) = unsafe { windows::Win32::UI::WindowsAndMessaging::CopyIcon(HICON(raw_h as *mut c_void)) }
+            && !dup.is_invalid()
+        {
+            let h = dup.0 as isize;
+            owned.push(h);
+            bytes[pos..pos + 4].copy_from_slice(&(h as i32).to_le_bytes());
+        } else {
+            bytes[pos..pos + 4].copy_from_slice(&0i32.to_le_bytes());
+        }
+    };
+    if flags & nif::ICON != 0 {
+        copy_at(off::ICON);
+    }
+    if copy_balloon {
+        copy_at(off::BALLOON_ICON);
+    }
+    owned
+}
+
+impl DeferredSend {
+    fn capture(target: isize, raw: Raw, timeout_ms: u32) -> Option<DeferredSend> {
+        let (copydata, copied_icons) = if raw.msg == WM_COPYDATA && raw.lparam != 0 {
+            let cds = unsafe { &*(raw.lparam as *const COPYDATASTRUCT) };
+            let mut bytes = copy_copydata_bytes(cds)?;
+            let icons = clone_notify_icons(cds.dwData, &mut bytes);
+            (Some((cds.dwData, bytes)), icons)
+        } else {
+            (None, Vec::new())
+        };
+        let sender_hwnd = if raw.msg == WM_COPYDATA { raw.wparam as isize } else { 0 };
+        Some(DeferredSend {
+            target,
+            sender_hwnd,
+            msg: raw.msg,
+            wparam: raw.wparam,
+            lparam: raw.lparam,
+            copydata,
+            copied_icons,
+            timeout_ms: timeout_ms.max(1),
+        })
+    }
+}
+
+fn copy_copydata_bytes(cds: &COPYDATASTRUCT) -> Option<Vec<u8>> {
+    let len = cds.cbData as usize;
+    if len == 0 || cds.lpData.is_null() {
+        return Some(Vec::new());
+    }
+    if len > MAX_DEFERRED_COPYDATA_BYTES {
+        return None;
+    }
+    // SAFETY: valid for the duration of the synchronous WM_COPYDATA call we are inside.
+    Some(unsafe { std::slice::from_raw_parts(cds.lpData.cast::<u8>(), len).to_vec() })
+}
+
+fn dispatch_deferred(mut job: DeferredSend) {
+    let h = hwnd_of(job.target);
+    unsafe {
+        if !IsWindow(Some(h)).as_bool() {
+            log::debug!("tray host: deferred message {:#x} dropped, target {:#x} is gone", job.msg, job.target);
+            return;
+        }
+        let mut result = 0usize;
+        let sent = if let Some((dw_data, mut bytes)) = job.copydata.take() {
+            let cds = COPYDATASTRUCT {
+                dwData: dw_data,
+                cbData: bytes.len() as u32,
+                lpData: if bytes.is_empty() { std::ptr::null_mut() } else { bytes.as_mut_ptr().cast() },
+            };
+            SendMessageTimeoutW(
+                h,
+                job.msg,
+                WPARAM(job.wparam),
+                LPARAM(&cds as *const COPYDATASTRUCT as isize),
+                SMTO_ABORTIFHUNG,
+                job.timeout_ms,
+                Some(&mut result),
+            )
+        } else {
+            SendMessageTimeoutW(h, job.msg, WPARAM(job.wparam), LPARAM(job.lparam), SMTO_ABORTIFHUNG, job.timeout_ms, Some(&mut result))
+        };
+        if sent.0 == 0 {
+            log::warn!("tray host: deferred message {:#x} to {:#x} failed or timed out after {} ms", job.msg, job.target, job.timeout_ms);
+        }
+    }
+    // `job` drops here, destroying any duplicated HICON handles after Explorer has finished handling the message.
+}
+
+struct DeferredState {
+    queue: std::collections::VecDeque<DeferredSend>,
+    pending_by_sender: std::collections::HashMap<isize, usize>,
+    stopped: bool,
+    discarded: usize,
+}
+
+struct DeferredQueue {
+    state: parking_lot::Mutex<DeferredState>,
+    cv: parking_lot::Condvar,
+}
+
+impl DeferredQueue {
+    fn new(dispatch: fn(DeferredSend)) -> Arc<DeferredQueue> {
+        let q = Arc::new(DeferredQueue {
+            state: parking_lot::Mutex::new(DeferredState {
+                queue: std::collections::VecDeque::new(),
+                pending_by_sender: std::collections::HashMap::new(),
+                stopped: false,
+                discarded: 0,
+            }),
+            cv: parking_lot::Condvar::new(),
+        });
+        let worker = q.clone();
+        let _ = std::thread::Builder::new().name("rf-tray-deferred".into()).spawn(move || {
+            loop {
+                let job = {
+                    let mut st = worker.state.lock();
+                    while st.queue.is_empty() && !st.stopped {
+                        worker.cv.wait(&mut st);
+                    }
+                    if st.stopped {
+                        st.discarded += st.queue.len();
+                        st.queue.clear();
+                        st.pending_by_sender.clear();
+                        return;
+                    }
+                    st.queue.pop_front()
+                };
+                if let Some(job) = job {
+                    let sender = job.sender_hwnd;
+                    dispatch(job);
+                    if sender != 0 {
+                        let mut st = worker.state.lock();
+                        if let Some(count) = st.pending_by_sender.get_mut(&sender) {
+                            if *count <= 1 {
+                                st.pending_by_sender.remove(&sender);
+                            } else {
+                                *count -= 1;
+                            }
+                        }
+                    }
+                }
+            }
+        });
+        q
+    }
+
+    fn reserve(&self, sender: isize) -> bool {
+        let mut st = self.state.lock();
+        if st.stopped || st.queue.len() >= MAX_DEFERRED_QUEUE {
+            return false;
+        }
+        if sender != 0 {
+            *st.pending_by_sender.entry(sender).or_insert(0) += 1;
+        }
+        true
+    }
+
+    fn has_waiting_for(&self, sender: isize) -> bool {
+        self.state.lock().pending_by_sender.contains_key(&sender)
+    }
+
+    fn push_all(&self, jobs: Vec<DeferredSend>) {
+        let mut st = self.state.lock();
+        if st.stopped {
+            st.discarded += jobs.len();
+            return;
+        }
+        for job in jobs {
+            st.queue.push_back(job);
+        }
+        self.cv.notify_one();
+    }
+
+    fn discard_all(&self) {
+        let mut st = self.state.lock();
+        st.discarded += st.queue.len();
+        st.queue.clear();
+        st.pending_by_sender.clear();
+    }
+
+    fn stop(&self) {
+        let mut st = self.state.lock();
+        st.stopped = true;
+        st.discarded += st.queue.len();
+        st.queue.clear();
+        st.pending_by_sender.clear();
+        self.cv.notify_all();
     }
 }
 
@@ -755,6 +1034,17 @@ fn wndproc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
             }
             LRESULT(answer)
         }
+        WM_APP_FLUSH_DEFERRED => {
+            let jobs = PENDING_DEFERRED.with(|p| std::mem::take(&mut *p.borrow_mut()));
+            if !jobs.is_empty() {
+                HOST_DEFERRED.with(|q| {
+                    if let Some(q) = q.borrow().as_ref() {
+                        q.push_all(jobs);
+                    }
+                });
+            }
+            LRESULT(0)
+        }
         WM_TIMER if wp.0 == TIMER_TICK => {
             tick();
             LRESULT(0)
@@ -980,7 +1270,9 @@ fn host_thread(cfg: &TrayHostConfig, shared: Arc<Shared>, hs: &Handshake, ready:
     TASKBAR_CREATED.with(|c| c.set(tc));
     ALLOW_VISIBLE.with(|v| v.set(cfg.visible));
     let exe = std::env::current_exe().ok().and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned())).unwrap_or_else(|| "rustyfiles.exe".into());
-    let relay = RelayCore::new(Win32Finder, Win32Sender { timeout_ms: FORWARD_TIMEOUT_MS }, SelfIdentity { hwnd: 0, pid: std::process::id(), exe });
+    let deferred = DeferredQueue::new(dispatch_deferred);
+    HOST_DEFERRED.with(|q| *q.borrow_mut() = Some(deferred.clone()));
+    let relay = RelayCore::new(Win32Finder, Win32Sender { timeout_ms: FORWARD_TIMEOUT_MS, deferred: deferred.clone() }, SelfIdentity { hwnd: 0, pid: std::process::id(), exe });
     let core_cfg = CoreConfig {
         log_only: cfg.log_only,
         rect_packing: if cfg.log_only { None } else { cfg.rect_packing },
@@ -1034,8 +1326,15 @@ fn host_thread(cfg: &TrayHostConfig, shared: Arc<Shared>, hs: &Handshake, ready:
         return;
     }
     let me = life.window().hwnd().unwrap_or(0);
+    HOST_HWND.with(|h| h.set((me != 0).then_some(me)));
     core.set_self(me);
+    let announce = life.take_start_announce();
     LIFE.with(|l| *l.borrow_mut() = Some(life));
+    // Announce only after LIFE holds `life` with no borrow held: a program answering TaskbarCreated with an immediate
+    // delete+add makes Explorer raise its window, and the window procedure needs LIFE to put ours back in front (issue 7848).
+    if announce {
+        Win32Broadcast { taskbar_created: tc }.taskbar_created();
+    }
     let closed_meanwhile = hs.published(me);
     log::info!(
         "tray host: window made{}; Explorer's tray window {}",
@@ -1061,8 +1360,15 @@ fn host_thread(cfg: &TrayHostConfig, shared: Arc<Shared>, hs: &Handshake, ready:
         }
     }
 
-    // the window is gone (WM_DESTROY ended the loop): Explorer's tray window is first again; now ask the programs to add their icons
-    // again, which they do to Explorer's window
+    // the window is gone (WM_DESTROY ended the loop): stop deferred relay queue first so queued messages are dropped and
+    // duplicated icons destroyed, then restore Explorer's tray window and ask programs to add their icons again
+    PENDING_DEFERRED.with(|p| p.borrow_mut().clear());
+    HOST_DEFERRED.with(|q| {
+        if let Some(q) = q.borrow_mut().take() {
+            q.stop();
+        }
+    });
+    HOST_HWND.with(|h| h.set(None));
     LIFE.with(|l| {
         if let Some(mut life) = l.borrow_mut().take() {
             life.stop();
@@ -1211,6 +1517,49 @@ pub fn set_shell_bands_and_notify(bands: Vec<super::appbar_server::ReservedBand>
 pub fn notify_appbar_fullscreen(active: bool) {
     let cbs = super::appbar_server::fullscreen_changed(active);
     notify_appbar_callbacks(&cbs);
+}
+
+#[cfg(test)]
+mod deferred_send_tests {
+    use super::*;
+
+    #[test]
+    fn copydata_bytes_are_copied_safely_and_ordered() {
+        let payload = vec![1u8, 2, 3, 4];
+        let cds = COPYDATASTRUCT { dwData: 42, cbData: payload.len() as u32, lpData: payload.as_ptr() as *mut c_void };
+        let captured = DeferredSend::capture(0x100, Raw { msg: WM_COPYDATA, wparam: 0x200, lparam: &cds as *const _ as isize }, 500).unwrap();
+        assert_eq!(captured.copydata, Some((42, vec![1, 2, 3, 4])));
+        assert_eq!(captured.timeout_ms, 500);
+        assert_eq!(captured.sender_hwnd, 0x200);
+
+        let empty = COPYDATASTRUCT { dwData: 1, cbData: 0, lpData: std::ptr::null_mut() };
+        assert_eq!(copy_copydata_bytes(&empty), Some(Vec::new()));
+        let too_big = COPYDATASTRUCT { dwData: 1, cbData: (MAX_DEFERRED_COPYDATA_BYTES + 1) as u32, lpData: payload.as_ptr() as *mut c_void };
+        assert_eq!(copy_copydata_bytes(&too_big), None);
+    }
+
+    #[test]
+    fn stopping_the_queue_discards_waiting_messages() {
+        fn noop(_job: DeferredSend) {}
+        let q = DeferredQueue::new(noop);
+        // Reserve and stop before pushing: waiting messages are discarded and never delivered.
+        assert!(q.reserve(0x10));
+        assert!(q.has_waiting_for(0x10));
+        q.stop();
+        assert!(!q.has_waiting_for(0x10));
+        assert!(!q.reserve(0x10));
+        q.push_all(vec![DeferredSend {
+            target: 1,
+            sender_hwnd: 0x10,
+            msg: WM_COPYDATA,
+            wparam: 0x10,
+            lparam: 0,
+            copydata: Some((1, vec![9, 9])),
+            copied_icons: Vec::new(),
+            timeout_ms: 100,
+        }]);
+        assert_eq!(q.state.lock().discarded, 1);
+    }
 }
 
 #[cfg(test)]

@@ -56,6 +56,7 @@
 pub use rf_startup::{approved, collect, command, model, plan, run, runonce};
 
 pub mod gate;
+pub mod store_tasks;
 pub mod system;
 
 pub use model::{Approval, Counts, Presence, Running, ShortcutState, Source, SourceKind, StartupEntry, counts_by_source};
