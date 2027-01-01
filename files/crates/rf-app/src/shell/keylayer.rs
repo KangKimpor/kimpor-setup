@@ -74,10 +74,10 @@ pub fn digits_wanted(role: Role, win_key: bool, dock_enabled: bool, leave: bool)
     role == Role::Dock && win_key && dock_enabled && !leave
 }
 
-/// Whether the replacement-shell chords are ours: the Windows-key switch is on and Explorer is absent
-/// (`mode` is what the host last saw; `None` leaves them to Windows).
-pub fn combos_wanted(win_key: bool, mode: Option<ShellMode>) -> bool {
-    win_key && mode == Some(ShellMode::Shell)
+/// Whether the replacement-shell chords are ours: whenever Files is the shell (Explorer is absent),
+/// regardless of the Start-key or search options (#9).
+pub fn combos_wanted(_win_key: bool, mode: Option<ShellMode>) -> bool {
+    mode == Some(ShellMode::Shell)
 }
 
 fn windows_switcher_takes_full_screen(exclusive_fullscreen: bool, mode: Option<ShellMode>) -> bool {
@@ -499,8 +499,75 @@ pub fn managed_key_for_effect(effect: Effect) -> Option<rf_win::managed_proto::K
         Effect::Move(Dir::Left | Dir::Up) => Some(KeyAction::SwitchPrev),
         Effect::Move(Dir::Right | Dir::Down) => Some(KeyAction::SwitchNext),
         Effect::Choose => Some(KeyAction::SwitchCommit),
-        Effect::Cancel => Some(KeyAction::SwitchCancel),
-        Effect::Close => None,
+        Effect::Cancel | Effect::Close => Some(KeyAction::SwitchCancel),
+    }
+}
+
+/// True while the host's own switcher is open (used for `Alt+\`` same-app switching even when the
+/// managed macOS Dock is running, #11).
+static HOST_SWITCHER_OPEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Minimal clickable Win+X menu used when no Windows 11 left island exists (macOS Dock mode, #10).
+fn open_standalone_sys_menu(cx: &mut App) -> bool {
+    let bounds = Bounds::centered(None, size(px(230.0), px(252.0)), cx);
+    let options = WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(bounds)),
+        kind: WindowKind::PopUp,
+        titlebar: None,
+        focus: true,
+        show: true,
+        is_movable: false,
+        is_resizable: false,
+        ..Default::default()
+    };
+    let dark = cx.try_global::<crate::dock::look::Env>().is_some_and(|e| e.dark);
+    cx.open_window(options, |_, cx| cx.new(|_| StandaloneSysMenu { dark })).is_ok()
+}
+
+struct StandaloneSysMenu {
+    dark: bool,
+}
+
+impl Render for StandaloneSysMenu {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        let (bg, border, fg) = if self.dark {
+            (rgb(0x202124), rgba(0xffffff28), rgb(0xf4f4f5))
+        } else {
+            (rgb(0xf8f8fa), rgba(0x00000024), rgb(0x18181b))
+        };
+        let row = |id: &'static str, label: &'static str, run: fn()| {
+            div()
+                .id(id)
+                .px_3()
+                .py_1p5()
+                .rounded(px(6.0))
+                .text_sm()
+                .text_color(fg)
+                .cursor_pointer()
+                .on_mouse_down(MouseButton::Left, move |_, window, _| {
+                    run();
+                    window.remove_window();
+                })
+                .child(label)
+        };
+        div()
+            .id("standalone-sys-menu")
+            .size_full()
+            .p_2()
+            .bg(bg)
+            .border_1()
+            .border_color(border)
+            .rounded(px(10.0))
+            .flex()
+            .flex_col()
+            .gap_0p5()
+            .child(row("sx-settings", crate::t!("Ayarlar"), || crate::dock::panel_parts::open_uri("ms-settings:")))
+            .child(row("sx-taskmgr", crate::t!("Görev Yöneticisi"), || crate::dock::actions::open_task_manager_using(None, true)))
+            .child(row("sx-files", crate::t!("Kimpor's Files"), || crate::dock::actions::run_rustyfiles(vec![crate::workspace::WIN_E_ARG.to_string()])))
+            .child(row("sx-run", crate::t!("Çalıştır"), || { let _ = rf_win::shell::open_run_dialog(); }))
+            .child(row("sx-term", crate::t!("Terminal"), || crate::dock::panel_parts::open_uri("ms-terminal:")))
+            .child(row("sx-devmgmt", crate::t!("Aygıt Yöneticisi"), || { let _ = std::process::Command::new("mmc.exe").arg("devmgmt.msc").spawn(); }))
+            .child(row("sx-close", crate::t!("Kapat"), || {}))
     }
 }
 
@@ -571,13 +638,15 @@ impl Actions for GpuiActions<'_> {
     }
 
     fn open_switcher(&mut self, scope: Scope, backwards: bool, seq: u16) -> bool {
-        if crate::shell::managed_dock::is_running() {
+        // Alt+` (`Scope::ThisApp`) always uses the host's own switcher so only same-program windows show (#11).
+        if scope == Scope::AllWindows && crate::shell::managed_dock::is_running() {
+            HOST_SWITCHER_OPEN.store(false, std::sync::atomic::Ordering::Relaxed);
             let action = if backwards {
                 rf_win::managed_proto::KeyAction::SwitchPrev
             } else {
                 rf_win::managed_proto::KeyAction::SwitchNext
             };
-            let _ = (scope, seq);
+            let _ = seq;
             return crate::shell::managed_dock::send_key(action);
         }
         let shared = self.shared.clone();
@@ -587,9 +656,14 @@ impl Actions for GpuiActions<'_> {
             hooked: true,
             // (however the switcher closes, the chord of this opening is over: without this it would go on swallowing Tab, the arrows,
             // Enter and Escape for a switcher that is gone)
-            on_closed: Some(Rc::new(move |_how: Closing, _cx: &mut App| shared.chord_closed(seq))),
+            on_closed: Some(Rc::new(move |_how: Closing, _cx: &mut App| {
+                HOST_SWITCHER_OPEN.store(false, std::sync::atomic::Ordering::Relaxed);
+                shared.chord_closed(seq);
+            })),
         };
-        switcher::open(req, self.cx)
+        let ok = switcher::open(req, self.cx);
+        HOST_SWITCHER_OPEN.store(ok, std::sync::atomic::Ordering::Relaxed);
+        ok
     }
 
     fn open_files_window(&mut self) {
@@ -632,7 +706,11 @@ impl Actions for GpuiActions<'_> {
     }
 
     fn open_system_menu(&mut self) -> bool {
-        crate::dock::open_system_menu(self.cx)
+        if crate::dock::open_system_menu(self.cx) {
+            return true;
+        }
+        // In macOS Dock mode there is no Win11 left island; open our standalone system menu (#10).
+        open_standalone_sys_menu(self.cx)
     }
 
     fn open_task_view(&mut self) -> bool {
@@ -659,9 +737,9 @@ impl Actions for GpuiActions<'_> {
     }
 
     fn snap_window(&mut self, action: rf_win::shellhost::snap::SnapAction) {
-        self.cx.background_executor().spawn(async move {
-            let _ = rf_win::shellhost::snap::snap_foreground(action);
-        }).detach();
+        // Capture the foreground window at the moment of the key and run on the single ordered worker (#13).
+        let hwnd = rf_win::window::foreground();
+        rf_win::shellhost::snap::enqueue_snap(hwnd, action);
     }
 
     fn minimize_all(&mut self) {
@@ -764,10 +842,14 @@ impl Actions for GpuiActions<'_> {
     }
 
     fn toggle_notifications(&mut self) -> bool {
+        if crate::dock::toggle_notifications(self.cx) {
+            return true;
+        }
+        // In macOS Dock mode fall back to asking the managed Dock to toggle its panel (#10).
         if crate::shell::managed_dock::is_running() {
             return crate::shell::managed_dock::send_key(rf_win::managed_proto::KeyAction::WinN);
         }
-        crate::dock::toggle_notifications(self.cx)
+        false
     }
 
     fn open_task_manager(&mut self) {
@@ -776,7 +858,7 @@ impl Actions for GpuiActions<'_> {
     }
 
     fn apply(&mut self, effect: Effect) {
-        if crate::shell::managed_dock::is_running() {
+        if !HOST_SWITCHER_OPEN.load(std::sync::atomic::Ordering::Relaxed) && crate::shell::managed_dock::is_running() {
             if let Some(action) = managed_key_for_effect(effect) {
                 let _ = crate::shell::managed_dock::send_key(action);
             }
@@ -786,7 +868,8 @@ impl Actions for GpuiActions<'_> {
     }
 
     fn close_switcher(&mut self) -> bool {
-        if crate::shell::managed_dock::is_running() {
+        let host_open = HOST_SWITCHER_OPEN.swap(false, std::sync::atomic::Ordering::Relaxed);
+        if !host_open && crate::shell::managed_dock::is_running() {
             return crate::shell::managed_dock::send_key(rf_win::managed_proto::KeyAction::SwitchCancel);
         }
         if !switcher::is_open(self.cx) {
@@ -1110,7 +1193,7 @@ fn apply(cx: &mut App, role: Role) {
         cx.set_global(PanelOwner { _claim: claim });
     }
     let owner = cx.has_global::<PanelOwner>();
-    if !win && !alt && !win_e && !task_manager && !search_tap && !owner {
+    if !win && !alt && !win_e && !task_manager && !search_tap && !combos && !owner {
         stop_because(cx, "no shortcuts wanted");
         if role == Role::Dock { note_hook(win, alt, true); }
         return;
@@ -1517,9 +1600,9 @@ mod tests {
         // on, shell mode, Windows key switch on: ours, for the clipboard view only
         assert!(clip_panel_takes(View::Clipboard, true, true, Some(ShellMode::Shell)));
         assert!(!clip_panel_takes(View::Emoji, true, true, Some(ShellMode::Shell)), "Win+. stays Windows'");
-        // As the shell we keep the existing Windows key gate.
+        // Explorer's chords (including clipboard in shell mode) work whenever Files is the shell (#9).
         assert!(!clip_panel_takes(View::Clipboard, false, true, Some(ShellMode::Shell)));
-        assert!(!clip_panel_takes(View::Clipboard, true, false, Some(ShellMode::Shell)));
+        assert!(clip_panel_takes(View::Clipboard, true, false, Some(ShellMode::Shell)));
         assert!(!clip_panel_takes(View::Clipboard, true, true, None));
         for win in [false, true] {
             assert!(clip_panel_takes(View::Clipboard, true, win, Some(ShellMode::Beside)));
@@ -1644,7 +1727,7 @@ mod tests {
         assert_eq!(managed_key_for_effect(Effect::Move(Dir::Left)), Some(KeyAction::SwitchPrev));
         assert_eq!(managed_key_for_effect(Effect::Choose), Some(KeyAction::SwitchCommit));
         assert_eq!(managed_key_for_effect(Effect::Cancel), Some(KeyAction::SwitchCancel));
-        assert_eq!(managed_key_for_effect(Effect::Close), None);
+        assert_eq!(managed_key_for_effect(Effect::Close), Some(KeyAction::SwitchCancel));
         assert!(!is_windows_start("0x9 chrome.exe[7] Chrome_WidgetWin_1 'start menu experience host - Google'"), "a title does not make it Start");
         assert!(!is_windows_start("none"));
     }
@@ -1911,12 +1994,12 @@ mod tests {
     }
 
     #[test]
-    fn the_chords_are_ours_only_with_the_switch_on_and_no_explorer_as_the_shell() {
+    fn the_chords_are_ours_whenever_explorer_is_not_the_shell() {
         use rf_win::shellhost::ShellMode::{Beside, Shell};
         assert!(combos_wanted(true, Some(Shell)));
+        assert!(combos_wanted(false, Some(Shell)), "Explorer's keys work as the shell even when Start key is off (#9)");
         assert!(!combos_wanted(true, Some(Beside)), "Explorer answers them itself");
         assert!(!combos_wanted(true, None), "the host has not looked yet: left to Windows");
-        assert!(!combos_wanted(false, Some(Shell)), "the switch is off");
     }
 
     #[test]

@@ -32,8 +32,15 @@ enum Event {
     Power(rf_win::sysstatus::power::BatterySnapshot),
 }
 
-/// Starts following the sound, network, and battery. Called once, when the dock's islands exist.
+/// Generation counter so restarting `sysstate` retires any prior battery/event tasks (#25).
+static SYS_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Starts following the sound, network, and battery. Holds the island weakly and retires prior
+/// watchers when called again (e.g. after switching bar looks) (#25).
 pub fn start(right: Entity<RightIsland>, cx: &mut App) {
+    let gen = SYS_GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    let weak_poll = right.downgrade();
+    let weak_ev = right.downgrade();
     let (tx, mut rx) = futures::channel::mpsc::unbounded::<Event>();
     let to_audio = tx.clone();
     let a = audio::subscribe(move |s| {
@@ -55,38 +62,60 @@ pub fn start(right: Entity<RightIsland>, cx: &mut App) {
     cx.set_global(SysState { audio: audio::snapshot(), network: network::snapshot(), battery, _subs: subs });
     // fallback poll every 30 s in case firmware delays updating BatteryFlag without another power event
     if laptop {
-        let right = right.clone();
         cx.spawn(async move |cx| {
             loop {
                 cx.background_executor().timer(std::time::Duration::from_secs(30)).await;
+                if SYS_GEN.load(std::sync::atomic::Ordering::Relaxed) != gen {
+                    break;
+                }
                 let now = cx.background_executor().spawn(async { rf_win::sysstatus::power::read() }).await;
-                let changed = cx.update(|cx| {
+                let keep = cx.update(|cx| {
+                    if SYS_GEN.load(std::sync::atomic::Ordering::Relaxed) != gen {
+                        return false;
+                    }
+                    let Some(right) = weak_poll.upgrade() else {
+                        return false;
+                    };
                     let before = cx.try_global::<SysState>().map(|s| s.battery);
                     if before != Some(now) {
                         cx.update_global::<SysState, _>(|s, _| s.battery = now);
                         right.update(cx, |_, cx| cx.notify());
                     }
-                    before != Some(now)
+                    true
                 });
-                let _ = changed;
+                if !keep {
+                    break;
+                }
             }
         })
         .detach();
     }
     cx.spawn(async move |cx| {
         while let Some(ev) = rx.next().await {
-            let _ = cx.update(|cx| {
-                if matches!(&ev, Event::Power(b) if cx.try_global::<SysState>().is_some_and(|s| s.battery == *b)) {
-                    return;
+            if SYS_GEN.load(std::sync::atomic::Ordering::Relaxed) != gen {
+                break;
+            }
+            let keep = cx.update(|cx| {
+                if SYS_GEN.load(std::sync::atomic::Ordering::Relaxed) != gen {
+                    return false;
                 }
-                // (updating the global tells whoever observes it: the islands and the control centre, while it is open)
+                let Some(right) = weak_ev.upgrade() else {
+                    return false;
+                };
+                if matches!(&ev, Event::Power(b) if cx.try_global::<SysState>().is_some_and(|s| s.battery == *b)) {
+                    return true;
+                }
                 cx.update_global::<SysState, _>(|s, _| match ev {
                     Event::Audio(a) => s.audio = Some(a),
                     Event::Network(n) => s.network = Some(n),
                     Event::Power(b) => s.battery = b,
                 });
                 right.update(cx, |_, cx| cx.notify());
+                true
             });
+            if !keep {
+                break;
+            }
         }
     })
     .detach();
