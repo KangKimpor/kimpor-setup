@@ -556,14 +556,6 @@ fn apply_explorer(p: &mut Palette, window_active: bool, material: bool) {
     p.text_tertiary = hexa(0x000000, 0.45);
 }
 
-#[cfg(test)]
-fn apply_explorer_light(p: &mut Palette, window_active: bool, material: bool) {
-    if p.dark {
-        return;
-    }
-    apply_explorer(p, window_active, material);
-}
-
 /// The material a window asks Windows for: the wanted one where Windows has materials, none where it has not (`rf_win::osver`,
 /// issue 24). There the palette paints the window itself (`settings::solid_backdrop`), and asking for "none" also switches off a
 /// blur-behind that an earlier choice may have left on the window. A see-through window (glass, an overlay) stays what it is.
@@ -935,11 +927,12 @@ pub fn explorer_details_preview_bg(p: &Palette) -> Hsla {
     if p.dark { hex(0x222222) } else { hex(0xF3F3F3) }
 }
 
-/// Exact measured Windows 11 command bar height: `46 DIP` (~58 px at 125%).
+/// Height of a standard command bar button (28 DIP compact, 32 DIP default).
 pub fn command_button_px() -> f32 {
     if crate::settings::command_bar_height() == 36 { 28. } else { 32. }
 }
 
+/// Height of the command bar (`47 DIP` in Windows 11 Explorer look).
 pub fn command_bar_h(explorer: bool) -> f32 {
     // Settings › "Command bar height" (issue 693)
     if let h @ 1.. = crate::settings::command_bar_height() {
@@ -961,7 +954,7 @@ pub fn explorer_status_bar_h() -> Pixels {
 
 #[cfg(test)]
 mod tests {
-    use super::{Palette, apply_explorer_light, glass_bar_wash, glass_washes, hex, properties_acrylic_for, selected_item_at, solid_window_bg, window_glass_for};
+    use super::{Palette, apply_explorer, glass_bar_wash, glass_washes, hex, properties_acrylic_for, selected_item_at, solid_window_bg, window_glass_for};
 
     #[test]
     fn caption_names_follow_language_changes_in_an_open_window() {
@@ -1132,7 +1125,7 @@ mod tests {
     fn light_explorer_look_keeps_bars_and_tabs_translucent_over_materials() {
         for active in [false, true] {
             let mut p = Palette::light();
-            apply_explorer_light(&mut p, active, true);
+            apply_explorer(&mut p, active, true);
             assert_eq!(p.titlebar_bg.a, 0.0, "active={active}");
             assert!(p.sidebar_bg.a < 1.0, "active={active}");
             assert!(p.toolbar_bg.a < 1.0, "active={active}");
@@ -1141,7 +1134,7 @@ mod tests {
         }
         // Solid / no materials: Explorer's opaque light colours stay
         let mut solid_inactive = Palette::light();
-        apply_explorer_light(&mut solid_inactive, false, false);
+        apply_explorer(&mut solid_inactive, false, false);
         assert_eq!(solid_inactive.titlebar_bg.a, 1.0);
         assert_eq!(solid_inactive.address_bg.a, 1.0);
         assert_eq!(solid_inactive.toolbar_bg.a, 1.0);
@@ -1150,7 +1143,7 @@ mod tests {
         assert_eq!(solid_inactive.content_bg.a, 1.0);
 
         let mut solid_active = Palette::light();
-        apply_explorer_light(&mut solid_active, true, false);
+        apply_explorer(&mut solid_active, true, false);
         assert_ne!(solid_active.titlebar_bg, solid_inactive.titlebar_bg);
         assert_eq!(solid_active.tab_active, solid_active.address_bg);
         assert_eq!(solid_active.address_bg.a, 1.0);
