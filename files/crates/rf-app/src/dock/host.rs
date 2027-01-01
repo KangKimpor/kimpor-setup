@@ -2902,6 +2902,7 @@ fn apply_reloaded(fresh: Option<Settings>, stamp: Option<SystemTime>, cx: &mut A
     }
     // the bell's badge follows its setting
     super::notif_state::sync(cx);
+    super::cal_view::restore_focus_if_expired(cx);
     // (read by every island's next look at its backdrop)
     super::backdrop::set_adaptive(super::skin::effective_settings(cx.global::<Settings>()).dock_adaptive_tone);
     sync_tone_watch(cx);

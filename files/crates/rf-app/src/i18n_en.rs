@@ -4375,7 +4375,9 @@ pub const EN: &[(&str, &str)] = &[
     ("Görev çubuğuna sabitle", "Pin to taskbar"),
     ("Görev çubuğundan kaldır", "Unpin from taskbar"),
     ("Odak", "Focus"),
+    ("Oturumu bitir", "End session"),
     ("Bildirimleri temizle", "Clear all"),
+    ("Yeni bildirim yok", "No new notifications"),
 ];
 
 

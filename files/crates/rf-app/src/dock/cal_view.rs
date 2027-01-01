@@ -24,14 +24,20 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
+use futures::StreamExt;
 use rf_ui::{Icon, IconName as L, tokens::icon};
 use gpui::*;
 use rf_ui::{FluentBuilder as _, h_flex, v_flex};
+use rf_win::apps::App as AppEntry;
 use rf_win::dock::calendar::{self, CalendarLocale, Date, Grid, Key};
 use rf_win::dock::clock;
 use rf_win::dock::panel::{self as geo, CloseCause};
+use rf_win::dock::startapps;
+use rf_win::toasts::listener::{self, Watch};
+use rf_win::toasts::{self, Group, Snapshot};
 
 use super::cal_feed::FeedDay;
+use super::notif_state;
 use super::panel_parts::{self, Look};
 use crate::glass_watch::{self, PopupGlass};
 use crate::t;
@@ -131,11 +137,59 @@ fn dot(colour: Hsla) -> Div {
     div().size(px(DOT)).flex_shrink_0().rounded_full().bg(colour)
 }
 
+/// Current Unix epoch seconds.
+fn now_epoch_secs() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs()
+}
+
+/// Minutes remaining in an active Focus session (rounded up to at least 1 while active; `None` when unset or expired).
+pub fn focus_remaining_mins(end_epoch: Option<u64>, now_epoch: u64) -> Option<u32> {
+    let end = end_epoch?;
+    if end <= now_epoch {
+        return None;
+    }
+    let rem = end - now_epoch;
+    Some(((rem + 59) / 60).max(1) as u32)
+}
+
+/// Windows 11 notifications card height: compact 120 dip when empty, grows with grouped content up to `max_h`, then scrolls.
+pub fn win11_notif_height(groups: usize, items: usize, max_h: f32) -> f32 {
+    if items == 0 {
+        return 120.0.min(max_h.max(120.0));
+    }
+    let est = 56.0 + (groups as f32) * 32.0 + (items as f32) * 62.0 + 12.0;
+    est.clamp(120.0, max_h.max(120.0))
+}
+
+/// Windows 11 calendar card height when expanded vs collapsed.
+pub fn win11_cal_height(collapsed: bool) -> f32 {
+    if collapsed { 52.0 + 44.0 } else { 462.0 }
+}
+
+/// Restores Do not disturb if a persisted Focus session ended while the Dock was not running.
+pub fn restore_focus_if_expired(cx: &mut App) {
+    let (end, prev) = cx
+        .try_global::<crate::settings::Settings>()
+        .map_or((None, None), |s| (s.dock_focus_end_epoch, s.dock_focus_prev_dnd));
+    if let Some(end_ts) = end
+        && now_epoch_secs() >= end_ts
+    {
+        let prev_dnd = prev.unwrap_or(false);
+        std::thread::spawn(move || {
+            let _ = rf_win::toasts::mute::set_banners_enabled(!prev_dnd);
+        });
+        if let Some(s) = cx.try_global_mut::<crate::settings::Settings>() {
+            s.dock_focus_end_epoch = None;
+            s.dock_focus_prev_dnd = None;
+            let _ = s.save();
+        }
+    }
+}
+
 /// The panel's height, logical px: the same whatever the month, as the grid always has six rows; a line more for each of Windows'
 /// additional clocks that is on (issue 767).
 pub fn height() -> f32 {
     if super::skin::win11() {
-        // B-FIX E (native-clock.txt): Notifications card above (120 dip compact) + 12 dip gap + Calendar card (462 dip).
         return 120.0 + super::skin::FLYOUT_GAP + 462.0;
     }
     let others = clock::other_clocks().len() as f32;
@@ -234,10 +288,22 @@ pub struct CalView {
     /// The day under the pointer (cell index in the grid). The hover look comes from this state and a repaint at once: a style-only
     /// hover waited for the next tick of the seconds (up to a second or two) before it showed.
     hot_day: Option<usize>,
-    /// Windows 11 look: whether the month grid is collapsed by the header chevron.
+    /// Windows 11 look: whether the month grid is collapsed by the header chevron (persisted in Settings).
     collapsed: bool,
     /// Windows 11 look: Focus timer duration in minutes (5..=120).
     focus_mins: u32,
+    /// Windows 11 look: active Focus session end timestamp and prior DND state.
+    focus_end_epoch: Option<u64>,
+    focus_prev_dnd: Option<bool>,
+    /// Windows 11 look: real notifications stream inside the upper card.
+    notif_live: Option<Watch>,
+    notif_tasks: Vec<Task<()>>,
+    notif_snapshot: Option<Snapshot>,
+    notif_groups: Vec<Group>,
+    notif_muted: bool,
+    notif_mute_busy: bool,
+    notif_mute_gen: u64,
+    notif_reported_h: f32,
 }
 
 impl CalView {
@@ -253,6 +319,16 @@ impl CalView {
             hot_day: None,
             collapsed: false,
             focus_mins: 30,
+            focus_end_epoch: None,
+            focus_prev_dnd: None,
+            notif_live: None,
+            notif_tasks: Vec::new(),
+            notif_snapshot: None,
+            notif_groups: Vec::new(),
+            notif_muted: false,
+            notif_mute_busy: false,
+            notif_mute_gen: 0,
+            notif_reported_h: 0.0,
             stops: RefCell::new(HashMap::new()),
             model: CalModel::new(calendar::today()),
             first_dow: 0,
@@ -284,6 +360,18 @@ impl CalView {
         self.am = f.am;
         self.pm = f.pm;
         self.other_clocks = clock::other_clocks();
+        if let Some(s) = cx.try_global::<crate::settings::Settings>() {
+            self.collapsed = s.dock_win11_calendar_collapsed;
+            self.focus_end_epoch = s.dock_focus_end_epoch;
+            self.focus_prev_dnd = s.dock_focus_prev_dnd;
+        }
+        // If a persisted Focus session already expired while closed, end it and restore DND right away.
+        if focus_remaining_mins(self.focus_end_epoch, now_epoch_secs()).is_none() && self.focus_end_epoch.is_some() {
+            self.end_focus_session(cx);
+        }
+        if super::skin::win11() {
+            self.start_win11_notifs(cx);
+        }
         self.start_ticker(cx);
         cx.notify();
     }
@@ -317,7 +405,7 @@ impl CalView {
         cx.notify();
     }
 
-    /// Hidden: the glass comes off and the ticker ends.
+    /// Hidden: the glass comes off, the ticker ends, and notification texts are dropped.
     pub fn on_hidden(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         self.shown = false;
         self.anim = None;
@@ -325,6 +413,238 @@ impl CalView {
         self._watch = None;
         self._tick = None;
         self.hot_day = None;
+        if self.notif_live.is_some() || !self.notif_tasks.is_empty() || self.notif_snapshot.is_some() {
+            self.notif_live = None;
+            self.notif_tasks.clear();
+            self.notif_snapshot = None;
+            self.notif_groups.clear();
+            self.notif_mute_busy = false;
+            self.notif_mute_gen = self.notif_mute_gen.wrapping_add(1);
+            notif_state::panel_open(false, cx);
+        }
+        cx.notify();
+    }
+
+    fn max_win11_notif_h(&self, cx: &App) -> f32 {
+        let work_h = super::host::monitor_work(cx).map_or(864.0, |(_, r)| r.h);
+        let cal_h = win11_cal_height(self.collapsed);
+        (work_h - super::skin::FLYOUT_GAP - cal_h - super::skin::FLYOUT_GAP - 16.0).max(120.0)
+    }
+
+    fn win11_panel_height(&self, cx: &App) -> f32 {
+        let items = self.notif_snapshot.as_ref().map_or(0, |s| s.toasts.len());
+        let notif_h = win11_notif_height(self.notif_groups.len(), items, self.max_win11_notif_h(cx));
+        notif_h + super::skin::FLYOUT_GAP + win11_cal_height(self.collapsed)
+    }
+
+    fn refit_win11(&mut self, cx: &mut Context<Self>) {
+        if !self.shown || !super::skin::win11() {
+            return;
+        }
+        let h = self.win11_panel_height(cx);
+        if (h - self.notif_reported_h).abs() > 0.5 {
+            self.notif_reported_h = h;
+            super::panel::relayout_sized(super::panel::CALENDAR, (super::skin::CALENDAR_W, h), cx);
+        }
+    }
+
+    fn start_win11_notifs(&mut self, cx: &mut Context<Self>) {
+        self.notif_snapshot = None;
+        self.notif_groups.clear();
+        self.notif_mute_busy = false;
+        self.notif_mute_gen = self.notif_mute_gen.wrapping_add(1);
+        let mute_gen = self.notif_mute_gen;
+        cx.spawn(async move |this, cx| {
+            let muted = cx.background_executor().spawn(async { !rf_win::toasts::mute::banners_enabled() }).await;
+            let _ = this.update(cx, |me, cx| {
+                if me.shown && me.notif_mute_gen == mute_gen && !me.notif_mute_busy {
+                    me.notif_muted = muted;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+        let (tx, mut rx) = futures::channel::mpsc::unbounded::<Snapshot>();
+        self.notif_live = Some(listener::watch(toasts::POLL_EVERY, move |s| {
+            let _ = tx.unbounded_send(s.clone());
+        }));
+        let task = cx.spawn(async move |this, cx| {
+            while let Some(snap) = rx.next().await {
+                if this.update(cx, |me, cx| me.apply_notif_snapshot(snap, cx)).is_err() {
+                    break;
+                }
+            }
+        });
+        self.notif_tasks = vec![task];
+        self.notif_reported_h = self.win11_panel_height(cx);
+        notif_state::panel_open(true, cx);
+    }
+
+    fn apply_notif_snapshot(&mut self, snap: Snapshot, cx: &mut Context<Self>) {
+        if !self.shown {
+            return;
+        }
+        let same = self.notif_snapshot.as_ref().is_some_and(|old| {
+            old.access == snap.access
+                && old.remove_refused == snap.remove_refused
+                && toasts::diff(&old.toasts, &snap.toasts).is_empty()
+        });
+        if same {
+            return;
+        }
+        let groups = toasts::group(&snap.toasts);
+        notif_state::told_by_panel(snap.access, snap.toasts.len(), cx);
+        self.notif_groups = groups;
+        self.notif_snapshot = Some(snap);
+        self.refit_win11(cx);
+        cx.notify();
+    }
+
+    fn toggle_dnd(&mut self, cx: &mut Context<Self>) {
+        if !self.live() || self.notif_mute_busy {
+            return;
+        }
+        self.notif_mute_busy = true;
+        self.notif_mute_gen = self.notif_mute_gen.wrapping_add(1);
+        let mute_gen = self.notif_mute_gen;
+        let enable_banners = self.notif_muted;
+        cx.spawn(async move |this, cx| {
+            let muted = cx
+                .background_executor()
+                .spawn(async move {
+                    let ok = rf_win::toasts::mute::set_banners_enabled(enable_banners);
+                    if ok { !enable_banners } else { !rf_win::toasts::mute::banners_enabled() }
+                })
+                .await;
+            let _ = this.update(cx, |me, cx| {
+                if me.notif_mute_gen == mute_gen {
+                    me.notif_mute_busy = false;
+                    me.notif_muted = muted;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn clear_all_notifs(&mut self, cx: &mut Context<Self>) {
+        if !self.live() {
+            return;
+        }
+        if let Some(live) = &self.notif_live {
+            live.clear();
+        }
+        cx.notify();
+    }
+
+    fn dismiss_notif(&mut self, id: u32, cx: &mut Context<Self>) {
+        if !self.live() {
+            return;
+        }
+        if let Some(live) = &self.notif_live {
+            live.remove(id);
+        }
+        cx.notify();
+    }
+
+    fn open_notif_app(&mut self, id: u32, cx: &mut Context<Self>) {
+        if !self.live() {
+            return;
+        }
+        let Some(t) = self.notif_snapshot.as_ref().and_then(|s| s.toasts.iter().find(|t| t.id == id)) else { return };
+        if t.app_id.trim().is_empty() {
+            return;
+        }
+        let app = AppEntry { name: t.app.clone(), id: t.app_id.clone() };
+        self.closing = true;
+        cx.background_executor()
+            .spawn(async move {
+                let groups = rf_win::dock::identity::running_groups();
+                if let Some(hwnd) = super::notif_view::window_of(&groups, &app.id) {
+                    rf_win::dock::launch::activate(hwnd);
+                } else if let Err(e) = startapps::launch(&app) {
+                    log::debug!("calendar notifications: could not open app: {e:#}");
+                }
+            })
+            .detach();
+        cx.defer(|cx| super::panel::close(CloseCause::Chosen, cx));
+    }
+
+    fn toggle_focus_session(&mut self, cx: &mut Context<Self>) {
+        if focus_remaining_mins(self.focus_end_epoch, now_epoch_secs()).is_some() {
+            self.end_focus_session(cx);
+        } else {
+            self.start_focus_session(cx);
+        }
+    }
+
+    fn start_focus_session(&mut self, cx: &mut Context<Self>) {
+        let mins = self.focus_mins.clamp(5, 120);
+        let end_epoch = now_epoch_secs() + u64::from(mins) * 60;
+        let fallback_prev = self.notif_muted;
+        self.focus_end_epoch = Some(end_epoch);
+        self.focus_prev_dnd = Some(fallback_prev);
+        self.notif_muted = true;
+        self.notif_mute_gen = self.notif_mute_gen.wrapping_add(1);
+        let mute_gen = self.notif_mute_gen;
+        if let Some(s) = cx.try_global_mut::<crate::settings::Settings>() {
+            s.dock_focus_end_epoch = Some(end_epoch);
+            s.dock_focus_prev_dnd = Some(fallback_prev);
+            let _ = s.save();
+        }
+        cx.spawn(async move |this, cx| {
+            let prev = cx
+                .background_executor()
+                .spawn(async move {
+                    let prev_dnd = !rf_win::toasts::mute::banners_enabled();
+                    let _ = rf_win::toasts::mute::set_banners_enabled(false);
+                    prev_dnd
+                })
+                .await;
+            let _ = this.update(cx, |me, cx| {
+                if me.focus_end_epoch == Some(end_epoch) {
+                    me.focus_prev_dnd = Some(prev);
+                    if let Some(s) = cx.try_global_mut::<crate::settings::Settings>() {
+                        s.dock_focus_prev_dnd = Some(prev);
+                        let _ = s.save();
+                    }
+                    if me.notif_mute_gen == mute_gen {
+                        me.notif_muted = true;
+                    }
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn end_focus_session(&mut self, cx: &mut Context<Self>) {
+        let prev_dnd = self.focus_prev_dnd.unwrap_or(false);
+        self.focus_end_epoch = None;
+        self.focus_prev_dnd = None;
+        self.notif_muted = prev_dnd;
+        self.notif_mute_gen = self.notif_mute_gen.wrapping_add(1);
+        if let Some(s) = cx.try_global_mut::<crate::settings::Settings>() {
+            s.dock_focus_end_epoch = None;
+            s.dock_focus_prev_dnd = None;
+            let _ = s.save();
+        }
+        cx.background_executor()
+            .spawn(async move {
+                let _ = rf_win::toasts::mute::set_banners_enabled(!prev_dnd);
+            })
+            .detach();
+        cx.notify();
+    }
+
+    fn set_collapsed(&mut self, collapsed: bool, cx: &mut Context<Self>) {
+        self.collapsed = collapsed;
+        if let Some(s) = cx.try_global_mut::<crate::settings::Settings>() {
+            s.dock_win11_calendar_collapsed = collapsed;
+            let _ = s.save();
+        }
+        self.refit_win11(cx);
         cx.notify();
     }
 
@@ -339,6 +659,11 @@ impl CalView {
                         return false;
                     }
                     me.model.new_day(calendar::today());
+                    if me.focus_end_epoch.is_some()
+                        && focus_remaining_mins(me.focus_end_epoch, now_epoch_secs()).is_none()
+                    {
+                        me.end_focus_session(cx);
+                    }
                     cx.notify();
                     true
                 });
@@ -659,29 +984,126 @@ impl Render for CalView {
             window.request_animation_frame();
         }
         if win11 {
-            // B-FIX E (native-clock.txt): TWO separate floating cards 12 dip apart:
-            // Notifications card above (header, DND toggle, Clear all), Calendar card below (462 dip, date header + collapse,
-            // month nav, weekday row, 6 rows of days, Focus timer row — NO clock with seconds).
-            let count = super::notif_state::badge(cx);
+            // B-FIX E / B-FIX3 items 2, 3, 4: TWO separate floating cards 12 dip apart:
+            // Upper card: real grouped notifications (DND toggle, Clear all, click to open, × to dismiss, grows up to free height then scrolls).
+            // Lower card: calendar (462 dip open / 96 dip collapsed, persisted in Settings) + working Focus session row.
+            // Empty space above the cards has no background, no occlude, and no click handler.
             let border = super::skin::flyout_border(look.dark).hsla();
             let secondary = look.pal.text_secondary().hsla();
+            let ring = look.pal.ring();
+            let hover_bg = look.pal.hover_fill().hsla();
             let card_bg_subtle = if look.dark { hsla(0.0, 0.0, 1.0, 0.06) } else { hsla(0.0, 0.0, 0.0, 0.04) };
-            let summary = match count {
-                Some(n) if n > 0 => format!("{} ({n})", t!("Bildirimler")),
-                _ => t!("Bildirim yok").to_string(),
+            let active_neutral = if look.dark { hsla(0.0, 0.0, 1.0, 0.14) } else { hsla(0.0, 0.0, 0.0, 0.10) };
+            let items_count = self.notif_snapshot.as_ref().map_or(0, |s| s.toasts.len());
+            let can_remove = self.notif_snapshot.as_ref().is_some_and(Snapshot::removal_offered);
+            let max_notif_h = self.max_win11_notif_h(cx);
+            let notif_h = win11_notif_height(self.notif_groups.len(), items_count, max_notif_h);
+
+            let notif_content: AnyElement = match &self.notif_snapshot {
+                Some(snap) if !snap.toasts.is_empty() => {
+                    let mut list = v_flex().id("cal-notif-scroll").flex_1().min_h_0().overflow_y_scroll().gap(px(8.0));
+                    for g in &self.notif_groups {
+                        let app_label = snap.toasts.get(g.items[0]).map_or("", |t| t.app.as_str()).to_string();
+                        let mut grp = v_flex().gap(px(4.0));
+                        grp = grp.child(
+                            div()
+                                .px(px(2.0))
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(secondary)
+                                .truncate()
+                                .child(app_label),
+                        );
+                        for &ti in &g.items {
+                            let Some(t) = snap.toasts.get(ti) else { continue };
+                            let tid = t.id;
+                            let title = t.title.clone();
+                            let body = t.body.clone();
+                            let dismiss_focus = self.stop("cal-notif-x", tid as usize, cx);
+                            let open_focus = self.stop("cal-notif-item", tid as usize, cx);
+                            grp = grp.child(
+                                h_flex()
+                                    .id(("cal-notif-item", tid as usize))
+                                    .w_full()
+                                    .p(px(8.0))
+                                    .gap(px(8.0))
+                                    .rounded(px(6.0))
+                                    .bg(card_bg_subtle)
+                                    .border_1()
+                                    .border_color(transparent_black())
+                                    .track_focus(&open_focus)
+                                    .focus_visible(move |s| s.border_color(ring))
+                                    .cursor_pointer()
+                                    .hover(move |s| s.bg(hover_bg))
+                                    .items_start()
+                                    .child(
+                                        v_flex()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .gap(px(2.0))
+                                            .when(!title.is_empty(), |d| {
+                                                d.child(div().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(look.pal.text().hsla()).truncate().child(title))
+                                            })
+                                            .when(!body.is_empty(), |d| {
+                                                d.child(div().text_xs().text_color(secondary).line_clamp(2).child(body))
+                                            }),
+                                    )
+                                    .when(can_remove, |d| {
+                                        d.child(
+                                            div()
+                                                .id(("cal-notif-x", tid as usize))
+                                                .size(px(20.0))
+                                                .flex_shrink_0()
+                                                .rounded(px(4.0))
+                                                .border_1()
+                                                .border_color(transparent_black())
+                                                .track_focus(&dismiss_focus)
+                                                .focus_visible(move |s| s.border_color(ring))
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .hover(move |s| s.bg(hover_bg))
+                                                .child(Icon::new(L::X).size(px(12.0)).text_color(secondary))
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    cx.stop_propagation();
+                                                    this.dismiss_notif(tid, cx);
+                                                })),
+                                        )
+                                    })
+                                    .on_click(cx.listener(move |this, _, _, cx| this.open_notif_app(tid, cx))),
+                            );
+                        }
+                        list = list.child(grp);
+                    }
+                    list.into_any_element()
+                }
+                _ => div()
+                    .flex_1()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_xs()
+                    .text_color(secondary)
+                    .child(t!("Yeni bildirim yok"))
+                    .into_any_element(),
             };
+
+            let dnd_focus = self.stop("cal-dnd", 0, cx);
+            let clear_focus = self.stop("cal-clear-notifs", 0, cx);
             let notif_card = v_flex()
                 .w_full()
-                .h(px(120.0))
+                .h(px(notif_h))
                 .p(px(16.0))
+                .gap(px(10.0))
                 .flex_shrink_0()
+                .occlude()
                 .bg(fill)
                 .rounded(px(super::skin::FLYOUT_RADIUS))
                 .border_1()
                 .border_color(border)
-                .justify_between()
                 .child(
                     h_flex()
+                        .flex_shrink_0()
                         .items_center()
                         .justify_between()
                         .child(div().text_size(px(14.0)).font_weight(FontWeight::SEMIBOLD).child(t!("Bildirimler")))
@@ -694,44 +1116,57 @@ impl Render for CalView {
                                         .id("cal-dnd")
                                         .size(px(28.0))
                                         .rounded(px(4.0))
-                                        .bg(card_bg_subtle)
+                                        .bg(if self.notif_muted { active_neutral } else { card_bg_subtle })
+                                        .border_1()
+                                        .border_color(transparent_black())
+                                        .track_focus(&dnd_focus)
+                                        .focus_visible(move |s| s.border_color(ring))
                                         .flex()
                                         .items_center()
                                         .justify_center()
                                         .cursor_pointer()
-                                        .child(Icon::new(L::BellOff).size(px(13.0)).text_color(secondary))
-                                        .on_click(|_, _, cx| super::panel::toggle_notifications_on(super::host::MonId::HOME, cx)),
+                                        .hover(move |s| s.bg(hover_bg))
+                                        .tooltip(|_, cx| rf_ui::tooltip::label(t!("Rahatsız etmeyin"), cx))
+                                        .child(Icon::new(if self.notif_muted { L::BellOff } else { L::Bell }).size(px(13.0)).text_color(if self.notif_muted { look.pal.text().hsla() } else { secondary }))
+                                        .on_click(cx.listener(|this, _, _, cx| this.toggle_dnd(cx))),
                                 )
-                                .child(
-                                    div()
-                                        .id("cal-clear-notifs")
-                                        .h(px(24.0))
-                                        .px(px(10.0))
-                                        .rounded(px(4.0))
-                                        .bg(card_bg_subtle)
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .cursor_pointer()
-                                        .text_xs()
-                                        .text_color(look.pal.text().hsla())
-                                        .hover(|s| s.bg(look.pal.hover_fill().hsla()))
-                                        .child(t!("Bildirimleri temizle"))
-                                        .on_click(|_, _, cx| super::panel::toggle_notifications_on(super::host::MonId::HOME, cx)),
-                                ),
+                                .when(items_count > 0 && can_remove, |d| {
+                                    d.child(
+                                        div()
+                                            .id("cal-clear-notifs")
+                                            .h(px(24.0))
+                                            .px(px(10.0))
+                                            .rounded(px(4.0))
+                                            .bg(card_bg_subtle)
+                                            .border_1()
+                                            .border_color(transparent_black())
+                                            .track_focus(&clear_focus)
+                                            .focus_visible(move |s| s.border_color(ring))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .cursor_pointer()
+                                            .text_xs()
+                                            .text_color(look.pal.text().hsla())
+                                            .hover(move |s| s.bg(hover_bg))
+                                            .child(t!("Bildirimleri temizle"))
+                                            .on_click(cx.listener(|this, _, _, cx| this.clear_all_notifs(cx))),
+                                    )
+                                }),
                         ),
                 )
-                .child(
-                    div()
-                        .flex_1()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .text_xs()
-                        .text_color(secondary)
-                        .child(summary),
-                );
+                .child(notif_content);
+
+            let focus_rem = focus_remaining_mins(self.focus_end_epoch, now_epoch_secs());
             let focus_label = format!("{} {}", self.focus_mins, t!("dk"));
+            let focus_btn_text = match focus_rem {
+                Some(rem) => format!("{} ({} {})", t!("Oturumu bitir"), rem, t!("dk")),
+                None => t!("Odak").to_string(),
+            };
+            let dec_focus = self.stop("cal-focus-dec", 0, cx);
+            let inc_focus = self.stop("cal-focus-inc", 0, cx);
+            let start_focus = self.stop("cal-focus-btn", 0, cx);
+            let collapse_focus = self.stop("cal-collapse", 0, cx);
             let focus_row = h_flex()
                 .h(px(44.0))
                 .px(px(16.0))
@@ -750,11 +1185,15 @@ impl Render for CalView {
                                 .size(px(24.0))
                                 .rounded(px(4.0))
                                 .bg(card_bg_subtle)
+                                .border_1()
+                                .border_color(transparent_black())
+                                .track_focus(&dec_focus)
+                                .focus_visible(move |s| s.border_color(ring))
                                 .flex()
                                 .items_center()
                                 .justify_center()
                                 .cursor_pointer()
-                                .hover(|s| s.bg(look.pal.hover_fill().hsla()))
+                                .hover(move |s| s.bg(hover_bg))
                                 .text_xs()
                                 .child("−")
                                 .on_click(cx.listener(|this, _, _, cx| {
@@ -769,11 +1208,15 @@ impl Render for CalView {
                                 .size(px(24.0))
                                 .rounded(px(4.0))
                                 .bg(card_bg_subtle)
+                                .border_1()
+                                .border_color(transparent_black())
+                                .track_focus(&inc_focus)
+                                .focus_visible(move |s| s.border_color(ring))
                                 .flex()
                                 .items_center()
                                 .justify_center()
                                 .cursor_pointer()
-                                .hover(|s| s.bg(look.pal.hover_fill().hsla()))
+                                .hover(move |s| s.bg(hover_bg))
                                 .text_xs()
                                 .child("+")
                                 .on_click(cx.listener(|this, _, _, cx| {
@@ -789,22 +1232,25 @@ impl Render for CalView {
                         .px(px(12.0))
                         .gap(px(5.0))
                         .rounded(px(4.0))
-                        .bg(card_bg_subtle)
+                        .bg(if focus_rem.is_some() { active_neutral } else { card_bg_subtle })
                         .border_1()
                         .border_color(border)
+                        .track_focus(&start_focus)
+                        .focus_visible(move |s| s.border_color(ring))
                         .items_center()
                         .cursor_pointer()
-                        .hover(|s| s.bg(look.pal.hover_fill().hsla()))
+                        .hover(move |s| s.bg(hover_bg))
                         .text_xs()
-                        .child(Icon::new(L::Play).size(px(10.0)).text_color(look.pal.text().hsla()))
-                        .child(t!("Odak"))
-                        .on_click(cx.listener(|this, _, _, cx| this.open_settings(cx))),
+                        .child(Icon::new(if focus_rem.is_some() { L::Square } else { L::Play }).size(px(10.0)).text_color(look.pal.text().hsla()))
+                        .child(focus_btn_text)
+                        .on_click(cx.listener(|this, _, _, cx| this.toggle_focus_session(cx))),
                 );
-            let cal_h = if self.collapsed { 52.0 + 44.0 } else { 462.0 };
+            let cal_h = win11_cal_height(self.collapsed);
             let cal_card = v_flex()
                 .w_full()
                 .h(px(cal_h))
                 .flex_shrink_0()
+                .occlude()
                 .bg(fill)
                 .rounded(px(super::skin::FLYOUT_RADIUS))
                 .border_1()
@@ -828,15 +1274,18 @@ impl Render for CalView {
                                         .size(px(24.0))
                                         .rounded(px(4.0))
                                         .bg(card_bg_subtle)
+                                        .border_1()
+                                        .border_color(transparent_black())
+                                        .track_focus(&collapse_focus)
+                                        .focus_visible(move |s| s.border_color(ring))
                                         .flex()
                                         .items_center()
                                         .justify_center()
                                         .cursor_pointer()
-                                        .hover(|s| s.bg(look.pal.hover_fill().hsla()))
+                                        .hover(move |s| s.bg(hover_bg))
                                         .child(Icon::new(if self.collapsed { L::ChevronUp } else { L::ChevronDown }).size(px(12.0)).text_color(secondary))
                                         .on_click(cx.listener(|this, _, _, cx| {
-                                            this.collapsed = !this.collapsed;
-                                            cx.notify();
+                                            this.set_collapsed(!this.collapsed, cx);
                                         })),
                                 ),
                         )
@@ -1092,5 +1541,23 @@ mod tests {
         assert!(height() > 380.0 && height() < 520.0, "{}", height());
         assert_eq!(CalModel::new(d(2026, 2, 1)).grid(0).len(), 6);
         assert_eq!(CalModel::new(d(2026, 8, 1)).grid(0).len(), 6);
+    }
+
+    #[test]
+    fn focus_remaining_mins_and_win11_notif_card_height() {
+        assert_eq!(super::focus_remaining_mins(None, 100), None);
+        assert_eq!(super::focus_remaining_mins(Some(100), 100), None);
+        assert_eq!(super::focus_remaining_mins(Some(99), 100), None);
+        assert_eq!(super::focus_remaining_mins(Some(101), 100), Some(1));
+        assert_eq!(super::focus_remaining_mins(Some(160), 100), Some(1));
+        assert_eq!(super::focus_remaining_mins(Some(161), 100), Some(2));
+        assert_eq!(super::focus_remaining_mins(Some(1900), 100), Some(30));
+
+        assert_eq!(super::win11_notif_height(0, 0, 420.0), 120.0);
+        let grown = super::win11_notif_height(2, 4, 420.0);
+        assert!(grown > 120.0 && grown < 420.0, "grown={grown}");
+        assert_eq!(super::win11_notif_height(8, 30, 420.0), 420.0);
+        assert_eq!(super::win11_cal_height(false), 462.0);
+        assert_eq!(super::win11_cal_height(true), 96.0);
     }
 }

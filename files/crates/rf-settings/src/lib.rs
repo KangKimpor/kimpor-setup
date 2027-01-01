@@ -2301,6 +2301,12 @@ pub struct Settings {
     pub dock_own_calendar: bool,
     /// Show ISO week numbers beside the rows of the dock's own month grid.
     pub dock_calendar_weeks: bool,
+    /// Windows 11 look: whether the clock panel's month calendar is collapsed.
+    pub dock_win11_calendar_collapsed: bool,
+    /// Active Focus session end time (Unix epoch seconds) so Do not disturb is restored even after a Dock restart.
+    pub dock_focus_end_epoch: Option<u64>,
+    /// Previous Do not disturb state before the active Focus session started.
+    pub dock_focus_prev_dnd: Option<bool>,
     /// The dock's bell opens our own notification panel and wears a dot while there are notifications (on). Off: the old behaviour,
     /// it sends Win+N.
     pub dock_own_notifications: bool,
@@ -3226,6 +3232,9 @@ impl Default for Settings {
             dock_cc_hidden: Vec::new(),
             dock_own_calendar: true,
             dock_calendar_weeks: false,
+            dock_win11_calendar_collapsed: false,
+            dock_focus_end_epoch: None,
+            dock_focus_prev_dnd: None,
             dock_own_notifications: true,
             dock_status_order: Vec::new(),
             dock_status_hidden: Vec::new(),

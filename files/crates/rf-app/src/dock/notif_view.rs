@@ -847,7 +847,7 @@ impl Render for NotifView {
 }
 
 /// The window to bring forward for a notification of `app_id`: the first (frontmost) window of the running app with that id.
-fn window_of(groups: &[(String, Vec<rf_win::tasklist::Task>)], app_id: &str) -> Option<isize> {
+pub(super) fn window_of(groups: &[(String, Vec<rf_win::tasklist::Task>)], app_id: &str) -> Option<isize> {
     let id = app_id.trim();
     groups.iter().find(|(g, _)| g.eq_ignore_ascii_case(id)).and_then(|(_, tasks)| tasks.first()).map(|t| t.hwnd)
 }
