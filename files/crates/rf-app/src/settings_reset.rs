@@ -62,6 +62,7 @@ pub(crate) const KEEP_ALWAYS: &[&str] = &[
     "seasonal_notice", "seasonal_strip_seen", "star_asked", "starts", "tip_answered_ms", 
     "tips_done", "tips_waiting", "whats_new_seen", 
     "seasonal_reset_done",
+    "dock_win11_calendar_collapsed", "dock_focus_end_epoch", "dock_focus_prev_dnd",
 ];
 
 /// Fields no reset touches: this machine's own history, the same ones an export leaves out
