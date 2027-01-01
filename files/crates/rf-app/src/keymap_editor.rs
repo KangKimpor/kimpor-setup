@@ -82,7 +82,6 @@ pub fn init(cx: &mut App) {
     cx.intercept_keystrokes(|ev, window, cx| {
         let Some((action, started)) = cx.global::<KeyCapture>().0.clone() else { return };
         let quick_search = action == crate::quick_search::CAPTURE_ACTION;
-        let usb_stop = action == crate::usb_hotkey::CAPTURE_ACTION;
         if started.elapsed() > std::time::Duration::from_secs(15) {
             // left Settings without pressing anything: give the keyboard back
             cancel(cx);
@@ -95,20 +94,13 @@ pub fn init(cx: &mut App) {
             return;
         }
         // Delete or Backspace alone: the command keeps no shortcut at all (not for a global hotkey's)
-        let clear = !quick_search && !usb_stop && matches!(ev.keystroke.key.as_str(), "delete" | "backspace") && !ev.keystroke.modifiers.modified();
+        let clear = !quick_search && matches!(ev.keystroke.key.as_str(), "delete" | "backspace") && !ev.keystroke.modifiers.modified();
         let Some(keys) = (if clear { Some(cleared_key(&action)) } else { keys_of(&ev.keystroke) }) else { return };
         cx.global_mut::<KeyCapture>().0 = None;
         if quick_search {
             // the quick search's global shortcut: a setting, not an action binding
             crate::settings::update(cx, |s| s.quick_search_keys = keys.clone());
             crate::quick_search::resync(cx);
-            window.refresh();
-            return;
-        }
-        if usb_stop {
-            // the USB stop global shortcut: a setting too, like the quick search's
-            crate::settings::update(cx, |s| s.usb_stop_hotkey_keys = keys.clone());
-            crate::usb_hotkey::resync(cx);
             window.refresh();
             return;
         }
@@ -124,22 +116,14 @@ pub fn init(cx: &mut App) {
 
 pub fn start(action: String, cx: &mut App) {
     let quick_search = action == crate::quick_search::CAPTURE_ACTION;
-    let usb_stop = action == crate::usb_hotkey::CAPTURE_ACTION;
     // recording a global shortcut was given up for another command: it comes back
     if !quick_search && capturing(cx).as_deref() == Some(crate::quick_search::CAPTURE_ACTION) {
         crate::quick_search::resync(cx);
     }
-    if !usb_stop && capturing(cx).as_deref() == Some(crate::usb_hotkey::CAPTURE_ACTION) {
-        crate::usb_hotkey::resync(cx);
-    }
     let started = std::time::Instant::now();
-    if quick_search || usb_stop {
+    if quick_search {
         // the current global shortcut would swallow the keys being recorded
-        if quick_search {
-            crate::quick_search::release_for_capture();
-        } else {
-            crate::usb_hotkey::release_for_capture();
-        }
+        crate::quick_search::release_for_capture();
         // left without pressing anything (the window closed, another app came up): the
         // shortcut comes back by itself, it would otherwise stay off until a key reaches us
         let wanted = action.clone();
@@ -149,11 +133,7 @@ pub fn start(action: String, cx: &mut App) {
                 let still = cx.global::<KeyCapture>().0.as_ref().is_some_and(|(a, t)| *a == wanted && *t == started);
                 if still {
                     cx.global_mut::<KeyCapture>().0 = None;
-                    if quick_search {
-                        crate::quick_search::resync(cx);
-                    } else {
-                        crate::usb_hotkey::resync(cx);
-                    }
+                    crate::quick_search::resync(cx);
                     cx.refresh_windows();
                 }
             });
@@ -169,9 +149,6 @@ pub fn cancel(cx: &mut App) {
     cx.global_mut::<KeyCapture>().0 = None;
     if action == crate::quick_search::CAPTURE_ACTION {
         crate::quick_search::resync(cx);
-    }
-    if action == crate::usb_hotkey::CAPTURE_ACTION {
-        crate::usb_hotkey::resync(cx);
     }
 }
 

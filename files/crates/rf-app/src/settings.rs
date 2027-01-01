@@ -53,7 +53,6 @@ impl SettingsExt for Settings {
             rf_core::thumbcache::disk_limit_mb(self.thumb_disk_mb) as u64,
         );
         crate::quick_search::sync(self);
-        crate::usb_hotkey::sync(self);
         // (the system's own short date and time for the "System" style and older dates, issue 59; set once)
         rf_core::format::set_system_format(rf_win::datefmt::short_date_time);
         rf_core::format::set_system_date(rf_win::datefmt::short_date);
@@ -540,22 +539,6 @@ mod tests {
         assert_eq!(restored.quick_search_file_limit(), 1);
         restored.quick_search_file_limit = usize::MAX;
         assert_eq!(restored.quick_search_file_limit(), 60);
-    }
-
-    /// The USB stop hotkey (#3065) is off and unbound until the user turns it on: force-stopping a drive is not a
-    /// default anybody should get by accident.
-    #[test]
-    fn usb_stop_hotkey_is_off_by_default_and_survives_save_and_load() {
-        let mut settings = super::Settings::parse_lenient("").unwrap();
-        assert!(!settings.usb_stop_hotkey);
-        assert!(settings.usb_stop_hotkey_keys.is_empty());
-
-        settings.usb_stop_hotkey = true;
-        settings.usb_stop_hotkey_keys = "ctrl-alt-u".into();
-        let text = toml::to_string_pretty(&settings).unwrap();
-        let restored = super::Settings::parse_migrated(&text).unwrap();
-        assert!(restored.usb_stop_hotkey);
-        assert_eq!(restored.usb_stop_hotkey_keys, "ctrl-alt-u");
     }
 
     /// Issue 3226: the columns after the first in the default sort are kept with their own
