@@ -12154,7 +12154,7 @@ impl FolderView {
         let (w, cut) = (drawn.cols, drawn.cut);
         let search = self.is_search();
         let explorer_hdr = cx.global::<crate::settings::Settings>().windows_file_explorer_theme;
-        let filters = !explorer_hdr && cx.global::<crate::settings::Settings>().column_header_filters;
+        let filters = cx.global::<crate::settings::Settings>().column_header_filters;
         // The drag handle on a column's RIGHT edge sizes that column and moves the ones after it, as in Explorer (issue 135: "Dragging
         // will adjust the width of the left column, while moving the ones to the right together. Double-clicking will auto adjust the
         // left column width"). The Name column has one too (`NAME_COL`).
@@ -12232,6 +12232,7 @@ impl FolderView {
             let active = place.is_some();
             let mut d = h_flex()
                 .id(id)
+                .group("col-cell")
                 .relative()
                 .h_full()
                 .when(explorer_hdr, |d| d.pl(px(8.)).pr_2().pt(px(4.)).gap_1())
