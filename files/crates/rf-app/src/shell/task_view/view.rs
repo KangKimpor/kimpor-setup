@@ -1185,7 +1185,7 @@ impl Render for TaskView {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{CloseReason, should_restore_previous_fg};
 
     #[test]
     fn finding_11_only_cancel_restores_previous_foreground() {
