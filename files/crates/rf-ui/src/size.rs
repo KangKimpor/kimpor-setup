@@ -4,18 +4,18 @@ use gpui::{AbsoluteLength, Div, Hsla, Pixels, Rems, Styled, div};
 
 use crate::tokens::{BORDER, input, radius, space, typography};
 
-/// Keep the accent outline on the existing hit target, including when a name wraps.
+/// Keep the outline on the existing hit target, including when a name wraps.
 #[inline]
-pub fn rename_frame(fill: Hsla, accent: Hsla) -> Div {
-    div().rounded(radius::SMALL).bg(fill).border(BORDER).border_color(accent)
+pub fn rename_frame(fill: Hsla, edge: Hsla) -> Div {
+    div().rounded(radius::SMALL).bg(fill).border(BORDER).border_color(edge)
 }
 
 /// Keep the first letter over the row label. A box exactly as wide as the name
 /// scrolls it to make room for the caret at the end (issue 1778).
 #[inline]
-pub fn row_rename_frame(fill: Hsla, accent: Hsla) -> Div {
+pub fn row_rename_frame(fill: Hsla, edge: Hsla) -> Div {
     let inset = input::NAME_PAD_X + BORDER;
-    rename_frame(fill, accent).ml(-inset).mr(-(inset + input::CARET_ROOM)).px(input::NAME_PAD_X)
+    rename_frame(fill, edge).ml(-inset).mr(-(inset + input::CARET_ROOM)).px(input::NAME_PAD_X)
 }
 
 /// The selection overlay and the editor must shape the name at the same size.

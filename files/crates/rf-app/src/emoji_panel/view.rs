@@ -520,7 +520,7 @@ impl Render for Panel {
                 .text_color(if selected { p.text } else { p.text_secondary })
                 .when(selected, |d| d.font_weight(FontWeight::MEDIUM)
                     .child(div().absolute().bottom(px(1.)).w(px(20.)).h(px(2.)).rounded(radius::PILL).bg(p.accent)))
-                .when(selected && pages.tabs, |d| d.border_2().border_color(p.accent).bg(p.selection))
+                .when(selected && pages.tabs, |d| d.border_2().border_color(p.ring()).bg(p.selection))
                 .when(!enabled, |d| d.opacity(0.55))
                 .when(enabled, |d| d.cursor_pointer().hover(move |s| s.bg(p.hover)).active(move |s| s.bg(p.pressed))
                     .on_click(cx.listener(move |v, _, _, cx| {
@@ -573,7 +573,7 @@ impl Panel {
         let revision = c.query.revision;
         // The keyboard hook supplies strokes while the document keeps native focus.
         let mut field = h_flex().id("emoji-field").flex_1().min_w_0().h(input::FORM_HEIGHT).items_center().pl(input::FIELD_X).pr(space::XXS)
-            .gap(space::SM).bg(p.address_bg).rounded(radius::MEDIUM).border(BORDER).border_color(if typing { p.accent } else { p.border })
+            .gap(space::SM).bg(p.address_bg).rounded(radius::MEDIUM).border(BORDER).border_color(if typing { p.ring() } else { p.border })
             .on_mouse_down(MouseButton::Left, cx.listener(|v, _, _, cx| {
                 if let Some(c) = &mut v.content {
                     c.focus = Focus::Field;
@@ -602,14 +602,14 @@ impl Panel {
         if searching {
             field = field.child(div().id("emoji-clear").size(px(28.)).flex_none().flex().items_center().justify_center()
                 .rounded(radius::SMALL).cursor_pointer().hover(move |s| s.bg(p.hover)).active(move |s| s.bg(p.pressed))
-                .when(c.focus == Focus::Action, |d| d.border_2().border_color(p.accent))
+                .when(c.focus == Focus::Action, |d| d.border_2().border_color(p.ring()))
                 .child(Icon::new(L::X).size(icon::SM).text_color(p.text_secondary))
                 .on_hover(cx.listener(|v, on: &bool, _, cx| v.preview(Preview::Clear, *on, cx)))
                 .on_click(cx.listener(|v, _, _, cx| v.clear(cx))));
         }
         let tone = div().id("emoji-tone").size(input::FORM_HEIGHT).flex_none().flex().items_center().justify_center()
             .rounded(radius::MEDIUM).bg(if picking { p.selection } else { p.address_bg }).cursor_pointer()
-            .when(c.focus == Focus::Tone, |d| d.border_2().border_color(p.accent))
+            .when(c.focus == Focus::Tone, |d| d.border_2().border_color(p.ring()))
             .hover(move |s| s.bg(p.hover)).active(move |s| s.bg(p.pressed))
             .child(div().font_family("Segoe UI Emoji").text_size(px(19.)).child(tones[c.tone as usize].0))
             .on_hover(cx.listener(|v, on: &bool, _, cx| v.preview(Preview::Tone, *on, cx)))
@@ -635,7 +635,7 @@ impl Panel {
                 strip = strip.child(div().id(("emoji-sample", i)).relative().w(px(width)).h(px(34.))
                     .flex().items_center().justify_center().rounded(radius::MEDIUM).cursor_pointer()
                     .when(saved, |d| d.bg(p.selection))
-                    .when(focused, |d| d.border_2().border_color(p.accent))
+                    .when(focused, |d| d.border_2().border_color(p.ring()))
                     .hover(move |s| s.bg(p.hover)).active(move |s| s.bg(p.pressed))
                     .child(div().font_family("Segoe UI Emoji").text_size(px(20.)).child(hand))
                     .when(saved, |d| d.child(div().absolute().right(px(0.)).bottom(px(0.)).size(px(13.))
@@ -660,7 +660,7 @@ impl Panel {
             strip = strip.child(div().id(("emoji-group", group)).size(px(32.)).flex().items_center().justify_center()
                 .rounded(radius::MEDIUM).cursor_pointer()
                 .when(selected, |d| d.bg(p.selection))
-                .when(focused, |d| d.border_2().border_color(p.accent))
+                .when(focused, |d| d.border_2().border_color(p.ring()))
                 .hover(move |s| s.bg(p.hover)).active(move |s| s.bg(p.pressed))
                 .child(Icon::new(groups[group].0).size(icon::LG).text_color(if selected { p.accent } else { p.text_secondary }))
                 .on_hover(cx.listener(move |v, on: &bool, _, cx| v.preview(mark, *on, cx)))
@@ -701,7 +701,7 @@ impl Panel {
                 if grid.has_recent() && row.group == 0 {
                     title = title.child(div().id("emoji-clear-recent").h(px(TITLE)).px(space::SM).flex_none()
                         .flex().items_center().rounded(radius::SMALL).cursor_pointer()
-                        .when(c.focus == Focus::ClearRecent, |d| d.border_2().border_color(p.accent))
+                        .when(c.focus == Focus::ClearRecent, |d| d.border_2().border_color(p.ring()))
                         .hover(move |s| s.bg(p.hover)).active(move |s| s.bg(p.pressed))
                         .when(l.width > 280., |d| d.child(t!("Temizle")))
                         .when(l.width <= 280., |d| d.child(Icon::new(L::ListX).size(icon::SM).text_color(p.text_secondary)))
@@ -721,7 +721,7 @@ impl Panel {
                 let cell = div().id((key, id)).absolute().top(px(top)).left(px(l.inset() + col as f32 * CELL))
                     .size(px(CELL)).flex().items_center().justify_center().cursor_pointer().rounded(radius::MEDIUM)
                     .when(selected, |d| d.bg(p.selection))
-                    .when(ring, |d| d.border_2().border_color(p.accent)
+                    .when(ring, |d| d.border_2().border_color(p.ring())
                         .child(div().absolute().inset_0().rounded(radius::SMALL).border(BORDER).border_color(p.card_bg)))
                     .hover(move |s| s.bg(p.hover)).active(move |s| s.bg(p.pressed))
                     .child(div().font_family("Segoe UI Emoji").text_size(px(24.)).line_height(px(32.))

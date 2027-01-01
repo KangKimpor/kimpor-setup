@@ -90,6 +90,14 @@ fn main() {
         println!("cargo:rustc-env=KIMPOR_DOCK_BINARY={}", path.display());
         println!("cargo:rustc-cfg=kimpor_dock_embedded");
     }
+    println!("cargo:rustc-check-cfg=cfg(kimpor_guard_embedded)");
+    println!("cargo:rerun-if-env-changed=KIMPOR_GUARD_BINARY");
+    if let Some(path) = std::env::var_os("KIMPOR_GUARD_BINARY").filter(|p| !p.is_empty()) {
+        let path = std::fs::canonicalize(path).expect("find the built shell guard");
+        println!("cargo:rerun-if-changed={}", path.display());
+        println!("cargo:rustc-env=KIMPOR_GUARD_BINARY={}", path.display());
+        println!("cargo:rustc-cfg=kimpor_guard_embedded");
+    }
     println!("cargo:rustc-check-cfg=cfg(kimpor_dialog_embedded)");
     println!("cargo:rerun-if-env-changed=KIMPOR_DIALOG_BINARY");
     if let Some(path) = std::env::var_os("KIMPOR_DIALOG_BINARY").filter(|p| !p.is_empty()) {

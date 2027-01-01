@@ -59,7 +59,7 @@ impl Panel {
                 .flex().items_center().justify_center().rounded(radius::MEDIUM).cursor_pointer()
                 .text_size(sample_size).text_color(p.text_secondary)
                 .when(i == active, |d| d.bg(p.selection).text_color(p.accent))
-                .when(i == active && g.strip, |d| d.border_2().border_color(p.accent))
+                .when(i == active && g.strip, |d| d.border_2().border_color(p.ring()))
                 .hover(move |s| s.bg(p.hover)).active(move |s| s.bg(p.pressed)).child(sample)
                 .tooltip(move |_, cx| tooltip::label(label, cx))
                 .on_click(cx.listener(move |v, _, _, cx| {
@@ -100,7 +100,7 @@ impl Panel {
                 viewport = viewport.child(div().id(("text-item", id)).absolute().left(px(inset + col as f32 * width)).top(px(y))
                     .w(px(width)).h(px(CELL)).flex().items_center().justify_center().rounded(radius::MEDIUM).cursor_pointer()
                     .when(selected, |d| d.bg(p.selection))
-                    .when(selected && !pages.tabs && !g.strip, |d| d.border_2().border_color(p.accent))
+                    .when(selected && !pages.tabs && !g.strip, |d| d.border_2().border_color(p.ring()))
                     .hover(move |s| s.bg(p.hover)).active(move |s| s.bg(p.pressed))
                     .child(div().text_size(px(size)).whitespace_nowrap().child(item.clone()))
                     .on_mouse_move(cx.listener(move |v, _: &MouseMoveEvent, _, cx| {

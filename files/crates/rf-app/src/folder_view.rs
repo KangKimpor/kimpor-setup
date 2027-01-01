@@ -3668,7 +3668,7 @@ impl FolderView {
             // went to a box that was not on the screen)
             let rename_input = self.renaming.as_ref().filter(|(i, _)| *i == ei).map(|(_, inp)| inp.clone());
             let name_el: AnyElement = match rename_input {
-                Some(inp) => row_rename_frame(p.card_bg, p.accent)
+                Some(inp) => row_rename_frame(p.card_bg, p.ring())
                     .flex_1()
                     .min_w_0()
                     .h(RENAME_SLOT)
@@ -8715,7 +8715,7 @@ impl FolderView {
             // Auto-growing multi-line rename box in Grid Tiles (issue 1700): floats over the bottom of the tile
             // (and any row below) without shifting neighbouring tiles.
             Some(RenameInput::Multi(inp)) => {
-                let box_el = rename_frame(p.card_bg, p.accent)
+                let box_el = rename_frame(p.card_bg, p.ring())
                     .absolute()
                     .top(px(-2.))
                     .left_0()
@@ -8773,7 +8773,7 @@ impl FolderView {
                 div().w_full().min_h(px(self.name_line)).relative().child(probe).child(deferred(box_el).with_priority(1)).into_any_element()
             }
             // the text stays where the label was: centered, the label's size
-            Some(RenameInput::Single(inp)) => rename_frame(p.card_bg, p.accent)
+            Some(RenameInput::Single(inp)) => rename_frame(p.card_bg, p.ring())
                 .w_full()
                 .h(RENAME_SLOT)
                 // the label's line is shorter than the box: center the box on it
@@ -8916,7 +8916,7 @@ impl FolderView {
                 .child(
                 // the box grows both ways, by its border and padding, so the text keeps the name's place and the name's width
                 // (grown only to the left, it was 5 px too narrow and the box scrolled a name that still fitted: issue 1778)
-                row_rename_frame(p.card_bg, p.accent)
+                row_rename_frame(p.card_bg, p.ring())
                     .flex_1()
                     .h(RENAME_SLOT)
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -9100,14 +9100,13 @@ impl FolderView {
             // WHY: a theme may set `selection` to a solid colour (theme.toml), fine under a row's text, but laid over a picture it hid
             // the picture: the selected one drew as an empty box, Discord thread 1584598267558232173)
             .when(selected && !renaming_here && g.finder, |d| {
-                let (ring, _) = finder_icon_label_colors(&p, g.active_focus);
-                d.child(div().absolute().inset_0().rounded(rf_ui::tokens::finder::TILE_RADIUS).border_2().border_color(ring))
+                d.child(div().absolute().inset_0().rounded(rf_ui::tokens::finder::TILE_RADIUS).border_2().border_color(p.ring()))
             })
-            .when(selected && !renaming_here && !g.finder, |d| d.child(div().absolute().inset_0().rounded(px(4.)).border_2().border_color(p.accent).bg(photo_wash(theme::selected_item(&p, cx)))))
+            .when(selected && !renaming_here && !g.finder, |d| d.child(div().absolute().inset_0().rounded(px(4.)).border_2().border_color(p.ring()).bg(photo_wash(theme::selected_item(&p, cx)))))
             // F2: the name box sits along the picture's bottom edge
             .when_some(rename_input, |d, inp| {
                 d.child(
-                    rename_frame(p.card_bg, p.accent)
+                    rename_frame(p.card_bg, p.ring())
                         .absolute()
                         .left_0()
                         .right_0()
@@ -9194,13 +9193,13 @@ impl FolderView {
                 )
             })
             .when(selected && !renaming_here && g.finder, |d| {
-                d.child(div().absolute().inset_0().rounded(px(8.)).border_2().border_color(sel_bg))
+                d.child(div().absolute().inset_0().rounded(px(8.)).border_2().border_color(p.ring()))
             })
             .when(selected && !renaming_here && !g.finder, |d| {
-                d.child(div().absolute().inset_0().rounded(px(8.)).border_2().border_color(p.accent).bg(photo_wash(theme::selected_item(&p, cx))))
+                d.child(div().absolute().inset_0().rounded(px(8.)).border_2().border_color(p.ring()).bg(photo_wash(theme::selected_item(&p, cx))))
             });
         let name_el: AnyElement = match rename_input {
-            Some(inp) => rename_frame(p.card_bg, p.accent)
+            Some(inp) => rename_frame(p.card_bg, p.ring())
                 .w_full()
                 .h(px(20.))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -12851,7 +12850,7 @@ impl FolderView {
             let hand = hand_cursor(single_click, e.is_dir());
             let name_el: AnyElement = match rename_input {
                 // the box grows to the left (border + padding) so the text keeps its place
-                Some(inp) => row_rename_frame(p.card_bg, p.accent)
+                Some(inp) => row_rename_frame(p.card_bg, p.ring())
                     .flex_1()
                     // (as tall as the row at the tightest size)
                     .h(row_h.min(RENAME_SLOT))
@@ -12958,7 +12957,7 @@ impl FolderView {
                 .when(is_cursor && self.focus_walk, |d| {
                     d.when(selected && !finder, |d| d.bg(focus_walk_fill(&p))).child(focus_ring(&p, if finder { rf_ui::tokens::finder::ROW_RADIUS } else { theme::RADIUS_SM }))
                 })
-                // the focused one of several outside a focus walk: quiet accent outline, an overlay as above (issue 276)
+                // the focused one of several outside a focus walk: quiet outline, an overlay as above (issue 276)
                 // (with Total Commander's keys the arrows walk too, so the ring above covers its cursor; Finder selection stays one flat block with no inner border)
                 .when(!finder && !self.focus_walk && cursor_outline(is_cursor, selected, self.selected.len(), false, self.tc_on), |d| {
                     d.child(div().absolute().inset_0().rounded(theme::RADIUS_SM).border_1().border_color(p.selection_border))
@@ -14126,7 +14125,7 @@ impl FolderView {
                         )
                     })
                     .when(picked(0, i, &path), |d| {
-                        let d = if finder_home { d.bg(p.finder_picked()) } else { d.bg(p.selection).border_color(p.accent) };
+                        let d = if finder_home { d.bg(p.finder_picked()) } else { d.bg(p.selection).border_color(p.ring()) };
                         d.child(home_reveal_probe(home_probe_view.clone()))
                     })
                     .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| this.home_tile_click(path.clone(), ev, cx)))
@@ -14245,7 +14244,7 @@ impl FolderView {
                                 .child(Icon::new(L::ChartPie).size(icon::SM).text_color(p.text_secondary)),
                         )
                         .when(picked(drive_tile.0, drive_tile.1, &root), |d| {
-                        let d = if finder_home { d.bg(p.finder_picked()) } else { d.bg(p.selection).border_color(p.accent) };
+                        let d = if finder_home { d.bg(p.finder_picked()) } else { d.bg(p.selection).border_color(p.ring()) };
                         d.child(home_reveal_probe(home_probe_view.clone()))
                     })
                         .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| this.home_tile_click(root.clone(), ev, cx)))
@@ -14331,7 +14330,7 @@ impl FolderView {
                             ),
                     )
                     .when(picked(drive_tile.0, drive_tile.1, &root), |d| {
-                        let d = if finder_home { d.bg(p.finder_picked()) } else { d.bg(p.selection).border_color(p.accent) };
+                        let d = if finder_home { d.bg(p.finder_picked()) } else { d.bg(p.selection).border_color(p.ring()) };
                         d.child(home_reveal_probe(home_probe_view.clone()))
                     })
                     .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| this.home_tile_click(root.clone(), ev, cx)))
@@ -14445,7 +14444,7 @@ impl FolderView {
                             ),
                     )
                     .when(picked(4, i, &target), |d| {
-                        let d = if finder_home { d.bg(p.finder_picked()) } else { d.bg(p.selection).border_color(p.accent) };
+                        let d = if finder_home { d.bg(p.finder_picked()) } else { d.bg(p.selection).border_color(p.ring()) };
                         d.child(home_reveal_probe(home_probe_view.clone()))
                     })
                     .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| this.home_tile_click(target.clone(), ev, cx))),
@@ -16148,7 +16147,7 @@ fn static_column(
     let middle_view = view.clone();
     // files dropped on the column's own space go into the column's folder (issue 2670)
     let (drop_dir, over_dir, hint_dir) = (dir.clone(), dir.clone(), dir.clone());
-    let (drop_color, drop_border) = (p.selection, p.accent);
+    let (drop_color, drop_border) = (p.selection, p.ring());
     let has_rows = list.as_ref().is_some_and(|l| !l.is_empty());
     // (a scrollbar's own id per column: the column's id carries a number or a name)
     let bar_key = {
@@ -16537,11 +16536,11 @@ fn empty_state(p: &Palette, icon: L, title: String, sub: &'static str) -> impl I
         .when(!sub.is_empty(), |d| d.child(div().text_xs().text_color(p.text_tertiary).child(sub)))
 }
 
-/// The keyboard cursor of a Ctrl+arrow walk: a 2 px ring in the accent, 2 px inside the item's edge, so after Ctrl+A it reads apart
-/// from the selection's own thin outline (and from a Photos picture's 2 px selection ring at the edge), and it follows the user's
-/// accent and the light and dark themes. Absolutely placed: the item's content does not move.
+/// The keyboard cursor of a Ctrl+arrow walk: a neutral 2 px ring, 2 px inside the item's edge, so after Ctrl+A it reads apart
+/// from the selection's own thin outline (and from a Photos picture's 2 px selection ring at the edge), and it follows the
+/// light and dark themes. Absolutely placed: the item's content does not move.
 fn focus_ring(p: &Palette, radius: Pixels) -> Div {
-    div().absolute().top(px(2.)).bottom(px(2.)).left(px(2.)).right(px(2.)).rounded(radius - px(2.)).border_2().border_color(p.accent)
+    div().absolute().top(px(2.)).bottom(px(2.)).left(px(2.)).right(px(2.)).rounded(radius - px(2.)).border_2().border_color(p.ring())
 }
 
 /// A selected item under the walking cursor: the selection's fill with a little more of the accent, a step above its selected

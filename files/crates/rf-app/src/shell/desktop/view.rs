@@ -1213,7 +1213,7 @@ impl DesktopView {
             // below so that nothing moves, as Explorer's desktop and the Grid Tiles view do it.
             (Some(inp), _) => {
                 let line = px(self.map.len(tl.line_h as f32));
-                let box_el = rename_frame(p.card_bg, p.accent)
+                let box_el = rename_frame(p.card_bg, p.ring())
                     .font_family(frame.family.clone())
                     .absolute()
                     .left(px(self.map.len(tl.text_pad as f32 / 2.0)))
@@ -1287,7 +1287,7 @@ impl DesktopView {
             // (no accent bar at the left edge here: that is the file list's mark; on the desktop a selected icon has the quiet fill
             // and outline only, as on Explorer's desktop)
             .when(selected, |d| d.bg(sel_bg).border_color(p.selection_border))
-            .when(drop_target, |d| d.bg(Hsla { a: 0.45, ..p.accent }).border_color(p.accent))
+            .when(drop_target, |d| d.bg(Hsla { a: 0.45, ..p.accent }).border_color(p.ring()))
             .when(!selected && !ghost && !drop_target, |d| d.hover(|s| s.bg(white(0.10))))
             .child(div().absolute().left(px(self.map.len(icon_x as f32))).top(px(self.map.len(icon_y as f32))).size(px(icon_l)).flex().items_center().justify_center().child(visual))
             .children(badge)
@@ -1598,7 +1598,7 @@ impl Render for DesktopView {
                         .rounded(px(band_radius(w, h)))
                         .bg(Hsla { a: 0.3 * left, ..p.accent })
                         .border_1()
-                        .border_color(Hsla { a: 0.85 * left, ..p.accent })
+                        .border_color(Hsla { a: 0.5 * left, ..Hsla::white() })
                         .into_any_element(),
                 )
             })

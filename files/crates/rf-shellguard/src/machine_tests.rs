@@ -20,7 +20,7 @@ fn boot(f: Facts, now: Millis) -> (State, Vec<Action>) {
 }
 
 fn running_state(pid: u32, since: Millis, crashes: Vec<Crash>) -> State {
-    State { phase: Phase::Running { pid, since, hung_ticks: 0 }, crashes, last_seen: since, build: Some("26300.1".into()) }
+    State { phase: Phase::Running { pid, since, hung_ticks: 0 }, crashes, last_seen: since, build: Some("26300.1".into()), early_restart: false }
 }
 
 fn with_phase(phase: Phase) -> State {
@@ -29,7 +29,7 @@ fn with_phase(phase: Phase) -> State {
         Phase::Starting { since, .. } | Phase::Running { since, .. } | Phase::Backoff { since, .. } => *since,
         _ => 0,
     };
-    State { phase, crashes: vec![], last_seen, build: None }
+    State { phase, crashes: vec![], last_seen, build: None, early_restart: false }
 }
 
 fn crash(at: Millis, uptime_ms: Millis) -> Crash {
@@ -109,8 +109,8 @@ fn a_pending_restore_is_undone_before_anything_else() {
 }
 
 #[test]
-fn safe_mode_and_shift_start_explorer_but_leave_the_value() {
-    for (f, reason) in [(Facts { safe_mode: true, ..facts() }, Reason::SafeMode), (Facts { shift_held: true, ..facts() }, Reason::UserSkip)] {
+fn safe_mode_starts_explorer_but_leaves_the_value() {
+    for (f, reason) in [(Facts { safe_mode: true, ..facts() }, Reason::SafeMode)] {
         let (st, a) = boot(f, 0);
         assert_eq!(fallback_reason(&st), Some(reason));
         let (end, seen) = walk(st, a, 0, &only_probe_fails);
@@ -122,10 +122,8 @@ fn safe_mode_and_shift_start_explorer_but_leave_the_value() {
 }
 
 #[test]
-fn safe_mode_beats_shift_and_panic_beats_both() {
-    let (st, _) = boot(Facts { safe_mode: true, shift_held: true, ..facts() }, 0);
-    assert_eq!(fallback_reason(&st), Some(Reason::SafeMode));
-    let (st, _) = boot(Facts { safe_mode: true, shift_held: true, panic: true, ..facts() }, 0);
+fn panic_beats_safe_mode() {
+    let (st, _) = boot(Facts { safe_mode: true, panic: true, ..facts() }, 0);
     assert_eq!(fallback_reason(&st), Some(Reason::Panic));
 }
 
@@ -372,7 +370,7 @@ fn ready_moves_to_running_and_signals_the_shell_ready_event() {
 
 #[test]
 fn a_host_that_dies_before_ready_has_crashed_whatever_its_exit_code() {
-    for code in [0, 1, EXIT_RESTART, -1073741819] {
+    for code in [0, 1, EXIT_LEAVE, -1073741819] {
         let (st, _) = boot(facts(), 0);
         let (st, _) = step(st, Event::HostStarted { pid: 9 }, 0);
         let (st, a) = step(st, Event::HostExited { pid: 9, code }, 500);
@@ -690,13 +688,11 @@ fn explorer_already_the_shell_means_the_host_is_not_started() {
     let (st, a) = boot(Facts { explorer_is_shell: true, ..facts() }, 0);
     assert_eq!(st.phase, Phase::Done(Outcome::ExplorerHasShell));
     assert_eq!(a, vec![Action::Exit { code: 0 }]);
-    // The explicit ways back still win: --panic, Safe Mode and the Shift skip do their own thing.
+    // The explicit ways back still win: --panic and Safe Mode do their own thing.
     let (st, _) = boot(Facts { explorer_is_shell: true, panic: true, ..facts() }, 0);
     assert_eq!(fallback_reason(&st), Some(Reason::Panic));
     let (st, _) = boot(Facts { explorer_is_shell: true, safe_mode: true, ..facts() }, 0);
     assert_eq!(fallback_reason(&st), Some(Reason::SafeMode));
-    let (st, _) = boot(Facts { explorer_is_shell: true, shift_held: true, ..facts() }, 0);
-    assert_eq!(fallback_reason(&st), Some(Reason::UserSkip));
     // A crash loop on record still ends in the (idempotent) fall-back rather than a silent exit.
     let crashes = (1..=3).map(|i| Crash { at: 100 * S - i * S, uptime_ms: 10 * S }).collect();
     let (st, _) = boot(Facts { explorer_is_shell: true, crashes, ..facts() }, 100 * S);
@@ -772,13 +768,13 @@ fn time_going_backwards_during_boot_is_harmless() {
 
 #[test]
 fn reasons_round_trip_and_only_two_leave_the_value() {
-    let all = [Reason::SafeMode, Reason::UserSkip, Reason::Panic, Reason::SelfTestFailed, Reason::UserExit, Reason::Escape, Reason::CrashLoop];
+    let all = [Reason::SafeMode, Reason::Panic, Reason::SelfTestFailed, Reason::UserExit, Reason::Escape, Reason::CrashLoop];
     for r in all {
         assert_eq!(Reason::parse(r.as_str()), Some(r));
     }
     assert_eq!(Reason::parse("nonsense"), None);
     let keepers: Vec<Reason> = all.into_iter().filter(|r| !r.deletes_value()).collect();
-    assert_eq!(keepers, vec![Reason::SafeMode, Reason::UserSkip]);
+    assert_eq!(keepers, vec![Reason::SafeMode]);
 }
 
 #[test]
@@ -806,20 +802,25 @@ fn every_action_describes_itself() {
 }
 
 #[test]
-fn host_exiting_to_another_host_before_or_after_ready_is_not_a_crash() {
-    // Before HostReady (Starting phase): must NOT count as a crash or fall back to Explorer (issue #4861).
+fn a_host_that_cannot_take_over_from_another_one_is_a_failed_start_and_ends_in_explorer() {
     let (st, _) = boot(facts(), 0);
     let (st, _) = step(st, Event::HostStarted { pid: 9 }, 100);
     let (st, a) = step(st, Event::HostExited { pid: 9, code: EXIT_ANOTHER_HOST }, 200);
-    assert_eq!(st.phase, Phase::Done(Outcome::AnotherHost));
-    assert!(st.crashes.is_empty());
-    assert_eq!(a, vec![Action::ReleaseIdentity, Action::Exit { code: 0 }]);
+    assert_eq!((st.crashes.len(), kinds(&a).contains(&ActionKind::StartHost)), (1, true), "one more try");
+    let (st, _) = step(st, Event::HostStarted { pid: 10 }, 300);
+    let (st, _) = step(st, Event::HostExited { pid: 10, code: EXIT_ANOTHER_HOST }, 400);
+    assert_eq!(fallback_reason(&st), Some(Reason::CrashLoop), "the guard never leaves the session alone");
+}
 
-    // After HostReady (Running phase, even within FAST_CRASH_MS): still not a crash.
-    let (st, a) = step(up(0), Event::HostExited { pid: 7, code: EXIT_ANOTHER_HOST }, 50);
-    assert_eq!(st.phase, Phase::Done(Outcome::AnotherHost));
-    assert!(st.crashes.is_empty());
-    assert_eq!(a, vec![Action::ReleaseIdentity, Action::Exit { code: 0 }]);
+#[test]
+fn a_restart_asked_for_before_the_host_was_ready_is_free_once() {
+    let (st, _) = boot(facts(), 0);
+    let (st, _) = step(st, Event::HostStarted { pid: 9 }, 100);
+    let (st, a) = step(st, Event::HostExited { pid: 9, code: EXIT_RESTART }, 200);
+    assert_eq!((st.crashes.len(), kinds(&a)), (0, vec![ActionKind::ClaimIdentity, ActionKind::StartHost]));
+    let (st, _) = step(st, Event::HostStarted { pid: 10 }, 300);
+    let (st, _) = step(st, Event::HostExited { pid: 10, code: EXIT_RESTART }, 400);
+    assert_eq!(st.crashes.len(), 1, "a host that asks for ever is a crash loop");
 }
 
 #[test]

@@ -12,7 +12,6 @@ pub struct Colors {
     pub disabled: Hsla,
     pub accent: Hsla,
     pub selection: Hsla,
-    pub selection_border: Hsla,
     pub hover: Hsla,
     pub pressed: Hsla,
 }
@@ -38,11 +37,11 @@ impl Colors {
             .rounded(radius::SMALL)
             .text_color(ink)
             .border(BORDER)
-            .border_color(if on { self.selection_border } else { transparent_black() })
+            .border_color(transparent_black())
             .when(on, |d| d.bg(self.selection))
             .when(enabled, |d| {
                 // Keep the selection fill under the pointer, even with accent icons (issue 413).
-                d.hover(|s| if on { s.border_color(self.accent) } else { s.bg(self.hover) })
+                d.when(!on, |d| d.hover(|s| s.bg(self.hover)))
                     .active(|s| s.bg(self.pressed))
                     .on_click(click)
             })
@@ -64,7 +63,7 @@ mod tests {
 
     fn colors() -> Colors {
         Colors { idle: black(), disabled: black().opacity(0.4), accent: blue(), selection: white().opacity(0.2),
-            selection_border: blue().opacity(0.6), hover: white().opacity(0.1), pressed: white().opacity(0.3) }
+            hover: white().opacity(0.1), pressed: white().opacity(0.3) }
     }
 
     #[test]
@@ -76,7 +75,8 @@ mod tests {
         assert_eq!(on.text_style().color, Some(p.accent));
         assert!(off.style().background.is_none());
         assert_eq!(on.style().background, Some(p.selection.into()));
-        assert_eq!(on.style().border_color, Some(p.selection_border));
+        // (no ring in the accent round a button that is on: the fill says it)
+        assert_eq!(on.style().border_color, off.style().border_color);
         assert_eq!(off.style().border_widths.left, on.style().border_widths.left);
     }
 

@@ -1671,7 +1671,7 @@ pub(crate) mod tests {
 
     /// The page code the labels were read from (`LABELS`).
     fn page_sources() -> String {
-        [include_str!("settings_view.rs"), include_str!("open_rules_page.rs"), include_str!("addons_page.rs")].concat()
+        [include_str!("settings_view.rs"), include_str!("settings_simple.rs"), include_str!("open_rules_page.rs"), include_str!("addons_page.rs")].concat()
     }
 
     /// Whether `window` writes `field` of the settings (`s.field = …`, its setter, or a change of a list in it).

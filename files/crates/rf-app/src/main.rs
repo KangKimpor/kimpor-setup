@@ -1,6 +1,11 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 fn main() {
+    // The shell guard's question before it is given the place of Explorer: does this program start here at all, and is it one that can
+    // be the shell (an older one would take the word for a folder)?
+    if std::env::args().nth(1).as_deref() == Some("--shell-check") {
+        return;
+    }
     // Always run in Kimpor's Files isolated profile mode, ignoring any inherited
     // RUSTYFILES_CONFIG_DIR that may belong to an upstream rustyfiles installation.
     // Callers/tests can override via KIMPORS_FILES_CONFIG_DIR.

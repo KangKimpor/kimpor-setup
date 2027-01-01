@@ -124,7 +124,7 @@ impl Render for OverlayView {
         }
         if let Some((x, y, hw, hh)) = hole.and_then(|r| plan::clip_to(r, w, h)) {
             // the outline: thicker in the window mode (it points at a thing) than around a region
-            let outline = div().absolute().left(px(x)).top(px(y)).w(px(hw)).h(px(hh)).border_color(accent());
+            let outline = div().absolute().left(px(x)).top(px(y)).w(px(hw)).h(px(hh)).border_color(gpui::white());
             root = root.child(if mode == model::Mode::Window { outline.border_4() } else { outline.border_1() });
         }
         if let Some(r) = target {

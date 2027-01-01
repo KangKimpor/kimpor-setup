@@ -24,8 +24,7 @@ pub fn looks_at_start(first_arg: Option<&str>) -> bool {
 
 /// Checks and, when the session lost its guard, starts it (off the interface thread; a few registry and window reads).
 pub fn restart_if_lost() {
-    let Some(guard) = std::env::current_exe().ok().and_then(|e| rf_win::shell_switch::guard_next_to(&e)) else { return };
-    let switch_on = rf_win::shell_switch::is_on(&guard);
+    let switch_on = rf_win::shell_switch::is_on();
     if !switch_on {
         // the switch was turned off (or the guard fell back to Explorer): the user's own bare-desktop colour goes back
         if let Some(dir) = crate::settings::app_dir()
@@ -39,7 +38,8 @@ pub fn restart_if_lost() {
     if !decide(switch_on, explorer_up, rf_win::shell_switch::guard_running()) {
         return;
     }
-    match rf_win::shell_switch::start_guard(&guard) {
+    let Some(guard) = crate::shell_guard::path() else { return };
+    match rf_win::shell_switch::start_guard(guard) {
         Ok(()) => log::warn!("shell: rustyfiles is this session's shell but no guard ran (an update ends it): the guard was started again"),
         Err(e) => log::error!("shell: rustyfiles is this session's shell but no guard runs, and it could not be started: {e}"),
     }

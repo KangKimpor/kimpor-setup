@@ -257,7 +257,7 @@ impl Render for ChooserView {
                             .gap_3()
                             .child(div().text_lg().font_weight(FontWeight::SEMIBOLD).child(t!("Sütunları seç")))
                             .child(
-                                crate::text_menu::input(&self.input).dialog(p.content_bg, p.accent)
+                                crate::text_menu::input(&self.input).dialog(p.content_bg, p.ring())
                                     .prefix(Icon::new(L::Search).size(icon::SM).text_color(p.text_secondary)),
                             ),
                     )

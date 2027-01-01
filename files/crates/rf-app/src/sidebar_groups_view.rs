@@ -22,7 +22,7 @@ pub(super) struct GroupFolderDrag {
 impl Render for GroupFolderDrag {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = Palette::for_window(window);
-        div().px_3().py_1p5().rounded(theme::RADIUS).bg(p.card_bg).border_1().border_color(super::drag_ghost_edge(&p, cx)).text_sm().text_color(p.text).shadow_md().child(self.title.clone())
+        div().px_3().py_1p5().rounded(theme::RADIUS).bg(p.card_bg).border_1().border_color(super::drag_ghost_edge(&p)).text_sm().text_color(p.text).shadow_md().child(self.title.clone())
     }
 }
 
