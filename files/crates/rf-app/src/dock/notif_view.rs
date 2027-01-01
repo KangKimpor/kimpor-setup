@@ -346,12 +346,16 @@ impl NotifView {
             return;
         }
         let app = AppEntry { name: t.app.clone(), id: t.app_id.clone() };
+        let created = t.created;
         self.closing = true;
         cx.background_executor()
             .spawn(async move {
                 // First try the toast's own activation (protocol URI, COM CustomActivator, or packaged launch args).
-                if rf_win::toasts::activate::activate_toast(id, &app.id) {
-                    return;
+                // On timeout the outcome is unknown, so do NOT start anything else for the same click.
+                match rf_win::toasts::activate::activate_toast(id, &app.id, created) {
+                    rf_win::toasts::activate::ActivateOutcome::Handled
+                    | rf_win::toasts::activate::ActivateOutcome::TimedOut => return,
+                    rf_win::toasts::activate::ActivateOutcome::NotHandled => {}
                 }
                 // Fall back to focusing an already-running window of the program, else launching it.
                 let groups = rf_win::dock::identity::running_groups();

@@ -94,10 +94,23 @@ pub fn parse_toast_xml(payload: &[u8]) -> Option<ToastLaunch> {
     Some(ToastLaunch { launch, activation_type })
 }
 
-/// Validates that `uri` is a safe protocol URI suitable for `ShellExecuteExW` (rejects drive paths, UNC paths,
-/// control/whitespace characters, and local/dangerous schemes such as `file:` or `ms-msdt:`).
+/// Result of attempting to run a clicked notification's own activation action.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ActivateOutcome {
+    /// The notification's own action ran.
+    Handled,
+    /// No matching action ran (safe to fall back to focusing or launching the app).
+    NotHandled,
+    /// The handler or protocol launch timed out: outcome is unknown, so do NOT launch anything else for this click.
+    TimedOut,
+}
+
+/// Validates that `uri` is a safe protocol URI suitable for launching:
+/// - rejects quotes, whitespace, control characters, and backslashes in the scheme;
+/// - lets Windows' `Foundation::Uri::CreateUri` parse the URI and compares the parsed scheme;
+/// - blocks local/dangerous schemes (`file`, `shell`, `javascript`, `data`, `ms-msdt`, `search-ms`, etc.).
 pub fn is_safe_protocol_uri(uri: &str) -> bool {
-    if uri.is_empty() || uri.chars().any(|c| c.is_control() || c.is_whitespace()) {
+    if uri.is_empty() || uri.chars().any(|c| c.is_control() || c.is_whitespace() || c == '"' || c == '\'') {
         return false;
     }
     let Some(colon) = uri.find(':') else { return false };
@@ -113,23 +126,41 @@ pub fn is_safe_protocol_uri(uri: &str) -> bool {
     if !bytes.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.')) {
         return false;
     }
+    // Let Windows itself parse the URI so parser differentials cannot bypass the scheme check.
+    let Ok(parsed) = windows::Foundation::Uri::CreateUri(&windows::core::HSTRING::from(uri)) else {
+        return false;
+    };
+    let Ok(parsed_scheme) = parsed.SchemeName() else {
+        return false;
+    };
+    let parsed_lower = parsed_scheme.to_string().to_ascii_lowercase();
+    if parsed_lower != scheme.to_ascii_lowercase() {
+        return false;
+    }
     !matches!(
-        scheme.to_ascii_lowercase().as_str(),
-        "file"
-            | "ms-msdt"
-            | "search-ms"
+        parsed_lower.as_str(),
+        "file"          // local filesystem execution
+            | "ms-msdt" // Windows Support Diagnostic Tool RCE vector
+            | "search-ms" // remote SMB / fake search execution
             | "search"
-            | "shell"
-            | "javascript"
+            | "shell"   // arbitrary shell namespace / Run / Explorer launch
+            | "javascript" // script execution
             | "vbscript"
             | "data"
-            | "ms-its"
+            | "ms-its"  // CHM/HTML Help arbitrary execution
             | "its"
             | "mk"
             | "mhtml"
             | "res"
             | "hcp"
             | "ms-cxh"
+            | "cmd"     // direct command-line interpreter
+            | "powershell"
+            | "pwsh"
+            | "wscript" // Windows Script Host
+            | "cscript"
+            | "ms-appinstaller" // remote package installer execution
+            | "ms-officecmd"    // Office command dispatch
     )
 }
 
@@ -169,6 +200,8 @@ type FnBindInt64 = unsafe extern "system" fn(*mut c_void, c_int, i64) -> c_int;
 type FnStep = unsafe extern "system" fn(*mut c_void) -> c_int;
 type FnColumnBlob = unsafe extern "system" fn(*mut c_void, c_int) -> *const c_void;
 type FnColumnBytes = unsafe extern "system" fn(*mut c_void, c_int) -> c_int;
+type FnColumnInt64 = unsafe extern "system" fn(*mut c_void, c_int) -> i64;
+type FnColumnText = unsafe extern "system" fn(*mut c_void, c_int) -> *const u8;
 type FnFinalize = unsafe extern "system" fn(*mut c_void) -> c_int;
 
 struct SqliteApi {
@@ -180,6 +213,8 @@ struct SqliteApi {
     step: FnStep,
     column_blob: FnColumnBlob,
     column_bytes: FnColumnBytes,
+    column_int64: FnColumnInt64,
+    column_text: FnColumnText,
     finalize: FnFinalize,
 }
 
@@ -199,6 +234,8 @@ fn sqlite_api() -> Option<&'static SqliteApi> {
                 step: std::mem::transmute::<_, FnStep>(sym(s!("sqlite3_step"))?),
                 column_blob: std::mem::transmute::<_, FnColumnBlob>(sym(s!("sqlite3_column_blob"))?),
                 column_bytes: std::mem::transmute::<_, FnColumnBytes>(sym(s!("sqlite3_column_bytes"))?),
+                column_int64: std::mem::transmute::<_, FnColumnInt64>(sym(s!("sqlite3_column_int64"))?),
+                column_text: std::mem::transmute::<_, FnColumnText>(sym(s!("sqlite3_column_text"))?),
                 finalize: std::mem::transmute::<_, FnFinalize>(sym(s!("sqlite3_finalize"))?),
             })
         })();
@@ -293,9 +330,18 @@ impl ReadOnlyDb {
 pub(super) struct DbRow<'a>(&'a StmtGuard);
 
 impl DbRow<'_> {
+    pub(super) fn int(&self, column: c_int) -> i64 {
+        unsafe { (self.0.api.column_int64)(self.0.stmt, column) }
+    }
+
     pub(super) fn bytes(&self, column: c_int) -> Vec<u8> {
         // SAFETY: as above; the pointer is good for `column_bytes` bytes until the next step, and they are copied here.
         unsafe { self.copy((self.0.api.column_blob)(self.0.stmt, column) as *const u8, column) }
+    }
+
+    pub(super) fn text(&self, column: c_int) -> String {
+        let bytes = unsafe { self.copy((self.0.api.column_text)(self.0.stmt, column), column) };
+        String::from_utf8_lossy(&bytes).into_owned()
     }
 
     unsafe fn copy(&self, ptr: *const u8, column: c_int) -> Vec<u8> {
@@ -306,19 +352,57 @@ impl DbRow<'_> {
     }
 }
 
-/// Reads and parses the XML payload of toast `id` from the SQLite database at `db_path` in read-only mode.
-fn read_launch_from_db(db_path: &Path, id: u32) -> Option<ToastLaunch> {
+/// Allowed clock skew between `UserNotification.CreationTime` and `wpndatabase.db`'s `ArrivalTime`.
+const MAX_ARRIVAL_SKEW_SECS: i64 = 5;
+
+/// True when the database row's sender and timestamp match the clicked notification.
+fn row_matches_sender(row_app_id: &str, row_arrival_ticks: i64, expected_app_id: &str, expected_created_unix: i64) -> bool {
+    let expected = expected_app_id.trim();
+    let row_id = row_app_id.trim();
+    if expected.is_empty() || row_id.is_empty() {
+        return false;
+    }
+    let sender_ok = row_id.eq_ignore_ascii_case(expected)
+        || match (crate::plm::family_of_aumid(row_id), crate::plm::family_of_aumid(expected)) {
+            (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+            _ => false,
+        };
+    if !sender_ok {
+        return false;
+    }
+    if expected_created_unix > 0 {
+        let row_unix = super::unix_from_ticks(row_arrival_ticks);
+        if (row_unix - expected_created_unix).abs() > MAX_ARRIVAL_SKEW_SECS {
+            return false;
+        }
+    }
+    true
+}
+
+/// Reads and parses the XML payload of toast `id` from `db_path`, verifying that it belongs to `expected_app_id`
+/// and arrived near `expected_created_unix` (when > 0).
+fn read_launch_from_db(db_path: &Path, id: u32, expected_app_id: &str, expected_created_unix: i64) -> Option<ToastLaunch> {
     let mut launch = None;
-    ReadOnlyDb::open(db_path)?.each("SELECT Payload FROM Notification WHERE Id = ?1 AND Type = 'toast' LIMIT 1", Some(i64::from(id)), |r| {
-        launch = parse_toast_xml(&r.bytes(0));
-    })?;
+    ReadOnlyDb::open(db_path)?.each(
+        "SELECT n.Payload, n.ArrivalTime, COALESCE(NULLIF(h.ParentId, ''), h.PrimaryId) \
+         FROM Notification n JOIN NotificationHandler h ON h.RecordId = n.HandlerId \
+         WHERE n.Id = ?1 AND n.Type = 'toast' LIMIT 1",
+        Some(i64::from(id)),
+        |r| {
+            let arrival = r.int(1);
+            let sender = r.text(2);
+            if row_matches_sender(&sender, arrival, expected_app_id, expected_created_unix) {
+                launch = parse_toast_xml(&r.bytes(0));
+            }
+        },
+    )?;
     launch
 }
 
 /// Reads the `<toast>` activation attributes for notification `id` from Windows' live `wpndatabase.db`.
-fn read_launch(id: u32) -> Option<ToastLaunch> {
+fn read_launch(id: u32, expected_app_id: &str, expected_created_unix: i64) -> Option<ToastLaunch> {
     let db_path = notifications_dir()?.join("wpndatabase.db");
-    read_launch_from_db(&db_path, id)
+    read_launch_from_db(&db_path, id, expected_app_id, expected_created_unix)
 }
 
 // ------------------------------------------------------------------ CustomActivator (COM) & protocol launch
@@ -341,10 +425,19 @@ pub fn custom_activator_clsid(app_id: &str) -> Option<GUID> {
 }
 
 /// The handler a desktop program names on its Start menu shortcut and nowhere else (`System.AppUserModel.ToastActivatorCLSID`), as
-/// Chrome, Edge and Discord do. The first of `links` that is `app_id`'s and has one. Reads files: only on a click.
-fn shortcut_activator(app_id: &str, links: impl IntoIterator<Item = std::path::PathBuf>) -> Option<GUID> {
-    crate::shell::ensure_com();
-    links.into_iter().find_map(|link| activator_of_link(&link, app_id))
+/// Chrome, Edge and Discord do. Runs COM on its own thread with a time limit so nothing blocks the shared shell thread.
+fn shortcut_activator(app_id: &str, links: Vec<std::path::PathBuf>) -> Option<GUID> {
+    let app_id = app_id.to_string();
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    let started = std::thread::Builder::new().name("rf-toast-shortcut".into()).spawn(move || {
+        let init = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+        let found = links.into_iter().find_map(|link| activator_of_link(&link, &app_id));
+        if init.is_ok() {
+            unsafe { CoUninitialize() };
+        }
+        let _ = tx.send(found);
+    });
+    started.ok().and_then(|_| rx.recv_timeout(Duration::from_secs(10)).ok()).flatten()
 }
 
 /// The notification handler the shortcut `link` names, when it is one of `app_id`.
@@ -393,9 +486,8 @@ unsafe trait INotificationActivationCallback: IUnknown {
 }
 
 /// Invokes a notification sender's out-of-process COM `CustomActivator` (`INotificationActivationCallback::Activate`)
-/// on a thread of its own, with a 15-second limit so an unresponsive sender cannot hang the worker or block removal. Not on the shell
-/// thread: a sender that never answers would keep it, and every program the Dock opens is started there.
-fn invoke_custom_activator(clsid: &GUID, app_id: &str, launch: &str) -> bool {
+/// on a thread of its own, with a 15-second limit so an unresponsive sender cannot hang the worker or block removal.
+fn invoke_custom_activator(clsid: &GUID, app_id: &str, launch: &str) -> ActivateOutcome {
     allow_any_foreground();
     let clsid = *clsid;
     let app_id = app_id.to_string();
@@ -419,112 +511,155 @@ fn invoke_custom_activator(clsid: &GUID, app_id: &str, launch: &str) -> bool {
         };
         let _ = tx.send(result);
     });
-    let result: Option<Result<(), i32>> = started.ok().and_then(|_| rx.recv_timeout(Duration::from_secs(15)).ok());
-    match result {
-        Some(Ok(())) => true,
-        Some(Err(code)) => {
+    let Ok(_) = started else {
+        return ActivateOutcome::NotHandled;
+    };
+    match rx.recv_timeout(Duration::from_secs(15)) {
+        Ok(Ok(())) => ActivateOutcome::Handled,
+        Ok(Err(code)) => {
             log::debug!("notifications: CustomActivator failed: {code:#010x}");
-            false
+            ActivateOutcome::NotHandled
         }
-        None => {
+        Err(_) => {
             log::debug!("notifications: CustomActivator did not answer in time");
-            false
+            ActivateOutcome::TimedOut
         }
     }
 }
 
-/// Opens a validated protocol URI through `ShellExecuteExW` on the STA shell thread without `SEE_MASK_INVOKEIDLIST`.
-fn open_protocol_uri(uri: &str) -> bool {
+/// Checks whether a protocol URI may be handed to `app_id`: if the URI names a package family or `app_id` is packaged,
+/// never hand it to a *different* package.
+fn protocol_target_family(app_id: &str, uri: &str) -> Result<Option<String>, ()> {
+    let app_family = crate::plm::family_of_aumid(app_id).map(str::to_string);
+    let uri_family = crate::plm::family_of_link(uri).map(str::to_string);
+    match (app_family, uri_family) {
+        (Some(af), Some(uf)) if !af.eq_ignore_ascii_case(&uf) => Err(()),
+        (Some(af), _) => Ok(Some(af)),
+        (None, Some(uf)) => Ok(Some(uf)),
+        (None, None) => Ok(None),
+    }
+}
+
+/// Opens a validated protocol URI on its own thread with a time limit (never the shared shell thread).
+/// When `target_family` is set, uses WinRT `LauncherOptions::SetTargetApplicationPackageFamilyName` so the URI
+/// goes strictly to that package and never to another program.
+fn open_protocol_uri(uri: &str, target_family: Option<&str>) -> ActivateOutcome {
     allow_any_foreground();
     let uri = uri.to_string();
-    let result = crate::sta::call_first(Duration::from_secs(15), move || {
-        crate::shell::ensure_com();
-        let file = wide(&uri);
-        let (mon_mask, monitor) = crate::shell::launch_monitor();
-        let mut info = SHELLEXECUTEINFOW {
-            cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
-            fMask: mon_mask | SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI,
-            lpFile: PCWSTR(file.as_ptr()),
-            nShow: SW_SHOWNORMAL.0,
-            Anonymous: monitor,
-            ..Default::default()
+    let target_family = target_family.map(str::to_string);
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    let started = std::thread::Builder::new().name("rf-toast-protocol".into()).spawn(move || {
+        let res = if let Some(family) = target_family {
+            crate::sysstatus::init_mta();
+            let launch = (|| -> windows::core::Result<bool> {
+                let parsed = windows::Foundation::Uri::CreateUri(&windows::core::HSTRING::from(uri.as_str()))?;
+                let opts = windows::System::LauncherOptions::new()?;
+                opts.SetTargetApplicationPackageFamilyName(&windows::core::HSTRING::from(family.as_str()))?;
+                windows::System::Launcher::LaunchUriWithOptionsAsync(&parsed, &opts)?.join()
+            })();
+            match launch {
+                Ok(true) => Ok(()),
+                Ok(false) => Err(-1i32),
+                Err(e) => Err(e.code().0),
+            }
+        } else {
+            let init = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+            let file = wide(&uri);
+            let (mon_mask, monitor) = crate::shell::launch_monitor();
+            let mut info = SHELLEXECUTEINFOW {
+                cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+                fMask: mon_mask | SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI,
+                lpFile: PCWSTR(file.as_ptr()),
+                nShow: SW_SHOWNORMAL.0,
+                Anonymous: monitor,
+                ..Default::default()
+            };
+            let r = unsafe { ShellExecuteExW(&mut info) }.map_err(|e| e.code().0);
+            if init.is_ok() {
+                unsafe { CoUninitialize() };
+            }
+            r
         };
-        // SAFETY: `file` is NUL-terminated and outlives `ShellExecuteExW`; `cbSize` matches the struct.
-        unsafe { ShellExecuteExW(&mut info) }
+        let _ = tx.send(res);
     });
-    match result {
-        Some(Ok(())) => true,
-        Some(Err(e)) => {
-            log::debug!("notifications: protocol activation failed: {:#010x}", e.code().0);
-            false
+    let Ok(_) = started else {
+        return ActivateOutcome::NotHandled;
+    };
+    match rx.recv_timeout(Duration::from_secs(15)) {
+        Ok(Ok(())) => ActivateOutcome::Handled,
+        Ok(Err(code)) => {
+            log::debug!("notifications: protocol activation failed: {code:#010x}");
+            ActivateOutcome::NotHandled
         }
-        None => {
-            log::debug!("notifications: protocol activation timed out on shell thread");
-            false
+        Err(_) => {
+            log::debug!("notifications: protocol activation timed out");
+            ActivateOutcome::TimedOut
         }
     }
 }
 
-/// Runs the toast's own activation action for notification `id` of `app_id`, returning `true` when handled.
+/// Runs the toast's own activation action for notification `id` of `app_id` (verified against `expected_created_unix`).
 /// Call off the UI thread BEFORE removing the notification from Windows so its payload can still be read.
-pub fn activate_toast(id: u32, app_id: &str) -> bool {
+pub fn activate_toast(id: u32, app_id: &str, expected_created_unix: i64) -> ActivateOutcome {
     let app_id = app_id.trim();
     if app_id.is_empty() {
-        return false;
+        return ActivateOutcome::NotHandled;
     }
-    let info = read_launch(id);
+    // Row must exist AND match the clicked notification's sender and arrival time; otherwise only open the program.
+    let Some(info) = read_launch(id, app_id, expected_created_unix) else {
+        return ActivateOutcome::NotHandled;
+    };
 
     // 1. Protocol activation (e.g. Snipping Tool's `ms-screensketch:edit?...`, issue 6479).
-    if let Some(info) = &info
-        && info.activation_type == ActivationType::Protocol
-        && is_safe_protocol_uri(&info.launch)
-    {
-        if let Some(family) = crate::plm::family_of_aumid(app_id).or_else(|| crate::plm::family_of_link(&info.launch)) {
-            crate::plm::after_launch(family);
-        }
-        if open_protocol_uri(&info.launch) {
-            return true;
+    if info.activation_type == ActivationType::Protocol && is_safe_protocol_uri(&info.launch) {
+        if let Ok(target_family) = protocol_target_family(app_id, &info.launch) {
+            if let Some(family) = &target_family {
+                crate::plm::after_launch(family);
+            }
+            match open_protocol_uri(&info.launch, target_family.as_deref()) {
+                ActivateOutcome::NotHandled => {}
+                other => return other,
+            }
         }
     }
 
-    // 2. Registered COM CustomActivator (e.g. Cloud Files "Automatic file downloads", issue 6481).
-    let allow_custom = info
-        .as_ref()
-        .is_none_or(|i| matches!(i.activation_type, ActivationType::Foreground | ActivationType::Background));
+    // 2. Registered COM CustomActivator (only when activation type is explicitly Foreground or Background).
+    let allow_custom = matches!(info.activation_type, ActivationType::Foreground | ActivationType::Background);
+    let mut tried_clsids: Vec<GUID> = Vec::new();
     if allow_custom && let Some(clsid) = custom_activator_clsid(app_id) {
-        let launch = info.as_ref().map_or("", |i| i.launch.as_str());
-        if invoke_custom_activator(&clsid, app_id, launch) {
-            return true;
+        tried_clsids.push(clsid);
+        match invoke_custom_activator(&clsid, app_id, &info.launch) {
+            ActivateOutcome::NotHandled => {}
+            other => return other,
         }
     }
 
-    // ... or named on the program's shortcut only: Chrome's news, Discord's messages. Only with the text it wrote into the notification:
-    // without it the handler has nothing to open, and the program's window is the better answer.
-    if let Some(info) = &info
-        && allow_custom
+    // ... or named on the program's shortcut only (Chrome, Edge, Discord); never invoke the same CLSID twice.
+    if allow_custom
         && !info.launch.is_empty()
         && crate::plm::family_of_aumid(app_id).is_none()
         && let Some(clsid) = shortcut_activator(app_id, start_menu_links())
-        && invoke_custom_activator(&clsid, app_id, &info.launch)
+        && !tried_clsids.contains(&clsid)
     {
-        return true;
+        match invoke_custom_activator(&clsid, app_id, &info.launch) {
+            ActivateOutcome::NotHandled => {}
+            other => return other,
+        }
     }
 
     // 3. Packaged app with non-empty foreground `launch` arguments.
-    if let Some(info) = &info
-        && info.activation_type == ActivationType::Foreground
+    if info.activation_type == ActivationType::Foreground
         && !info.launch.is_empty()
         && crate::plm::family_of_aumid(app_id).is_some()
     {
         allow_any_foreground();
         if crate::activate::packaged(app_id, &info.launch).is_ok() {
-            return true;
+            return ActivateOutcome::Handled;
         }
     }
 
-    false
+    ActivateOutcome::NotHandled
 }
-
 
 fn load_system_dll(name: PCWSTR) -> windows::core::Result<windows::Win32::Foundation::HMODULE> {
     use windows::Win32::System::LibraryLoader::{LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW};
@@ -538,8 +673,48 @@ fn allow_any_foreground() {
     }
 }
 
-fn start_menu_links() -> Vec<std::path::PathBuf> {
+const MAX_START_MENU_DIRS: usize = 512;
+const MAX_START_MENU_LINKS: usize = 2048;
+
+fn is_reparse_point(meta: &std::fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+    meta.file_type().is_symlink() || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+}
+
+fn walk_start_menu_links(roots: Vec<std::path::PathBuf>, max_dirs: usize, max_links: usize) -> Vec<std::path::PathBuf> {
     let mut out = Vec::new();
+    let mut dirs = roots;
+    let mut seen_dirs = 0usize;
+    while let Some(dir) = dirs.pop() {
+        if seen_dirs >= max_dirs || out.len() >= max_links {
+            break;
+        }
+        seen_dirs += 1;
+        let Ok(entries) = std::fs::read_dir(dir) else { continue };
+        for entry in entries.flatten() {
+            if out.len() >= max_links {
+                break;
+            }
+            let p = entry.path();
+            // Do not follow symlinks or NTFS junctions while scanning Start Menu.
+            let Ok(meta) = std::fs::symlink_metadata(&p) else { continue };
+            if is_reparse_point(&meta) {
+                continue;
+            }
+            if meta.is_dir() {
+                if dirs.len() + seen_dirs < max_dirs {
+                    dirs.push(p);
+                }
+            } else if meta.is_file() && p.extension().is_some_and(|e| e.eq_ignore_ascii_case("lnk")) {
+                out.push(p);
+            }
+        }
+    }
+    out
+}
+
+fn start_menu_links() -> Vec<std::path::PathBuf> {
     let mut dirs = Vec::new();
     if let Some(p) = std::env::var_os("APPDATA") {
         dirs.push(std::path::PathBuf::from(p).join(r"Microsoft\Windows\Start Menu\Programs"));
@@ -547,18 +722,7 @@ fn start_menu_links() -> Vec<std::path::PathBuf> {
     if let Some(p) = std::env::var_os("PROGRAMDATA") {
         dirs.push(std::path::PathBuf::from(p).join(r"Microsoft\Windows\Start Menu\Programs"));
     }
-    while let Some(dir) = dirs.pop() {
-        let Ok(entries) = std::fs::read_dir(dir) else { continue };
-        for entry in entries.flatten() {
-            let p = entry.path();
-            if p.is_dir() {
-                dirs.push(p);
-            } else if p.extension().is_some_and(|e| e.eq_ignore_ascii_case("lnk")) {
-                out.push(p);
-            }
-        }
-    }
-    out
+    walk_start_menu_links(dirs, MAX_START_MENU_DIRS, MAX_START_MENU_LINKS)
 }
 #[cfg(test)]
 pub(super) mod tests {
@@ -774,27 +938,79 @@ pub(super) mod tests {
 
     #[test]
     fn reads_toast_xml_from_sqlite_database_via_winsqlite3() {
+        // 1700000000 unix seconds in Windows FILETIME (100ns ticks since 1601-01-01).
+        let unix: i64 = 1_700_000_000;
+        let ticks: i64 = (unix + 11_644_473_600) * 10_000_000;
         let db = TestDb::new(
             "activate",
-            "CREATE TABLE Notification (Id INTEGER PRIMARY KEY, Type TEXT, Payload BLOB);\
-             INSERT INTO Notification (Id, Type, Payload) VALUES (101, 'toast', CAST('<toast launch=\"ms-screensketch:edit?isTemporary=true&amp;token=xyz\" activationType=\"protocol\"/>' AS BLOB));\
-             INSERT INTO Notification (Id, Type, Payload) VALUES (102, 'toast', CAST('<toast scenario=''reminder'' launch=''action=open''/>' AS BLOB));\
-             INSERT INTO Notification (Id, Type, Payload) VALUES (103, 'tile', CAST('<toast launch=\"ms-screensketch:wrong\" activationType=\"protocol\"/>' AS BLOB));",
+            &format!(
+                "CREATE TABLE NotificationHandler (RecordId INTEGER PRIMARY KEY, PrimaryId TEXT, ParentId TEXT);\
+                 CREATE TABLE Notification (Id INTEGER PRIMARY KEY, HandlerId INTEGER, Type TEXT, ArrivalTime INTEGER, Payload BLOB);\
+                 INSERT INTO NotificationHandler (RecordId, PrimaryId, ParentId) VALUES (1, 'App.One', '');\
+                 INSERT INTO NotificationHandler (RecordId, PrimaryId, ParentId) VALUES (2, 'Child.Id', 'App.Parent');\
+                 INSERT INTO Notification (Id, HandlerId, Type, ArrivalTime, Payload) VALUES (101, 1, 'toast', {ticks}, CAST('<toast launch=\"ms-screensketch:edit?isTemporary=true&amp;token=xyz\" activationType=\"protocol\"/>' AS BLOB));\
+                 INSERT INTO Notification (Id, HandlerId, Type, ArrivalTime, Payload) VALUES (102, 2, 'toast', {ticks}, CAST('<toast scenario=''reminder'' launch=''action=open''/>' AS BLOB));\
+                 INSERT INTO Notification (Id, HandlerId, Type, ArrivalTime, Payload) VALUES (103, 1, 'tile', {ticks}, CAST('<toast launch=\"ms-screensketch:wrong\" activationType=\"protocol\"/>' AS BLOB));"
+            ),
         );
 
         assert_eq!(
-            read_launch_from_db(db.path(), 101),
+            read_launch_from_db(db.path(), 101, "App.One", unix),
             Some(ToastLaunch {
                 launch: "ms-screensketch:edit?isTemporary=true&token=xyz".into(),
                 activation_type: ActivationType::Protocol,
             })
         );
+        // Sender mismatch or timestamp skew > 5s must be refused.
+        assert_eq!(read_launch_from_db(db.path(), 101, "Other.App", unix), None);
+        assert_eq!(read_launch_from_db(db.path(), 101, "App.One", unix + 60), None);
+        // ParentId takes precedence over child PrimaryId.
         assert_eq!(
-            read_launch_from_db(db.path(), 102),
+            read_launch_from_db(db.path(), 102, "App.Parent", unix),
             Some(ToastLaunch { launch: "action=open".into(), activation_type: ActivationType::Foreground })
         );
         // Non-toast rows and missing ids return None.
-        assert_eq!(read_launch_from_db(db.path(), 103), None);
-        assert_eq!(read_launch_from_db(db.path(), 999), None);
+        assert_eq!(read_launch_from_db(db.path(), 103, "App.One", unix), None);
+        assert_eq!(read_launch_from_db(db.path(), 999, "App.One", unix), None);
+    }
+
+    #[test]
+    fn rejects_unsafe_uris_and_cross_package_protocols_and_limits_start_menu_walk() {
+        for bad in [
+            "file:///C:/Windows/notepad.exe",
+            "cmd:/c calc",
+            "powershell:dir",
+            "pwsh:dir",
+            "shell:AppsFolder\\x",
+            "javascript:alert(1)",
+            "ms-appinstaller:?source=https://example.com/a",
+            "ms-officecmd:foo",
+            "https://example.com/\"quoted\"",
+            "https://example.com/a\nb",
+            r"C:\Windows\notepad.exe",
+        ] {
+            assert!(!is_safe_protocol_uri(bad), "should reject {bad}");
+        }
+        assert!(is_safe_protocol_uri("https://example.com/ok"));
+        assert!(is_safe_protocol_uri("ms-screensketch:edit?isTemporary=true&token=abc"));
+
+        // Different package target must be refused.
+        let a = "Microsoft.Windows.Photos_8wekyb3d8bbwe!App";
+        let b_uri = "ms-settings:display";
+        assert!(super::protocol_target_family(a, b_uri).is_err());
+        assert_eq!(
+            super::protocol_target_family("Microsoft.ScreenSketch_8wekyb3d8bbwe!App", "ms-screensketch:edit"),
+            Ok(Some("Microsoft.ScreenSketch_8wekyb3d8bbwe".into()))
+        );
+
+        // Start-menu walker respects max_links bound.
+        let dir = std::env::temp_dir().join(format!("rf-toast-walk-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for i in 0..5 {
+            std::fs::write(dir.join(format!("a{i}.lnk")), b"x").unwrap();
+        }
+        assert_eq!(super::walk_start_menu_links(vec![dir.clone()], 10, 2).len(), 2);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
