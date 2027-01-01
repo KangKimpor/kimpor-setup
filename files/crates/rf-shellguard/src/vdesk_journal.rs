@@ -324,6 +324,24 @@ pub fn finish_shows(q: QueuedRecovery, budget: Duration, log: &mut dyn FnMut(&st
     stats
 }
 
+/// [`crate::sys::HiddenWindows`] over the real windows.
+#[derive(Default)]
+pub struct RealHidden {
+    queued: Option<QueuedRecovery>,
+}
+
+impl crate::sys::HiddenWindows for RealHidden {
+    fn queue(&mut self, log: &mut dyn FnMut(&str)) {
+        self.queued = Some(queue_shows(log));
+    }
+
+    fn finish(&mut self, log: &mut dyn FnMut(&str)) {
+        if let Some(q) = self.queued.take() {
+            finish_shows(q, RECOVER_BUDGET, log);
+        }
+    }
+}
+
 /// Public recovery entry point (guard, host start, host stop, panic hook).
 /// Bounded (~3.35 s max), idempotent, safe to run twice or concurrently, never panics.
 pub fn recover(log: &mut dyn FnMut(&str)) -> Recovered {
