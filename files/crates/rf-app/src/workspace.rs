@@ -7040,7 +7040,7 @@ impl Workspace {
                     // tab actions button on its left, issue 168: "the tabs should have some more space to the top, so the icons ... align")
                     .h(px(tab_h))
                     .w(px(tab_w))
-                    .when(windows_theme, |d| d.relative().pl(px(10.)).pr(px(4. + end_room)).gap(px(10.)).text_size(px(12.)).font_weight(FontWeight::SEMIBOLD))
+                    .when(windows_theme, |d| d.relative().pl(px(7.5)).pr(px(4. + end_room)).gap(px(12.5)).text_size(px(12.)).font_weight(FontWeight::SEMIBOLD))
                     .when(!windows_theme, |d| d.pl_3().pr(px(4. + end_room)).text_sm())
                     .gap_2()
                     .items_center()
@@ -7337,7 +7337,7 @@ impl Workspace {
             #[cfg(target_os = "windows")]
             {
                 crate::icons::windows_theme_icon_glyph(L::Plus)
-                    .map(|glyph| crate::icons::windows_theme_glyph(glyph, icon::SM))
+                    .map(|glyph| crate::icons::windows_theme_glyph(glyph, px(11.)))
                     .unwrap_or_else(fluent_plus)
             }
             #[cfg(not(target_os = "windows"))]
@@ -7354,7 +7354,7 @@ impl Workspace {
             .flex_shrink_0()
             .ml(px(if windows_theme { control_margin + 6. } else { control_margin }))
             .tooltip(|_, cx| rf_ui::tooltip::label(t!("Yeni sekme  (Ctrl+T) · sağ tık: tüm sekmeler"), cx))
-            .when(windows_theme, |d| d.w(px(32.)).h(px(24.)))
+            .when(windows_theme, |d| d.w(px(32.)).h(px(24.)).pt(px(2.)))
             .when(!windows_theme, |d| d.size(px(TITLEBAR_NEW_TAB_SIZE)))
             // (level with the tabs and the tab actions button in both looks: issue 168)
             .mb(px(if windows_theme { 4. } else { 2. }))
@@ -9054,7 +9054,7 @@ impl Workspace {
                     .active(|s| s.bg(p.pressed))
                     .on_click(cx.listener(move |this, _, window, cx| f(this, window, cx)))
             })
-            .child(windows_nav_icon.unwrap_or_else(|| Icon::new(icon).size(icon::MD).into_any_element()))
+            .child(div().when(explorer_nav && id == "up", |d| d.pb(px(1.5))).child(windows_nav_icon.unwrap_or_else(|| Icon::new(icon).size(icon::MD).into_any_element())))
             .into_any_element()
     }
 
@@ -9609,9 +9609,9 @@ impl Workspace {
                     let d = d.h(px(43.)).pt(px(4.)).justify_center().text_size(px(12.));
                     match id {
                         "cb-new" => d.w(px(88.)).gap_1p5().font_weight(FontWeight::MEDIUM),
-                        "cb-sort" => d.w(px(86.)).gap_1p5(),
-                        "cb-view" => d.w(px(90.)).gap_1p5(),
-                        "cb-more" => d.w(px(48.)),
+                        "cb-sort" => d.w(px(86.)).pr(px(4.)).gap_1p5(),
+                        "cb-view" => d.w(px(90.)).pr(px(2.)).gap_1p5(),
+                        "cb-more" => d.w(px(48.)).pr(px(12.)),
                         _ => d.px_2().gap_1(),
                     }
                 })
@@ -10262,7 +10262,7 @@ impl Workspace {
             // Windows 11 File Explorer drops leading segments (including the drive) behind "..."
             // so nothing stands between the computer icon and "..." once the path overflows.
             let win_sum = |cs: &[(String, Location)]| -> f32 {
-                cs.iter().enumerate().map(|(i, (l, _))| est_text(l, i + 1 == cs.len()) + 34.).sum()
+                cs.iter().enumerate().map(|(i, (l, _))| est_text(l, i + 1 == cs.len()) + 41.).sum()
             };
             while crumbs.len() > 1 && win_sum(&crumbs) + 56. > budget {
                 let (_, removed) = crumbs.remove(0);
@@ -10298,7 +10298,7 @@ impl Workspace {
                 .justify_center()
                 .when(finder_bar, |d| d.w(px(18.)).flex_shrink_0().rounded(seg_radius).cursor_pointer())
                 .when(!finder_bar && !windows_theme, |d| d.px_0p5().rounded(theme::RADIUS_SM))
-                .when(!finder_bar && windows_theme, |d| d.px(px(6.)).rounded(theme::explorer_radius()))
+                .when(!finder_bar && windows_theme, |d| d.px(px(7.)).rounded(theme::explorer_radius()))
                 .hover(move |s| s.bg(if in_pair { part_hover } else { p.hover }).text_color(p.text)).active(move |s| s.bg(part_pressed))
                 .child(Icon::new(L::ChevronRight).size(if windows_theme { px(12.) } else { icon::XS }).text_color(if windows_theme { p.text_secondary } else { p.text_tertiary }))
                 .on_hover({
@@ -10392,7 +10392,7 @@ impl Workspace {
                 .hover(|s| s.bg(p.hover))
                 .child(if windows_theme {
                     if matches!(loc, Location::Path(_) | Location::Search { .. } | Location::Shell { .. }) || loc.is_this_pc() {
-                        Icon::new(L::Monitor).size(px(14.)).text_color(p.text_secondary).into_any_element()
+                        Icon::new(L::Monitor).size(px(16.)).text_color(p.text_secondary).into_any_element()
                     } else {
                         crate::icons::windows_home_icon(icon::SM)
                     }
@@ -10457,7 +10457,7 @@ impl Workspace {
                                 .rounded(theme::RADIUS_SM)
                                 .text_color(p.text_secondary)
                                 .hover(|s| s.bg(p.hover).text_color(p.text))
-                                .child(if windows_theme { Icon::new(L::Ellipsis).size(px(14.)).text_color(p.text).into_any_element() } else { div().child("…").into_any_element() })
+                                .child(if windows_theme { div().pb(px(1.)).child(Icon::new(L::Ellipsis).size(px(14.)).text_color(p.text)).into_any_element() } else { div().child("…").into_any_element() })
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     cx.stop_propagation();
                                     this.navigate(h.clone(), window, cx);
@@ -10491,7 +10491,7 @@ impl Workspace {
                     .h(seg_h)
                     .flex()
                     .items_center()
-                    .px(px(if finder_bar { 7. } else { 6. }))
+                    .px(px(if finder_bar { 7. } else if windows_theme { 10. } else { 6. }))
                     .rounded(seg_radius)
                     .cursor_pointer()
                     .whitespace_nowrap()
@@ -10885,12 +10885,12 @@ impl Workspace {
             // A row of the scrolling sidebar never shrinks: squeezed to its least height, a drive's second line ran into the next row.
             .flex_shrink_0()
             .min_h(px(row_h))
-            .when(windows_theme, |d| d.pl(if rail { px(8.) } else { px(28.) }).pr(if pin_at_edge { px(pin_gap) } else { px(8.) }))
+            .when(windows_theme, |d| d.pl(if rail { px(8.) } else { px(33.) }).pr(if pin_at_edge { px(pin_gap) } else { px(8.) }))
             .when(!windows_theme, |d| d.px(if rail { px(8.) } else { px(10.) }))
             .when(from_rail, |d| d.pl(px(rail_peek_icon_pad(windows_theme, icon_px, crate::settings::text_rem()))))
             .when(!compact && !medium, |d| d.py_1())
             .when(medium, |d| d.py(px(2.)))
-            .gap(if windows_theme { px(8.) } else { px(8.) })
+            .gap(if windows_theme { px(5.) } else { px(8.) })
             .items_center()
             .when(rail, |d| d.justify_center())
             .rounded(if self.sidebar_lens { crate::glass::row_radius(32.) } else if windows_theme { theme::explorer_radius() } else if finder { finder::ROW_RADIUS } else { px(7.) })

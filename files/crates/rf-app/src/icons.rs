@@ -202,80 +202,80 @@ fn explorer_svg_bytes(kind: ExplorerSvg, dark: bool) -> &'static [u8] {
 <circle cx="10" cy="10" r="8" stroke="#333333" stroke-width="1.15"/>
 <path d="M10 6v8M6 10h8" stroke="#0067C0" stroke-width="1.4" stroke-linecap="round"/>
 </svg>"##,
-        (ExplorerSvg::CutDisabled, true) => br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" fill="none" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round">
+        (ExplorerSvg::CutDisabled, true) => br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="2.6 2.6 14.8 14.8" fill="none" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round">
 <circle cx="6.2" cy="14.6" r="2.2" stroke="#2B556B"/>
 <circle cx="13.8" cy="14.6" r="2.2" stroke="#2B556B"/>
 <path d="M7.6 12.9L14.2 3.2M12.4 12.9L5.8 3.2" stroke="#636363"/>
 </svg>"##,
-        (ExplorerSvg::CutDisabled, false) => br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" fill="none" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round">
+        (ExplorerSvg::CutDisabled, false) => br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="2.6 2.6 14.8 14.8" fill="none" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round">
 <circle cx="6.2" cy="14.6" r="2.2" stroke="#8AB4CC"/>
 <circle cx="13.8" cy="14.6" r="2.2" stroke="#8AB4CC"/>
 <path d="M7.6 12.9L14.2 3.2M12.4 12.9L5.8 3.2" stroke="#9A9A9A"/>
 </svg>"##,
-        (ExplorerSvg::CopyDisabled, true) => br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" fill="none" stroke-width="1.25" stroke-linejoin="round">
+        (ExplorerSvg::CopyDisabled, true) => br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="2.6 2.6 14.8 14.8" fill="none" stroke-width="1.25" stroke-linejoin="round">
 <rect x="4" y="3.2" width="9" height="11" rx="1.4" stroke="#636363"/>
 <rect x="7" y="5.8" width="9" height="11" rx="1.4" stroke="#2B556B"/>
 </svg>"##,
-        (ExplorerSvg::CopyDisabled, false) => br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" fill="none" stroke-width="1.25" stroke-linejoin="round">
+        (ExplorerSvg::CopyDisabled, false) => br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="2.6 2.6 14.8 14.8" fill="none" stroke-width="1.25" stroke-linejoin="round">
 <rect x="4" y="3.2" width="9" height="11" rx="1.4" stroke="#9A9A9A"/>
 <rect x="7" y="5.8" width="9" height="11" rx="1.4" stroke="#8AB4CC"/>
 </svg>"##,
-        (ExplorerSvg::PasteDisabled, true) => br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" fill="none" stroke-width="1.25" stroke-linejoin="round">
+        (ExplorerSvg::PasteDisabled, true) => br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="2.4 2.2 15.2 15.2" fill="none" stroke-width="1.25" stroke-linejoin="round">
 <path d="M7 4.2H5.2A1.2 1.2 0 0 0 4 5.4v10.2c0 .7.5 1.2 1.2 1.2H12.8c.7 0 1.2-.5 1.2-1.2V5.4c0-.7-.5-1.2-1.2-1.2H11" stroke="#636363"/>
 <rect x="7" y="2.8" width="4" height="2.4" rx="0.8" stroke="#636363"/>
 <rect x="9" y="8" width="7" height="8.8" rx="1.2" fill="#191919" stroke="#2B556B"/>
 </svg>"##,
-        (ExplorerSvg::PasteDisabled, false) => br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" fill="none" stroke-width="1.25" stroke-linejoin="round">
+        (ExplorerSvg::PasteDisabled, false) => br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="2.4 2.2 15.2 15.2" fill="none" stroke-width="1.25" stroke-linejoin="round">
 <path d="M7 4.2H5.2A1.2 1.2 0 0 0 4 5.4v10.2c0 .7.5 1.2 1.2 1.2H12.8c.7 0 1.2-.5 1.2-1.2V5.4c0-.7-.5-1.2-1.2-1.2H11" stroke="#9A9A9A"/>
 <rect x="7" y="2.8" width="4" height="2.4" rx="0.8" stroke="#9A9A9A"/>
 <rect x="9" y="8" width="7" height="8.8" rx="1.2" fill="#FFFFFF" stroke="#8AB4CC"/>
 </svg>"##,
-        (ExplorerSvg::RenameDisabled, true) => br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" fill="none" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round">
+        (ExplorerSvg::RenameDisabled, true) => br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="1.6 2.3 15.4 15.4" fill="none" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round">
 <rect x="2.2" y="5" width="10.2" height="10" rx="1.2" stroke="#636363"/>
 <path d="M5.2 12.6L7.3 7.4l2.1 5.2M5.9 11h2.8" stroke="#636363"/>
 <path d="M14.8 3.2v13.6M13.2 3.2h3.2M13.2 16.8h3.2" stroke="#2B556B"/>
 </svg>"##,
-        (ExplorerSvg::RenameDisabled, false) => br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" fill="none" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round">
+        (ExplorerSvg::RenameDisabled, false) => br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="1.6 2.3 15.4 15.4" fill="none" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round">
 <rect x="2.2" y="5" width="10.2" height="10" rx="1.2" stroke="#9A9A9A"/>
 <path d="M5.2 12.6L7.3 7.4l2.1 5.2M5.9 11h2.8" stroke="#9A9A9A"/>
 <path d="M14.8 3.2v13.6M13.2 3.2h3.2M13.2 16.8h3.2" stroke="#8AB4CC"/>
 </svg>"##,
-        (ExplorerSvg::ShareDisabled, true) => br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" fill="none" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round">
+        (ExplorerSvg::ShareDisabled, true) => br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="2.5 2.0 15.4 15.4" fill="none" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round">
 <path d="M15.8 11.2v4a1.4 1.4 0 0 1-1.4 1.4H4.6a1.4 1.4 0 0 1-1.4-1.4V6.6a1.4 1.4 0 0 1 1.4-1.4h4.2" stroke="#636363"/>
 <path d="M8.5 11.5C9 7.8 11.8 5.2 16.8 5.2M14 2.8L17.2 5.2 14 7.8" stroke="#2B556B"/>
 </svg>"##,
-        (ExplorerSvg::ShareDisabled, false) => br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" fill="none" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round">
+        (ExplorerSvg::ShareDisabled, false) => br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="2.5 2.0 15.4 15.4" fill="none" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round">
 <path d="M15.8 11.2v4a1.4 1.4 0 0 1-1.4 1.4H4.6a1.4 1.4 0 0 1-1.4-1.4V6.6a1.4 1.4 0 0 1 1.4-1.4h4.2" stroke="#9A9A9A"/>
 <path d="M8.5 11.5C9 7.8 11.8 5.2 16.8 5.2M14 2.8L17.2 5.2 14 7.8" stroke="#8AB4CC"/>
 </svg>"##,
-        (ExplorerSvg::DeleteDisabled, true) => br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" fill="none" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round">
+        (ExplorerSvg::DeleteDisabled, true) => br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="2.5 2.9 15.0 15.0" fill="none" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round">
 <path d="M3.8 5.2h12.4M7.8 5.2V3.6h4.4v1.6M5.4 5.2l.8 11a1.2 1.2 0 0 0 1.2 1.1h5.2a1.2 1.2 0 0 0 1.2-1.1l.8-11" stroke="#636363"/>
 <path d="M8.4 8.2v6M11.6 8.2v6" stroke="#2B556B"/>
 </svg>"##,
-        (ExplorerSvg::DeleteDisabled, false) => br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" fill="none" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round">
+        (ExplorerSvg::DeleteDisabled, false) => br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="2.5 2.9 15.0 15.0" fill="none" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round">
 <path d="M3.8 5.2h12.4M7.8 5.2V3.6h4.4v1.6M5.4 5.2l.8 11a1.2 1.2 0 0 0 1.2 1.1h5.2a1.2 1.2 0 0 0 1.2-1.1l.8-11" stroke="#9A9A9A"/>
 <path d="M8.4 8.2v6M11.6 8.2v6" stroke="#8AB4CC"/>
 </svg>"##,
-        (ExplorerSvg::Sort, true) => br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" fill="none" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">
+        (ExplorerSvg::Sort, true) => br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="2.5 2.5 15.0 15.0" fill="none" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">
 <path d="M6.2 15.8V4.2M6.2 4.2L3.2 7.2M6.2 4.2L9.2 7.2" stroke="#FFFFFF"/>
 <path d="M13.8 4.2v11.6M13.8 15.8l-3-3M13.8 15.8l3-3" stroke="#4CC2FF"/>
 </svg>"##,
-        (ExplorerSvg::Sort, false) => br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" fill="none" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">
+        (ExplorerSvg::Sort, false) => br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="2.5 2.5 15.0 15.0" fill="none" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">
 <path d="M6.2 15.8V4.2M6.2 4.2L3.2 7.2M6.2 4.2L9.2 7.2" stroke="#1A1A1A"/>
 <path d="M13.8 4.2v11.6M13.8 15.8l-3-3M13.8 15.8l3-3" stroke="#0067C0"/>
 </svg>"##,
-        (ExplorerSvg::View, true) => br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" fill="none" stroke-width="1.3" stroke-linecap="round">
+        (ExplorerSvg::View, true) => br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="2.35 2.35 15.3 15.3" fill="none" stroke-width="1.3" stroke-linecap="round">
 <path d="M3 5h14M3 8.3h14M3 11.7h14M3 15h14" stroke="#F0F0F0"/>
 </svg>"##,
-        (ExplorerSvg::View, false) => br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" fill="none" stroke-width="1.3" stroke-linecap="round">
+        (ExplorerSvg::View, false) => br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="2.35 2.35 15.3 15.3" fill="none" stroke-width="1.3" stroke-linecap="round">
 <path d="M3 5h14M3 8.3h14M3 11.7h14M3 15h14" stroke="#1A1A1A"/>
 </svg>"##,
-        (ExplorerSvg::Details, true) => br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" fill="none">
+        (ExplorerSvg::Details, true) => br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="1.15 1.15 17.7 17.7" fill="none">
 <rect x="1.8" y="3.5" width="16.4" height="13" rx="1.8" stroke="#FFFFFF" stroke-width="1.25"/>
 <rect x="11.2" y="4.2" width="6.3" height="11.6" rx="0.9" fill="#4CC2FF"/>
 <path d="M12.6 8h3.4M12.6 10.5h3.4M12.6 13h2.2" stroke="#191919" stroke-width="1.15" stroke-linecap="round"/>
 </svg>"##,
-        (ExplorerSvg::Details, false) => br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" fill="none">
+        (ExplorerSvg::Details, false) => br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="1.15 1.15 17.7 17.7" fill="none">
 <rect x="1.8" y="3.5" width="16.4" height="13" rx="1.8" stroke="#1A1A1A" stroke-width="1.25"/>
 <rect x="11.2" y="4.2" width="6.3" height="11.6" rx="0.9" fill="#0067C0"/>
 <path d="M12.6 8h3.4M12.6 10.5h3.4M12.6 13h2.2" stroke="#FFFFFF" stroke-width="1.15" stroke-linecap="round"/>
