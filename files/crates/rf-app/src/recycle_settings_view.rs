@@ -164,7 +164,7 @@ fn radio(p: &Palette, on: bool) -> Div {
         .rounded_full()
         .border_1()
         .border_color(if on { p.accent } else { p.text_secondary })
-        .when(on, |d| d.child(div().size(px(8.)).rounded_full().bg(p.accent)))
+        .when(on, |d| d.bg(p.accent).child(div().size(px(6.)).rounded_full().bg(p.accent_text)))
 }
 
 impl Render for BinSettingsDialog {

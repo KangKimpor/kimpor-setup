@@ -918,9 +918,9 @@ impl Render for DialogView {
                             .gap_3()
                             .child(div().text_lg().font_weight(FontWeight::SEMIBOLD).child(self.title.clone()))
                             .children(self.message.clone().map(|m| div().text_sm().text_color(p.text_secondary).child(m)))
-                            .children(self.input.as_ref().map(|i| text_box(i, self.masked, None, if self.error.is_some() { p.danger } else { p.accent }, &p)))
+                            .children(self.input.as_ref().map(|i| text_box(i, self.masked, None, if self.error.is_some() { p.danger } else { p.ring() }, &p)))
                             .children(self.textarea.as_ref().map(|t| {
-                                let border = if self.error.is_some() { p.danger } else { p.accent };
+                                let border = if self.error.is_some() { p.danger } else { p.ring() };
                                 crate::text_menu::textarea(t, &p, Some(border))
                             }))
                             .children(self.body.as_ref().map(|b| b.view.clone()))

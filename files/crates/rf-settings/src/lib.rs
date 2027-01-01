@@ -3960,6 +3960,16 @@ impl Settings {
         }
     }
 
+    /// Which Dock is to run, if any.
+    pub fn wanted_dock(&self) -> Option<DockLook> {
+        self.kimpor_dock_enabled.then_some(self.kimpor_dock_look)
+    }
+
+    /// `dock_enabled`, the switch of the taskbar in `rf-app/src/dock`, follows the one switch and the look that the user sees.
+    pub fn follow_dock_look(&mut self) {
+        self.dock_enabled = self.wanted_dock() == Some(DockLook::Windows11);
+    }
+
     /// The falling snow as set, every value cut to its range.
     pub fn snow(&self) -> SnowConfig {
         SnowConfig {
@@ -4345,4 +4355,17 @@ fn the_dock_looks_like_macos_until_another_look_is_chosen() {
     let saved = toml::to_string(&chosen).unwrap();
     assert!(saved.contains("kimpor_dock_look = \"windows_11\""));
     assert_eq!(Settings::parse_lenient(&saved).unwrap().kimpor_dock_look, DockLook::Windows11);
+}
+
+#[cfg(test)]
+#[test]
+fn the_taskbar_runs_only_for_the_dock_that_looks_like_it() {
+    for (on, look, runs) in [(false, DockLook::MacOs, false), (false, DockLook::Windows11, false), (true, DockLook::MacOs, false), (true, DockLook::Windows11, true)] {
+        // (whatever an older file says about it)
+        for before in [false, true] {
+            let mut s = Settings { kimpor_dock_enabled: on, kimpor_dock_look: look, dock_enabled: before, ..Default::default() };
+            s.follow_dock_look();
+            assert_eq!(s.dock_enabled, runs, "{on} {look:?} {before}");
+        }
+    }
 }

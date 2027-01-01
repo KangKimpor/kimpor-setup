@@ -669,7 +669,7 @@ pub(crate) fn found_mark<E: Styled + ParentElement>(title: &str, p: &Palette, ro
             Animation::new(std::time::Duration::from_millis(FIND_PULSE_MS * FIND_PULSES as u64)),
             move |el, t| {
                 let o = pulse_opacity(t);
-                el.bg(accent.opacity(o)).border_1().border_color(accent.opacity((o * 2.5).min(1.0)))
+                el.bg(accent.opacity(o))
             },
         )
         .into_any_element()
@@ -3108,87 +3108,6 @@ fn quick_search_cards(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement
     cards
 }
 
-/// The shell switch off: Explorer is the shell again from the next sign-in.
-#[allow(dead_code)]
-fn shell_off(guard: &std::path::Path) {
-    if let Err(e) = rf_win::shell_switch::set(guard, false) {
-        log::warn!("shell switch off: {e}");
-    }
-    // the user's own bare-desktop colour back in the registry (see rf-win's `desktop_colour`)
-    if let Some(dir) = crate::settings::app_dir() {
-        std::thread::spawn(move || rf_win::desktop_colour::give_back(&dir));
-    }
-}
-
-/// Warning appended to the shell-mode confirmation when `ShellAppRuntime.exe` is missing (Windows 10).
-fn shell_prompt_body(has_runtime: bool) -> String {
-    let mut body = t!("Bir sonraki oturum açışında Explorer başlamaz; masaüstü, görev çubuğu ve Başlat rustyfiles'tan gelir. Deneysel: bazı Windows parçaları (bildirimler, bazı uygulamaların açılışı) eksik kalabilir. Geri dönmek için bu anahtarı kapatıp oturumu yeniden açın; oturum açarken Shift basılı tutmak da o seferlik Explorer'ı açar.").to_string();
-    // (said on its own: people expected Explorer to close at once and did not know a sign-out is what makes the switch)
-    body.push_str("\n\n");
-    body.push_str(t!("Şimdi bir şey değişmez: Explorer siz oturumu kapatana kadar çalışmaya devam eder. Geçmek için oturumu kapatıp yeniden açın ya da bilgisayarı yeniden başlatın."));
-    if !has_runtime {
-        body.push_str("\n\n");
-        body.push_str(t!("Uyarı: Bu Windows sürümünde ShellAppRuntime.exe yok (ör. Windows 10). Explorer olmadan Windows Ayarları, Store / UWP uygulamaları ve bazı Aç / Kaydet pencereleri çalışmaz ya da donabilir; \"Explorer'ın yerine, Dock'la\" modunu kullanmanız önerilir."));
-    }
-    body
-}
-
-/// The shell switch on, asked once more first (it changes what Windows starts at the next sign-in); `then` runs after a "yes".
-#[allow(dead_code)]
-fn ask_shell_on(guard: std::path::PathBuf, window: &mut Window, cx: &mut App, then: impl FnOnce(&mut App) + 'static) {
-    #[cfg(windows)]
-    let handle = window.window_handle();
-    let rx = crate::prompt::pick_rich(
-        t!("rustyfiles Windows kabuğu olsun mu?"),
-        shell_prompt_body(rf_win::shell_switch::has_shell_app_runtime()),
-        None,
-        vec![(t!("Evet, aç").into(), crate::prompt::Kind::Primary), (t!("İptal").into(), crate::prompt::Kind::Normal)],
-        window,
-        cx,
-    );
-    cx.spawn(async move |cx| {
-        if rx.await == Ok(0) {
-            let set = rf_win::shell_switch::set(&guard, true);
-            if let Err(e) = &set {
-                log::warn!("shell switch on: {e}");
-            }
-            cx.update(|cx| {
-                // the Dock is the shell then: its switch goes on with this one (issue 1085)
-                crate::dock_page::switch_on_for_shell(cx);
-                then(cx);
-                cx.refresh_windows()
-            });
-            // The switch only takes effect at the next sign-in and Explorer keeps running until then: the sign-out is offered here
-            // instead of being left for people to guess (they waited for Explorer to close).
-            #[cfg(windows)]
-            if set.is_ok() && rf_win::shell_switch::explorer_is_shell() {
-                let ask = cx.update_window(handle, |_, window, cx| {
-                    crate::prompt::pick_rich(
-                        t!("Oturumu şimdi kapatalım mı?"),
-                        t!("rustyfiles, oturumu kapatıp yeniden açtığınızda Windows kabuğu olur. Önce açık işlerinizi kaydedin.").to_string(),
-                        None,
-                        vec![(t!("Oturumu kapat").into(), crate::prompt::Kind::Primary), (t!("Sonra").into(), crate::prompt::Kind::Normal)],
-                        window,
-                        cx,
-                    )
-                });
-                if let Ok(rx) = ask
-                    && rx.await == Ok(0)
-                {
-                    cx.background_executor()
-                        .spawn(async {
-                            if let Err(e) = rf_win::dock::power::perform(rf_win::dock::power::Action::SignOut) {
-                                log::warn!("shell switch: sign out: {e:#}");
-                            }
-                        })
-                        .detach();
-                }
-            }
-        }
-    })
-    .detach();
-}
-
 /// Where a folder opened from outside goes (`launch_in_new_window`), first on Tabs and windows › Opening folders and windows (design
 /// 1.5.1). It was a switch in the Tabs part ("Open folders from other programs in a new window") that people asking on Discord and
 /// GitHub could not find, then a card at the top of General.
@@ -3220,193 +3139,6 @@ fn reuse_window_card(p: &Palette, s: &Settings) -> AnyElement {
         Some(t!("Başlat menüsünden, bir kısayoldan ya da rustyfiles.exe ile klasör vermeden yeniden açınca, açık pencere (küçültülmüşse geri yüklenerek) öne gelir ve yeni sekme eklenmez. Yeni pencere Ctrl+N ile ya da menüden açılır.")),
         sw("reuse-window", p, s.reuse_window_on_launch, |s, v| s.reuse_window_on_launch = v),
     )
-}
-
-/// The name of a mode of [`run_mode_card`].
-#[allow(dead_code)]
-fn run_mode_name(m: crate::run_mode::Mode) -> &'static str {
-    use crate::run_mode::Mode;
-    match m {
-        Mode::Beside => t!("Explorer'ın yanında"),
-        Mode::Instead => t!("Explorer'ın yerine"),
-        Mode::WithDock => t!("Explorer'ın yerine, Dock'la"),
-        Mode::Shell => t!("Windows kabuğu (deneysel)"),
-    }
-}
-
-/// "How rustyfiles runs" (`run_mode`): the four set-ups people use as one choice at the top of General. Picking one sets the
-/// switches below together; they stay for fine control, and the card says "Custom" when they make no mode.
-#[allow(dead_code)]
-fn run_mode_card(p: &Palette, s: &Settings) -> AnyElement {
-    use crate::run_mode::Mode;
-    let (now, facts, guard) = run_mode_now(s);
-    let desc = match now {
-        Some(Mode::Beside) => t!("rustyfiles bir uygulama gibi açılır; klasörler, Win+E ve Windows'un görev çubuğu Explorer'da kalır."),
-        Some(Mode::Instead) => t!("Klasörler ve Win+E rustyfiles'ta açılır; Windows'un görev çubuğu ve masaüstü kalır. rustyfiles Windows'la başlar ve arka planda bekler."),
-        Some(Mode::WithDock) => t!("Klasörler ve Win+E rustyfiles'ta açılır; Windows'un görev çubuğu yerine rustyfiles'ın Dock'u, Başlat'ı ve masaüstü gelir. Explorer arkada çalışmaya devam eder."),
-        Some(Mode::Shell) => t!("Oturum açınca Explorer hiç başlamaz; masaüstü, Dock, Başlat ve klasörler rustyfiles'tan gelir."),
-        None => t!("Anahtarlarınız (Başlangıç ve Dock ve kabuk sayfalarında) bu modlardan birine uymuyor. Bir mod seçmek onları birlikte değiştirir."),
-    };
-    // one box per mode, side by side (wrapping on a narrow window); "Custom" is a box of its own, shown only while the switches make
-    // no mode: it says where the window stands and is not something to pick
-    let pp = *p;
-    let tile = move |id: &'static str, icon: L, name: &'static str, line: &'static str, selected: bool| {
-        div()
-            .id(id)
-            .px_3()
-            .py_2p5()
-            .rounded(SETTINGS_ROW_RADIUS)
-            .bg(if selected { pp.finder_control_strong() } else { pp.finder_track() })
-            .child(
-                v_flex()
-                    .gap_1()
-                    .child(
-                        h_flex()
-                            .gap_2()
-                            .items_start()
-                            .child(Icon::new(icon).size(px(15.)).align_first_line().text_color(if selected { pp.text } else { pp.text_secondary }))
-                            .child(div().flex_1().min_w_0().text_sm().when(selected, |d| d.font_weight(FontWeight::SEMIBOLD)).child(name)),
-                    )
-                    .child(div().text_xs().text_color(pp.text_secondary).child(line)),
-            )
-    };
-    let mut tiles: Vec<AnyElement> = Vec::new();
-    for m in Mode::ALL.into_iter().filter(|m| *m != Mode::Shell || guard.is_some()) {
-        let (id, icon, line) = match m {
-            Mode::Beside => ("run-mode-beside", L::AppWindow, t!("Yalnızca uygulama")),
-            Mode::Instead => ("run-mode-instead", L::FolderOpen, t!("Klasörler ve Win+E rustyfiles'ta")),
-            Mode::WithDock => ("run-mode-dock", L::PanelBottom, t!("Ayrıca Dock, Başlat ve masaüstü")),
-            Mode::Shell => ("run-mode-shell", L::Monitor, t!("Explorer hiç başlamaz")),
-        };
-        let selected = now == Some(m);
-        let guard = guard.clone();
-        tiles.push(
-            tile(id, icon, run_mode_name(m), line, selected)
-                .when(!selected, |d| d.cursor_pointer().hover(move |st| st.bg(pp.finder_control())))
-                .on_click(move |_, window, cx| {
-                    if !selected {
-                        choose_run_mode(m, facts, guard.clone(), window, cx);
-                    }
-                })
-                .into_any_element(),
-        );
-    }
-    if now.is_none() {
-        tiles.push(tile("run-mode-custom", L::SlidersHorizontal, t!("Özel"), t!("Anahtarlar bir moda uymuyor"), true).into_any_element());
-    }
-    shell(p)
-        .child(card_body(p, L::AppWindow, t!("rustyfiles nasıl çalışsın").into(), Some(desc.into()), None))
-        // (equal columns, so the boxes line up: two of them a row for the four modes, three when "Custom" is a fifth)
-        .child(div().grid().grid_cols(if tiles.len() > 4 { 3 } else { 2 }).gap_2().px_4().pb_4().children(tiles))
-        .into_any_element()
-}
-
-/// The mode the switches make now (`None`: none of them, "Custom"), the facts it was read from and the shell switch's guard (`None`:
-/// no guard beside the exe, or the Store's copy, which has no shell mode).
-#[allow(dead_code)]
-fn run_mode_now(s: &Settings) -> (Option<crate::run_mode::Mode>, crate::run_mode::Facts, Option<std::path::PathBuf>) {
-    let guard = std::env::current_exe().ok().and_then(|e| rf_win::shell_switch::guard_next_to(&e)).filter(|_| !rf_win::package::is_packaged());
-    let facts = crate::run_mode::facts(
-        s,
-        crate::DEFAULT_FM.load(std::sync::atomic::Ordering::Relaxed),
-        rf_win::dialogs::starts_with_windows(),
-        guard.as_ref().map(|g| rf_win::shell_switch::is_on(g)),
-    );
-    (crate::run_mode::mode_of(&facts), facts, guard)
-}
-
-/// How rustyfiles runs, in the words of [`run_mode_card`]'s boxes ("Custom" when the switches make no mode): the Overview's tile.
-/// `None` until the Windows half of it was read once. That half (the start-at-sign-in key and the shell switch in the registry, the
-/// guard beside the exe on the disk) is read off the interface thread here, unlike the run mode's own page: the Overview is the page
-/// Settings opens on and is drawn at every change. A draw reads it again when the last read is over two seconds old, so a change made
-/// elsewhere (the Startup page's switch) shows soon after.
-#[allow(dead_code)]
-pub(crate) fn run_mode_words_now(s: &Settings, cx: &mut App) -> Option<&'static str> {
-    struct Read {
-        at: std::time::Instant,
-        starts_with_windows: bool,
-        shell: Option<bool>,
-    }
-    thread_local! {
-        static READ: std::cell::RefCell<Option<Read>> = const { std::cell::RefCell::new(None) };
-        static READING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    }
-    let stale = READ.with(|r| r.borrow().as_ref().is_none_or(|r| r.at.elapsed() > std::time::Duration::from_secs(2)));
-    if stale && !READING.with(|r| r.replace(true)) {
-        cx.spawn(async move |cx| {
-            let (starts_with_windows, shell) = cx
-                .background_executor()
-                .spawn(async {
-                    let guard = std::env::current_exe().ok().and_then(|e| rf_win::shell_switch::guard_next_to(&e)).filter(|_| !rf_win::package::is_packaged());
-                    (rf_win::dialogs::starts_with_windows(), guard.as_ref().map(|g| rf_win::shell_switch::is_on(g)))
-                })
-                .await;
-            READING.with(|r| r.set(false));
-            let changed = READ.with(|r| {
-                let mut r = r.borrow_mut();
-                let changed = r.as_ref().is_none_or(|r| (r.starts_with_windows, r.shell) != (starts_with_windows, shell));
-                *r = Some(Read { at: std::time::Instant::now(), starts_with_windows, shell });
-                changed
-            });
-            if changed {
-                let _ = cx.update(|cx| cx.refresh_windows());
-            }
-        })
-        .detach();
-    }
-    let (starts_with_windows, shell) = READ.with(|r| r.borrow().as_ref().map(|r| (r.starts_with_windows, r.shell)))?;
-    let facts = crate::run_mode::facts(s, crate::DEFAULT_FM.load(std::sync::atomic::Ordering::Relaxed), starts_with_windows, shell);
-    Some(crate::run_mode::mode_of(&facts).map_or_else(|| t!("Özel"), run_mode_name))
-}
-
-/// Sets what a mode of [`run_mode_card`] changes: the plain settings at once, what lives in Windows' registry off this thread, the
-/// shell switch through its own question.
-#[allow(dead_code)]
-fn choose_run_mode(to: crate::run_mode::Mode, now: crate::run_mode::Facts, guard: Option<std::path::PathBuf>, window: &mut Window, cx: &mut App) {
-    let running_as_shell = rf_win::shellhost::mode::detect() == rf_win::shellhost::ShellMode::Shell;
-    let plan = crate::run_mode::plan(to, &now, running_as_shell);
-    let apply = move |cx: &mut App| {
-        settings::update(cx, |s| crate::run_mode::apply_settings(s, &plan));
-        let (fm, start) = (plan.default_fm, plan.start_with_windows);
-        // (the default file manager on the one worker of its writes, so the keep-or-undo's Undo runs after it)
-        if let Some(on) = fm {
-            let done = crate::settings_risky::default_fm(if on { crate::settings_risky::Fm::On } else { crate::settings_risky::Fm::Off });
-            crate::settings_risky::refresh_after(done, cx);
-        }
-        if let (true, Ok(exe)) = (start.is_some(), std::env::current_exe().map(|e| rf_win::package::launch_path(&e))) {
-            std::thread::spawn(move || {
-                if let Some(on) = start
-                    && let Err(e) = rf_win::dialogs::set_start_with_windows(&exe, on)
-                {
-                    log::warn!("run mode, start with Windows: {e}");
-                }
-            });
-        }
-        cx.refresh_windows();
-    };
-    match (plan.shell, guard) {
-        (Some(true), Some(g)) => ask_shell_on(g, window, cx, apply),
-        (Some(false), Some(g)) => {
-            shell_off(&g);
-            apply(cx);
-        }
-        _ => apply(cx),
-    }
-    // (a mode that turns the default file manager on asks to keep it, as its switch does, design 4.9; the undo takes back only that,
-    // the rest of the mode stays. Not when the mode makes rustyfiles the shell: that has its own question and sign-out offer, which
-    // design 4.9 keeps instead, and rf-shellguard brings Explorer back if the shell fails. Nor while this sign-in has rustyfiles as
-    // the shell, `dock_kept_for_now`: the notice below says so, and a second dialog would take its place)
-    if plan.default_fm == Some(true) && plan.shell != Some(true) && !plan.dock_kept_for_now {
-        crate::settings_risky::ask_default_fm(false, window, cx);
-    }
-    if plan.dock_kept_for_now {
-        crate::prompt::notice(
-            t!("rustyfiles nasıl çalışsın"),
-            t!("Bir sonraki oturum açışında Explorer geri gelir. O zamana kadar Dock açık kalır, çünkü şu an Explorer çalışmıyor ve Dock olmadan görev çubuğu olmazdı; sonra Dock ve kabuk sayfasından kapatabilirsiniz.").to_string(),
-            window,
-            cx,
-        );
-    }
 }
 
 fn general(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
@@ -4905,7 +4637,7 @@ pub(crate) fn slider_for(spec: SliderSpec, p: &Palette, value: u8, focus: FocusH
         .border_1()
         .border_color(transparent_black())
         .track_focus(&focus)
-        .focus(|s| s.border_color(p.accent))
+        .focus(|s| s.border_color(p.ring()))
         // (the probe records where the slider is; the mouse events do not carry the element's box)
         .child(canvas(move |b, _, _| b_probe.set(b), |_, _, _, _| {}).absolute().top_0().left_0().size_full());
     let root = if let Some(group) = group {
@@ -11697,14 +11429,6 @@ mod placement_tests {
         assert_eq!(on("look", "Her zaman üstte"), None, "a window setting stays on DirectLook › Pencere");
         assert_eq!(on("look", "Videoları döngüde oynat").as_deref(), Some("LookContent"));
         assert_eq!(on("look", "Önizlenecek uzantılar").as_deref(), Some("LookContent"));
-    }
-
-    #[test]
-    fn shell_prompt_warns_when_shell_app_runtime_is_missing() {
-        let with_rt = super::shell_prompt_body(true);
-        let without_rt = super::shell_prompt_body(false);
-        assert!(!with_rt.contains("ShellAppRuntime.exe"));
-        assert!(without_rt.contains("ShellAppRuntime.exe"));
     }
 }
 

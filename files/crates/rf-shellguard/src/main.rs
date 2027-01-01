@@ -1,4 +1,4 @@
-//! rustyfiles-shellguard.exe. See the library's docs and `cli.rs` for the command line.
+//! kimpors-shellguard.exe. See the library's docs and `cli.rs` for the command line.
 //!
 //! Built for the Windows subsystem: when Winlogon starts it as the shell there must be no console
 //! window. Text output (`--dry-run`, `--check`, errors) goes through `win::console`.
@@ -50,7 +50,7 @@ fn main() -> ExitCode {
     let args = match cli::parse(std::env::args_os().skip(1)) {
         Ok(a) => a,
         Err(e) => {
-            let _ = writeln!(console::out(), "rustyfiles-shellguard: {e}");
+            let _ = writeln!(console::out(), "kimpors-shellguard: {e}");
             return ExitCode::from(2);
         }
     };
@@ -58,8 +58,18 @@ fn main() -> ExitCode {
     if args.mode == Mode::Check {
         let dir = paths::state_dir(args.state_dir.as_deref(), &|k| std::env::var_os(k));
         let state = ShellStateFile::peek(&statefile::path_in(&dir));
-        let _ = writeln!(console::out(), "rustyfiles-shellguard {} ok (state file: {:?})", env!("CARGO_PKG_VERSION"), state.status);
-        return ExitCode::SUCCESS;
+        let host = paths::host_exe(args.host.as_deref(), &state, std::env::current_exe().ok().as_deref());
+        let usable = if state.writable && !state.is_corrupt() { rf_shellguard::win::procs::check(&dir, &host) } else { Err(format!("the state file cannot be used: {:?}", state.status)) };
+        return match usable {
+            Ok(()) => {
+                let _ = writeln!(console::out(), "kimpors-shellguard {} ok", env!("CARGO_PKG_VERSION"));
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                let _ = writeln!(console::out(), "{e}");
+                ExitCode::from(3)
+            }
+        };
     }
 
     if args.dry_run {
@@ -120,7 +130,7 @@ fn run_shell(args: &cli::Args, dir: &std::path::Path, log: &mut dyn FnMut(&str))
     let registry: &mut dyn Registry = if test { &mut mem_registry } else { &mut real_registry };
 
     let mut procs = RealProcesses::new(args.test_explorer.clone());
-    let mut real_hotkey = RealHotkey::new(if test { "Local\\rustyfiles-test-shellguard-escape" } else { "Local\\rustyfiles-shellguard-escape" });
+    let mut real_hotkey = RealHotkey::new(if test { "Local\\kimpors-test-shellguard-escape" } else { "Local\\kimpors-shellguard-escape" });
     let mut no_hotkey = NoHotkey;
     let hotkey: &mut dyn Hotkey = if !test || args.test_hotkey { &mut real_hotkey } else { &mut no_hotkey };
     let mut session = RealSession::new(if test { Names::test() } else { Names::real() });
@@ -139,7 +149,7 @@ fn run_shell(args: &cli::Args, dir: &std::path::Path, log: &mut dyn FnMut(&str))
         None => paths::host_exe(args.host.as_deref(), &state, std::env::current_exe().ok().as_deref()),
     };
     let host_args = if test { Vec::new() } else { vec!["--shell".to_string(), "--mode".to_string(), "shell".to_string()] };
-    let cfg = RunConfig { launch: HostLaunch { exe, args: host_args, ready_event: format!("Local\\rustyfiles-shell-ready-{}", std::process::id()) }, panic: args.panic };
+    let cfg = RunConfig { launch: HostLaunch { exe, args: host_args, ready_event: format!("Local\\kimpors-shell-ready-{}", std::process::id()) }, panic: args.panic, hidden_windows_in: Some(dir.to_path_buf()) };
     use rf_shellguard::sys::Session;
     // Windows' host for Store apps, which Explorer would start: before the host, or Settings and the Store stay on their splash
     // screens (issue 771). Not for a test run, the panic drill, or a duplicate guard that will exit immediately (issue 4861).

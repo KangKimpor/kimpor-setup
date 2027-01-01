@@ -156,7 +156,7 @@ fn before_uninstall() {
     }
     // "rustyfiles as the Windows shell": the next sign-in starts Explorer again, and so does this session when we were its shell
     // (issue 1086: the value stayed and named a file the uninstall had deleted)
-    if rf_win::shell_switch::undo_for_uninstall() {
+    if crate::settings::app_dir().is_some_and(|dir| rf_win::shell_switch::undo_for_uninstall(&dir)) {
         log::info!("uninstall: the Windows shell was given back to Explorer");
     }
     let none = Path::new("");

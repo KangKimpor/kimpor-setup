@@ -17,6 +17,16 @@
 #![deny(clippy::unwrap_used)]
 #![cfg_attr(test, allow(clippy::unwrap_used))]
 
+/// The guard's file name. It is unpacked by Files into a folder of its own, so the name alone says that a Shell value is ours.
+pub const GUARD_FILE: &str = "kimpors-shellguard.exe";
+
+/// Whether a `Shell` value (as read) starts our guard, whichever version of it: its program, quoted or not, has the guard's name.
+pub fn is_ours(value: &str) -> bool {
+    let v = value.trim();
+    let program = v.strip_prefix('"').map_or(v, |rest| rest.split('"').next().unwrap_or(""));
+    std::path::Path::new(program).file_name().is_some_and(|n| n.eq_ignore_ascii_case(GUARD_FILE))
+}
+
 pub mod beside;
 pub mod cli;
 pub mod dryrun;
@@ -32,6 +42,7 @@ pub mod tbctl;
 pub mod tbfakes;
 pub mod tbmodel;
 pub mod tbwork;
+pub mod vdesk_journal;
 pub mod win;
 pub mod winro;
 

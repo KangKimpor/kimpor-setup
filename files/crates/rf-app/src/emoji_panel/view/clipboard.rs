@@ -179,13 +179,13 @@ impl Panel {
                 .child(div().text_color(p.text_secondary).child(hint))
                 .when_some(c.action(), |d, action| d.child(div().id("clip-settings").mt(space::BADGE_X).h(px(32.)).px(space::MD)
                     .rounded(radius::MEDIUM).flex().items_center().cursor_pointer().bg(p.selection)
-                    .when(focused(Stop::Action), |d| d.border_2().border_color(p.accent))
+                    .when(focused(Stop::Action), |d| d.border_2().border_color(p.ring()))
                     .hover(move |s| s.bg(p.hover)).active(move |s| s.bg(p.pressed)).child(action)
                     .on_click(cx.listener(|v, _, _, cx| v.clip_action(cx)))))
                 .into_any_element();
         }
         let clear = div().id("clip-clear").h(px(TITLE)).px(space::SM).rounded(radius::SMALL).flex().items_center().cursor_pointer()
-            .when(focused(Stop::Clear), |d| d.border_2().border_color(p.accent))
+            .when(focused(Stop::Clear), |d| d.border_2().border_color(p.ring()))
             .hover(move |s| s.bg(p.hover)).active(move |s| s.bg(p.pressed))
             .child(div().truncate().child(t!("Tümünü temizle")))
             .tooltip(|_, cx| tooltip::label(t!("Sabitlenenler kalır"), cx))
@@ -221,7 +221,7 @@ impl Panel {
             let small = |name: &'static str, icon: L, hint: &'static str, stop: Stop, edit: Edit, cx: &mut Context<Self>| {
                 let color = if stop == Stop::Pin && row.pinned { p.accent } else { p.text_secondary };
                 div().id((name, id as usize)).size(px(28.)).flex_none().flex().items_center().justify_center().rounded(radius::SMALL)
-                    .when(selected && focused(stop), |d| d.border_2().border_color(p.accent))
+                    .when(selected && focused(stop), |d| d.border_2().border_color(p.ring()))
                     .hover(move |s| s.bg(p.pressed)).child(Icon::new(icon).size(icon::SM).text_color(color))
                     .tooltip(move |_, cx| tooltip::label(hint, cx))
                     .on_click(cx.listener(move |v, _, _, cx| {
@@ -233,7 +233,7 @@ impl Panel {
             list = list.child(h_flex().id(("clip-row", id as usize)).w_full().h(px(ROW_H)).flex_none().px(space::SM).gap(space::XS)
                 .items_center().rounded(radius::MEDIUM).cursor_pointer()
                 .when(selected, |d| d.bg(p.selection))
-                .when(selected && focused(Stop::List), |d| d.border_2().border_color(p.accent))
+                .when(selected && focused(Stop::List), |d| d.border_2().border_color(p.ring()))
                 .hover(move |s| s.bg(p.hover)).active(move |s| s.bg(p.pressed))
                 .child(match row.thumb.clone() {
                     // a picture shows itself, at the row's height (its size stays in the label)

@@ -1,0 +1,19 @@
+# The real File Explorer of this PC (Windows 11 build 26300, dark), measured 2027-01-01
+
+The user: "Make it match window 11 native stuff 1:1, currently its not." These numbers replace every other number in the design or a brief.
+Picture: `native\native-explorer.png` (window 1500 x 950 px at 125 %; its outer 9 px at the left, right and bottom are the invisible resize edge). Parts: `native\native-explorer.txt` (screen px; the window is at 200,100).
+Below: px from the picture at 125 % (divide by 1.25 for dip).
+
+Colours (dark, opaque here because the window was not in front; in front the title bar is Mica): title 32,32,32; chosen tab and address row 44,44,44; address box and search box 56,56,56; everything under it 25,25,25; line between address row and command bar 44; line under the command bar 58; status bar 28.
+- Title row, y 0..51: first tab at x 20, 300 wide, 40 high, its bottom joined to the address row with rounded feet, radius 8 dip on top; picture 20 at +10 from the tab's left, name 12 dip at +42 (NOT centred), close 40 x 30. "+" 40 x 30 right after it. NOTHING to the left of the first tab (no sidebar button).
+- Address row, y 51..111: back 23, forward 83, up 143, refresh 203 (each 40 x 40, 60 apart; pictures 16 dip, thin strokes); address box x 261, 859 x 41, radius 4 dip, a monitor picture, chevrons ">" between names of 14 dip, all names the same weight (the last one is NOT bold), a chevron after the last; search box 347 x 42, 10 after it, ends 23 from the edge, text "Search Sample", magnifier at the right. NO button after the search box.
+- Command bar, y 111..169: New (110 wide, circled plus, 12 dip semibold-ish text, small chevron) | Cut Copy Paste Rename Share Delete (50 x 54 each, 60 apart) | Sort, View (two-tone pictures: white with accent blue strokes) | "..." ; at the right only "Details" with its two-tone picture (111 wide). NO filter button, no second pane button. Disabled pictures are dark grey-blue.
+- Navigation pane: 246 wide (197 dip), then a 1 px line; rows 40 px (32 dip) apart; picture 20 px at x 52, name at x 77 (12 dip); pin picture at the right, filled and slanted, grey; Home with a coloured house, Gallery coloured; a line under them; then the pinned folders directly, WITHOUT a "Pinned" heading; further down "This PC" and "Network" as a tree with chevrons. Selected row: fill only, rounded 4 dip, short accent line at its left. Its own thin scrollbar.
+- List: header y 169..203, names 12 dip at x 295, thin lines between the columns, the sort arrow is a tiny "^" at the TOP centre of the column; rows 37 px apart (31 high; 30 dip apart), picture 20 px at x 281, name at 306; date as Windows writes it (1/1/2027 2:46 PM), not "29 min ago"; folders' size empty, not "Calculate size"; sizes right-aligned. Columns 340, 180, 150, 100 px.
+- Details pane (374 px = 299 dip wide): picture on a slightly lighter field on top (276 high), then the name 16 dip semibold, then facts or the grey card.
+- Status bar 32 high: "7 items |" at the left; at the right two small square buttons (details, large icons), the chosen one with a grey field. No free-space text.
+
+What our program has and File Explorer has not (Settings, the sidebar switch, the filter, the tab list, the preview pane, Recycle Bin at the foot) must stay reachable, but not in the way: under "..." in the command bar, in the tab's or window's right-click menu and by their keys. In the Windows 11 look nothing extra stands in the window.
+
+## How "1:1" is checked
+Open our window in the Windows 11 look at the same size (1500 x 950 px at 125 %) on the folder `native\Sample`, dark, same pinned folders, and compare with the picture: each part's box within 2 physical px, colours within 6 per channel. The table (ours / real / difference) and both pictures side by side go into your report. Light colours: follow the same structure with Windows 11's light values.

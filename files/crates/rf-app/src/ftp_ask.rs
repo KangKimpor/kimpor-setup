@@ -73,7 +73,7 @@ impl Render for Form {
             .gap_2()
             .on_action(cx.listener(|this, _: &crate::actions::DialogNext, window, cx| this.tab(1, window, cx)))
             .on_action(cx.listener(|this, _: &crate::actions::DialogPrev, window, cx| this.tab(-1, window, cx)))
-            .children(self.fields.iter().enumerate().map(|(i, f)| text_box(f, i == last, None, if at == Some(i) { p.accent } else { p.border }, &p)))
+            .children(self.fields.iter().enumerate().map(|(i, f)| text_box(f, i == last, None, if at == Some(i) { p.ring() } else { p.border }, &p)))
     }
 }
 

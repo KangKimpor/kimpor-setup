@@ -146,6 +146,36 @@ impl ShellStateFile {
         self.doc.set("host_exe", Json::Str(path.to_string()));
     }
 
+    /// The Shell value that was there before the switch wrote ours (usually none): it comes back with a fall-back or the switch's off.
+    pub fn previous_shell(&self) -> Option<&str> {
+        self.doc.get("previous_shell").and_then(Json::as_str).filter(|s| !s.trim().is_empty())
+    }
+
+    pub fn set_previous_shell(&mut self, value: Option<&str>) {
+        match value {
+            Some(v) => self.doc.set("previous_shell", Json::Str(v.to_string())),
+            None => self.doc.remove("previous_shell"),
+        }
+    }
+
+    /// The switch was turned on again: an earlier way back to Explorer has nothing to say any more.
+    pub fn forget_fallback(&mut self) {
+        for key in ["fallback_reason", "fallback_told", "value_cleared", "fallback_explorer_up"] {
+            self.doc.remove(key);
+        }
+        self.set_crashes(&[]);
+    }
+
+    /// Why the last run of the shell went back to Explorer, once: asked again it says nothing, until the next fall-back.
+    pub fn take_untold_fallback(&mut self) -> Option<Reason> {
+        let reason = self.fallback_reason()?;
+        if self.doc.get("fallback_told").and_then(Json::as_bool) == Some(true) {
+            return None;
+        }
+        self.doc.set("fallback_told", Json::Bool(true));
+        Some(reason)
+    }
+
     /// The process id of the host this guard started last and has not seen end. A `--panic` process that finds no
     /// guard to hand the job to uses it to end a host that outlived its guard (checked against the host's image
     /// before anything is ended, because a process id can be reused).
@@ -314,6 +344,7 @@ impl ShellStateFile {
             Persist::FallbackStart { reason, crashes } => {
                 self.set_crashes(crashes);
                 self.doc.set("fallback_reason", Json::Str(reason.as_str().into()));
+                self.doc.remove("fallback_told");
                 // Pessimistic until the value is really gone: a guard that dies in the middle is finished next start.
                 self.doc.set("value_cleared", Json::Bool(!reason.deletes_value()));
             }

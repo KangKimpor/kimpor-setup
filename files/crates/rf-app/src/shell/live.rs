@@ -87,9 +87,44 @@ static MINIMIZED: Mutex<Option<MinimizedKeeper>> = Mutex::new(None);
 
 /// The host's start, after its windows exist: brings the parts in line with the mode it started in.
 pub fn start(cx: &mut App) {
+    start_vdesk_bridge(cx);
+    if let Some(dir) = crate::settings::app_dir() {
+        rf_win::vdesk::recover_journal_at_start(&dir);
+    }
+    sync_vdesk(current(), cx);
     sync_keys(cx);
     sync_minimized();
     sync_work_area(cx);
+}
+
+enum VdeskUiMsg {
+    ToggleTaskView,
+    Switched(rf_win::vdesk::SwitchNotice),
+}
+
+fn start_vdesk_bridge(cx: &mut App) {
+    let (tx, mut rx) = futures::channel::mpsc::unbounded::<VdeskUiMsg>();
+    let tx_tv = tx.clone();
+    rf_win::trayhost::win::set_task_view_handler(move || {
+        let _ = tx_tv.unbounded_send(VdeskUiMsg::ToggleTaskView);
+    });
+    rf_win::vdesk::set_on_switch(move |notice| {
+        let _ = tx.unbounded_send(VdeskUiMsg::Switched(notice));
+    });
+    cx.spawn(async move |cx| {
+        use futures::StreamExt as _;
+        while let Some(msg) = rx.next().await {
+            let _ = cx.update(|cx| match msg {
+                VdeskUiMsg::ToggleTaskView => {
+                    super::task_view::toggle(cx);
+                }
+                VdeskUiMsg::Switched(notice) => {
+                    super::task_view::show_switch_osd(notice, cx);
+                }
+            });
+        }
+    })
+    .detach();
 }
 
 /// `SystemEvent::ShellChanged`: the shell window is another one now, the mode is `mode`.
@@ -98,12 +133,23 @@ pub fn on_shell_changed(mode: ShellMode, cx: &mut App) {
         log::info!("{l}");
     }
     CURRENT.store(code(mode), Ordering::Relaxed);
+    sync_vdesk(Some(mode), cx);
     super::cover::shell_changed(cx);
     // Win+E and Win+D follow who owns the shell window
     super::keylayer::shell_changed(cx);
     sync_keys(cx);
     sync_minimized();
     sync_work_area(cx);
+}
+
+fn sync_vdesk(mode: Option<ShellMode>, _cx: &mut App) {
+    if mode == Some(ShellMode::Shell) {
+        if let Some(dir) = crate::settings::app_dir() {
+            rf_win::vdesk::start(&dir);
+        }
+    } else if rf_win::vdesk::is_active() {
+        rf_win::vdesk::stop();
+    }
 }
 
 /// The dock's layout changed, or a dock's band did (the work areas the host keeps follow). Beside Explorer it costs a comparison.
@@ -131,6 +177,8 @@ fn run_waiting(name: &str, wait: std::time::Duration, job: impl FnOnce() + Send 
 /// the hook joins its thread, and giving the work area back broadcasts the change and waits for every program to answer.
 pub fn stop(cx: &mut App) {
     let _ = cx;
+    // Restore any windows hidden on other virtual desktops before stopping the host.
+    rf_win::vdesk::stop();
     let done = run_waiting("rf-live-stop", STOP_WAIT, || {
         *HOOK.lock().unwrap_or_else(|p| p.into_inner()) = None;
         // minimized windows: the metrics from before are put back (only while there is still no shell, and only if they are still ours)

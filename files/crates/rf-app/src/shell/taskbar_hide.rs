@@ -174,6 +174,11 @@ fn state_dir() -> Option<std::path::PathBuf> {
     crate::settings::path().and_then(|p| p.parent().map(std::path::Path::to_path_buf))
 }
 
+/// (a build without the guard: the hider looks for the file, does not find it and hides nothing)
+fn guard_exe() -> std::path::PathBuf {
+    crate::shell_guard::path().unwrap_or(std::path::Path::new(rf_win::shell_switch::GUARD_FILE)).to_path_buf()
+}
+
 /// A host that crashed with the taskbar hidden leaves its record in `shell-state.json`. With the setting off nobody would look at
 /// it, so it is looked at once, on a thread of its own (a file read, off the interface thread). Only when a record is there is the
 /// worker started: it undoes the record as its first act, and ends without touching anything else.
@@ -187,7 +192,7 @@ fn stale_check() {
             return;
         }
         log::warn!("taskbar hiding: the setting is off but an earlier run left a record of hidden windows; undoing it");
-        let cfg = Config { state_dir: dir, guard_exe: taskbar_hide::guard_next_to_exe(), band_px: None, band_known: false };
+        let cfg = Config { state_dir: dir, guard_exe: guard_exe(), band_px: None, band_known: false };
         match TaskbarHider::start(cfg) {
             Ok(hider) => hider.finish(Duration::from_secs(10)),
             Err(e) => log::warn!("taskbar hiding: the earlier run's record could not be undone: {e}"),
@@ -218,7 +223,7 @@ fn start(cx: &mut App) {
         let dir = state_dir.clone();
         let _ = std::thread::Builder::new().name("taskbar-autohide".into()).spawn(move || rf_win::taskbar_autohide::engage(&dir));
     }
-    let cfg = Config { state_dir, guard_exe: taskbar_hide::guard_next_to_exe(), band_px: band.flatten(), band_known: band.is_some() };
+    let cfg = Config { state_dir, guard_exe: guard_exe(), band_px: band.flatten(), band_known: band.is_some() };
     match TaskbarHider::start_on(cfg, crate::dock::dock_edge(cx)) {
         Ok(hider) => {
             hider.set_wanted(true);

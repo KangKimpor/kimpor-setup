@@ -42,8 +42,8 @@ pub const EXIT_LEAVE: i32 = 78;
 pub const EXIT_CLEAN: i32 = 0;
 /// Host exit code meaning "restart me" (settings applied, update installed): restarted without counting as a crash.
 pub const EXIT_RESTART: i32 = 77;
-/// Host exit code meaning "another host of the same group already runs, so this one leaves to it":
-/// not a crash and not a request to leave the shell (issue #4861).
+/// Host exit code meaning "another host of the same group already runs and did not make room". A failed start like any other: a guard
+/// that left here would leave the session with nobody to bring Explorer back.
 pub const EXIT_ANOTHER_HOST: i32 = 79;
 
 const MAX_CRASHES: usize = 32;
@@ -52,8 +52,6 @@ const MAX_CRASHES: usize = 32;
 pub enum Reason {
     /// Safe Mode: Explorer is started, the Shell value is left alone.
     SafeMode,
-    /// Shift held at sign-in: Explorer once, the value is left alone.
-    UserSkip,
     /// `--panic`.
     Panic,
     SelfTestFailed,
@@ -68,7 +66,6 @@ impl Reason {
     pub fn as_str(self) -> &'static str {
         match self {
             Reason::SafeMode => "safe_mode",
-            Reason::UserSkip => "user_skip",
             Reason::Panic => "panic",
             Reason::SelfTestFailed => "self_test_failed",
             Reason::UserExit => "user_exit",
@@ -80,7 +77,6 @@ impl Reason {
     pub fn parse(s: &str) -> Option<Reason> {
         Some(match s {
             "safe_mode" => Reason::SafeMode,
-            "user_skip" => Reason::UserSkip,
             "panic" => Reason::Panic,
             "self_test_failed" => Reason::SelfTestFailed,
             "user_exit" => Reason::UserExit,
@@ -90,9 +86,9 @@ impl Reason {
         })
     }
 
-    /// Safe Mode and the Shift skip start Explorer for this one logon only; every other reason turns the switch off.
+    /// Safe Mode starts Explorer for this one logon only; every other reason turns the switch off.
     pub fn deletes_value(self) -> bool {
-        !matches!(self, Reason::SafeMode | Reason::UserSkip)
+        self != Reason::SafeMode
     }
 }
 
@@ -107,7 +103,6 @@ pub struct Crash {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Facts {
     pub safe_mode: bool,
-    pub shift_held: bool,
     pub panic: bool,
     /// `--panic` found a running guard and handed the job to it: this process starts nothing.
     pub panic_delegated: bool,
@@ -216,7 +211,7 @@ impl Action {
             Action::StartHost => "start the shell host".into(),
             Action::SignalShellReady => "signal ShellReadyEvent (the desktop is usable)".into(),
             Action::ReleaseIdentity => "release the shell identity (before Explorer starts)".into(),
-            Action::ClearShellValue => "delete the Winlogon Shell value of the current user".into(),
+            Action::ClearShellValue => "take our Winlogon Shell value of the current user back".into(),
             Action::KillHost => "stop the shell host if it is still alive".into(),
             Action::RestoreWorkAreas => "restore the saved work areas".into(),
             Action::ShowTaskbar => "show the Windows taskbar again".into(),
@@ -263,13 +258,11 @@ pub enum Outcome {
     SessionEnded,
     /// `--panic` was handed to a running guard.
     Delegated,
-    /// Explorer already is the shell of this session (the guard was started by hand, or after a Shift skip):
+    /// Explorer already is the shell of this session (the guard was started by hand):
     /// the host is not started over it.
     ExplorerHasShell,
     /// Another shell guard already runs in this session: this one leaves without starting a second host (issue #4861).
     AnotherGuard,
-    /// The host exited because another host of the same group already runs: not counted as a crash (issue #4861).
-    AnotherHost,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -438,11 +431,13 @@ pub struct State {
     /// The last `now` seen, to notice a clock that went backwards.
     pub(crate) last_seen: Millis,
     pub(crate) build: Option<String>,
+    /// The host asked for a restart before it was ready once; it gets that for free only once.
+    pub(crate) early_restart: bool,
 }
 
 impl State {
     pub fn new() -> State {
-        State { phase: Phase::Init, crashes: Vec::new(), last_seen: 0, build: None }
+        State { phase: Phase::Init, crashes: Vec::new(), last_seen: 0, build: None, early_restart: false }
     }
 
     pub fn is_done(&self) -> bool {
@@ -587,9 +582,6 @@ fn boot(mut st: State, facts: Facts, now: Millis) -> (State, Vec<Action>) {
     if facts.safe_mode {
         return enter_fallback(st, Reason::SafeMode);
     }
-    if facts.shift_held {
-        return enter_fallback(st, Reason::UserSkip);
-    }
     if is_crash_loop(&st.crashes, now) {
         return enter_fallback(st, Reason::CrashLoop);
     }
@@ -621,7 +613,7 @@ pub fn step(mut st: State, ev: Event, now: Millis) -> (State, Vec<Action>) {
     match (&ev, &st.phase) {
         (_, Phase::Done(_)) => return (st, vec![]),
         (Event::PanicRequested, Phase::Fallback(fb)) => {
-            // A Safe Mode / Shift fall-back that has not yet reached the value is upgraded: panic means "delete it".
+            // A Safe Mode fall-back that has not yet reached the value is upgraded: panic means "delete it".
             if !fb.reason.deletes_value() && matches!(fb.step, FbStep::Persist | FbStep::Release | FbStep::Clear) {
                 let mut fb = fb.clone();
                 fb.reason = Reason::Panic;
@@ -662,9 +654,9 @@ pub fn step(mut st: State, ev: Event, now: Millis) -> (State, Vec<Action>) {
             (st, vec![Action::SignalShellReady, Action::WriteState(ready)])
         }
         (Phase::Starting { pid, since }, Event::HostExited { pid: p, code }) if p == pid => {
-            if code == EXIT_ANOTHER_HOST {
-                st.phase = Phase::Done(Outcome::AnotherHost);
-                (st, vec![Action::ReleaseIdentity, Action::Exit { code: 0 }])
+            // (a waiting update is put in place by the host before it shows anything, and it asks for its restart then: free once)
+            if code == EXIT_RESTART && !std::mem::replace(&mut st.early_restart, true) {
+                launch(st)
             } else {
                 crashed(st, now, now.saturating_sub(since))
             }
@@ -684,10 +676,6 @@ pub fn step(mut st: State, ev: Event, now: Millis) -> (State, Vec<Action>) {
             let up = now.saturating_sub(since);
             match code {
                 EXIT_LEAVE => enter_fallback(st, Reason::UserExit),
-                EXIT_ANOTHER_HOST => {
-                    st.phase = Phase::Done(Outcome::AnotherHost);
-                    (st, vec![Action::ReleaseIdentity, Action::Exit { code: 0 }])
-                }
                 // A restart request, or a clean exit nobody asked for, is free, unless the host does it
                 // again and again right after starting.
                 EXIT_RESTART | EXIT_CLEAN if up > FAST_CRASH_MS => launch(st),

@@ -710,8 +710,25 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
     }
 }
 
+static TASK_VIEW_HANDLER: std::sync::Mutex<Option<Box<dyn Fn() + Send + Sync>>> = std::sync::Mutex::new(None);
+
+/// Registers the handler called when `kimpors-dock.exe` posts `Kimpors.ToggleTaskView` to `Shell_TrayWnd`.
+pub fn set_task_view_handler(cb: impl Fn() + Send + Sync + 'static) {
+    if let Ok(mut g) = TASK_VIEW_HANDLER.lock() {
+        *g = Some(Box::new(cb));
+    }
+}
+
 fn wndproc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     let tc = TASKBAR_CREATED.with(Cell::get);
+    if msg != 0 && msg == crate::vdesk::toggle_task_view_msg_id() {
+        if let Ok(g) = TASK_VIEW_HANDLER.lock()
+            && let Some(cb) = g.as_ref()
+        {
+            cb();
+        }
+        return LRESULT(0);
+    }
     match msg {
         WM_WINDOWPOSCHANGING => {
             let pos = lp.0 as *mut WINDOWPOS;

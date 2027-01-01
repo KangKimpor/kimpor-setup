@@ -1,16 +1,20 @@
 //! READ-ONLY Windows queries. This file is all that `--dry-run` may reach: it opens registry keys
-//! with the query right only, reads two metrics and a key state, and nothing else. It creates no
+//! with the query right only, reads a metric, and nothing else. It creates no
 //! window, no process, no event and no hook, and it has no code path that writes. The test
 //! `tests/dryrun_proof.rs` reads this file and `dryrun.rs` and fails if a write or a window API
 //! name appears in either.
 
 use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS};
 use windows::Win32::System::Registry::{HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_QUERY_VALUE, REG_DWORD, REG_EXPAND_SZ, REG_SZ, REG_VALUE_TYPE, RegCloseKey, RegOpenKeyExW, RegQueryValueExW};
-use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_SHIFT};
 use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CLEANBOOT};
 use windows::core::PCWSTR;
 
-const WINLOGON: &str = r"Software\Microsoft\Windows NT\CurrentVersion\Winlogon";
+/// The key of the `Shell` value, under HKCU. A test copy (`KIMPORS_FILES_CONFIG_DIR`) has one of its own, so that no test run, whatever it
+/// does, can change what Windows starts at the user's next sign-in.
+pub fn winlogon_key() -> &'static str {
+    if std::env::var_os("KIMPORS_FILES_CONFIG_DIR").is_some_and(|d| !d.is_empty()) { r"Software\KimporsDock\Test\Winlogon" } else { r"Software\Microsoft\Windows NT\CurrentVersion\Winlogon" }
+}
+
 const POLICY: &str = r"SOFTWARE\Microsoft\PolicyManager\current\device\WindowsLogon";
 const CURRENT_VERSION: &str = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion";
 
@@ -79,7 +83,7 @@ fn as_dword(ty: REG_VALUE_TYPE, bytes: &[u8]) -> Option<u32> {
 
 /// `HKCU\...\Winlogon\Shell`.
 pub fn read_shell_value() -> Result<Option<String>, String> {
-    Ok(read_value(HKEY_CURRENT_USER, WINLOGON, "Shell")?.and_then(|(t, b)| as_string(t, &b)))
+    Ok(read_value(HKEY_CURRENT_USER, winlogon_key(), "Shell")?.and_then(|(t, b)| as_string(t, &b)))
 }
 
 /// `WindowsLogon/OverrideShellProgram` from the policy store.
@@ -101,9 +105,4 @@ pub fn build() -> Option<String> {
 pub fn safe_mode() -> bool {
     // SAFETY: a plain metric query.
     unsafe { GetSystemMetrics(SM_CLEANBOOT) != 0 }
-}
-
-pub fn shift_held() -> bool {
-    // SAFETY: reads the key state; sends no input.
-    unsafe { (GetAsyncKeyState(i32::from(VK_SHIFT.0)) as u16) & 0x8000 != 0 }
 }

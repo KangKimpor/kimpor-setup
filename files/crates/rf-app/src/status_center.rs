@@ -2611,7 +2611,7 @@ pub fn render_button(ops: &Entity<Ops>, p: &Palette, cx: &App) -> AnyElement {
             // a few seconds of pulse when it becomes ready (an endless one would keep drawing frames)
             let fresh = crate::installer::ready_since().is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(8));
             if fresh {
-                let ring = p.accent;
+                let ring = p.ring();
                 d.child(dot).child(
                     div()
                         .absolute()
@@ -3682,7 +3682,7 @@ fn update_row(p: &Palette) -> Option<AnyElement> {
             .rounded(theme::RADIUS_SM)
             .bg(p.selection)
             .border_1()
-            .border_color(p.accent)
+            .border_color(p.ring())
             .child(
                 h_flex()
                     .gap_3()
