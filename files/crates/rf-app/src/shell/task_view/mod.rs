@@ -91,7 +91,7 @@ pub fn open_ours(cx: &mut App) -> bool {
     for item in listing.items {
         let real_rect = rect_of(item.hwnd);
         let source_size = (real_rect.width() > 0 && real_rect.height() > 0).then_some((real_rect.width(), real_rect.height()));
-        entries.push(CardEntry { item, real_rect, source_size, preview_accent: None });
+        entries.push(CardEntry { item, real_rect, source_size, preview_accent: None, preview_picture: None });
     }
     let snap = vdesk::snapshot();
     open_with_entries(entries, snap, rf_win::accent::system_is_dark(), false, cx)
@@ -115,7 +115,34 @@ pub fn open_cli_preview(args: &[String], cx: &mut App) -> bool {
         osd::show_themed(SwitchNotice { from: 1, to: 2, name: "Desktop 2 — Work".into(), direction: 1 }, dark, cx);
         return true;
     }
-    let mk = |hwnd: isize, title: &str, x: i32, y: i32, w: i32, h: i32, tint: u32, sub: &'static str| CardEntry {
+    // Synthetic BGRA kept picture simulating a captured window from another desktop.
+    let synth_kept = {
+        let (w, h) = (320u32, 200u32);
+        let mut bgra = vec![0u8; (w * h * 4) as usize];
+        for y in 0..h {
+            for x in 0..w {
+                let i = ((y * w + x) * 4) as usize;
+                let (b, g, r) = if y < 24 {
+                    (52u8, 44, 38) // simulated titlebar
+                } else if x < 72 {
+                    (46, 38, 32) // simulated sidebar
+                } else if y > 44 && y < 60 && x > 92 && x < 280 {
+                    (195, 175, 155) // header line
+                } else if (y / 22) % 2 == 0 && y > 76 && x > 92 && x < 296 {
+                    (92, 82, 74) // list row
+                } else {
+                    (66, 56, 48) // main pane
+                };
+                bgra[i] = b;
+                bgra[i + 1] = g;
+                bgra[i + 2] = r;
+                bgra[i + 3] = 255;
+            }
+        }
+        image::RgbaImage::from_raw(w, h, bgra)
+            .map(|buf| std::sync::Arc::new(RenderImage::new(vec![image::Frame::new(buf)])))
+    };
+    let mk = |hwnd: isize, title: &str, x: i32, y: i32, w: i32, h: i32, tint: u32, sub: &'static str, pic: Option<std::sync::Arc<RenderImage>>| CardEntry {
         item: SwitchItem {
             hwnd,
             title: title.into(),
@@ -130,15 +157,16 @@ pub fn open_cli_preview(args: &[String], cx: &mut App) -> bool {
         real_rect: Rect::from_xywh(x, y, w, h),
         source_size: Some((w, h)),
         preview_accent: Some((tint, sub)),
+        preview_picture: pic,
     };
     let entries = vec![
-        mk(1001, "Kimpor's Files — Documents", 90, 70, 980, 620, 0x2B4C6F, "Documents · 24 items"),
-        mk(1002, "Visual Studio Code — vdesk", 520, 120, 1020, 680, 0x1E2633, "rf-win/src/vdesk/mod.rs"),
-        mk(1003, "Browser — Release Notes", 220, 180, 900, 620, 0x3A304A, "Windows 11 Task View"),
-        mk(1004, "Notes — Checklist", 1180, 110, 560, 660, 0x4C4430, "All items checked"),
-        mk(1005, "Music Player", 260, 140, 880, 580, 0x2D463E, "Playing on Desktop 2"),
-        mk(1006, "Terminal — Logs", 860, 220, 860, 540, 0x252B36, "cargo test"),
-        mk(1007, "Photos — Trip", 320, 110, 960, 640, 0x4A3A30, "12 photos"),
+        mk(1001, "Kimpor's Files — Kept Picture", 90, 70, 980, 620, 0x2B4C6F, "Documents · 24 items", synth_kept),
+        mk(1002, "Visual Studio Code — vdesk", 520, 120, 1020, 680, 0x1E2633, "rf-win/src/vdesk/mod.rs", None),
+        mk(1003, "Browser — Release Notes", 220, 180, 900, 620, 0x3A304A, "Windows 11 Task View", None),
+        mk(1004, "Notes — Checklist", 1180, 110, 560, 660, 0x4C4430, "All items checked", None),
+        mk(1005, "Music Player", 260, 140, 880, 580, 0x2D463E, "Playing on Desktop 2", None),
+        mk(1006, "Terminal — Logs", 860, 220, 860, 540, 0x252B36, "cargo test", None),
+        mk(1007, "Photos — Trip", 320, 110, 960, 640, 0x4A3A30, "12 photos", None),
     ];
     let snap = vdesk::Snapshot {
         active: true,
@@ -157,7 +185,8 @@ pub fn open_cli_preview(args: &[String], cx: &mut App) -> bool {
             (1006, Some(2)),
             (1007, Some(3)),
         ],
-        hidden: vec![],
+        hidden: vec![1001],
+        mru: vec![(1, vec![1001, 1003, 1004, 1002]), (2, vec![1006, 1005]), (3, vec![1007])],
     };
     open_with_entries(entries, snap, dark, true, cx)
 }

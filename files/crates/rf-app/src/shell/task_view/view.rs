@@ -5,7 +5,7 @@
 //! picture, and draws the bottom desktop strip on the primary monitor with small live previews,
 //! inline rename, close button, drag-to-move/reorder, and "New desktop".
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -65,6 +65,8 @@ pub struct CardEntry {
     pub source_size: Option<(i32, i32)>,
     /// Optional synthetic card tint used ONLY by `--task-view-preview` so no real user windows are touched.
     pub preview_accent: Option<(u32, &'static str)>,
+    /// Optional synthetic kept picture used ONLY by `--task-view-preview` (BGRA RenderImage).
+    pub preview_picture: Option<Arc<RenderImage>>,
 }
 
 pub struct TaskView {
@@ -86,6 +88,9 @@ pub struct TaskView {
     current_desktop: u64,
     preview_desktop: Option<u64>,
     window_desktops: HashMap<isize, Option<u64>>,
+    hidden_hwnds: HashSet<isize>,
+    mru: HashMap<u64, Vec<isize>>,
+    kept_pictures: HashMap<isize, Arc<RenderImage>>,
     layout: MonitorLayout,
     thumbs: Option<ThumbSet<Dwm>>,
     pictures: Vec<Picture>,
@@ -139,16 +144,42 @@ fn filter_for_desktop(
         .collect()
 }
 
-fn desktop_window_rects(
+fn kept_to_render_image(p: &rf_win::vdesk::KeptPicture) -> Option<Arc<RenderImage>> {
+    let buf = image::RgbaImage::from_raw(p.width, p.height, p.bgra.to_vec())?;
+    Some(Arc::new(RenderImage::new(vec![image::Frame::new(buf)])))
+}
+
+fn load_kept_pictures() -> HashMap<isize, Arc<RenderImage>> {
+    vdesk::pictures()
+        .into_iter()
+        .filter_map(|(h, pic)| kept_to_render_image(&pic).map(|img| (h, img)))
+        .collect()
+}
+
+/// Orders windows on `desk_id` in MRU order (front first), takes the first 4, and returns them
+/// back-to-front so the front-most window is drawn last (on top).
+pub fn strip_order_back_to_front(candidates: &[isize], mru: Option<&[isize]>) -> Vec<isize> {
+    let mut ordered = candidates.to_vec();
+    if let Some(order) = mru {
+        ordered.sort_by_key(|h| order.iter().position(|x| x == h).unwrap_or(usize::MAX));
+    }
+    ordered.truncate(4);
+    ordered.reverse();
+    ordered
+}
+
+fn desktop_window_rects<'a>(
     desktop: &Desktop,
-    all: &[CardEntry],
+    all: &'a [CardEntry],
     window_desktops: &HashMap<isize, Option<u64>>,
+    mru: &HashMap<u64, Vec<isize>>,
     mon_rect: Rect,
     thumb_slot: Rect,
-) -> Vec<(isize, bool, Rect)> {
+) -> Vec<(&'a CardEntry, Rect)> {
     let mw = mon_rect.width().max(1) as f32;
     let mh = mon_rect.height().max(1) as f32;
-    let mut out = Vec::new();
+    let mut by_hwnd: HashMap<isize, &CardEntry> = HashMap::new();
+    let mut candidates = Vec::new();
     for e in all {
         let on_desk = match window_desktops.get(&e.item.hwnd) {
             Some(Some(d)) => *d == desktop.id,
@@ -157,23 +188,28 @@ fn desktop_window_rects(
         if !on_desk {
             continue;
         }
-        let rr = e.real_rect;
-        let rx0 = ((rr.left - mon_rect.left) as f32 / mw).clamp(0.0, 0.92);
-        let ry0 = ((rr.top - mon_rect.top) as f32 / mh).clamp(0.0, 0.92);
-        let rx1 = ((rr.right - mon_rect.left) as f32 / mw).clamp(rx0 + 0.08, 1.0);
-        let ry1 = ((rr.bottom - mon_rect.top) as f32 / mh).clamp(ry0 + 0.08, 1.0);
-        let boxr = Rect::new(
-            thumb_slot.left + (rx0 * thumb_slot.width() as f32).round() as i32,
-            thumb_slot.top + (ry0 * thumb_slot.height() as f32).round() as i32,
-            thumb_slot.left + (rx1 * thumb_slot.width() as f32).round() as i32,
-            thumb_slot.top + (ry1 * thumb_slot.height() as f32).round() as i32,
-        );
-        out.push((e.item.hwnd, e.item.minimized, boxr));
-        if out.len() >= 4 {
-            break;
-        }
+        by_hwnd.insert(e.item.hwnd, e);
+        candidates.push(e.item.hwnd);
     }
-    out
+    let chosen = strip_order_back_to_front(&candidates, mru.get(&desktop.id).map(Vec::as_slice));
+    chosen
+        .into_iter()
+        .filter_map(|h| {
+            let e = *by_hwnd.get(&h)?;
+            let rr = e.real_rect;
+            let rx0 = ((rr.left - mon_rect.left) as f32 / mw).clamp(0.0, 0.92);
+            let ry0 = ((rr.top - mon_rect.top) as f32 / mh).clamp(0.0, 0.92);
+            let rx1 = ((rr.right - mon_rect.left) as f32 / mw).clamp(rx0 + 0.08, 1.0);
+            let ry1 = ((rr.bottom - mon_rect.top) as f32 / mh).clamp(ry0 + 0.08, 1.0);
+            let boxr = Rect::new(
+                thumb_slot.left + (rx0 * thumb_slot.width() as f32).round() as i32,
+                thumb_slot.top + (ry0 * thumb_slot.height() as f32).round() as i32,
+                thumb_slot.left + (rx1 * thumb_slot.width() as f32).round() as i32,
+                thumb_slot.top + (ry1 * thumb_slot.height() as f32).round() as i32,
+            );
+            Some((e, boxr))
+        })
+        .collect()
 }
 
 impl TaskView {
@@ -202,6 +238,9 @@ impl TaskView {
         let window_id = Window::window_handle(window).window_id();
 
         let window_desktops: HashMap<isize, Option<u64>> = snap.window_desktops.into_iter().collect();
+        let hidden_hwnds: HashSet<isize> = snap.hidden.into_iter().collect();
+        let mru: HashMap<u64, Vec<isize>> = snap.mru.into_iter().collect();
+        let kept_pictures = if preview_only { HashMap::new() } else { load_kept_pictures() };
         let shown_windows = filter_for_desktop(&all_windows, &window_desktops, snap.current);
         let sizes: Vec<Option<(i32, i32)>> = shown_windows.iter().map(|e| e.source_size).collect();
         let layout = layout::plan(monitor_rect.width(), monitor_rect.height(), scale, &sizes, snap.desktops.len(), primary);
@@ -280,6 +319,9 @@ impl TaskView {
             current_desktop: snap.current,
             preview_desktop: None,
             window_desktops,
+            hidden_hwnds,
+            mru,
+            kept_pictures,
             layout,
             thumbs: None,
             pictures: Vec::new(),
@@ -360,7 +402,9 @@ impl TaskView {
                 } else {
                     c.thumb
                 };
-                Some((e.item.hwnd, e.item.minimized, boxr))
+                // Never register a DWM thumbnail for a window hidden by virtual desktops (index stays aligned via 0 -> None).
+                let src = if self.hidden_hwnds.contains(&e.item.hwnd) { 0 } else { e.item.hwnd };
+                Some((src, e.item.minimized, boxr))
             })
             .collect();
         self.pictures = set.show(&cards);
@@ -372,7 +416,11 @@ impl TaskView {
             for slot in &self.layout.desktops {
                 let Some(idx) = slot.desktop_index else { continue };
                 let Some(desk) = self.desktops.get(idx) else { continue };
-                dcards.extend(desktop_window_rects(desk, &self.all_windows, &self.window_desktops, self.monitor_rect, slot.thumb));
+                for (e, boxr) in desktop_window_rects(desk, &self.all_windows, &self.window_desktops, &self.mru, self.monitor_rect, slot.thumb) {
+                    if !self.hidden_hwnds.contains(&e.item.hwnd) {
+                        dcards.push((e.item.hwnd, e.item.minimized, boxr));
+                    }
+                }
             }
             let _ = dset.show(&dcards);
             self.desk_thumbs = Some(dset);
@@ -456,6 +504,9 @@ impl TaskView {
         self.desktops = snap.desktops;
         self.current_desktop = snap.current;
         self.window_desktops = snap.window_desktops.into_iter().collect();
+        self.hidden_hwnds = snap.hidden.into_iter().collect();
+        self.mru = snap.mru.into_iter().collect();
+        self.kept_pictures = load_kept_pictures();
         self.relayout(cx);
     }
 
@@ -955,7 +1006,15 @@ impl Render for TaskView {
                             .items_center()
                             .justify_center()
                             .gap(px(8.0));
-                        if let Some((tint, subtitle)) = entry.preview_accent {
+                        if let Some(img) = entry.preview_picture.clone() {
+                            body.child(gpui::img(img).size_full().object_fit(ObjectFit::Contain))
+                        } else if self.hidden_hwnds.contains(&hwnd) {
+                            if let Some(img) = self.kept_pictures.get(&hwnd).cloned() {
+                                body.child(gpui::img(img).size_full().object_fit(ObjectFit::Contain))
+                            } else {
+                                body.when_some(icon.clone(), |d, img| d.child(gpui::img(img).size(px(48.0))))
+                            }
+                        } else if let Some((tint, subtitle)) = entry.preview_accent {
                             body.bg(rgb(tint))
                                 .child(
                                     div()
@@ -1082,11 +1141,14 @@ impl Render for TaskView {
                                                 .text_size(px(12.0))
                                                 .font_weight(if is_current { FontWeight::SEMIBOLD } else { FontWeight::NORMAL })
                                                 .text_color(if is_renaming { active_edge } else { header_fg })
-                                                .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
-                                                    cx.stop_propagation();
-                                                    this.renaming = Some((did, desk.name.clone()));
-                                                    cx.notify();
-                                                }))
+                                                .on_mouse_down(MouseButton::Left, {
+                                                    let rename_name = desk.name.clone();
+                                                    cx.listener(move |this, _, _, cx| {
+                                                        cx.stop_propagation();
+                                                        this.renaming = Some((did, rename_name.clone()));
+                                                        cx.notify();
+                                                    })
+                                                })
                                                 .on_mouse_up(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                                                 .child(label_text),
                                         )
@@ -1122,47 +1184,46 @@ impl Render for TaskView {
                                         .border_2()
                                         .border_color(border)
                                         .overflow_hidden();
-                                    if self.preview_only {
+                                    {
                                         let mut tb = thumb_box;
-                                        let tw = slot.thumb.width().max(1) as f32;
-                                        let th = slot.thumb.height().max(1) as f32;
-                                        let mw = self.monitor_rect.width().max(1) as f32;
-                                        let mh = self.monitor_rect.height().max(1) as f32;
-                                        let mut shown_mini = 0usize;
-                                        for e in &self.all_windows {
-                                            let on_d = match self.window_desktops.get(&e.item.hwnd) {
-                                                Some(Some(d)) => *d == desk.id,
-                                                Some(None) | None => true,
-                                            };
-                                            if !on_d {
-                                                continue;
-                                            }
-                                            if let Some((tint, _)) = e.preview_accent {
-                                                let rx = ((e.real_rect.left - self.monitor_rect.left) as f32 / mw).clamp(0.04, 0.72);
-                                                let ry = ((e.real_rect.top - self.monitor_rect.top) as f32 / mh).clamp(0.08, 0.65);
-                                                let rw = (e.real_rect.width() as f32 / mw).clamp(0.18, 0.55);
-                                                let rh = (e.real_rect.height() as f32 / mh).clamp(0.24, 0.62);
+                                        let items = desktop_window_rects(&desk, &self.all_windows, &self.window_desktops, &self.mru, self.monitor_rect, slot.thumb);
+                                        for (e, boxr) in items {
+                                            let rel_l = (boxr.left - slot.thumb.left).max(0);
+                                            let rel_t = (boxr.top - slot.thumb.top).max(0);
+                                            let rel_w = boxr.width().max(8);
+                                            let rel_h = boxr.height().max(8);
+                                            if let Some(img) = e.preview_picture.clone().or_else(|| {
+                                                self.hidden_hwnds.contains(&e.item.hwnd).then(|| self.kept_pictures.get(&e.item.hwnd).cloned()).flatten()
+                                            }) {
                                                 tb = tb.child(
                                                     div()
                                                         .absolute()
-                                                        .left(lg((rx * tw).round() as i32))
-                                                        .top(lg((ry * th).round() as i32))
-                                                        .w(lg((rw * tw).round() as i32))
-                                                        .h(lg((rh * th).round() as i32))
+                                                        .left(lg(rel_l))
+                                                        .top(lg(rel_t))
+                                                        .w(lg(rel_w))
+                                                        .h(lg(rel_h))
+                                                        .rounded(px(2.0))
+                                                        .overflow_hidden()
+                                                        .border_1()
+                                                        .border_color(rgba(0xFFFFFF30))
+                                                        .child(gpui::img(img).size_full().object_fit(ObjectFit::Contain)),
+                                                );
+                                            } else if let Some((tint, _)) = e.preview_accent {
+                                                tb = tb.child(
+                                                    div()
+                                                        .absolute()
+                                                        .left(lg(rel_l))
+                                                        .top(lg(rel_t))
+                                                        .w(lg(rel_w))
+                                                        .h(lg(rel_h))
                                                         .rounded(px(2.0))
                                                         .bg(rgb(tint))
                                                         .border_1()
                                                         .border_color(rgba(0xFFFFFF30)),
                                                 );
-                                                shown_mini += 1;
-                                                if shown_mini >= 4 {
-                                                    break;
-                                                }
                                             }
                                         }
                                         tb
-                                    } else {
-                                        thumb_box
                                     }
                                 }),
                         );
@@ -1228,7 +1289,17 @@ impl Render for TaskView {
 
 #[cfg(test)]
 mod tests {
-    use super::{CloseReason, should_remove_card_after_close, should_restore_previous_fg};
+    use super::{CloseReason, should_remove_card_after_close, should_restore_previous_fg, strip_order_back_to_front};
+
+    #[test]
+    fn strip_takes_top_four_in_mru_order_and_draws_front_last() {
+        let all = [1, 2, 3, 4, 5, 6];
+        let mru = [5, 3, 1, 6, 2];
+        // Top 4 MRU = [5, 3, 1, 6], reversed so front (5) is drawn last (on top).
+        assert_eq!(strip_order_back_to_front(&all, Some(&mru)), vec![6, 1, 3, 5]);
+        // Without MRU: first 4 reversed.
+        assert_eq!(strip_order_back_to_front(&all, None), vec![4, 3, 2, 1]);
+    }
 
     #[test]
     fn finding_11_only_cancel_restores_previous_foreground() {
