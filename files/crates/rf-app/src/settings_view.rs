@@ -9134,27 +9134,6 @@ fn advanced(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
     ]);
     // rustyfiles and Windows › Replace File Explorer (design 1.1.1, M14): the run mode on top, the switches it sets under it
     part_at(out.len(), Sub::WindowsExplorer);
-    // Explorer's windows are caught by the file manager's own process, so with background mode off only while a window is open: the
-    // row still works then, so it stays live and says so (design 1.0, "works only while rustyfiles runs")
-    let catch_explorer = card(
-        p,
-        L::ExternalLink,
-        t!("Explorer pencereleri rustyfiles'a taşınsın"),
-        Some(t!("Bir program bir klasörü Explorer'da açınca pencere kapanır ve klasör burada açılır. Bu Bilgisayar ve Denetim Masası Explorer'da kalır.")),
-        sw("catch-explorer", p, s.catch_explorer_windows, |s, v| s.catch_explorer_windows = v),
-    );
-    let catch_explorer = if s.run_in_background {
-        catch_explorer
-    } else {
-        let line = t!("Yalnızca rustyfiles çalışırken işe yarar. Pencere kapalıyken de işe yaraması için “{x}” ayarını açın.").replace("{x}", t!("Pencere kapatılınca arka planda çalışmaya devam et"));
-        v_flex()
-            .child(catch_explorer)
-            .child(turn_on_line(p, "catch-explorer-background", 50., line, t!("Şimdi aç"), |_, cx| settings::update(cx, |s| s.run_in_background = true)))
-            .into_any_element()
-    };
-    // Explorer-window interception stays disabled in Kimpor's Files (`background::sync_explorer_catch`),
-    // so keep the dead toggle out of Settings.
-    let _ = catch_explorer;
     // Default file manager (per-user HKCU via KimporsDock.Files, matching set-default-files.ps1).
     let dfm_title = t!("Klasörler, Win+E ve Dosya Gezgini rustyfiles'ta açılsın");
     let dfm_desc = t!("Klasörler, Win+E ve Dosya Gezgini'nin kendisi rustyfiles'ta açılır, yalnızca bu Windows kullanıcısı için. Dosya Gezgini'ni geri almak için kapatın.");
@@ -11405,7 +11384,6 @@ mod placement_tests {
         assert_eq!(on("files", "Silmeden önce sor").as_deref(), Some("FilesDelete"));
         // (the Windows category's three pages, M14: rows of the old Integration page and of General's startup page)
         assert_eq!(on("advanced", "Klasörleri başka bir program açıyor").as_deref(), Some("WindowsExplorer"));
-        assert_eq!(on("advanced", "Explorer pencereleri rustyfiles'a taşınsın").as_deref(), Some("WindowsExplorer"));
         assert!(include_str!("settings_view.rs").contains("let dfm_title = t!(\"Klasörler, Win+E ve Dosya Gezgini rustyfiles'ta açılsın\");"));
         assert_eq!(on("advanced", "Pencere kapatılınca arka planda çalışmaya devam et").as_deref(), Some("WindowsStartup"));
         assert_eq!(on("advanced", "Tepsi simgesini gizle").as_deref(), Some("WindowsStartup"));

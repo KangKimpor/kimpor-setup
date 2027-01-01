@@ -1957,9 +1957,6 @@ pub struct Settings {
     pub recent_arrivals: bool,
     /// A folder's tab shows its whole path (smaller, shortened from the front) instead of its name (issue 162).
     pub tab_shows_path: bool,
-    /// Explorer windows that other programs open are closed and their place opened here (issue 37). Off by default; a new install's
-    /// first start turns it on with the default file manager (`installer::first_start_defaults`).
-    pub catch_explorer_windows: bool,
     /// A theme folder's name in `<settings folder>\themes` (colours and icons, issues 93 and 94); empty: none.
     pub theme_folder: String,
     /// "Colour file names by type": a file's name takes the colour its extension has in the theme folder's `[[file_colors]]`
@@ -3089,7 +3086,6 @@ impl Default for Settings {
             swipe_history: false,
             recent_arrivals: true,
             tab_shows_path: false,
-            catch_explorer_windows: false,
             theme_folder: String::new(),
             file_type_colors: false,
             before_bundle: None,
@@ -4361,4 +4357,13 @@ fn the_taskbar_runs_only_for_the_dock_that_looks_like_it() {
             assert_eq!(s.dock_enabled, runs, "{on} {look:?} {before}");
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn old_catch_explorer_windows_key_is_ignored_without_losing_other_settings() {
+    let raw = "catch_explorer_windows = true\ntab_shows_path = true\nkimpor_dock_enabled = true\n";
+    let parsed = Settings::parse_lenient(raw).expect("old settings file should load");
+    assert!(parsed.tab_shows_path);
+    assert!(parsed.kimpor_dock_enabled);
 }
