@@ -141,13 +141,29 @@ fn field(id: impl Into<SharedString>, p: &Palette, label: impl Into<SharedString
         // Tab reaches the field, Enter / Space opens it
         .tab_index(0);
     let base = if fill { base.w_full().min_w_0() } else { base.min_w(px(min_w)).max_w(px(MAX_W)) };
-    // solid Finder pop-up button (no outline, stronger fill on press) or liquid capsule over glass
+    // solid Finder pop-up button (no outline, stronger fill on press), Windows 11 bordered ComboBox, or liquid capsule over glass
+    let explorer = !p.liquid && crate::settings::windows_file_explorer_theme();
+    let base = if explorer && height < 32. { base.h(px(32.)) } else { base };
     let (field, chevron) = if p.liquid {
         let dark = p.dark;
         (
             base.px(px(14.)).rounded(px(height / 2.)).bg(liquid::dropdown_fill(dark, false)).hover(move |s| s.bg(liquid::dropdown_fill(dark, true))),
             L::ChevronDown,
         )
+    } else if explorer {
+        let hover_bg = p.hover;
+        let press_bg = p.pressed;
+        let d = base
+            .pl(px(11.))
+            .pr(px(9.))
+            .rounded(theme::explorer_radius())
+            .bg(p.tile_bg)
+            .border_1()
+            .border_color(p.border)
+            .text_color(p.text)
+            .hover(move |s| s.bg(hover_bg))
+            .active(move |s| s.bg(press_bg));
+        (d, L::ChevronDown)
     } else {
         let fill_bg = p.finder_control_strong();
         let hover_bg = if p.dark { p.finder_segment() } else { p.finder_picked() };

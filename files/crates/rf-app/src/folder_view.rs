@@ -12924,11 +12924,11 @@ impl FolderView {
                 // only the ends of a run of selected rows are rounded; the rows between them are square so the fill is one block
                 // (a row that is not selected keeps its rounded hover and stripes)
                 .when(!selected || !sel_above, |d| {
-                    let r = if finder { FINDER_LIST_ROW_RADIUS } else { theme::RADIUS_SM };
+                    let r = if finder { FINDER_LIST_ROW_RADIUS } else if crate::settings::windows_file_explorer_theme() { theme::explorer_radius() } else { theme::RADIUS_SM };
                     d.rounded_tl(r).rounded_tr(r)
                 })
                 .when(!selected || !sel_below, |d| {
-                    let r = if finder { FINDER_LIST_ROW_RADIUS } else { theme::RADIUS_SM };
+                    let r = if finder { FINDER_LIST_ROW_RADIUS } else if crate::settings::windows_file_explorer_theme() { theme::explorer_radius() } else { theme::RADIUS_SM };
                     d.rounded_bl(r).rounded_br(r)
                 })
                 .items_center()
@@ -13994,13 +13994,14 @@ impl FolderView {
         });
         let picked = move |kind: u8, i: usize, path: &Path| home_selected.as_deref() == Some(path) && sel_tile.is_none_or(|t| t == (kind, i));
         let finder_home = self.finder_mode(cx);
+        let explorer_home = windows_file_explorer_theme;
         let card = |id: ElementId| {
             v_flex()
                 .id(id)
                 .p_3()
                 .gap_2()
                 .min_w_0()
-                .rounded(if finder_home { rf_ui::tokens::finder::GROUP_RADIUS } else { theme::RADIUS })
+                .rounded(if finder_home { rf_ui::tokens::finder::GROUP_RADIUS } else if explorer_home { theme::explorer_radius() } else { theme::RADIUS })
                 .bg(if finder_home { p.finder_group() } else { p.tile_bg })
                 .when(!finder_home, |d| d.border_1().border_color(p.border))
                 // (cards of one row are as tall as the tallest: what a shorter one holds stays in its middle)
@@ -18740,7 +18741,7 @@ fn file_drop_target(row: Stateful<Div>, target: PathBuf, is_dir: bool, p: &Palet
         return row;
     }
     let finder_drop = !crate::settings::windows_file_explorer_theme() && !crate::settings::compact_window();
-    let (color, border) = if finder_drop { (p.finder_picked(), p.finder_picked()) } else { (p.selection, p.accent) };
+    let (color, border) = if finder_drop { (p.finder_picked(), p.finder_picked()) } else { (p.selection, p.ring()) };
     let hover_target = target.clone();
     let slot = spring.as_ref().map(|v| crate::spring_load::Slot::List(v.entity_id()));
     let drop_spring = spring.clone();

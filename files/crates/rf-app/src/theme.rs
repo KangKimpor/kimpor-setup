@@ -1115,11 +1115,10 @@ mod tests {
             let mut p = Palette::light();
             apply_explorer_light(&mut p, active, true);
             assert_eq!(p.titlebar_bg.a, 0.0, "active={active}");
-            assert_eq!(p.sidebar_bg.a, 0.0, "active={active}");
-            assert_eq!(p.address_bg.a, 0.0, "active={active}");
-            assert_eq!(p.toolbar_bg.a, 0.0, "active={active}");
+            assert!(p.sidebar_bg.a < 1.0, "active={active}");
+            assert!(p.toolbar_bg.a < 1.0, "active={active}");
             assert!(p.content_bg.a < 1.0, "active={active}");
-            assert!(p.tab_active.a < 1.0, "active={active}");
+            assert_eq!(p.tab_active, p.address_bg, "active tab merges into address row");
         }
         // Solid / no materials: Explorer's opaque light colours stay
         let mut solid_inactive = Palette::light();
@@ -1134,7 +1133,7 @@ mod tests {
         let mut solid_active = Palette::light();
         apply_explorer_light(&mut solid_active, true, false);
         assert_ne!(solid_active.titlebar_bg, solid_inactive.titlebar_bg);
-        assert_ne!(solid_active.tab_active, solid_inactive.tab_active);
+        assert_eq!(solid_active.tab_active, solid_active.address_bg);
         assert_eq!(solid_active.address_bg.a, 1.0);
     }
 

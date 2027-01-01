@@ -368,7 +368,7 @@ pub fn update(cx: &mut App, f: impl FnOnce(&mut Settings)) {
         apply_window_theme(cx);
     }
     let icon_pack_changed = s.icon_theme != old.icon_theme || s.icon_theme_pack != old.icon_theme_pack || s.theme_folder != old.theme_folder;
-    let theme_changed = s.theme != old.theme;
+    let theme_changed = s.theme != old.theme || s.windows_file_explorer_theme != old.windows_file_explorer_theme;
     std::thread::spawn(move || {
         s.save();
         // after the save, or DirectLook reads the old value (two tray icons once background mode was turned on)

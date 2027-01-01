@@ -9086,7 +9086,7 @@ impl Workspace {
             self.render_breadcrumb(&loc, false, p, window, cx).into_any_element()
         };
         let focused = self.editing_address || searching;
-        let chip = active_query.map(|q| {
+        let chip = active_query.clone().map(|q| {
             h_flex()
                 .id("search-chip")
                 .when(!chrome.compact, |d| d.flex_shrink_0())
@@ -9192,8 +9192,8 @@ impl Workspace {
             } else {
                 field
             }))
-            .when(!explorer_search_box, |d| d.children(suggestions).children(chip))
-            .when(explorer_search_box && !searching, |d| d.children(suggestions))
+            .children(suggestions.filter(|_| !explorer_search_box || !searching))
+            .children(chip.filter(|_| !explorer_search_box))
             .when(!chrome.compact && !finder_mode && !explorer_look, |d| d.child(div().w(px(1.)).h(px(18.)).mx_1().bg(p.divider)))
             // (issue 736: while searching, the globe widens the scope to every indexed drive —
             // the scope a search on Home already has; the chip of a live everywhere-search is the same thing)
@@ -9216,7 +9216,7 @@ impl Workspace {
             .when(!finder_mode && !explorer_search_box && (!chrome.compact || !searching), |d| {
                 d.child(mode_btn("omni-search", L::Search, searching, t!("Ara  (Ctrl+F)"), cx, |this, window, cx| this.enter_search(window, cx)))
             })
-            .on_click(cx.listener(|this, _, window, cx| {
+            .on_click(cx.listener(move |this, _, window, cx| {
                 if !this.editing_address && (!this.search_mode || explorer_search_box) {
                     this.begin_address_edit(window, cx);
                 }
@@ -12289,10 +12289,12 @@ impl Workspace {
         }).flatten();
         let views = (in_folder && prefs.statusbar_view_toggles && !finder_footer).then(|| {
             let colors = p.toggle_colors(p.text_secondary);
+            let explorer = prefs.windows_file_explorer_theme;
             let button = |id, name: &'static str, glyph, selected, action: Box<dyn Action>| {
                 colors.button(id, name, selected, true, Some(Icon::new(glyph).size(icon::XS).into_any_element()),
                     move |_, window, cx| window.dispatch_action(action.boxed_clone(), cx))
                     .size(px(22.))
+                    .when(explorer, |d| d.rounded(theme::explorer_radius()))
                     .tooltip(move |_, cx| rf_ui::tooltip::label(name, cx))
             };
             h_flex().gap_0p5().flex_shrink_0()

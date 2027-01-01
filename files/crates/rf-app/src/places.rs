@@ -818,7 +818,7 @@ impl Places {
             let now_recycle_theme = settings.windows_file_explorer_theme;
             let now_hidden = settings.show_hidden;
             let now_system = settings.show_system_files;
-            if recycle_theme && !now_recycle_theme {
+            if recycle_theme != now_recycle_theme {
                 p.set_recycle_icon_hovered(false, cx);
             }
             recycle_theme = now_recycle_theme;

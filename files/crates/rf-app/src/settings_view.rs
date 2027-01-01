@@ -185,11 +185,13 @@ pub(crate) fn focus_ring_shadow(p: &Palette) -> Vec<BoxShadow> {
 
 /// Helper to wrap a slice of rows in a single solid Finder settings group with hairlines between them.
 pub(crate) fn group_box(p: &Palette, rows: Vec<AnyElement>) -> AnyElement {
-    let hairline = settings_hairline(p);
+    let explorer = crate::settings::windows_file_explorer_theme();
+    let hairline = if explorer { p.border } else { settings_hairline(p) };
     let mut box_el = v_flex()
         .w_full()
-        .rounded(SETTINGS_GROUP_RADIUS)
-        .bg(settings_group_bg(p))
+        .rounded(if explorer { theme::explorer_radius() } else { SETTINGS_GROUP_RADIUS })
+        .bg(if explorer { p.tile_bg } else { settings_group_bg(p) })
+        .when(explorer, |d| d.border_1().border_color(p.border))
         .overflow_hidden();
     for (i, row) in rows.into_iter().enumerate() {
         if i > 0 {
@@ -335,6 +337,7 @@ pub(crate) fn render_sidebar(p: &Palette, window: &mut Window, cx: &mut App, _le
     let strip = nav_is_strip(ui(cx).pane_w);
     let at = ui(cx).at;
     let scale = window.scale_factor();
+    let explorer = cx.global::<Settings>().windows_file_explorer_theme;
     let cats: Vec<_> = nav::CATS.iter().copied().filter(|c| !nav::subs(c.0).is_empty()).collect();
     let mut nav = v_flex()
         .id("settings-nav")
@@ -343,32 +346,34 @@ pub(crate) fn render_sidebar(p: &Palette, window: &mut Window, cx: &mut App, _le
         .flex_shrink_0()
         .h_full()
         .border_r_1()
-        .border_color(settings_glass_edge(p))
+        .border_color(if explorer { p.divider } else { settings_glass_edge(p) })
         .overflow_y_scroll()
-        .px(px(10.))
-        .pt(px(10.))
+        .px(px(if explorer { 8. } else { 10. }))
+        .pt(px(if explorer { 12. } else { 10. }))
         .pb(px(10.));
-    let pill_fill = settings_pill_fill(p);
-    let hover_fill = p.finder_hover();
-    for (i, (cat, _icon, label)) in cats.into_iter().enumerate() {
+    let pill_fill = if explorer { p.selection } else { settings_pill_fill(p) };
+    let hover_fill = if explorer { p.hover } else { p.finder_hover() };
+    for (i, (cat, icon, label)) in cats.into_iter().enumerate() {
         let selected = cat == at.cat && at.sub != Some(Sub::ContextMenu);
-        let img = cat_icon_image(cat, 20.0, scale);
+        let img = (!explorer).then(|| cat_icon_image(cat, 20.0, scale)).flatten();
         let row = h_flex()
             .id(("set-nav", i))
-            .h(px(28.))
+            .relative()
+            .h(px(if explorer { 36. } else { 28. }))
             .flex_shrink_0()
-            .gap(px(8.))
+            .gap(px(if explorer { 12. } else { 8. }))
             .items_center()
-            .rounded(SETTINGS_ROW_RADIUS)
+            .rounded(if explorer { theme::explorer_radius() } else { SETTINGS_ROW_RADIUS })
             .text_sm()
-            .font_weight(FontWeight::MEDIUM)
+            .font_weight(if explorer { FontWeight::NORMAL } else { FontWeight::MEDIUM })
             .cursor_pointer()
-            .when(!strip, |d| d.px(px(10.)))
+            .when(!strip, |d| d.px(px(if explorer { 12. } else { 10. })))
             .when(strip, |d| d.justify_center())
-            .when(selected, |d| d.bg(pill_fill).text_color(p.text))
+            .when(selected, |d| d.bg(pill_fill).text_color(p.text).when(explorer, |d| d.child(theme::selection_pill(p))))
             .when(!selected, |d| d.hover(move |st| st.bg(hover_fill)))
             .when(strip, |d| d.tooltip(move |_, cx| rf_ui::tooltip::label(crate::i18n::t(label), cx)))
-            .children(img.map(|image| gpui::img(image).size(px(20.)).flex_shrink_0()))
+            .when(explorer, |d| d.child(div().flex_shrink_0().flex().items_center().child(Icon::new(icon).size(px(16.)).text_color(if selected { p.text } else { p.text_secondary }))))
+            .when(!explorer, |d| d.children(img.map(|image| gpui::img(image).size(px(20.)).flex_shrink_0())))
             .when(!strip, |d| {
                 d.child(
                     div()
@@ -388,7 +393,7 @@ pub(crate) fn render_sidebar(p: &Palette, window: &mut Window, cx: &mut App, _le
                     window.refresh();
                 }
             });
-        nav = nav.child(div().flex_shrink_0().pb(px(1.)).child(row));
+        nav = nav.child(div().flex_shrink_0().pb(px(if explorer { 2. } else { 1. })).child(row));
     }
     nav.into_any_element()
 }
@@ -1368,9 +1373,47 @@ fn switch_pos(id: &ElementId, on: bool, now: std::time::Instant, animate: bool) 
 
 pub(crate) fn switch(id: impl Into<ElementId>, p: &Palette, on: bool, toggle: impl Fn(&mut Window, &mut App) + 'static) -> AnyElement {
     let id: ElementId = id.into();
-    let track_bg = if on { p.accent } else { settings_switch_off(p) };
     let now = std::time::Instant::now();
     let (pos, running) = switch_pos(&id, on, now, crate::settings::animations());
+    if crate::settings::windows_file_explorer_theme() {
+        // WinUI 3 ToggleSwitch: 40 x 20 pill, outline + neutral knob when off, accent fill + contrast knob when on.
+        let stroke = if p.dark { rgba(0xffffff8a) } else { rgba(0x00000091) };
+        let knob_off = if p.dark { rgba(0xffffffc7) } else { rgba(0x00000091) };
+        let knob_left = 4.0 + 20.0 * pos;
+        let thumb = div()
+            .absolute()
+            .top(px(4.))
+            .left(px(knob_left))
+            .size(px(12.))
+            .rounded_full()
+            .bg(if on { p.accent_text } else { knob_off.into() });
+        return div()
+            .id(id)
+            .role(Role::Button)
+            .aria_toggled(if on { Toggled::True } else { Toggled::False })
+            .relative()
+            .w(px(40.))
+            .h(px(20.))
+            .flex_shrink_0()
+            .rounded_full()
+            .when(on, |d| d.bg(p.accent))
+            .when(!on, |d| d.border_1().border_color(stroke))
+            .cursor_pointer()
+            .tab_index(0)
+            .child(thumb)
+            .when(running, |d| {
+                d.child(
+                    canvas(|_, _, _| (), |_, _, window, _| window.request_animation_frame())
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .size_full(),
+                )
+            })
+            .on_click(move |_, window, cx| toggle(window, cx))
+            .into_any_element();
+    }
+    let track_bg = if on { p.accent } else { settings_switch_off(p) };
     let thumb_left = 2.0 + 15.0 * pos;
     let thumb = div()
         .absolute()
@@ -1710,12 +1753,19 @@ struct GroupedList {
     group_bg: Hsla,
     group_edge: Hsla,
     hairline: Hsla,
+    explorer_cards: bool,
     children: Vec<AnyElement>,
 }
 
 impl GroupedList {
     fn new(p: &Palette, children: Vec<AnyElement>) -> Self {
-        Self { group_bg: settings_group_bg(p), group_edge: settings_group_edge(p), hairline: settings_hairline(p), children }
+        let explorer_cards = crate::settings::windows_file_explorer_theme();
+        let (group_bg, group_edge, hairline) = if explorer_cards {
+            (p.tile_bg, p.border, p.border)
+        } else {
+            (settings_group_bg(p), settings_group_edge(p), settings_hairline(p))
+        };
+        Self { group_bg, group_edge, hairline, explorer_cards, children }
     }
 }
 
@@ -1753,7 +1803,7 @@ impl Element for GroupedList {
             } else {
                 match (prev, kind) {
                     (None, _) => px(0.),
-                    (Some(RowKind::Groupable), RowKind::Groupable) => px(0.),
+                    (Some(RowKind::Groupable), RowKind::Groupable) => if self.explorer_cards { px(4.) } else { px(0.) },
                     (Some(RowKind::Heading), RowKind::Groupable) => px(0.),
                     (Some(RowKind::Heading), RowKind::Heading) => px(0.),
                     (Some(_), RowKind::Heading) => px(16.),
@@ -1803,9 +1853,27 @@ impl Element for GroupedList {
         let width = (right - left).max(px(0.));
         // Collect contiguous runs of RowKind::Groupable (skipping RowKind::Empty inside a run).
         let mut run: Vec<usize> = Vec::new();
-        let flush = |run: &mut Vec<usize>, window: &mut Window, group_bg: Hsla, _group_edge: Hsla, hairline: Hsla| {
+        let explorer_cards = self.explorer_cards;
+        let flush = |run: &mut Vec<usize>, window: &mut Window, group_bg: Hsla, group_edge: Hsla, hairline: Hsla| {
             let visible: Vec<usize> = run.iter().copied().filter(|&i| child_bounds[i].size.height > px(0.)).collect();
             run.clear();
+            if explorer_cards {
+                for idx in visible {
+                    let top = child_bounds[idx].top();
+                    let bottom = child_bounds[idx].bottom();
+                    if bottom > top {
+                        window.paint_quad(gpui::quad(
+                            Bounds::from_corners(point(left, top), point(right, bottom)),
+                            Corners::all(theme::explorer_radius()),
+                            group_bg,
+                            Edges::all(px(1.)),
+                            group_edge,
+                            BorderStyle::default(),
+                        ));
+                    }
+                }
+                return;
+            }
             if let (Some(&first), Some(&last)) = (visible.first(), visible.last()) {
                 let top = child_bounds[first].top();
                 let bottom = child_bounds[last].bottom();
@@ -1845,7 +1913,8 @@ impl Element for GroupedList {
 pub(crate) fn card_body_marked(p: &Palette, icon: L, title: SharedString, experimental: bool, desc: Option<SharedString>, control: Option<AnyElement>) -> Div {
     note_setting_marked(&title, desc.as_deref(), experimental);
     let marked = title.clone();
-    let grouped = in_settings_page();
+    let explorer = crate::settings::windows_file_explorer_theme();
+    let grouped = in_settings_page() && !explorer;
     let words = v_flex()
         .flex_1()
         .min_w(px(WORDS_MIN))
@@ -2031,7 +2100,8 @@ fn expander(key: &'static str, p: &Palette, icon: L, title: &str, desc: Option<&
     let body = expander_head(key, p, icon, title, desc, control, open);
     // (a search looks inside closed expanders too)
     let kids = if open || collecting() { Some(expander_kids(key, children)) } else { None };
-    let grouped = in_settings_page();
+    let explorer = crate::settings::windows_file_explorer_theme();
+    let grouped = in_settings_page() && !explorer;
     let div_color = if grouped { settings_hairline(p) } else { p.divider };
     shell(p)
         .child(body)
@@ -2047,7 +2117,8 @@ fn expander(key: &'static str, p: &Palette, icon: L, title: &str, desc: Option<&
 
 /// The header of an expander: its row, with the control (if any) and the chevron at the right.
 fn expander_head(key: &'static str, p: &Palette, icon: L, title: &str, desc: Option<&str>, control: Option<AnyElement>, open: bool) -> Stateful<Div> {
-    let grouped = in_settings_page();
+    let explorer = crate::settings::windows_file_explorer_theme();
+    let grouped = in_settings_page() && !explorer;
     let chevron = div()
         .id(SharedString::from(format!("exp-chev-{key}")))
         .w(px(if grouped { 14. } else { 24. }))
@@ -2226,7 +2297,8 @@ pub(crate) fn need_expander(
     if !open {
         return shell(p).child(body).into_any_element();
     }
-    let grouped = in_settings_page();
+    let explorer = crate::settings::windows_file_explorer_theme();
+    let grouped = in_settings_page() && !explorer;
     let indent = if grouped { 28. } else { 56. };
     let mut rows = Vec::with_capacity(kids.len() + 1);
     if !met && kids.iter().any(|k| k.needs_parent) {
@@ -2244,7 +2316,8 @@ pub(crate) fn need_expander(
 /// A child row inside an expander (no icon, indented).
 pub(crate) fn sub(p: &Palette, title: &str, desc: Option<&str>, control: AnyElement) -> AnyElement {
     note_setting(title, desc);
-    let grouped = in_settings_page();
+    let explorer = crate::settings::windows_file_explorer_theme();
+    let grouped = in_settings_page() && !explorer;
     let row = h_flex()
         .min_h(px(if grouped { 44. } else { 48. }))
         .pl(px(if grouped { 28. } else { 56. }))
@@ -2359,12 +2432,14 @@ fn group_heading(p: &Palette, title: &str) -> AnyElement {
 }
 
 pub(crate) fn link_row(p: &Palette, id: &'static str, icon: L, title: &str, desc: Option<&str>, run: impl Fn(&mut Window, &mut App) + 'static) -> AnyElement {
-    let grouped = in_settings_page();
-    let hover_bg = if grouped { p.finder_control() } else { p.pressed };
+    let explorer = crate::settings::windows_file_explorer_theme();
+    let grouped = in_settings_page() && !explorer;
+    let hover_bg = if grouped { p.finder_control() } else if explorer { p.hover } else { p.pressed };
     shell(p)
         .id(id)
         .cursor_pointer()
         .when(grouped, |d| d.rounded(SETTINGS_ROW_RADIUS))
+        .when(explorer, |d| d.rounded(theme::explorer_radius()))
         .hover(move |s| s.bg(hover_bg))
         .on_click(move |_, window, cx| run(window, cx))
         .child(card_body(
@@ -2635,18 +2710,19 @@ pub fn render(p: &Palette, window: &mut Window, cx: &mut App, lens_owner: bool, 
                 .h_full()
                 .children(tabs_bar)
                 .when(!hosted, |d| {
+                    let explorer = s.windows_file_explorer_theme;
                     d.child(
                         h_flex()
-                            .h(px(48.))
+                            .h(px(if explorer { 56. } else { 48. }))
                             .flex_shrink_0()
-                            .px(px(28.))
+                            .px(px(if explorer { 20. } else { 28. }))
                             .items_center()
                             .child(
                                 div()
                                     .w_full()
                                     .max_w(px(720.))
                                     .mx_auto()
-                                    .text_size(px(15.))
+                                    .text_size(px(if explorer { 26. } else { 15. }))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(p.text)
                                     .child(title),

@@ -419,7 +419,8 @@ fn about(p: &Palette, cx: &mut App) -> Vec<AnyElement> {
     let ver = crate::installer::version();
     let commit = env!("RUSTYFILES_COMMIT");
     let date = about_build_date(env!("RUSTYFILES_BUILT"));
-    let hover_bg = p.finder_control();
+    let explorer = crate::settings::windows_file_explorer_theme();
+    let hover_bg = if explorer { p.hover } else { p.finder_control() };
     let auto_update = cx.global::<Settings>().auto_update;
     vec![
         about_hero(p, &ver),
@@ -443,7 +444,7 @@ fn about(p: &Palette, cx: &mut App) -> Vec<AnyElement> {
         }),
         shell(p)
             .id("gh-repo")
-            .rounded(SETTINGS_ROW_RADIUS)
+            .rounded(if explorer { crate::theme::explorer_radius() } else { SETTINGS_ROW_RADIUS })
             .cursor_pointer()
             .hover(move |st| st.bg(hover_bg))
             .on_click(|_, _, _| open_url(REPO_URL))
