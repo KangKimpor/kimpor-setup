@@ -2214,11 +2214,14 @@ impl App {
                 Reply::DefaultPins(pins) => {
                     if self.ctx.cfg.first_run {
                         let clear = self.ctx.cfg.clear_icons;
-                        self.ctx.cfg.pins = pins;
+                        // (Files was pinned and drawn when it was paired at the start: it must not come a second time)
+                        let have = &self.ctx.cfg.pins;
+                        let new: Vec<String> = pins.into_iter().filter(|p| !have.iter().any(|q| q.eq_ignore_ascii_case(p))).collect();
+                        self.ctx.cfg.pins.extend(new.iter().cloned());
                         self.ctx.cfg.first_run = false;
                         self.ctx.cfg.save();
                         let trash_at = self.dock.items.iter().position(|i| matches!(i.kind, Kind::Trash)).unwrap_or(self.dock.items.len());
-                        let items: Vec<Item> = self.ctx.cfg.pins.iter().filter_map(|p| apps::pinned(p, clear)).map(|info| Item::new(Kind::App(info), true)).collect();
+                        let items: Vec<Item> = new.iter().filter_map(|p| apps::pinned(p, clear)).map(|info| Item::new(Kind::App(info), true)).collect();
                         let count = items.len();
                         self.dock.items.splice(trash_at..trash_at, items);
                         for i in 0..trash_at + count {

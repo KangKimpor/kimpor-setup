@@ -452,8 +452,9 @@ fn run_with_marker(
                         continue;
                     }
                     Some(EntryState::AboutToStart { .. }) => {
-                        // Interrupted before launch returned: relaunch unless it is already running now.
-                        if launcher.already_running(e) {
+                        // Interrupted before launch returned: relaunch unless it is already running now. (A RunOnce value that was
+                        // still there to be deleted in this run was never launched: another copy that runs is not its own.)
+                        if !deleted_this_run.contains(&entry) && launcher.already_running(e) {
                             if let Some(m) = marker.as_deref_mut() {
                                 m.set_entry_state(&key, EntryState::Started);
                                 written_this_run.insert(key);
@@ -935,6 +936,13 @@ mod tests {
         assert!(l_running.started.is_empty(), "AboutToStart must skip when already running");
         assert!(r_skip.records.iter().any(|r| r.outcome == Outcome::Skipped(SkipReason::AlreadyRunning)));
         assert_eq!(m_about_run.entry_state(&entry_session_key(&l[0])), Some(EntryState::Started));
+
+        // A crash between the record and the deletion: the value is still there, so the job never ran; another copy running is not it.
+        let mut m_once = EntryMarker::default();
+        m_once.set_entry_state(&entry_session_key(&s1_once[0]), EntryState::AboutToStart { deleted_before_launch: true, command: Some(s1_once[0].command.clone()), source: Some(RunOnceUser), name: Some("once".into()), program: None, args: None, found: true });
+        let mut l_once = FakeLauncher { running_now: ["once".into()].into(), ..Default::default() };
+        let _ = run_session(&s1_once, &build(&s1_once, &PlanOptions::default()), &mut l_once, &mut FakeStore::default(), &mut FakePacer { ready: true, ..Default::default() }, &mut m_once).unwrap();
+        assert_eq!(l_once.started, vec!["once"], "a RunOnce whose value was still there must be launched");
 
         // Border test: definite failure records `Started` and is not retried on restart.
         let mut m_fail = EntryMarker::default();
