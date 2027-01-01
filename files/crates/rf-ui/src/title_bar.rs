@@ -284,7 +284,7 @@ impl RenderOnce for ExplorerTitleBar {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let rem = window.rem_size();
         let (background, text, side) = match self.surface {
-            Surface::Window { background, text, .. } => (background, text, caption::ICON.to_pixels(rem)),
+            Surface::Window { background, text, .. } => (background, text, gpui::px(10.)),
             Surface::Overlay => (caption::OVERLAY, gpui::white(), caption::OVERLAY_ICON),
         };
         let layout = layout(window, cx);
