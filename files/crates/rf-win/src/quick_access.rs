@@ -44,7 +44,7 @@ pub fn pinned_entries() -> anyhow::Result<Vec<QuickAccessPin>> {
             let _guard = ComGuard(hr.is_ok());
             let _ = tx.send(read_pins());
         })?;
-    rx.recv_timeout(Duration::from_secs(5))
+    rx.recv_timeout(Duration::from_secs(15))
         .map_err(|_| anyhow::anyhow!("Explorer Quick Access did not respond"))?
         .map_err(Into::into)
 }

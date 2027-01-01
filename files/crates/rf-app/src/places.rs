@@ -1354,7 +1354,13 @@ fn seed_quick_access_if_unset(cx: &mut Context<Places>) {
     cx.spawn(async move |_, cx| {
         let fetched = cx
             .background_spawn(async move {
-                let entries = rf_win::quick_access::pinned_entries().ok()?;
+                let entries = match rf_win::quick_access::pinned_entries() {
+                    Ok(entries) => entries,
+                    Err(e) => {
+                        log::warn!("places: initial Explorer Quick Access read failed: {e:#}");
+                        return None;
+                    }
+                };
                 if explorer {
                     let mut folders: Vec<PathBuf> = Vec::new();
                     let mut recycle_pos = None;
