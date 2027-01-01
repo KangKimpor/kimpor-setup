@@ -1052,6 +1052,34 @@ impl WinAcrylicSurf {
     }
 }
 
+/// Constant buffer for reusing an already-prepared Windows 11 Acrylic quarter-res surface (M16).
+pub(super) fn win_acrylic_cb(
+    surf: &WinAcrylicSurf,
+    geo: &Geometry,
+    wa: super::WinAcrylic,
+    effects: super::GlassEffects,
+) -> Cb {
+    let [_, _, gw, gh] = geo.glass_rect();
+    let gw = gw.max(1.0);
+    let gh = gh.max(1.0);
+    let s = geo.scale.max(0.1);
+    let sigma_q = (wa.blur_sigma_dip * s) / 4.0;
+    let radius = (sigma_q * 3.0).ceil().clamp(0.0, 64.0);
+    Cb {
+        win: [geo.w as f32, geo.h as f32, surf.qw as f32, surf.qh as f32],
+        shape: [(gw / (2.0 * s)).max(1e-3), (gh / (2.0 * s)).max(1e-3), geo.radius_px / s, s],
+        sub: [geo.centre_shift()[0], geo.centre_shift()[1], 0.0, 0.0],
+        opt: [(!(geo.cut_corners || geo.shape.is_some())) as u8 as f32, 0.0, 0.0, 0.0],
+        clip: effects.clip_rect.unwrap_or([-1.0; 4]),
+        effect: [effects.opacity, 0.0, 0.0, 0.0],
+        win_acr_tint: [wa.tint[0], wa.tint[1], wa.tint[2], wa.tint_opacity],
+        win_acr_par: [wa.luminosity_opacity, wa.blur_sigma_dip, wa.grain, 1.0],
+        win_acr_top: wa.top_line,
+        gauss: [0.0, 0.0, sigma_q, radius],
+        ..Cb::default()
+    }
+}
+
 /// Runs the 3 Windows 11 Acrylic prep passes:
 /// 1. `PSCropClamped` (strict surface rect -> quarter-res 4×4 box average, clamped outwards).
 /// 2. `PSGauss` horizontal.

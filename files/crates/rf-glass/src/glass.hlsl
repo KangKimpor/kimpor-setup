@@ -738,12 +738,24 @@ float4 PSWinAcrylic(float4 pos : SV_Position) : SV_Target
     float2 pCss = (pos.xy - glassCenter) / s;
     float rCss = min(uShape.z, min(uShape.xy.x, uShape.xy.y));
 
+    // L19: an empty surface draws nothing; clip square surfaces (radius 0) against their exact box too.
+    if (uShape.x <= 0.0 || uShape.y <= 0.0)
+        return float4(0.0, 0.0, 0.0, 0.0);
+
     float shapeCov = 1.0;
-    if (uOpt.x <= 0.5 && rCss > 0.01)
+    if (uOpt.x <= 0.5)
     {
-        float2 nE;
-        float DE = -ShapeDist(pCss, uShape.xy, rCss, nE);
-        shapeCov = saturate(DE * s + 0.5);
+        if (rCss > 0.01)
+        {
+            float2 nE;
+            float DE = -ShapeDist(pCss, uShape.xy, rCss, nE);
+            shapeCov = saturate(DE * s + 0.5);
+        }
+        else
+        {
+            float2 dBox = (uShape.xy - abs(pCss)) * s;
+            shapeCov = saturate(min(dBox.x, dBox.y) + 0.5);
+        }
     }
     float clipCov = 1.0;
     if (uClip.x >= 0.0)

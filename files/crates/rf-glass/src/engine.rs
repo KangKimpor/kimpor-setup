@@ -857,13 +857,15 @@ unsafe fn draw(gfx: &Gfx, mon: &Monitor, others: &[&Monitor], w: &mut Win) -> Re
         }
         Some(_) => {}
     }
-    // the backdrop pyramid: allocated generously, so a live resize does not make a new one at every step
-    let pad = region_pad(geo.scale());
-    if !w.region.as_ref().is_some_and(|r| r.fits(geo.w, geo.h, pad)) {
-        w.region = Some(Region::new(&gfx.r.g, geo.w, geo.h, pad).map_err(|e| ctx("creating the backdrop texture", e))?);
-        w.stale = true; // the new texture is empty
+    // M16: Windows 11 Acrylic uses its own quarter-res surface, so skip allocating the unused regular glass pyramid.
+    if w.effects.win_acrylic.is_none() {
+        let pad = region_pad(geo.scale());
+        if !w.region.as_ref().is_some_and(|r| r.fits(geo.w, geo.h, pad)) {
+            w.region = Some(Region::new(&gfx.r.g, geo.w, geo.h, pad).map_err(|e| ctx("creating the backdrop texture", e))?);
+            w.stale = true; // the new texture is empty
+        }
     }
-    let (Some(region), Some(target)) = (w.region.as_ref(), w.target.as_ref()) else { return Err(Fail::Window("lost its resources".into())) };
+    let Some(target) = w.target.as_ref() else { return Err(Fail::Window("lost its resources".into())) };
 
     let mrect = mon.rect();
     let mut g = Geometry {
@@ -899,15 +901,25 @@ unsafe fn draw(gfx: &Gfx, mon: &Monitor, others: &[&Monitor], w: &mut Win) -> Re
         }
         let surf = w.wa_surf.as_ref().unwrap();
         let t0 = Instant::now();
-        let cb = gpu::prep_win_acrylic(&gfx.r, surf, mirror, &g, wa, w.effects);
-        let read = surf.read_back(&gfx.r.g).map_err(|e| ctx("reading win_acrylic backdrop back", e))?;
-        if let Some(luma) = read.luma {
-            super::set_luma(w.hwnd, luma);
-        }
-        w.stale = false;
+        // M16: reuse the prepared blurred surface when the backdrop behind has not changed.
+        let (cb, hash) = match w.presented.map(|p| p.hash) {
+            Some(hash) if !w.stale => {
+                w.stats.reused += 1;
+                (gpu::win_acrylic_cb(surf, &g, wa, w.effects), hash)
+            }
+            _ => {
+                let cb = gpu::prep_win_acrylic(&gfx.r, surf, mirror, &g, wa, w.effects);
+                let read = surf.read_back(&gfx.r.g).map_err(|e| ctx("reading win_acrylic backdrop back", e))?;
+                if let Some(luma) = read.luma {
+                    super::set_luma(w.hwnd, luma);
+                }
+                w.stale = false;
+                (cb, read.hash)
+            }
+        };
         let t1 = Instant::now();
         w.stats.prep += t1 - t0;
-        let now = Presented { hash: read.hash, geo: g, look, lenses, effects: w.effects };
+        let now = Presented { hash, geo: g, look, lenses, effects: w.effects };
         if w.presented == Some(now) {
             gfx.r.unbind();
             w.stats.skipped += 1;
@@ -929,6 +941,7 @@ unsafe fn draw(gfx: &Gfx, mon: &Monitor, others: &[&Monitor], w: &mut Win) -> Re
         }
         return Ok(Drawn::Presented);
     }
+    let Some(region) = w.region.as_ref() else { return Err(Fail::Window("lost its resources".into())) };
     let t0 = Instant::now();
     let (mut prepared, hash) = match w.presented.map(|p| p.hash) {
         // only a lens moved: the region still holds the backdrop of the last draw, and its fingerprint is that draw's
