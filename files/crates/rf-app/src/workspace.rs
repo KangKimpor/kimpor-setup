@@ -9303,23 +9303,30 @@ impl Workspace {
             .child(
                 h_flex()
                     .flex_shrink_0()
-                    .gap(px(if explorer_look { chrome.gap_px } else { 2. }))
-                    .when(!explorer_look, |d| d.mr(px(2.)))
+                    .items_center()
+                    .gap(px(chrome.gap_px))
+                    .when(explorer_look, |d| d.pl(px(3.)).pt(px(3.)).mr(px(-3.)))
                     .child(
-                        div()
+                        h_flex()
                             .flex_shrink_0()
-                            .on_mouse_down(MouseButton::Right, cx.listener(|this, _, window, cx| this.show_history_menu(true, window, cx)))
-                            .child(self.nav_button("back", L::ArrowLeft, nav_px, can_back, p, cx, |this, window, cx| this.nav_history(window, cx, |v, cx| v.back(cx)))),
+                            .gap(px(if explorer_look { chrome.gap_px } else { 2. }))
+                            .when(!explorer_look, |d| d.mr(px(2.)))
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .on_mouse_down(MouseButton::Right, cx.listener(|this, _, window, cx| this.show_history_menu(true, window, cx)))
+                                    .child(self.nav_button("back", L::ArrowLeft, nav_px, can_back, p, cx, |this, window, cx| this.nav_history(window, cx, |v, cx| v.back(cx)))),
+                            )
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .on_mouse_down(MouseButton::Right, cx.listener(|this, _, window, cx| this.show_history_menu(false, window, cx)))
+                                    .child(self.nav_button("fwd", L::ArrowRight, nav_px, can_fwd, p, cx, |this, window, cx| this.nav_history(window, cx, |v, cx| v.forward(cx)))),
+                            ),
                     )
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .on_mouse_down(MouseButton::Right, cx.listener(|this, _, window, cx| this.show_history_menu(false, window, cx)))
-                            .child(self.nav_button("fwd", L::ArrowRight, nav_px, can_fwd, p, cx, |this, window, cx| this.nav_history(window, cx, |v, cx| v.forward(cx)))),
-                    ),
+                    .child(self.nav_button("up", L::ArrowUp, nav_px, can_up, p, cx, |this, window, cx| this.nav_history(window, cx, |v, cx| v.up(cx))))
+                    .child(self.nav_button("refresh", L::RotateCw, nav_px, true, p, cx, |this, _, cx| this.with_tab(cx, |v, cx| v.refresh(cx)))),
             )
-            .child(self.nav_button("up", L::ArrowUp, nav_px, can_up, p, cx, |this, window, cx| this.nav_history(window, cx, |v, cx| v.up(cx))))
-            .child(self.nav_button("refresh", L::RotateCw, nav_px, true, p, cx, |this, _, cx| this.with_tab(cx, |v, cx| v.refresh(cx))))
             .child(
                 h_flex()
                     .flex_1()
@@ -9566,7 +9573,7 @@ impl Workspace {
                         .h(px(43.))
                         .w(px(89.))
                         .mr(px(10.))
-                        .pt(px(2.))
+                        .pt(px(4.))
                         .gap_1p5()
                         .flex_shrink_0()
                         .items_center()
@@ -9578,7 +9585,7 @@ impl Workspace {
                         .active(|s| s.bg(p.pressed))
                         .when(!popups_open, |d| d.tooltip(move |_, cx| crate::preview::clear_of_preview(rf_ui::tooltip::label(tip, cx), cx)))
                         .child(details_icon)
-                        .child(div().whitespace_nowrap().child(name))
+                        .child(div().pt(px(4.)).whitespace_nowrap().child(name))
                         .on_click(cx.listener(move |this, _, window, cx| run(this, window, cx)))
                 } else {
                     rf_ui::toggle::labelled(button, name, if enabled { p.text } else { p.text_tertiary }, rem)
@@ -9599,7 +9606,7 @@ impl Workspace {
                 .role(Role::Button)
                 .aria_label(accessible_name(crate::i18n::t(tip)))
                 .when(windows_theme, |d| {
-                    let d = d.h(px(43.)).pt(px(2.)).justify_center().text_size(px(12.));
+                    let d = d.h(px(43.)).pt(px(4.)).justify_center().text_size(px(12.));
                     match id {
                         "cb-new" => d.w(px(88.)).gap_1p5().font_weight(FontWeight::MEDIUM),
                         "cb-sort" => d.w(px(86.)).gap_1p5(),
@@ -9615,7 +9622,7 @@ impl Workspace {
                 .text_color(if enabled { p.text } else if windows_theme { theme::explorer_disabled_icon(p) } else { p.text_tertiary })
                 .when(!popups_open, |d| d.tooltip(move |_, cx| crate::preview::clear_of_preview(rf_ui::tooltip::label(crate::i18n::t(tip), cx), cx)))
                 .when(look.icon(), |d| d.child(div().flex().when(accent_icons && enabled, |d| d.text_color(p.accent)).child(toolbar_icon(icon))))
-                .children(label.map(|l| div().whitespace_nowrap().child(l)))
+                .children(label.map(|l| div().when(windows_theme, |d| d.pt(px(4.))).whitespace_nowrap().child(l)))
                 // (Explorer's "See more" has no arrow, issue 229; nor with Windows' pictures in the other look, issue 403)
                 .when(!(windows_icons && id == "cb-more"), |d| d.child(div().text_color(p.text_secondary).child(if windows_theme { Icon::new(L::ChevronDown).size(px(10.)).into_any_element() } else { toolbar_icon(L::ChevronDown) })))
                 .when(enabled, |d| {

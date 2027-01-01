@@ -350,11 +350,11 @@ impl Render for DetailsPane {
                             .child(leading),
                     )
                     .child(
-                        v_flex().px(px(20.)).pt(px(24.)).pb(px(16.)).gap(px(18.))
+                        v_flex().px(px(20.)).pt(px(24.)).pb(px(16.)).gap(px(12.))
                             .child(div().text_size(px(16.)).font_weight(FontWeight::SEMIBOLD).child(heading))
                             .child(if entry.is_dir() && item_count.is_some() {
                                 h_flex()
-                                    .p(px(16.))
+                                    .p(px(14.))
                                     .gap(px(12.))
                                     .items_center()
                                     .rounded(theme::explorer_radius())
@@ -412,7 +412,7 @@ impl Render for DetailsPane {
                                         .on_click(move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(copy.clone()))))).child(actions))
                                     .into_any_element()
                             })
-                            .when(*local, |d| d.children(tags(path, &p, cx))),
+                            .when(*local && !(entry.is_dir() && item_count.is_some()), |d| d.children(tags(path, &p, cx))),
                     ),
             );
         }
