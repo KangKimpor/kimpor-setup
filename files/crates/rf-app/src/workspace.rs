@@ -9520,10 +9520,17 @@ impl Workspace {
         let toolbar_icon = |icon: L| {
             if windows_theme {
                 match icon {
-                    L::CirclePlus => return crate::icons::explorer_svg_icon(crate::icons::ExplorerSvg::New, px(16.), p.dark),
+                    L::CirclePlus => return crate::icons::explorer_svg_icon(crate::icons::ExplorerSvg::New, px(16.5), p.dark),
                     L::ArrowUpDown => return crate::icons::explorer_svg_icon(crate::icons::ExplorerSvg::Sort, px(16.), p.dark),
                     L::LayoutGrid => return crate::icons::explorer_svg_icon(crate::icons::ExplorerSvg::View, px(16.), p.dark),
                     L::Info => return crate::icons::explorer_svg_icon(crate::icons::ExplorerSvg::Details, px(16.), p.dark),
+                    L::Ellipsis => {
+                        #[cfg(target_os = "windows")]
+                        if let Some(glyph) = crate::icons::windows_theme_icon_glyph(icon) {
+                            return crate::icons::windows_theme_glyph(glyph, px(18.5));
+                        }
+                        return Icon::new(icon).size(px(18.5)).into_any_element();
+                    }
                     _ => {}
                 }
             }
@@ -9609,7 +9616,7 @@ impl Workspace {
                         .min_w(px(89.))
                         .mr(px(10.))
                         .pt(px(4.))
-                        .gap_1p5()
+                        .gap(px(9.6))
                         .flex_shrink_0()
                         .items_center()
                         .justify_center()
@@ -9645,10 +9652,10 @@ impl Workspace {
                     let d = d.h(px(43.)).pt(px(4.)).justify_center().text_size(px(12.));
                     match id {
                         // (at least as wide as Explorer's: a longer word in another language makes them wider)
-                        "cb-new" if worded => d.min_w(px(91.6)).gap(px(9.2)).font_weight(FontWeight::MEDIUM),
-                        "cb-sort" if worded => d.min_w(px(96.)).pr(px(4.)).gap(px(8.4)),
-                        "cb-view" if worded => d.min_w(px(86.)).pr(px(4.)).gap(px(8.4)),
-                        "cb-more" => d.w(px(52.)).pr(px(4.)),
+                        "cb-new" if worded => d.min_w(px(91.6)).ml(px(2.4)).gap(px(7.2)).font_weight(FontWeight::MEDIUM),
+                        "cb-sort" if worded => d.min_w(px(96.)).pr(px(4.)).gap(px(6.)),
+                        "cb-view" if worded => d.min_w(px(86.)).pr(px(4.)).gap(px(6.)),
+                        "cb-more" => d.w(px(52.)).pr(px(8.)),
                         _ => d.px_2().gap_1(),
                     }
                 })
@@ -9661,7 +9668,7 @@ impl Workspace {
                 .when(look.icon(), |d| d.child(div().flex().when(accent_icons && enabled, |d| d.text_color(p.accent)).child(toolbar_icon(icon))))
                 .children(label.map(|l| div().when(windows_theme, |d| d.pt(px(2.4))).whitespace_nowrap().child(l)))
                 // (Explorer's "See more" has no arrow, issue 229; nor with Windows' pictures in the other look, issue 403)
-                .when(!(windows_icons && id == "cb-more"), |d| d.child(div().text_color(p.text_secondary).child(if windows_theme { Icon::new(L::ChevronDown).size(px(10.)).into_any_element() } else { toolbar_icon(L::ChevronDown) })))
+                .when(!(windows_icons && id == "cb-more"), |d| d.child(div().text_color(p.text_secondary).child(if windows_theme { Icon::new(L::ChevronDown).size(px(11.5)).into_any_element() } else { toolbar_icon(L::ChevronDown) })))
                 .when(enabled, |d| {
                     d.hover(|s| s.bg(p.hover)).active(|s| s.bg(p.pressed)).on_click(cx.listener(move |this, _ev: &ClickEvent, window, cx| {
                         let menu = which(this, cx);
@@ -10335,9 +10342,9 @@ impl Workspace {
                 .justify_center()
                 .when(finder_bar, |d| d.w(px(18.)).flex_shrink_0().rounded(seg_radius).cursor_pointer())
                 .when(!finder_bar && !windows_theme, |d| d.px_0p5().rounded(theme::RADIUS_SM))
-                .when(!finder_bar && windows_theme, |d| d.px(px(7.2)).rounded(theme::explorer_radius()))
+                .when(!finder_bar && windows_theme, |d| d.px(px(8.)).rounded(theme::explorer_radius()))
                 .hover(move |s| s.bg(if in_pair { part_hover } else { p.hover }).text_color(p.text)).active(move |s| s.bg(part_pressed))
-                .child(Icon::new(L::ChevronRight).size(if windows_theme { px(13.) } else { icon::XS }).text_color(if windows_theme { p.text.opacity(0.88) } else { p.text_tertiary }))
+                .child(Icon::new(L::ChevronRight).size(if windows_theme { px(14.) } else { icon::XS }).text_color(if windows_theme { p.text.opacity(0.88) } else { p.text_tertiary }))
                 .on_hover({
                     let dir = dir.clone();
                     cx.listener(move |this, hovered: &bool, window, cx| {
@@ -10543,7 +10550,7 @@ impl Workspace {
                     .cursor_pointer()
                     .whitespace_nowrap()
                     .when(finder_bar && last, |d| d.min_w_0().truncate().text_color(p.text).font_weight(FontWeight::MEDIUM))
-                    .when(!finder_bar && windows_theme, |d| d.text_size(px(14.)).text_color(p.text))
+                    .when(!finder_bar && windows_theme, |d| d.text_size(px(14.4)).text_color(p.text))
                     .when(!finder_bar && !windows_theme && last, |d| d.font_weight(FontWeight::SEMIBOLD))
                     .when(!last && !windows_theme, |d| d.text_color(p.text_secondary))
                     .hover(move |s| s.bg(part_hover).text_color(p.text)).active(move |s| s.bg(part_pressed))
