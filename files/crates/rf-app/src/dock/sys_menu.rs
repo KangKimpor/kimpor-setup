@@ -102,7 +102,7 @@ pub fn rows() -> Vec<Row> {
 
 /// The row Windows' own Win+X menu reaches with this letter (its English access keys, which people type blind: Win+X, U, U shuts
 /// the PC down). The rows Windows has no letter for (Services, the Control Panel, rustyfiles' own) have none here either.
-fn letter_act(key: &str) -> Option<Act> {
+pub(crate) fn letter_act(key: &str) -> Option<Act> {
     Some(match key {
         "f" => Act::Uri("ms-settings:appsfeatures"),
         "o" => Act::Uri("ms-settings:powersleep"),
@@ -124,7 +124,7 @@ fn letter_act(key: &str) -> Option<Act> {
 }
 
 /// The power action of the letter in Windows' "Shut down or sign out" submenu.
-fn letter_power(key: &str) -> Option<PowerAction> {
+pub(crate) fn letter_power(key: &str) -> Option<PowerAction> {
     Some(match key {
         "i" => PowerAction::SignOut,
         "s" => PowerAction::Sleep,
@@ -149,7 +149,7 @@ const FIT_SLACK: f32 = 3.0;
 pub const SEPARATOR_H: f32 = 9.0;
 
 /// Steps an index by `by` within `count` items, wrapping around.
-fn step_index(now: usize, by: i32, count: usize) -> usize {
+pub(crate) fn step_index(now: usize, by: i32, count: usize) -> usize {
     if count == 0 {
         return 0;
     }
@@ -157,7 +157,7 @@ fn step_index(now: usize, by: i32, count: usize) -> usize {
 }
 
 /// The child index in the scrollable column for `row_ix` (each group boundary adds a separator child before it).
-fn scroll_child_index(rows: &[Row], row_ix: usize) -> usize {
+pub(crate) fn scroll_child_index(rows: &[Row], row_ix: usize) -> usize {
     let seps = rows[..=row_ix.min(rows.len().saturating_sub(1))]
         .windows(2)
         .filter(|w| w[0].group != w[1].group)
@@ -447,6 +447,32 @@ pub struct MenuView {
     _grace: Option<Task<()>>,
 }
 
+/// Performs a non-power menu action directly (shared between the Win11 bar menu and the standalone Win+X menu).
+pub(crate) fn perform_act(act: Act) {
+    match act {
+        Act::Uri(uri) => super::panel_parts::open_uri(uri),
+        Act::Open(file) => MenuView::open_in_shell(PathBuf::from(file)),
+        Act::Terminal => {
+            rf_win::look::win::allow_any_foreground();
+            crate::ctx_menu::open_terminal(terminal_home());
+        }
+        Act::TerminalAdmin => {
+            rf_win::look::win::allow_any_foreground();
+            crate::ctx_menu::open_terminal_admin(terminal_home());
+        }
+        Act::TaskManager => super::actions::open_task_manager(),
+        Act::OwnSettings => {
+            rf_win::look::win::allow_any_foreground();
+            super::actions::run_rustyfiles(super::actions::settings_args());
+        }
+        Act::Files => {
+            rf_win::look::win::allow_any_foreground();
+            super::actions::run_rustyfiles(Vec::new());
+        }
+        Act::Power => {}
+    }
+}
+
 impl MenuView {
     fn new(island: Rc<RefCell<IslandGlass>>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         MenuView {
@@ -600,50 +626,23 @@ impl MenuView {
             return;
         }
         match act {
-            Act::Uri(uri) => {
-                super::panel_parts::open_uri(uri);
-                self.finish_chosen(cx);
-            }
-            Act::Open(file) => {
-                Self::open_in_shell(PathBuf::from(file));
-                self.finish_chosen(cx);
-            }
-            Act::Terminal => {
-                rf_win::look::win::allow_any_foreground();
-                crate::ctx_menu::open_terminal(terminal_home());
-                self.finish_chosen(cx);
-            }
-            Act::TerminalAdmin => {
-                rf_win::look::win::allow_any_foreground();
-                crate::ctx_menu::open_terminal_admin(terminal_home());
-                self.finish_chosen(cx);
-            }
-            Act::TaskManager => {
-                if crate::settings::other_task_manager() {
-                    // The menu has the foreground until its closing animation finishes.
-                    cx.spawn(async move |_, cx| {
-                        cx.background_executor().timer(Duration::from_millis(u64::from(geo::ANIM_MS) + 60)).await;
-                        super::actions::open_task_manager();
-                    }).detach();
-                } else {
+            Act::TaskManager if crate::settings::other_task_manager() => {
+                // The menu has the foreground until its closing animation finishes.
+                cx.spawn(async move |_, cx| {
+                    cx.background_executor().timer(Duration::from_millis(u64::from(geo::ANIM_MS) + 60)).await;
                     super::actions::open_task_manager();
-                }
-                self.finish_chosen(cx);
-            }
-            Act::OwnSettings => {
-                rf_win::look::win::allow_any_foreground();
-                super::actions::run_rustyfiles(super::actions::settings_args());
-                self.finish_chosen(cx);
-            }
-            Act::Files => {
-                rf_win::look::win::allow_any_foreground();
-                super::actions::run_rustyfiles(Vec::new());
+                })
+                .detach();
                 self.finish_chosen(cx);
             }
             Act::Power => {
                 self.power_items = power::items(power::hibernate_offered(), power::switch_user_offered());
                 self.power_hi = 1;
                 self.set_power(PowerMenu::Open, window, cx);
+            }
+            other => {
+                perform_act(other);
+                self.finish_chosen(cx);
             }
         }
     }
