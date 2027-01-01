@@ -32,6 +32,19 @@ pub struct HostLaunch {
     /// Name of the event the host signals when its desktop is usable. The guard creates it and hands the name over
     /// in the environment variable `RUSTYFILES_SHELL_READY_EVENT`.
     pub ready_event: String,
+    /// Settings/state folder passed to the host via `KIMPORS_FILES_CONFIG_DIR` so both share one `vdesk.json`.
+    pub state_dir: Option<PathBuf>,
+}
+
+/// Result of checking/ending a previously recorded host process (Rule 7).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HostEnd {
+    /// No matching process is running.
+    NotRunning,
+    /// Matched process was ended and its exit was confirmed.
+    Ended,
+    /// Matched process could not be confirmed dead within the wait limit.
+    StillAlive,
 }
 
 /// What ended a wait.
@@ -67,6 +80,11 @@ pub trait Processes {
     /// Does a top-level window of the running host not answer?
     fn host_hung(&mut self) -> bool;
     fn kill_host(&mut self);
+    /// Confirms the recorded host process (matching `pid`, optional `start`, and `image`) is ended.
+    /// Leaves the journal untouched when this returns [`HostEnd::StillAlive`].
+    fn confirm_host_ended(&mut self, _pid: u32, _start: Option<u64>, _image: &Path) -> HostEnd {
+        HostEnd::NotRunning
+    }
     /// A host that this process did not start but the state file says is still running (`--panic` after its guard
     /// died or hung): `kill_host` ends it, but only if the process with this id really runs `image`, because a
     /// process id can be reused. Without a call to this, `kill_host` ends only a host this process started.

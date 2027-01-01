@@ -147,20 +147,43 @@ fn same_file(a: &Path, b: &Path) -> bool {
     }
 }
 
-/// Ends the process `pid` if, and only if, it runs `image`. True when it was ended.
-fn end_process_running(pid: u32, image: &Path) -> bool {
+/// Ends the process `pid` if, and only if, it runs `image` (and matches `expected_start` when known).
+fn end_process_running_checked(pid: u32, expected_start: Option<u64>, image: &Path) -> crate::sys::HostEnd {
+    use crate::sys::HostEnd;
     // SAFETY: the handle is opened, used and closed here.
     unsafe {
-        let Ok(h) = OpenProcess(PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE, false, pid) else { return false };
-        let ours = image_path_of(h).is_some_and(|p| same_file(&p, image));
-        if ours {
-            let _ = TerminateProcess(h, 1);
-            // Short, bounded: the next step (Explorer) must not start while the host's window is still on the screen.
-            WaitForSingleObject(h, 3_000);
+        let Ok(h) = OpenProcess(PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE, false, pid) else {
+            return HostEnd::NotRunning;
+        };
+        let same_img = image_path_of(h).is_some_and(|p| same_file(&p, image));
+        if !same_img {
+            let _ = CloseHandle(h);
+            return HostEnd::NotRunning;
         }
+        if let Some(want) = expected_start {
+            match super::tbwin::process_start_time(pid) {
+                Some(got) if got == want => {}
+                Some(_) => {
+                    let _ = CloseHandle(h);
+                    return HostEnd::NotRunning;
+                }
+                None => {
+                    let _ = CloseHandle(h);
+                    return HostEnd::StillAlive;
+                }
+            }
+        }
+        let _ = TerminateProcess(h, 1);
+        // Bounded wait to confirm the host really exited before touching vdesk.json or starting Explorer.
+        let ended = WaitForSingleObject(h, 3_000) == WAIT_OBJECT_0;
         let _ = CloseHandle(h);
-        ours
+        if ended { HostEnd::Ended } else { HostEnd::StillAlive }
     }
+}
+
+/// Ends the process `pid` if, and only if, it runs `image`. True when it was ended.
+fn end_process_running(pid: u32, image: &Path) -> bool {
+    end_process_running_checked(pid, None, image) == crate::sys::HostEnd::Ended
 }
 
 /// The file name of the program that owns `GetShellWindow()`, visible or not; `None` when there is no shell window.
@@ -390,6 +413,9 @@ impl Processes for RealProcesses {
         self.alive = unsafe { CreateEventW(None, true, false, PCWSTR(name.as_ptr())) }.ok().map(|h| h.0 as isize);
         let mut cmd = Command::new(&launch.exe);
         cmd.args(&launch.args).env("RUSTYFILES_SHELL_READY_EVENT", &launch.ready_event).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+        if let Some(dir) = &launch.state_dir {
+            cmd.env("KIMPORS_FILES_CONFIG_DIR", dir);
+        }
         if self.no_window {
             cmd.creation_flags(CREATE_NO_WINDOW);
         }
@@ -494,6 +520,13 @@ impl Processes for RealProcesses {
         } else if let Some((pid, image)) = self.adopted.take() {
             end_process_running(pid, &image);
         }
+    }
+
+    fn confirm_host_ended(&mut self, pid: u32, start: Option<u64>, image: &Path) -> crate::sys::HostEnd {
+        if pid == 0 || pid == std::process::id() {
+            return crate::sys::HostEnd::NotRunning;
+        }
+        end_process_running_checked(pid, start, image)
     }
 
     fn adopt_host(&mut self, pid: u32, image: &Path) {

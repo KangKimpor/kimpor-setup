@@ -15,7 +15,7 @@ fn system32(name: &str) -> PathBuf {
 }
 
 fn launch(exe: PathBuf, args: &[&str], tag: &str) -> HostLaunch {
-    HostLaunch { exe, args: args.iter().map(|s| s.to_string()).collect(), ready_event: format!("Local\\rf-shellguard-test-ready-{}-{tag}", std::process::id()) }
+    HostLaunch { exe, args: args.iter().map(|s| s.to_string()).collect(), ready_event: format!("Local\\rf-shellguard-test-ready-{}-{tag}", std::process::id()), state_dir: None }
 }
 
 fn procs() -> RealProcesses {

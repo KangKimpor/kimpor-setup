@@ -190,6 +190,18 @@ impl ShellStateFile {
         }
     }
 
+    /// Start time (FILETIME ticks) of the recorded `host_pid`, guarding against pid reuse.
+    pub fn host_start(&self) -> Option<u64> {
+        self.doc.get("host_start").and_then(Json::as_u64).filter(|&t| t != 0)
+    }
+
+    pub fn set_host_start(&mut self, start: Option<u64>) {
+        match start {
+            Some(t) if t != 0 => self.doc.set("host_start", Json::num(t)),
+            _ => self.doc.remove("host_start"),
+        }
+    }
+
     pub fn last_known_good_build(&self) -> Option<&str> {
         self.doc.get("last_known_good_build").and_then(Json::as_str)
     }

@@ -76,6 +76,8 @@ pub struct ScriptProcs {
     pub last_pid: u32,
     /// Start times by process id, for `start_time`.
     pub start_times: Vec<(u32, u64)>,
+    /// Override returned by `confirm_host_ended` (Rule 7 tests).
+    pub confirm_end: crate::sys::HostEnd,
     rec: Rec,
     clock: Rc<Cell<Millis>>,
 }
@@ -93,6 +95,7 @@ impl ScriptProcs {
             explorer_is_shell: false,
             last_pid: 100,
             start_times: Vec::new(),
+            confirm_end: crate::sys::HostEnd::Ended,
             rec,
             clock,
         }
@@ -137,6 +140,10 @@ impl Processes for ScriptProcs {
     }
     fn kill_host(&mut self) {
         self.rec.borrow_mut().push("procs.kill_host".into());
+    }
+    fn confirm_host_ended(&mut self, pid: u32, _start: Option<u64>, _image: &std::path::Path) -> crate::sys::HostEnd {
+        self.rec.borrow_mut().push(format!("procs.confirm_host_ended {pid}"));
+        self.confirm_end
     }
     fn adopt_host(&mut self, pid: u32, _image: &std::path::Path) {
         self.rec.borrow_mut().push(format!("procs.adopt_host {pid}"));

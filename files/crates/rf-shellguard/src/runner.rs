@@ -70,6 +70,10 @@ struct Runner<'s, 'a> {
     cfg: &'s RunConfig,
     /// The state file was unreadable when the guard started, so a restore is assumed pending until one has run.
     start_corrupt: bool,
+    /// True if a previous host process could not be confirmed dead; journal is left alone while true.
+    host_still_alive: bool,
+    /// Queued virtual-desktop window shows awaiting completion after Explorer starts (Rule 8).
+    queued_recovery: Option<crate::vdesk_journal::QueuedRecovery>,
     exit_code: i32,
     log: &'s mut dyn FnMut(&str),
 }
@@ -95,16 +99,59 @@ impl Runner<'_, '_> {
     /// The host is gone (or was ended): its process id must not stay in the file for a later `--panic` to act on.
     fn forget_host(&mut self) {
         self.update(|f| {
-            let had = f.host_pid().is_some();
+            let had = f.host_pid().is_some() || f.host_start().is_some();
             f.set_host_pid(None);
+            f.set_host_start(None);
             had
         });
     }
 
-    /// Shows the windows again that a host which is gone had hidden for its virtual desktops. Nothing to do (and no time) without a list.
+    /// Rule 7: confirm any recorded previous host is dead before touching `vdesk.json`.
+    fn ensure_old_host_ended(&mut self) -> bool {
+        let f = self.sys.store.load();
+        let Some(pid) = f.host_pid() else {
+            self.host_still_alive = false;
+            return true;
+        };
+        let start = f.host_start();
+        match self.sys.procs.confirm_host_ended(pid, start, &self.cfg.launch.exe) {
+            crate::sys::HostEnd::NotRunning | crate::sys::HostEnd::Ended => {
+                self.host_still_alive = false;
+                self.forget_host();
+                true
+            }
+            crate::sys::HostEnd::StillAlive => {
+                self.host_still_alive = true;
+                (self.log)(&format!("vdesk: recorded host pid {pid} is still alive; leaving vdesk.json untouched"));
+                false
+            }
+        }
+    }
+
+    /// Shows the windows again that a dead host had hidden for its virtual desktops.
     fn show_hidden_windows(&mut self) {
+        if !self.ensure_old_host_ended() {
+            return;
+        }
         if let Some(dir) = &self.cfg.hidden_windows_in {
             crate::vdesk_journal::recover(dir, self.log);
+        }
+    }
+
+    /// Rule 8: queues shows without waiting so `StartExplorer` is never delayed by hung windows.
+    fn queue_hidden_windows(&mut self) {
+        if !self.ensure_old_host_ended() {
+            return;
+        }
+        if let Some(dir) = &self.cfg.hidden_windows_in {
+            let q = crate::vdesk_journal::queue_shows(dir, self.log);
+            self.queued_recovery = Some(q);
+        }
+    }
+
+    fn finish_hidden_windows(&mut self) {
+        if let Some(q) = self.queued_recovery.take() {
+            crate::vdesk_journal::finish_shows(q, crate::vdesk_journal::RECOVER_BUDGET, self.log);
         }
     }
 
@@ -118,9 +165,12 @@ impl Runner<'_, '_> {
                 self.show_hidden_windows();
                 return Some(match self.sys.procs.spawn_host(&self.cfg.launch) {
                     Ok(pid) => {
-                        // So that `--panic` can end this host even if this guard is gone by then.
+                        let start = self.sys.procs.start_time(pid);
+                        self.host_still_alive = false;
+                        // So that `--panic` (and Rule 7) can identify and end this exact host later.
                         self.update(|f| {
                             f.set_host_pid(Some(pid));
+                            f.set_host_start(start);
                             true
                         });
                         Event::HostStarted { pid }
@@ -148,12 +198,12 @@ impl Runner<'_, '_> {
             },
             Action::KillHost => {
                 self.sys.procs.kill_host();
-                self.forget_host();
+                let _ = self.ensure_old_host_ended();
                 true
             }
             Action::RestoreWorkAreas => {
-                // (every way back to Explorer comes through here, after the host has ended)
-                self.show_hidden_windows();
+                // Rule 8: queue all shows now (without waiting), so StartExplorer is never held up.
+                self.queue_hidden_windows();
                 // Read fresh: the rectangles are the host's, written after this guard started.
                 let saved = self.sys.store.load().original_work_areas();
                 let r = self.sys.workarea.restore(&saved);
@@ -179,13 +229,18 @@ impl Runner<'_, '_> {
                 }
             },
             Action::ProbeExplorer => self.sys.procs.explorer_shell_up(0),
-            Action::StartExplorer => match self.sys.procs.start_explorer() {
-                Ok(()) => true,
-                Err(e) => {
-                    (self.log)(&format!("explorer.exe did not start: {e}"));
-                    false
-                }
-            },
+            Action::StartExplorer => {
+                let started = match self.sys.procs.start_explorer() {
+                    Ok(()) => true,
+                    Err(e) => {
+                        (self.log)(&format!("explorer.exe did not start: {e}"));
+                        false
+                    }
+                };
+                // Finish verifying the already-queued window shows after Explorer is launched.
+                self.finish_hidden_windows();
+                started
+            }
             Action::WaitExplorerUp { ms } => self.sys.procs.explorer_shell_up(*ms),
             Action::SelfTest => self.sys.procs.host_self_test(&self.cfg.launch),
             Action::WriteState(p) => self.update(|f| {
@@ -220,7 +275,15 @@ pub fn run_guard(sys: &mut Sys, cfg: &RunConfig, log: &mut dyn FnMut(&str)) -> R
     if cfg.panic && !facts.panic_delegated && let Some(pid) = file.host_pid() {
         sys.procs.adopt_host(pid, &cfg.launch.exe);
     }
-    let mut r = Runner { sys, cfg, start_corrupt: file.is_corrupt(), exit_code: 0, log };
+    let mut r = Runner {
+        sys,
+        cfg,
+        start_corrupt: file.is_corrupt(),
+        host_still_alive: false,
+        queued_recovery: None,
+        exit_code: 0,
+        log,
+    };
     let mut state = State::new();
     let mut queue: VecDeque<Event> = VecDeque::from([Event::Boot(facts)]);
     loop {
@@ -235,6 +298,7 @@ pub fn run_guard(sys: &mut Sys, cfg: &RunConfig, log: &mut dyn FnMut(&str)) -> R
                 }
             }
             if state.is_done() {
+                r.finish_hidden_windows();
                 return RunReport { outcome: state.outcome(), exit_code: r.exit_code };
             }
         }
