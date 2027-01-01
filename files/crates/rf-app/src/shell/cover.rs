@@ -15,7 +15,7 @@
 //! desktop folders are written by the user's own actions in the view (rename, delete to the Recycle Bin, paste, new), exactly as the preview's `--writable` mode does, for the user's own Desktop folder (Public and
 //! virtual items keep the view's protections). `RUSTYFILES_DESKTOP_DIR` makes a scratch folder the desktop on every monitor, with a
 //! layout file of its own (see `desktop::source`); a bad value fails closed to the real Desktop READ-ONLY, and so does a test copy
-//! (`RUSTYFILES_CONFIG_DIR` set) that was given no scratch folder or a misspelt variable name ([`real_desktop_guard`]).
+//! (`is_test_profile()` true) that was given no scratch folder or a misspelt variable name ([`real_desktop_guard`]).
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -656,7 +656,7 @@ fn start(cx: &mut App) {
     // unless this looks like a test copy that was meant to use a scratch folder and was not given one right
     let env_dir = std::env::var(super::desktop::args::ENV_DIR).ok();
     let names: Vec<String> = std::env::vars_os().filter_map(|(k, _)| k.into_string().ok()).collect();
-    let config_dir_set = std::env::var_os("RUSTYFILES_CONFIG_DIR").is_some_and(|d| !d.is_empty());
+    let config_dir_set = crate::is_test_profile();
     let real_ok = std::env::var_os(ENV_REAL_DESKTOP).is_some_and(|v| v == "1");
     let guard = real_desktop_guard(env_dir.as_deref().is_some_and(|d| !d.trim().is_empty()), config_dir_set, &names, real_ok);
     if let Some(why) = &guard {

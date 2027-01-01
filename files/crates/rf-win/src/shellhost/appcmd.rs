@@ -236,8 +236,8 @@ pub fn plan_volume(action: VolumeAction, level: Level, pending: Option<f32>) -> 
             let base = pending.unwrap_or(level.volume);
             let delta = if action == VolumeAction::Up { step_of(level.steps) } else { -step_of(level.steps) };
             let v = (base + delta).clamp(0.0, 1.0);
-            // a press of a volume key on a muted device is heard (Windows' own keys unmute)
-            VolumePlan { volume: Some(v), muted: level.muted.then_some(false) }
+            // a press of a volume key on a muted device is heard (Windows' own keys unmute), except the one that goes to 0
+            VolumePlan { volume: Some(v), muted: (level.muted && v > 0.0).then_some(false) }
         }
     }
 }
@@ -299,14 +299,35 @@ pub fn act(code: u16, shell: Shell, ex: &mut Executor, now: Instant, out: &mut d
     d
 }
 
+/// Which of the listed media sessions a key goes to when Windows names none as the current one: the first that plays, else the first.
+fn stand_in(playing: &[bool]) -> Option<usize> {
+    playing.iter().position(|p| *p).or((!playing.is_empty()).then_some(0))
+}
+
 /// The real outputs. Blocks (WinRT, Core Audio): call from a worker thread, never from a window procedure.
 pub struct SystemOutputs;
 
 impl Outputs for SystemOutputs {
     fn media(&mut self, action: MediaAction) {
         use windows::Media::Control::GlobalSystemMediaTransportControlsSessionManager;
+        use windows::Media::Control::GlobalSystemMediaTransportControlsSessionPlaybackStatus as Status;
         crate::sysstatus::init_mta();
-        let session = GlobalSystemMediaTransportControlsSessionManager::RequestAsync().ok().and_then(|op| op.join().ok()).and_then(|m| m.GetCurrentSession().ok());
+        let manager = match GlobalSystemMediaTransportControlsSessionManager::RequestAsync().and_then(|op| op.join()) {
+            Ok(m) => m,
+            Err(e) => {
+                log::warn!("media key: Windows' media sessions cannot be asked: {e}");
+                // (Windows 10 with no Explorer: the player's window gets the key itself, issue 7773)
+                super::player::send_to_player(action);
+                return;
+            }
+        };
+        // (Windows may name no current session while a program plays: then the one that plays, or the only ones there are)
+        let session = manager.GetCurrentSession().ok().or_else(|| {
+            let all: Vec<_> = manager.GetSessions().map(|v| v.into_iter().collect()).unwrap_or_default();
+            let playing: Vec<bool> = all.iter().map(|s| s.GetPlaybackInfo().and_then(|i| i.PlaybackStatus()).is_ok_and(|p| p == Status::Playing)).collect();
+            log::debug!("media key: no current session, {} listed, playing: {playing:?}", all.len());
+            all.into_iter().nth(stand_in(&playing)?)
+        });
         let Some(s) = session else {
             log::debug!("media key: there is no media session to send {action:?} to");
             return;
@@ -510,6 +531,7 @@ mod tests {
         assert_eq!(plan_volume(VolumeAction::Down, bottom, None).volume, Some(0.0));
         let muted = Level { muted: true, ..l };
         assert_eq!(plan_volume(VolumeAction::Up, muted, None).muted, Some(false));
+        assert_eq!(plan_volume(VolumeAction::Down, Level { volume: 0.01, muted: true, ..l }, None).muted, None);
         assert_eq!(plan_volume(VolumeAction::ToggleMute, muted, None), VolumePlan { volume: None, muted: Some(false) });
         assert_eq!(plan_volume(VolumeAction::ToggleMute, l, None), VolumePlan { volume: None, muted: Some(true) });
     }
@@ -566,6 +588,13 @@ mod tests {
         let mut out = Fake::default(); // level None
         assert!(!ex.run(Do::Volume(VolumeAction::Up), Instant::now(), &mut out));
         assert!(out.volumes.is_empty() && out.mutes.is_empty());
+    }
+
+    #[test]
+    fn with_no_current_session_the_playing_one_gets_the_key() {
+        assert_eq!(stand_in(&[false, true, true]), Some(1));
+        assert_eq!(stand_in(&[false, false]), Some(0));
+        assert_eq!(stand_in(&[]), None);
     }
 
     #[test]

@@ -131,13 +131,14 @@ pub fn set_min_targets(island: u32, targets: Vec<(isize, [i32; 4])>) {
 
 /// The icon a window minimizes to: of the islands that show it, the one for which `on_windows_monitor` holds (the island on the
 /// monitor the window is on), else the first. `None`: no island shows this window.
+/// A dock that is away gives an empty rectangle for its windows (issue 2759), which stands at (0, 0) and so on the primary monitor
+/// whatever monitor that dock is on: a second monitor's hidden dock took the flight from the primary's dock on the screen (Discord,
+/// 2026-12-26). So an icon that is on the window's monitor goes first, and an empty rectangle counts only when there is none.
 pub fn min_target(all: &[(u32, Vec<(isize, [i32; 4])>)], hwnd: isize, on_windows_monitor: &dyn Fn(&[i32; 4]) -> bool) -> Option<[i32; 4]> {
-    let mut found = all.iter().filter_map(|(_, list)| list.iter().find(|(h, _)| *h == hwnd).map(|(_, r)| *r));
-    let first = found.next()?;
-    if on_windows_monitor(&first) {
-        return Some(first);
-    }
-    Some(found.find(|r| on_windows_monitor(r)).unwrap_or(first))
+    let found: Vec<[i32; 4]> = all.iter().filter_map(|(_, list)| list.iter().find(|(h, _)| *h == hwnd).map(|(_, r)| *r)).collect();
+    let away = |r: &&[i32; 4]| **r == [0; 4];
+    let here = found.iter().find(|r| !away(r) && on_windows_monitor(r));
+    here.or_else(|| found.iter().find(away)).or_else(|| found.first()).copied()
 }
 
 /// Answers `HSHELL_GETMINRECT`: fills the 16-bit rectangle in and says so. `false`: not a window of ours to place (Windows does
@@ -234,7 +235,7 @@ fn run(tx: Sender<u16>, ready: Sender<Result<isize, String>>) {
                 return;
             }
         };
-        let class = w!("RustyfilesShellHook");
+        let class = w!("KimporsShellHook");
         let wc = WNDCLASSEXW { cbSize: size_of::<WNDCLASSEXW>() as u32, lpfnWndProc: Some(wndproc), hInstance: hinst.into(), lpszClassName: class, ..Default::default() };
         RegisterClassExW(&wc);
         let state = Box::into_raw(Box::new(State { since: Instant::now(), explorer_expected: explorer_expected(crate::shell_switch::current().as_deref()), tx, message: shell_hook_message(), hinst: hinst.into(), taskman: None, taskman_warned: false }));
@@ -326,7 +327,8 @@ pub fn ensure_taskman_if_missing() {
         return;
     }
     let Some((_, get_taskman)) = taskman_calls() else { return };
-    let shell_missing = unsafe { windows::Win32::UI::WindowsAndMessaging::GetShellWindow().0.is_null() };
+    // Use `shell_now()` rather than raw `GetShellWindow().is_null()` so a hidden `ShellAppRuntime.exe` shell window does not block reclaiming.
+    let shell_missing = super::appcmd::shell_now() == super::appcmd::Shell::Nobody;
     let taskman_missing = unsafe { get_taskman().0.is_null() };
     if should_reclaim_taskman(true, shell_missing, taskman_missing) && !TASKMAN_RECLAIM_QUEUED.swap(true, Ordering::AcqRel) {
         use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
@@ -342,14 +344,14 @@ pub fn ensure_taskman_if_missing() {
 /// windows that already fell back to bottom-left title bars on a one-shot background thread. Does nothing while Explorer is awaited;
 /// the 2 s shell watch asks again.
 unsafe fn ensure_taskman(state: &mut State, reclaim: bool) {
-    use windows::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, GetShellWindow, IsWindow, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP};
+    use windows::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, IsWindow, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP};
     use windows::core::w;
     if waits_for_explorer(state.explorer_expected, state.since.elapsed()) {
         return;
     }
     let Some((set_taskman, get_taskman)) = taskman_calls() else { return };
+    let shell_missing = super::appcmd::shell_now() == super::appcmd::Shell::Nobody;
     unsafe {
-        let shell_missing = GetShellWindow().0.is_null();
         let taskman_missing = get_taskman().0.is_null();
         let existing_valid = state.taskman.is_some_and(|h| IsWindow(Some(h)).as_bool());
         if !existing_valid {
@@ -501,6 +503,14 @@ mod min_target_tests {
         assert_eq!(min_target(&all, 12, &on_second), Some([960, 1366, 1020, 1448]));
         // a window no island shows is not ours to place
         assert_eq!(min_target(&all, 99, &on_home), None);
+        // the second monitor's dock is away and told first: the icon on the home monitor's dock is still the window's place
+        let away = [0; 4];
+        let on_home_or_origin = |r: &[i32; 4]| *r == home || *r == away;
+        let hidden_first = vec![(7, vec![(11isize, away)]), (0, vec![(11isize, home)])];
+        assert_eq!(min_target(&hidden_first, 11, &on_home_or_origin), Some(home));
+        // the window's own dock is away and another monitor's is up: it fades, and does not fly to the other screen
+        let own_hidden = vec![(0, vec![(11isize, away)]), (7, vec![(11isize, second)])];
+        assert_eq!(min_target(&own_hidden, 11, &on_home_or_origin), Some(away));
         assert_eq!(min_target(&[], 11, &on_home), None);
     }
 

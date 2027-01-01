@@ -35,19 +35,22 @@ use crate::t;
 
 pub use rf_settings::dock_parts::Part;
 
-/// A dock the guard started as the Windows shell IS the shell (the desktop, Start, the tray, the keys): it runs with the Dock's switch
-/// on whatever the file says. Issue 1085: with `dock_enabled = false` the shell's host ran with its parts off, and turning the switch
-/// off stopped the host, which the guard started again at once. Applied to this process's copy of the settings where it reads them.
+/// A dock the guard started as the Windows shell IS the shell (the desktop, Start, the tray, the keys): it runs with the mandatory
+/// shell parts on whatever the file says. The bar look itself is chosen by `Settings::kimpor_dock_look`.
 pub fn hold_on_as_shell(s: &mut Settings) {
-    hold_on(std::env::var_os(rf_win::shellhost::ready::VAR).is_some(), s);
+    hold_on(std::env::var_os(rf_win::shellhost::ready::VAR).is_some_and(|v| !v.is_empty()), s);
 }
 
-/// [`hold_on_as_shell`], told whether this process is the shell. Its own desktop too: there is no Explorer desktop under the shell, and
-/// "use Windows' own desktop" (`shell_desktop_cover` off) left the screen black (issue 812).
+/// [`hold_on_as_shell`], told whether this process is the shell. Its own desktop, tray window, keyboard hook, switcher and volume
+/// keys are mandatory when Explorer is absent (issue 812, issue 1085).
 fn hold_on(as_shell: bool, s: &mut Settings) {
     if as_shell {
         s.dock_enabled = true;
         s.shell_desktop_cover = true;
+        s.shell_tray_host = true;
+        s.shell_win_key = true;
+        s.shell_own_switcher = true;
+        s.shell_volume_keys = true;
     }
 }
 
@@ -164,11 +167,19 @@ mod tests {
     /// its own desktop, and the Dock's switch on, whatever the file says. Outside the shell nothing changes.
     #[test]
     fn as_the_shell_the_dock_and_its_desktop_run_whatever_the_file_says() {
-        let mut s = Settings { dock_enabled: false, shell_desktop_cover: false, ..Default::default() };
+        let mut s = Settings {
+            dock_enabled: false,
+            shell_desktop_cover: false,
+            shell_tray_host: false,
+            shell_win_key: false,
+            shell_own_switcher: false,
+            shell_volume_keys: false,
+            ..Default::default()
+        };
         hold_on(false, &mut s);
-        assert!(!s.dock_enabled && !s.shell_desktop_cover);
+        assert!(!s.dock_enabled && !s.shell_desktop_cover && !s.shell_tray_host && !s.shell_win_key && !s.shell_own_switcher && !s.shell_volume_keys);
         hold_on(true, &mut s);
-        assert!(s.dock_enabled && s.shell_desktop_cover);
+        assert!(s.dock_enabled && s.shell_desktop_cover && s.shell_tray_host && s.shell_win_key && s.shell_own_switcher && s.shell_volume_keys);
     }
 
     fn on() -> Settings {

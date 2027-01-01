@@ -411,17 +411,20 @@ impl RightIsland {
                         crate::settings::update(cx, move |s| s.dock_status_order = new);
                     }
                 } else if self.status_hit(sp.which, cursor, cx) {
-                    if sp.which == Status::Language {
-                        self.open_methods_menu(cx);
-                    } else if sp.which == Status::ImeMode {
-                        self.toggle_ime(cx);
-                    } else {
-                        run_status(sp.which, cx);
-                    }
+                    self.status_clicked(sp.which, cx);
                 }
                 cx.notify();
                 false
             }
+        }
+    }
+
+    /// One of the island's own buttons was clicked.
+    fn status_clicked(&mut self, which: Status, cx: &mut Context<Self>) {
+        match which {
+            Status::Language => self.open_methods_menu(cx),
+            Status::ImeMode => self.toggle_ime(cx),
+            _ => run_status(which, cx),
         }
     }
 
@@ -440,19 +443,14 @@ impl RightIsland {
     /// room; a secondary monitor's: the clock and, when there is room, the bell.
     fn wanted_width(&self, cx: &App) -> f32 {
         if super::skin::win11() {
-            let show_sd = self.mon.is_home() && show_desktop_on(cx);
-            let show_bell = self.content.bell && super::notif_state::badge(cx).unwrap_or(0) > 0;
-            let clock = self.win11_clock_w.unwrap_or_else(|| super::skin::clock_box_width_for(&self.lines.time, &self.lines.date, show_sd));
+            let (clock, show_bell, show_sd) = self.win11_ends(cx);
             if !self.mon.is_home() {
-                return super::skin::right_group_width(0.0, 0, false, false, false, clock, show_bell, false);
+                return super::skin::right_group_width(0.0, 0.0, false, false, false, clock, show_bell, false);
             }
             let buttons = self.status_buttons(cx);
-            let has_net = buttons.contains(&Status::Network);
-            let has_vol = buttons.contains(&Status::Volume);
-            let has_bat = buttons.contains(&Status::Battery);
-            let sys_count = usize::from(has_net) + usize::from(has_vol) + usize::from(has_bat);
-            let extra_buttons = buttons.len() - sys_count;
-            return super::skin::right_group_width(self.tray_extra, extra_buttons, has_net, has_vol, has_bat, clock, show_bell, show_sd);
+            let has = |s| buttons.contains(&s);
+            let singles = buttons.iter().filter(|b| !super::skin::in_system_button(**b)).map(|b| super::skin::single_button_width(*b)).sum();
+            return super::skin::right_group_width(self.tray_extra, singles, has(Status::Network), has(Status::Volume), has(Status::Battery), clock, show_bell, show_sd);
         }
         if super::host::vertical(cx) {
             let buttons = self.status_buttons(cx).len();
@@ -466,6 +464,33 @@ impl RightIsland {
         } else {
             plan::right_width_secondary(plan::clock_width(&self.lines), self.content.bell)
         }
+    }
+
+    /// The Windows 11 look's clock width, and whether the bell and the "Show desktop" strip stand after it.
+    fn win11_ends(&self, cx: &App) -> (f32, bool, bool) {
+        let strip = self.mon.is_home() && show_desktop_on(cx);
+        let bell = self.content.bell && super::notif_state::badge(cx).unwrap_or(0) > 0;
+        (self.win11_clock_w.unwrap_or_else(|| super::skin::clock_box_width_for(&self.lines.time, &self.lines.date, strip)), bell, strip)
+    }
+
+    /// The Windows 11 look's controls with their boxes, from the group's top left corner (`skin::right_controls`).
+    fn win11_controls(&self, cx: &App) -> Vec<(super::skin::RightControl, [f32; 4])> {
+        use super::skin::RightControl as C;
+        let (clock, bell, strip) = self.win11_ends(cx);
+        let mut tray = Vec::new();
+        if let Some(shape) = super::tray_strip::shape(cx).filter(|_| self.mon.is_home()) {
+            let top = |h: f32| (super::skin::BAR_H - h) / 2.0;
+            for j in 0..shape.visible {
+                let [x, y, w, h] = ts::cell_box(j);
+                tray.push((C::TrayIcon, [x, top(ts::strip_h()) + y, w, h]));
+            }
+            if shape.chevron {
+                tray.push((C::Chevron, [ts::chevron_x(shape.visible), top(ts::CELL), ts::chevron_w(), ts::CELL]));
+            }
+        }
+        let home = self.mon.is_home();
+        let buttons = if home { self.status_buttons(cx) } else { Vec::new() };
+        super::skin::right_controls(&tray, if home { self.tray_extra } else { 0.0 }, &buttons, clock, bell, strip, super::skin::is_rtl())
     }
 
     /// The vertical clock block's length along the edge (dock units): its packed lines' height, never less than the horizontal
@@ -608,6 +633,18 @@ impl RightIsland {
         let [ml, mt, ..] = super::host::insets_on(self.mon, Kind::Right, cx).margins;
         let point = ((f32::from(at.x) - ml) / k, (f32::from(at.y) - mt) / k);
         let point = if super::host::vertical(cx) { (point.1, point.0) } else { point };
+        if super::skin::win11() {
+            use super::skin::RightControl as C;
+            let hit = self.win11_controls(cx).into_iter().find(|(_, b)| point.0 >= b[0] && point.0 < b[0] + b[2] && point.1 >= b[1] && point.1 < b[1] + b[3]);
+            return match hit.map(|(c, _)| c) {
+                None => Some(Spot::Glass),
+                Some(C::TrayIcon) => None,
+                Some(C::Chevron | C::ShowDesktop) => for_menu.then_some(Spot::Glass),
+                Some(C::Status(s)) => Some(Spot::Status(s)),
+                Some(C::Clock) => Some(Spot::Clock),
+                Some(C::Bell) => Some(Spot::Bell),
+            };
+        }
         let (width, height) = (self.wanted_width(cx), super::host::side_height_on(self.mon, cx));
         let controls = self.controls(cx);
         if super::empty::side_is_empty(width, height, &controls, point) {
@@ -698,7 +735,17 @@ impl RightIsland {
             OwnTip::Bell => (clock_ix + 1, crate::t!("Bildirimler").to_string()),
             OwnTip::ShowDesktop => (clock_ix + 2, crate::t!("Masaüstünü göster").to_string()),
         };
-        let b = match (which, controls.get(ix).copied()) {
+        let win11 = super::skin::win11().then(|| {
+            use super::skin::RightControl as C;
+            let wanted = match which {
+                OwnTip::Status(s) => C::Status(s),
+                OwnTip::Clock => C::Clock,
+                OwnTip::Bell => C::Bell,
+                OwnTip::ShowDesktop => C::ShowDesktop,
+            };
+            self.win11_controls(cx).into_iter().find(|(c, _)| *c == wanted).map(|(_, b)| b)
+        });
+        let b = match (which, win11.unwrap_or_else(|| controls.get(ix).copied())) {
             (_, Some(b)) => b,
             // (the "Show desktop" strip is not among the controls: it stands after the bell, the island's full height)
             (OwnTip::ShowDesktop, None) => {
@@ -1466,14 +1513,17 @@ impl Render for RightIsland {
                         Status::ImeMode => lang_button("dock-ime-mode", &self.lang.ime, pal, k),
                         _ => continue,
                     };
+                    // (as wide as `skin::right_controls` says; Windows' own cannot be dragged to another place, so a click is a click)
                     row = row.child(
                         div()
                             .id(("dock-status", i))
+                            .w(px(super::skin::single_button_width(which) * k))
+                            .flex_shrink_0()
+                            .flex()
+                            .justify_center()
                             .on_hover(cx.listener(move |me, on: &bool, _, cx| me.own_hover(OwnTip::Status(which), *on, cx)))
-                            .on_mouse_down(MouseButton::Left, cx.listener(move |me, e: &MouseDownEvent, _, cx| {
-                                super::tray_tip::press(cx);
-                                me.status_down(which, e.click_count, cx)
-                            }))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| super::tray_tip::press(cx))
+                            .on_click(cx.listener(move |me, _, _, cx| me.status_clicked(which, cx)))
                             .child(button),
                     );
                 }
@@ -1483,20 +1533,48 @@ impl Render for RightIsland {
                 if has_net || has_vol || has_bat {
                     let sys_hover = super::skin::plate_hover(dark).hsla();
                     let sys_pressed = super::skin::plate_pressed(dark).hsla();
+                    // (each symbol with its share of the button's width, so that each has its own tip, as `skin::right_controls` says)
+                    let parts = super::skin::system_parts(&buttons);
+                    let part = |which: Status, cx: &mut Context<Self>| {
+                        let (_, before, w, after) = parts.iter().copied().find(|p| p.0 == which).unwrap_or((which, 0.0, 0.0, 0.0));
+                        let (left, right) = if rtl { (after, before) } else { (before, after) };
+                        div()
+                            .id(("dock-system-part", which as usize))
+                            .w(px((before + w + after) * k))
+                            .h_full()
+                            .pl(px(left * k))
+                            .pr(px(right * k))
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .on_hover(cx.listener(move |me, on: &bool, _, cx| me.own_hover(OwnTip::Status(which), *on, cx)))
+                    };
+                    let net_part = has_net.then(|| part(Status::Network, cx));
+                    let bat_part = has_bat.then(|| part(Status::Battery, cx));
+                    // (the volume's own: a right click with its menu switch off lists the output devices, and the wheel changes the volume)
+                    let vol_part = has_vol.then(|| {
+                        part(Status::Volume, cx)
+                            .on_mouse_up(MouseButton::Right, |ev: &MouseUpEvent, _, cx| {
+                                if !ev.modifiers.shift && !volume_right_click_opens_menu(cx) {
+                                    open_output_devices(cx);
+                                }
+                            })
+                            .on_scroll(cx.listener(|me, ev: &ScrollEvent, _, cx| me.volume_scrolled(ev, cx)))
+                    });
                     let bat_snap = has_bat.then(|| cx.try_global::<super::sysstate::SysState>().map(|s| s.battery)).flatten();
                     let combo = h_flex()
                         .id("dock-win11-system")
                         .flex_shrink_0()
                         .h(px(super::skin::PLATE_SIZE * k))
-                        .px(px(super::skin::SYSTEM_BTN_PAD_X * k))
-                        .gap(px(super::skin::SYSTEM_ICON_GAP * k))
+                        .when(rtl, |d| d.flex_row_reverse())
                         .items_center()
                         .justify_center()
                         .rounded(plate_r)
                         .cursor_pointer()
                         .hover(move |s| s.bg(sys_hover))
                         .active(move |s| s.bg(sys_pressed))
-                        .when(has_net, |d| {
+                        .when_some(net_part, |d, part| {
                             // Use Windows 11's 4-level mapping (ConnectionProfile::GetSignalBars 0..=5 -> 4 bars lights at 4/5).
                             let win11_net_icon = match super::sysstate::network(cx) {
                                 Some(n) if matches!(n.reach, rf_win::sysstatus::network::Reach::Local | rf_win::sysstatus::network::Reach::SignIn) => network_icon,
@@ -1523,16 +1601,9 @@ impl Render for RightIsland {
                             } else {
                                 Icon::new(win11_net_icon).size(glyph).text_color(pal.text().hsla()).into_any_element()
                             };
-                            d.child(
-                                div()
-                                    .w(px(super::skin::SYSTEM_NET_W * k))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .child(net_el),
-                            )
+                            d.child(part.child(net_el))
                         })
-                        .when(has_vol, |d| {
+                        .when_some(vol_part, |d, part| {
                             let fg = pal.text().hsla();
                             let vol_el: AnyElement = match super::sysstate::audio(cx) {
                                 Some(a) if a.available && !a.muted => {
@@ -1547,16 +1618,9 @@ impl Render for RightIsland {
                                 }
                                 _ => Icon::new(volume_icon).size(px(16.0 * k)).text_color(fg).into_any_element(),
                             };
-                            d.child(
-                                div()
-                                    .w(px(super::skin::SYSTEM_VOL_W * k))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .child(vol_el),
-                            )
+                            d.child(part.child(vol_el))
                         })
-                        .when_some(bat_snap, |d, snap| {
+                        .when_some(bat_part.zip(bat_snap), |d, (part, snap)| {
                             let pct = (snap.percent.unwrap_or(100) as f32).clamp(0.0, 100.0) / 100.0;
                             let plugged = snap.charging || snap.on_ac;
                             let fill_rgb = if plugged {
@@ -1569,24 +1633,10 @@ impl Render for RightIsland {
                                 0x000000
                             };
                             let outline = pal.text().hsla();
-                            d.child(
-                                div()
-                                    .w(px(super::skin::SYSTEM_BAT_W * k))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .child(win11_battery_canvas(pct, plugged, fill_rgb, outline, k)),
-                            )
+                            d.child(part.child(win11_battery_canvas(pct, plugged, fill_rgb, outline, k)))
                         })
-                        .on_hover(cx.listener(|me, on: &bool, _, cx| me.own_hover(OwnTip::Status(Status::Volume), *on, cx)))
                         .on_mouse_down(MouseButton::Left, |_, _, cx| super::tray_tip::press(cx))
-                        .on_click(|_, _, cx| open_controls(cx))
-                        .on_mouse_up(MouseButton::Right, |ev: &MouseUpEvent, _, cx| {
-                            if !ev.modifiers.shift && !volume_right_click_opens_menu(cx) {
-                                open_output_devices(cx);
-                            }
-                        })
-                        .on_scroll(cx.listener(|me, ev: &ScrollEvent, _, cx| me.volume_scrolled(ev, cx)));
+                        .on_click(|_, _, cx| open_controls(cx));
                     row = row.child(combo);
                 }
                 return row;
@@ -1685,6 +1735,7 @@ impl Render for RightIsland {
                         div()
                             .id("dock-bell-tip")
                             .when(!vertical && !win11, |d| d.ml(px(plan::RIGHT_GAP * k)))
+                            .when(win11, |d| d.w(px(super::skin::BELL_BTN_W * k)).flex_shrink_0().flex().justify_center())
                             .when(vertical, |d| d.mt(px(plan::RIGHT_GAP * k)))
                             .on_hover(cx.listener(|me, on: &bool, _, cx| me.own_hover(OwnTip::Bell, *on, cx)))
                             .on_mouse_down(MouseButton::Left, |_, _, cx| super::tray_tip::press(cx))

@@ -104,7 +104,7 @@ pub mod dock {
         pub fn cards() -> Vec<String> { Vec::new() }
     }
     pub mod control {
-        pub const APP: &str = "rustyfiles-dock";
+        pub const APP: &str = "kimpors-dock";
         #[derive(Debug, Clone, PartialEq, Eq, Default)]
         pub struct MenuSettings;
         impl MenuSettings {

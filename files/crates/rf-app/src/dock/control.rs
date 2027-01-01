@@ -1,6 +1,6 @@
 //! Starting and stopping the dock process from the main rustyfiles, and the dock's side of that conversation.
 //!
-//! The dock is its own process (`rustyfiles.exe --dock`), a single instance of its own group ("rustyfiles-dock": a named mutex and a
+//! The dock is its own process (`kimpors-files.exe --dock`), a single instance of its own group ("kimpors-dock": a named mutex and a
 //! named pipe, the same plumbing the main app uses, with the settings-folder suffix so a test copy has a dock of its own). The pipe is
 //! also how it is found and told things: a one-word message per line.
 //!
@@ -21,7 +21,7 @@ use std::time::{Duration, Instant};
 use crate::settings::Settings;
 
 /// The single-instance group of the dock.
-pub const APP: &str = "rustyfiles-dock";
+pub const APP: &str = "kimpors-dock";
 
 /// What a message on the dock's pipe asks for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -83,6 +83,12 @@ pub fn plan(wanted: bool, running: bool) -> Step {
     }
 }
 
+/// [`plan`] aware of whether the guard's shell host owns the Dock for this session: in a shell session the host never stops on a look
+/// change (`dock_enabled` is false for macOS), it reloads so it can swap the bar.
+pub fn plan_in_session(dock_enabled: bool, running: bool, shell_owned: bool) -> Step {
+    plan(dock_enabled || shell_owned, running)
+}
+
 /// `RUSTYFILES_NO_DOCK=1`: this rustyfiles never starts or stops a dock (automated runs, a second copy for testing).
 fn disabled_by_environment() -> bool {
     std::env::var_os("RUSTYFILES_NO_DOCK").is_some_and(|v| !v.is_empty() && v != "0")
@@ -93,7 +99,7 @@ fn disabled_by_environment() -> bool {
 /// the user's own dock with a number from its own test settings, and the user's dock, reading its real file, would keep that number for
 /// a while. `sync_process` only asks the dock to read the file again, which can do no such harm.
 pub fn may_send_size() -> bool {
-    may_send_size_in(crate::background::side_process(), disabled_by_environment(), std::env::var_os("RUSTYFILES_CONFIG_DIR").is_some_and(|d| !d.is_empty()))
+    may_send_size_in(crate::background::side_process(), disabled_by_environment(), crate::is_test_profile())
 }
 
 fn may_send_size_in(side_process: bool, no_dock: bool, config_dir_override: bool) -> bool {
@@ -245,6 +251,8 @@ pub struct Keys {
     pub all_desktops: bool,
     /// The middle island's places, ignored apps and line between pinned and running apps: the island is built again when they change.
     pub middle_shape: (bool, bool, bool, String, bool, bool, bool),
+    /// Which look the Dock renders (`MacOs` or `Windows11`): in a shell session the host stays alive and swaps the bar.
+    pub dock_look: crate::settings::DockLook,
     /// Which of the dock's six parts run (`parts::run_flags`), in this order: desktop cover, hiding Windows' taskbar, the Windows key,
     /// Alt+Tab, the tray host, the volume keys. The dock starts or stops each of them when it reads the file, so the reload must not wait for its 5 s
     /// look at the file's date. These are the RESULT of the one switch and each part's own value, so the one switch moves all five.
@@ -337,6 +345,7 @@ impl Keys {
             middle_shape: (s.dock_hide_recycle_bin, s.dock_hide_downloads, s.dock_running_divider, s.dock_ignored_apps.clone(), s.dock_show_task_manager, s.dock_recent_apps, s.dock_places_main_only),
             pins_main_only: s.dock_pins_main_only,
             all_desktops: s.dock_all_desktops,
+            dock_look: s.kimpor_dock_look,
             shell: super::parts::run_flags(s),
             corner_radius: s.dock_corner_radius,
             edge_gap: s.dock_edge_gap,
@@ -397,10 +406,12 @@ pub fn sync_process(s: &Settings) {
             running = wait_until_running(started);
         }
     }
-    match plan(s.dock_enabled, running) {
-        // rustyfiles is this session's shell: its guard's host runs the dock. A dock started here would be met by that host, which
+    let shell_owned = shell_session_owns_the_dock();
+    // In a shell session the host always runs (in either look), so a look change sends `reload` instead of `Step::Stop`.
+    match plan_in_session(s.dock_enabled, running, shell_owned) {
+        // Kimpor's Files is this session's shell: its guard's host runs the dock. A dock started here would be met by that host, which
         // leaves to it, and the guard would count that as a crash (2026-12-11, after an update had ended the guard).
-        Step::Start if shell_session_owns_the_dock() => {
+        Step::Start if shell_owned => {
             log::info!("dock: rustyfiles is this session's shell: its guard starts the dock, not this process");
         }
         Step::Start => match start_process() {
@@ -413,7 +424,7 @@ pub fn sync_process(s: &Settings) {
             }
             Err(e) => log::warn!("dock: cannot start: {e}"),
         },
-        Step::Stop if shell_session_owns_the_dock() => {
+        Step::Stop if shell_owned => {
             // The guard owns this host and would start it again. The switch is held on in Settings for this session.
             log::info!("dock: rustyfiles is this session's shell: the Dock stays on so the session keeps a taskbar");
             let mut told = TOLD.lock().unwrap_or_else(|p| p.into_inner());
@@ -726,10 +737,13 @@ mod tests {
         assert_eq!(plan(true, true), Step::Reload);
         assert_eq!(plan(false, true), Step::Stop);
         assert_eq!(plan(false, false), Step::Nothing);
+        assert_eq!(plan_in_session(false, true, true), Step::Reload, "macOS look in shell session must reload, never stop");
+        assert_eq!(plan_in_session(false, true, false), Step::Stop);
+        assert_eq!(plan_in_session(false, false, true), Step::Start);
     }
 
     fn keys(reserve: bool, city: &str) -> Keys {
-        Keys { reserve, position: crate::settings::DockPosition::Bottom, city: city.into(), weather_location: false, look: [52, 50, 67, 62], magnify: crate::settings::DockMagnify::Full, animations: crate::settings::AnimPref::System, own_start: true, emoji_panel: false, emoji_panel_stay_open: false, emoji_look: None, shell_clip_panel: false, own_control_centre: true, volume_mixer: false, own_calendar: true, calendar_weeks: false, own_notifications: true, status: Default::default(), side_tall: false, side_same: true, side_size: 100, other_same: true, other_size: 100, tray_compact: false, tray_two_rows: false, tray_all_icons: false, show_desktop: false, clock_seconds: false, start_logo_round: false, battery_level: false, battery_block: false, labels: false, pins_left: false, apps_left: false, left_centre: None, seasonal: false, hover_previews: true, hyperisland: false, app_menu: true, app_menu_hidden: Vec::new(), middle_click_close: false, gap_menu: false, thin_when_maximized: true, compact_when_thin: false, window_titles: false, maximized_backdrop: crate::settings::DockMaximizedBackdrop::Off, backdrop_always: false, app_theme: None, start_recommended: true, power_skip_confirmation: false, start_app_overview: false, start_grow: true, start_size: 100, size: Default::default(), all_monitors: true, apps_where: crate::settings::DockAppsWhere::All, middle_shape: (false, false, false, String::new(), false, false, false), shell: [false; 6], corner_radius: 24, edge_gap: 4, preview_size: 100, desktop_live_wallpaper: false, cursor_blur: (false, rf_win::cursor_blur::Params::default().opacity, rf_win::cursor_blur::Params::default().length, rf_win::cursor_blur::Params::default().min_speed, rf_win::cursor_blur::Params::default().hide, false), icon_shadow: false, keep_thin_on_hover: false, thin_when_idle: false, middle_low: false, window_title_size: crate::settings::DOCK_WINDOW_TITLE_SIZE, clock_hide_date: false, text_color: String::new(), pins_main_only: false, app_icon: None, all_desktops: false }
+        Keys { reserve, position: crate::settings::DockPosition::Bottom, city: city.into(), weather_location: false, look: [52, 50, 67, 62], magnify: crate::settings::DockMagnify::Full, animations: crate::settings::AnimPref::System, own_start: true, emoji_panel: false, emoji_panel_stay_open: false, emoji_look: None, shell_clip_panel: false, own_control_centre: true, volume_mixer: false, own_calendar: true, calendar_weeks: false, own_notifications: true, status: Default::default(), side_tall: false, side_same: true, side_size: 100, other_same: true, other_size: 100, tray_compact: false, tray_two_rows: false, tray_all_icons: false, show_desktop: false, clock_seconds: false, start_logo_round: false, battery_level: false, battery_block: false, labels: false, pins_left: false, apps_left: false, left_centre: None, seasonal: false, hover_previews: true, hyperisland: false, app_menu: true, app_menu_hidden: Vec::new(), middle_click_close: false, gap_menu: false, thin_when_maximized: true, compact_when_thin: false, window_titles: false, maximized_backdrop: crate::settings::DockMaximizedBackdrop::Off, backdrop_always: false, app_theme: None, start_recommended: true, power_skip_confirmation: false, start_app_overview: false, start_grow: true, start_size: 100, size: Default::default(), all_monitors: true, apps_where: crate::settings::DockAppsWhere::All, middle_shape: (false, false, false, String::new(), false, false, false), dock_look: crate::settings::DockLook::MacOs, shell: [false; 6], corner_radius: 24, edge_gap: 4, preview_size: 100, desktop_live_wallpaper: false, cursor_blur: (false, rf_win::cursor_blur::Params::default().opacity, rf_win::cursor_blur::Params::default().length, rf_win::cursor_blur::Params::default().min_speed, rf_win::cursor_blur::Params::default().hide, false), icon_shadow: false, keep_thin_on_hover: false, thin_when_idle: false, middle_low: false, window_title_size: crate::settings::DOCK_WINDOW_TITLE_SIZE, clock_hide_date: false, text_color: String::new(), pins_main_only: false, app_icon: None, all_desktops: false }
     }
 
     #[test]
@@ -816,6 +830,7 @@ mod tests {
             Settings { cursor_blur_hide: false, ..base.clone() },
             Settings { cursor_shake: true, ..base.clone() },
             Settings { app_icon: Some(r"C:\icons\rf.ico".into()), ..base.clone() },
+            Settings { kimpor_dock_look: crate::settings::DockLook::Windows11, ..base.clone() },
         ] {
             let mut told = Some(k.clone());
             assert!(needs_reload(&mut told, Keys::of(&change)), "{:?}", Keys::of(&change));

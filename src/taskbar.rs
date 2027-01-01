@@ -96,6 +96,9 @@ fn show_all(on: bool) {
 
 /// Hides every Windows taskbar window immediately without blocking on Explorer.
 pub fn hide_now() {
+    if crate::managed::active() {
+        return;
+    }
     PEEKING.store(false, SeqCst);
     HIDDEN.store(true, SeqCst);
     each_taskbar(|h| unsafe {
@@ -106,7 +109,7 @@ pub fn hide_now() {
 /// Watches for Explorer re-showing any taskbar window and hides it at once (except during tray peek).
 /// Must be called on the UI thread (which runs the message loop).
 pub fn watch(on: bool) {
-    if cfg!(feature = "snapshot") {
+    if cfg!(feature = "snapshot") || crate::managed::active() {
         return;
     }
     HOOK.with(|cell| {
@@ -172,6 +175,9 @@ impl Shell {
     }
 
     pub fn hide(&self) {
+        if crate::managed::active() {
+            return;
+        }
         PEEKING.store(false, SeqCst);
         HIDDEN.store(true, SeqCst);
         self.ask(Ask::Hide);
@@ -179,17 +185,26 @@ impl Shell {
 
     /// Lets the real taskbar slide in for access to tray icons.
     pub fn peek(&self) {
+        if crate::managed::active() {
+            return;
+        }
         PEEKING.store(true, SeqCst);
         self.ask(Ask::Peek);
     }
 
     pub fn restore(&self, state: u32) {
+        if crate::managed::active() {
+            return;
+        }
         PEEKING.store(false, SeqCst);
         self.ask(Ask::Restore(state));
     }
 
     /// Keeps maximised windows out of `px` pixels along the edge that belongs to `id`.
     pub fn reserve(&self, bar: HWND, id: Id, monitor: RECT, px: i32) {
+        if crate::managed::active() {
+            return;
+        }
         self.ask(Ask::Reserve { bar: bar.0 as isize, edge: if id == Id::Bar { ABE_TOP } else { ABE_BOTTOM }, monitor, px });
     }
 
@@ -300,7 +315,7 @@ fn run(a: Ask, active: &mut Vec<isize>) {
 /// from windows. Explorer undoes it whenever the desktop is rearranged, so this is called again and
 /// again; most of the time there is nothing to do.
 pub fn lower_icons(px: i32) {
-    if cfg!(feature = "snapshot") {
+    if cfg!(feature = "snapshot") || crate::managed::active() {
         return;
     }
     unsafe {
@@ -355,6 +370,9 @@ pub fn restore(state: u32) {
 /// Puts the taskbar back whatever state things are in, going by what was saved before we hid it.
 /// Used for crashes, failed starts, the end of the session and `--restore`.
 pub fn rescue(force: bool) {
+    if crate::managed::active() {
+        return;
+    }
     crate::tray::stop();
     let mut cfg = crate::config::Config::load();
     let saved = cfg.taskbar.take();

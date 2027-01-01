@@ -161,10 +161,11 @@ mod scans {
         }
         // Explorer's windows are only ever sent messages that came to ours (the tray's through the relay, the taskband's as they
         // came to our taskband window), never a message of our own making
-        // the relay's wait, the relay's no-wait (a message that arrives while the thread waits), and the taskband's
-        assert_eq!(win.matches("SendMessageTimeoutW(").count(), 3);
+        // the relay's wait, the deferred queue's copydata and plain sends (bounded timeout), and the taskband's
+        assert_eq!(win.matches("SendMessageTimeoutW(").count(), 4);
         assert!(win.contains("SendMessageTimeoutW(h, raw.msg, WPARAM(raw.wparam), LPARAM(raw.lparam)"));
-        assert!(win.contains("SendMessageTimeoutW(h, raw.msg, WPARAM(raw.wparam), LPARAM(raw.lparam), SMTO_ABORTIFHUNG, 0, None)"));
+        assert!(win.contains("job.timeout_ms,"));
+        assert!(!win.contains("SMTO_ABORTIFHUNG, 0, None"));
         assert!(win.contains("SendMessageTimeoutW(hwnd_of(explorer), msg, wp, lp,"));
         assert!(win.contains("PostMessageW(Some(hwnd_of(explorer)), msg, wp, lp)"));
         // the broadcast is one call

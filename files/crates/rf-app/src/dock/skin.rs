@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use super::look::Tint;
 use super::size_pref::DockSizePref;
 use crate::settings::{DockLook, DockMagnify, DockMaximizedBackdrop, DockPosition, Settings};
+use rf_win::dock::status_order::Status;
 
 static WIN11: AtomicBool = AtomicBool::new(false);
 
@@ -17,9 +18,19 @@ pub(crate) fn win11() -> bool {
     WIN11.load(Relaxed)
 }
 
-/// Called by the Dock's process when it starts and when it reads the settings again.
+/// The bar is Windows 11's although the settings ask for the macOS look: with no Explorer, this process's own bar stands in for the
+/// macOS Dock when that cannot run (`host::own_bar_stands_in`).
+static STANDS_IN: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn stands_in() -> bool {
+    STANDS_IN.load(Relaxed)
+}
+
+/// Called by the Dock's process when it starts, when it reads the settings again and when its own bar comes or goes.
 pub(crate) fn follow(s: &Settings) {
-    let on = s.kimpor_dock_look == DockLook::Windows11;
+    let stands_in = s.kimpor_dock_look != DockLook::Windows11 && super::host::own_bar_stands_in(s.kimpor_dock_look);
+    STANDS_IN.store(stands_in, Relaxed);
+    let on = s.kimpor_dock_look == DockLook::Windows11 || stands_in;
     WIN11.store(on, Relaxed);
     rf_win::dock::layout::set_win11(on);
     rf_win::dock::layout::set_rtl(on && is_rtl());
@@ -181,6 +192,8 @@ pub const SYSTEM_NET_W: f32 = 24.0;
 pub const SYSTEM_VOL_W: f32 = 24.0;
 pub const SYSTEM_BAT_W: f32 = 28.0;
 pub const LANG_BTN_W: f32 = 44.0;
+/// A symbol that stands on its own beside the clock (safe removal, Windows Security, an input method's mode).
+pub const SINGLE_BTN_W: f32 = 32.0;
 pub const BELL_BTN_W: f32 = 36.0;
 pub const CLOCK_PAD_LEFT: f32 = 4.0;
 /// Right edge of clock text ends 19 dip from the screen's edge (7 dip before the 12 dip show-desktop strip).
@@ -350,47 +363,67 @@ pub fn flyout_border(dark: bool) -> Tint {
     if dark { Tint::new(0xFFFFFF, 0.10) } else { Tint::new(0x000000, 0.08) }
 }
 
-/// Single source of truth for right-side tray and status button horizontal spans `(x, width)` in both LTR and RTL (M14).
-#[derive(Clone, Debug, PartialEq)]
-pub struct TrayLayout {
-    pub chevron: (f32, f32),
-    pub trays: Vec<(f32, f32)>,
-    pub statuses: Vec<(f32, f32)>,
-    pub total_width: f32,
+/// One of the Windows 11 look's controls at the taskbar's right end.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RightControl {
+    TrayIcon,
+    Chevron,
+    /// A button of its own, or one of the three symbols of the network, volume and battery button.
+    Status(Status),
+    Clock,
+    Bell,
+    ShowDesktop,
 }
 
-pub fn tray_item_rects(chevron_w: f32, tray_count: usize, tray_w: f32, status_widths: &[f32], rtl: bool) -> TrayLayout {
-    let status_sum: f32 = status_widths.iter().sum();
-    let total_width = chevron_w + (tray_count as f32) * tray_w + status_sum;
-    let mut trays = Vec::with_capacity(tray_count);
-    let mut statuses = Vec::with_capacity(status_widths.len());
-    if !rtl {
-        let mut x = 0.0;
-        let chevron = (x, chevron_w);
-        x += chevron_w;
-        for _ in 0..tray_count {
-            trays.push((x, tray_w));
-            x += tray_w;
-        }
-        for &w in status_widths {
-            statuses.push((x, w));
-            x += w;
-        }
-        TrayLayout { chevron, trays, statuses, total_width }
-    } else {
-        let mut right = total_width;
-        right -= chevron_w;
-        let chevron = (right, chevron_w);
-        for _ in 0..tray_count {
-            right -= tray_w;
-            trays.push((right, tray_w));
-        }
-        for &w in status_widths {
-            right -= w;
-            statuses.push((right, w));
-        }
-        TrayLayout { chevron, trays, statuses, total_width }
+/// Whether the symbol is one of the three that share one button (it opens the quick settings).
+pub(crate) fn in_system_button(s: Status) -> bool {
+    matches!(s, Status::Network | Status::Volume | Status::Battery)
+}
+
+/// The width of a button that stands on its own.
+pub(crate) fn single_button_width(s: Status) -> f32 {
+    if s == Status::Language { LANG_BTN_W } else { SINGLE_BTN_W }
+}
+
+/// The three symbols of the shared button that are shown, in Windows' order, each with its share of the button's width: how much room
+/// is before its picture, the picture's own width, and how much is after it.
+pub(crate) fn system_parts(shown: &[Status]) -> Vec<(Status, f32, f32, f32)> {
+    let parts: Vec<(Status, f32)> =
+        [(Status::Network, SYSTEM_NET_W), (Status::Volume, SYSTEM_VOL_W), (Status::Battery, SYSTEM_BAT_W)].into_iter().filter(|(s, _)| shown.contains(s)).collect();
+    let (last, half) = (parts.len().saturating_sub(1), SYSTEM_ICON_GAP / 2.0);
+    parts.iter().enumerate().map(|(i, &(s, w))| (s, if i == 0 { SYSTEM_BTN_PAD_X } else { half }, w, if i == last { SYSTEM_BTN_PAD_X } else { half })).collect()
+}
+
+/// Where each control at the right end is: its box in logical px from the group's top left corner. `right.rs` draws them in this order
+/// and with these widths; what is clicked, right-clicked and named by a tip is found here, so both must be changed together.
+/// `tray`: the boxes of the other programs' icons and of the chevron in their block, and the block's width.
+pub(crate) fn right_controls(tray: &[(RightControl, [f32; 4])], tray_w: f32, buttons: &[Status], clock_w: f32, bell: bool, strip: bool, rtl: bool) -> Vec<(RightControl, [f32; 4])> {
+    let plate_y = (BAR_H - PLATE_SIZE) / 2.0;
+    let mut out: Vec<(RightControl, [f32; 4])> = tray.iter().map(|&(c, [x, y, w, h])| (c, [RIGHT_PAD_START + x, y, w, h])).collect();
+    let mut x = RIGHT_PAD_START + tray_w;
+    let mut push = |c: RightControl, y: f32, w: f32, h: f32| {
+        out.push((c, [x, y, w, h]));
+        x += w;
+    };
+    for &b in buttons.iter().filter(|b| !in_system_button(**b)) {
+        push(RightControl::Status(b), plate_y, single_button_width(b), PLATE_SIZE);
     }
+    for (b, before, w, after) in system_parts(buttons) {
+        push(RightControl::Status(b), plate_y, before + w + after, PLATE_SIZE);
+    }
+    push(RightControl::Clock, plate_y, clock_w, PLATE_SIZE);
+    if bell {
+        push(RightControl::Bell, plate_y, BELL_BTN_W, PLATE_SIZE);
+    }
+    if strip {
+        push(RightControl::ShowDesktop, 0.0, SHOW_DESKTOP_W, BAR_H);
+    }
+    if rtl {
+        for (_, b) in &mut out {
+            b[0] = x - b[0] - b[2];
+        }
+    }
+    out
 }
 
 /// Progress bar track and fill colours (normal / paused / error).
@@ -417,7 +450,7 @@ pub enum ProgressState {
 /// Returns a working copy of `s` with the Windows 11 look's fixed values laid over the islands' `dock_*` settings.
 /// The saved `Settings` is never mutated by this; `dock_autohide` stays as the user's real option.
 pub(crate) fn effective_settings(s: &Settings) -> Settings {
-    if s.kimpor_dock_look != DockLook::Windows11 {
+    if s.kimpor_dock_look != DockLook::Windows11 && !stands_in() {
         return s.clone();
     }
     let mut out = s.clone();
@@ -597,13 +630,13 @@ pub fn system_button_width(has_net: bool, has_vol: bool, has_bat: bool) -> f32 {
 }
 
 /// Single pure width rule for the entire Windows 11 right group (shared between layout sizing and rendering).
-pub fn right_group_width(tray_extra: f32, extra_buttons: usize, has_net: bool, has_vol: bool, has_bat: bool, clock_w: f32, show_bell: bool, show_desktop: bool) -> f32 {
-    let others_w = extra_buttons as f32 * LANG_BTN_W;
+/// `singles_w`: the widths of the buttons that stand on their own, together.
+pub fn right_group_width(tray_extra: f32, singles_w: f32, has_net: bool, has_vol: bool, has_bat: bool, clock_w: f32, show_bell: bool, show_desktop: bool) -> f32 {
     let sys_w = system_button_width(has_net, has_vol, has_bat);
     let bell_w = if show_bell { BELL_BTN_W } else { 0.0 };
     // Trailing edge holds the 12 px show-desktop strip flush with the screen edge (or 0 when hidden because clock has right inset).
     let end_w = if show_desktop { SHOW_DESKTOP_W } else { 0.0 };
-    RIGHT_PAD_START + tray_extra + others_w + sys_w + clock_w + bell_w + end_w
+    RIGHT_PAD_START + tray_extra + singles_w + sys_w + clock_w + bell_w + end_w
 }
 
 #[cfg(test)]
@@ -812,11 +845,11 @@ mod tests {
             let min_text = (time.len().max(date.len()) as f32) * 6.8;
             assert!(cw_strip >= min_text + CLOCK_PAD_LEFT + CLOCK_PAD_RIGHT_WITH_STRIP - 0.1, "clock box too narrow: {cw_strip}");
             assert!(cw_nostrip >= min_text + CLOCK_PAD_LEFT + 12.0 - 0.1, "clock box too narrow without strip: {cw_nostrip}");
-            let rw_strip = right_group_width(0.0, 1, true, true, true, cw_strip, false, true);
+            let rw_strip = right_group_width(0.0, LANG_BTN_W, true, true, true, cw_strip, false, true);
             let used_strip = RIGHT_PAD_START + LANG_BTN_W + system_button_width(true, true, true) + cw_strip + SHOW_DESKTOP_W;
             assert_eq!(rw_strip, used_strip);
             assert_eq!(system_button_width(true, true, true), 92.0);
-            let rw_inset = right_group_width(0.0, 1, true, true, true, cw_nostrip, false, false);
+            let rw_inset = right_group_width(0.0, LANG_BTN_W, true, true, true, cw_nostrip, false, false);
             assert!(rw_inset >= RIGHT_PAD_START + LANG_BTN_W + system_button_width(true, true, true) + min_text + 12.0);
         }
     }
@@ -832,17 +865,34 @@ mod tests {
     }
 
     #[test]
-    fn tray_item_rects_mirror_cleanly_between_ltr_and_rtl() {
-        let ltr = tray_item_rects(32.0, 2, 32.0, &[44.0, 84.0], false);
-        assert_eq!(ltr.total_width, 224.0);
-        assert_eq!(ltr.chevron, (0.0, 32.0));
-        assert_eq!(ltr.trays, vec![(32.0, 32.0), (64.0, 32.0)]);
-        assert_eq!(ltr.statuses, vec![(96.0, 44.0), (140.0, 84.0)]);
-
-        let rtl = tray_item_rects(32.0, 2, 32.0, &[44.0, 84.0], true);
-        assert_eq!(rtl.total_width, 224.0);
-        assert_eq!(rtl.chevron, (192.0, 32.0));
-        assert_eq!(rtl.trays, vec![(160.0, 32.0), (128.0, 32.0)]);
-        assert_eq!(rtl.statuses, vec![(84.0, 44.0), (0.0, 84.0)]);
+    fn right_controls_fill_the_group_without_a_gap_and_mirror_right_to_left() {
+        use RightControl as C;
+        let tray = [(C::TrayIcon, [32.0, 8.0, 32.0, 32.0]), (C::TrayIcon, [64.0, 8.0, 32.0, 32.0]), (C::Chevron, [0.0, 8.0, 32.0, 32.0])];
+        let all = [Status::Eject, Status::Network, Status::Language, Status::Volume, Status::Battery];
+        for buttons in [&all[..], &all[1..4], &all[3..4], &[][..]] {
+            for (bell, strip) in [(false, true), (true, true), (true, false), (false, false)] {
+                let has = |s| buttons.contains(&s);
+                let singles: f32 = buttons.iter().filter(|b| !in_system_button(**b)).map(|b| single_button_width(*b)).sum();
+                let width = right_group_width(96.0, singles, has(Status::Network), has(Status::Volume), has(Status::Battery), 70.0, bell, strip);
+                let ltr = right_controls(&tray, 96.0, buttons, 70.0, bell, strip, false);
+                let rtl = right_controls(&tray, 96.0, buttons, 70.0, bell, strip, true);
+                let mut spans: Vec<(f32, f32)> = ltr.iter().map(|(_, b)| (b[0], b[2])).collect();
+                spans.sort_by(|a, b| a.0.total_cmp(&b.0));
+                let mut x = 0.0;
+                for (at, w) in spans {
+                    assert!((at - x).abs() < 0.01, "{buttons:?}: a gap or an overlap at {x}, the next control is at {at}");
+                    x = at + w;
+                }
+                assert!((x - width).abs() < 0.01, "the controls end at {x}, the group is {width} wide");
+                for ((c, l), (d, r)) in ltr.iter().zip(&rtl) {
+                    assert_eq!(c, d);
+                    assert!((r[0] - (width - l[0] - l[2])).abs() < 0.01 && l[1..] == r[1..], "{c:?}");
+                }
+            }
+        }
+        let ltr = right_controls(&[], 0.0, &all, 70.0, true, true, false);
+        let order: Vec<C> = ltr.iter().map(|(c, _)| *c).collect();
+        let st = C::Status;
+        assert_eq!(order, [st(Status::Eject), st(Status::Language), st(Status::Network), st(Status::Volume), st(Status::Battery), C::Clock, C::Bell, C::ShowDesktop]);
     }
 }

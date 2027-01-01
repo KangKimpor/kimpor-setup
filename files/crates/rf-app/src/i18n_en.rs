@@ -2,6 +2,7 @@
 
 pub const EN: &[(&str, &str)] = &[
     ("Kimpor's Dock", "Kimpor's Dock"),
+    ("macOS görünümlü Dock birkaç kez kapandı. Oturumu yeniden açana dek Windows 11 görev çubuğu kullanılacak.", "The macOS Dock kept closing, so the Windows 11 taskbar is used until you sign in again."),
     ("Files görünümü", "Files look"),
     ("Dock görünümü", "Dock look"),
     ("Seçtiğiniz Dock başlamadı. Önceki ayar geri geldi.", "The Dock you chose did not start, so the previous setting is back."),
@@ -3193,6 +3194,7 @@ pub const EN: &[(&str, &str)] = &[
     ("{n} öğe kopyalanamadı: bunun için Windows kabuğu (Explorer) gerekiyor ve kabuk çalışmıyor. Geri kalan her şey yapıldı.", "{n} items could not be copied: that needs the Windows shell (Explorer) and no shell is running. Everything else was done."),
     ("{n} öğe taşınamadı: bunun için Windows kabuğu (Explorer) gerekiyor ve kabuk çalışmıyor. Geri kalan her şey yapıldı.", "{n} items could not be moved: that needs the Windows shell (Explorer) and no shell is running. Everything else was done."),
     ("Bazı öğeler silinemedi (kilitli, salt okunur ya da izin yok); geri kalanı silindi. Ayrıntıyı gösterecek Windows kabuğu (Explorer) çalışmıyor.", "Some items could not be deleted (locked, read-only or access denied); the rest was deleted. No Windows shell (Explorer) is running to show details."),
+    ("{moved} öğe Geri Dönüşüm Kutusu'na taşındı; {left} öğe Windows kabuğu (Explorer) çalışmadığı için taşınamadı. Taşınanlar geri alınabilir.", "{moved} item(s) were moved to the Recycle Bin; {left} could not be moved because no Windows shell (Explorer) is running. You can still undo the moved items."),
     ("Geri Dönüşüm Kutusu'nu gizle", "Hide the Recycle Bin"),
     ("Orta adanın sonundaki Geri Dönüşüm Kutusu simgesi gösterilmez.", "The Recycle Bin icon at the end of the middle island is not shown."),
     ("İndirilenler'i gizle", "Hide Downloads"),

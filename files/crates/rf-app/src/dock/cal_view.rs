@@ -166,25 +166,58 @@ pub fn win11_cal_height(collapsed: bool) -> f32 {
     if collapsed { 52.0 + 44.0 } else { 462.0 }
 }
 
-/// Restores Do not disturb if a persisted Focus session ended while the Dock was not running.
-pub fn restore_focus_if_expired(cx: &mut App) {
-    let (end, prev) = cx
-        .try_global::<crate::settings::Settings>()
-        .map_or((None, None), |s| (s.dock_focus_end_epoch, s.dock_focus_prev_dnd));
-    if let Some(end_ts) = end
-        && now_epoch_secs() >= end_ts
-    {
-        let prev_dnd = prev.unwrap_or(false);
-        std::thread::spawn(move || {
-            let _ = rf_win::toasts::mute::set_banners_enabled(!prev_dnd);
-        });
-        if cx.has_global::<crate::settings::Settings>() {
-            let s = cx.global_mut::<crate::settings::Settings>();
-            s.dock_focus_end_epoch = None;
-            s.dock_focus_prev_dnd = None;
-            s.save();
-        }
+/// Changes the saved Focus session (or another of this panel's settings) as every other setting is changed.
+fn save(cx: &mut App, f: impl FnOnce(&mut crate::settings::Settings)) {
+    if cx.has_global::<crate::settings::Settings>() {
+        crate::settings::update(cx, f);
     }
+}
+
+fn saved_focus(cx: &App) -> (Option<u64>, Option<bool>) {
+    cx.try_global::<crate::settings::Settings>().map_or((None, None), |s| (s.dock_focus_end_epoch, s.dock_focus_prev_dnd))
+}
+
+/// Whether a saved Focus session is over now: its time came, or the Windows 11 Dock that showed it is no longer the one in use.
+fn focus_over(end: u64, now: u64, win11: bool) -> bool {
+    !win11 || now >= end
+}
+
+/// Ends the saved Focus session if there is one, and puts Do not disturb back as it was before it. The write is done here and now: the
+/// process may be about to end.
+pub fn end_focus_now(cx: &mut App) {
+    let (Some(_), prev) = saved_focus(cx) else { return };
+    let _ = rf_win::toasts::mute::set_banners_enabled(!prev.unwrap_or(false));
+    save(cx, |s| {
+        s.dock_focus_end_epoch = None;
+        s.dock_focus_prev_dnd = None;
+    });
+}
+
+/// Ends a Focus session when its time comes, whether the clock's panel is open or not: looked at now (it may have run out while no Dock
+/// ran) and then every 20 s at most for as long as there is one. Nothing runs without a session.
+pub fn watch_focus(cx: &mut App) {
+    static WATCHING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let Some(end) = saved_focus(cx).0 else { return };
+    if focus_over(end, now_epoch_secs(), super::skin::win11()) {
+        end_focus_now(cx);
+        return;
+    }
+    if WATCHING.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
+    cx.spawn(async move |cx| {
+        loop {
+            let left = cx.update(|cx| saved_focus(cx).0).map(|end| end.saturating_sub(now_epoch_secs()));
+            let Some(left) = left else { break };
+            if left == 0 {
+                cx.update(end_focus_now);
+                break;
+            }
+            cx.background_executor().timer(Duration::from_secs(left.min(20))).await;
+        }
+        WATCHING.store(false, std::sync::atomic::Ordering::Relaxed);
+    })
+    .detach();
 }
 
 /// The panel's height, logical px: the same whatever the month, as the grid always has six rows; a line more for each of Windows'
@@ -588,12 +621,11 @@ impl CalView {
         self.notif_muted = true;
         self.notif_mute_gen = self.notif_mute_gen.wrapping_add(1);
         let mute_gen = self.notif_mute_gen;
-        if cx.has_global::<crate::settings::Settings>() {
-            let s = cx.global_mut::<crate::settings::Settings>();
+        save(cx, move |s| {
             s.dock_focus_end_epoch = Some(end_epoch);
             s.dock_focus_prev_dnd = Some(fallback_prev);
-            s.save();
-        }
+        });
+        watch_focus(cx);
         cx.spawn(async move |this, cx| {
             let prev = cx
                 .background_executor()
@@ -606,11 +638,7 @@ impl CalView {
             let _ = this.update(cx, |me, cx| {
                 if me.focus_end_epoch == Some(end_epoch) {
                     me.focus_prev_dnd = Some(prev);
-                    if cx.has_global::<crate::settings::Settings>() {
-                        let s = cx.global_mut::<crate::settings::Settings>();
-                        s.dock_focus_prev_dnd = Some(prev);
-                        s.save();
-                    }
+                    save(cx, move |s| s.dock_focus_prev_dnd = Some(prev));
                     if me.notif_mute_gen == mute_gen {
                         me.notif_muted = true;
                     }
@@ -628,12 +656,10 @@ impl CalView {
         self.focus_prev_dnd = None;
         self.notif_muted = prev_dnd;
         self.notif_mute_gen = self.notif_mute_gen.wrapping_add(1);
-        if cx.has_global::<crate::settings::Settings>() {
-            let s = cx.global_mut::<crate::settings::Settings>();
+        save(cx, |s| {
             s.dock_focus_end_epoch = None;
             s.dock_focus_prev_dnd = None;
-            s.save();
-        }
+        });
         cx.background_executor()
             .spawn(async move {
                 let _ = rf_win::toasts::mute::set_banners_enabled(!prev_dnd);
@@ -644,11 +670,7 @@ impl CalView {
 
     fn set_collapsed(&mut self, collapsed: bool, cx: &mut Context<Self>) {
         self.collapsed = collapsed;
-        if cx.has_global::<crate::settings::Settings>() {
-            let s = cx.global_mut::<crate::settings::Settings>();
-            s.dock_win11_calendar_collapsed = collapsed;
-            s.save();
-        }
+        save(cx, move |s| s.dock_win11_calendar_collapsed = collapsed);
         self.refit_win11(cx);
         cx.notify();
     }

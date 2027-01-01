@@ -217,6 +217,15 @@ pub fn layout(all: &[usize], hidden: &[bool], limit: f32) -> Layout {
 
 /// Cell `j` of the strip, device px, screen coordinates, in an island whose visible glass is `glass`: centred in the glass's height.
 pub fn cell_rect(glass: Rect, scale: f32, j: usize) -> Rect {
+    mirrored(glass, cell_rect_ltr(glass, scale, j), super::layout::win11() && super::layout::rtl())
+}
+
+/// `r` at the other end of the island's glass when Windows runs right to left (the Windows 11 look only).
+fn mirrored(glass: Rect, r: Rect, rtl: bool) -> Rect {
+    if rtl { Rect::from_xywh(glass.left + glass.right - r.right, r.top, r.width(), r.height()) } else { r }
+}
+
+fn cell_rect_ltr(glass: Rect, scale: f32, j: usize) -> Rect {
     // (each cell rounded on its own and added up, as the strip always was)
     let r = rows();
     let (w, h) = (px(cell_w(), scale), px(cell_height_for(r), scale));
@@ -238,7 +247,8 @@ pub fn chevron_rect(glass: Rect, scale: f32, visible: usize) -> Rect {
     } else {
         glass.left + px(SIDE_PAD, scale) + cols_for(visible, rows()) as i32 * px(cell_w(), scale)
     };
-    Rect::from_xywh(left, glass.top + (glass.height() - h) / 2, px(chevron_w(), scale), h)
+    let r = Rect::from_xywh(left, glass.top + (glass.height() - h) / 2, px(chevron_w(), scale), h);
+    mirrored(glass, r, super::layout::win11() && super::layout::rtl())
 }
 
 /// Where a dragged icon would land.
@@ -282,6 +292,8 @@ pub fn drop_target(g: &Geometry, cursor: (i32, i32)) -> DropTarget {
     }
     let cell = px(cell_w(), g.scale).max(1);
     let win11 = super::layout::win11();
+    // (right to left the strip is the mirror image of itself: the pointer is looked at from the other end)
+    let x = if win11 && super::layout::rtl() { g.glass.left + g.glass.right - 1 - x } else { x };
     let lead = if win11 && g.chevron { px(WIN11_CHEVRON_W, g.scale) } else { 0 };
     let origin = g.glass.left + px(side_pad(), g.scale) + lead;
     let rows = rows();
@@ -940,6 +952,14 @@ pub fn take_keyboard(hwnd: isize) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn right_to_left_the_strip_is_its_mirror_image_in_the_glass() {
+        use super::Rect;
+        let glass = Rect::from_xywh(1000, 0, 300, 48);
+        let first = Rect::from_xywh(1000, 8, 32, 32);
+        assert_eq!(super::mirrored(glass, first, false), first);
+        assert_eq!(super::mirrored(glass, first, true), Rect::from_xywh(1268, 8, 32, 32), "the first cell ends at the glass's right edge");
+    }
 
     #[test]
     fn two_rows_fill_column_by_column_and_take_half_the_width() {
