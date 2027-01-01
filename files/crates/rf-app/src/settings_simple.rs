@@ -222,7 +222,7 @@ fn general(p: &Palette, s: &Settings) -> Vec<AnyElement> {
         } else {
             (tx("Masaüstü, görev çubuğu ve Başlat da Kimpor's Files'tan gelir.", "Kimpor's Files also provides the desktop, the taskbar and Start."), toggle)
         };
-        out.push(card(p, L::Monitor, tx("Windows Gezgini'nin yerini al", "Replace Windows Explorer"), Some(line), control));
+        out.push(card(p, L::Monitor, t!("Windows Gezgini'nin yerini al"), Some(line), control));
     }
 
     // Opening
