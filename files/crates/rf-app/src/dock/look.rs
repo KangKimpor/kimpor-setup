@@ -89,9 +89,10 @@ impl Palette {
         self.pick(placeholder_fill)
     }
 
-    /// Neutral focus/selection outline: the text colour at 50 % (never the accent colour).
+    /// Neutral focus/selection outline: pure white on dark surfaces or pure black on light surfaces at 50 %
+    /// (never derived from text or accent colour, so a blue text colour never yields a blue ring).
     pub fn ring(self) -> Hsla {
-        Hsla { a: 0.5, ..self.text().hsla() }
+        if self.mix < 0.5 { gpui::hsla(0.0, 0.0, 1.0, 0.5) } else { gpui::hsla(0.0, 0.0, 0.0, 0.5) }
     }
 }
 
@@ -387,6 +388,12 @@ pub fn solid_bar_rgb(p: &crate::theme::Palette) -> (u32, u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn neutral_ring_ignores_blue_text_colour() {
+        assert_eq!(Palette::of(true).ring(), gpui::hsla(0.0, 0.0, 1.0, 0.5));
+        assert_eq!(Palette::of(false).ring(), gpui::hsla(0.0, 0.0, 0.0, 0.5));
+    }
 
     /// A chosen text colour is drawn fully opaque in every look; without one the look's own colour stays, its opacity too.
     #[test]

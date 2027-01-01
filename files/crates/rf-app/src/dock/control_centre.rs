@@ -1444,29 +1444,85 @@ impl CcView {
             let border = super::skin::plate_border(dark).hsla();
             let fg = if text.active { look.on_accent } else { look.pal.text().hsla() };
             let label_fg = look.pal.text().hsla();
+            let divider_col = if text.active { look.on_accent.opacity(0.28) } else { border };
+            let detail_target = match act {
+                TileAct::Detail(d) => Some(d),
+                TileAct::Page(_) => None,
+            };
+            // Split tile when the tile has a detail list (Wi-Fi networks, Bluetooth devices, Ethernet):
+            // left toggles the radio (wired Ethernet NEVER disables the adapter), right chevron opens the list.
+            let has_split = detail_target.is_some();
+            let main_focus = focus;
+            let arrow_focus = has_split.then(|| self.stop(id, 1, cx));
+            let tile_bg = if text.active { active_bg } else if open { hover_bg } else { idle_bg };
+            let tile_btn = h_flex()
+                .w_full()
+                .h(px(48.))
+                .rounded(px(6.))
+                .overflow_hidden()
+                .bg(tile_bg)
+                .border_1()
+                .border_color(border)
+                .child(
+                    div()
+                        .id((id, 0usize))
+                        .flex_1()
+                        .h_full()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor_pointer()
+                        .track_focus(&main_focus)
+                        .border_2()
+                        .border_color(transparent_black())
+                        .focus_visible(move |s| s.border_color(ring))
+                        .when(!text.active, |d| d.hover(move |s| s.bg(hover_bg)))
+                        .child(Icon::new(icon).size(icon::SM).text_color(fg))
+                        .on_click(cx.listener(move |this, _, _, cx| match (radio, detail_target) {
+                            (Some(Switch::Radio(kind)), _) => this.press_radio(kind, cx),
+                            // Wired Ethernet never disables the adapter from the Quick Settings tile: open its details.
+                            (Some(Switch::Wired), Some(d)) => this.toggle_detail(d, cx),
+                            (_, Some(d)) => this.toggle_detail(d, cx),
+                            (_, None) => {
+                                if let TileAct::Page(uri) = act {
+                                    this.open_settings(uri, cx);
+                                }
+                            }
+                        })),
+                )
+                .when_some(detail_target, |row, d| {
+                    let arrow_f = arrow_focus.unwrap();
+                    let arrow_hover = if text.active { look.on_accent.opacity(0.16) } else { hover_bg };
+                    row.child(div().w(px(1.)).h(px(24.)).bg(divider_col))
+                        .child(
+                            div()
+                                .id((id, 1usize))
+                                .w(px(30.))
+                                .h_full()
+                                .flex_shrink_0()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .cursor_pointer()
+                                .track_focus(&arrow_f)
+                                .border_2()
+                                .border_color(transparent_black())
+                                .focus_visible(move |s| s.border_color(ring))
+                                .hover(move |s| s.bg(arrow_hover))
+                                .child(Icon::new(if open { L::ChevronDown } else { L::ChevronRight }).size(icon::XS).text_color(fg))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.toggle_detail(d, cx);
+                                })),
+                        )
+                });
             return v_flex()
                 .id(id)
                 .flex_1()
                 .min_w_0()
                 .gap(px(5.))
                 .items_center()
-                .cursor_pointer()
-                .track_focus(&focus)
-                .focus_visible(move |s| s.border_color(ring))
-                .child(
-                    div()
-                        .w_full()
-                        .h(px(48.))
-                        .rounded(px(6.))
-                        .bg(if text.active { active_bg } else if open { hover_bg } else { idle_bg })
-                        .border_1()
-                        .border_color(border)
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .when(!text.active, |d| d.hover(move |s| s.bg(hover_bg)))
-                        .child(Icon::new(icon).size(icon::SM).text_color(fg)),
-                )
+                .child(tile_btn)
                 .child(
                     div()
                         .w_full()
@@ -1476,14 +1532,6 @@ impl CcView {
                         .text_color(label_fg)
                         .child(text.title),
                 )
-                .on_click(cx.listener(move |this, _, _, cx| match radio {
-                    Some(Switch::Radio(kind)) => this.press_radio(kind, cx),
-                    Some(Switch::Wired) => this.press_wired(cx),
-                    None => match act {
-                        TileAct::Detail(d) => this.toggle_detail(d, cx),
-                        TileAct::Page(uri) => this.open_settings(uri, cx),
-                    },
-                }))
                 .into_any_element();
         }
         let button = match radio {

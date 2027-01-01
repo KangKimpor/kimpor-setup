@@ -466,9 +466,14 @@ impl MiddleIsland {
         // running windows by the pins' rules, and are then taken out again: running or not they stand on the left island and are not
         // this island's. Not on another monitor's dock while the pins are the main dock's only (`dock_pins_main_only`): there their
         // windows show as any running app's.
+        let win11 = super::skin::win11();
         let own_n = if !self.mon.is_home() && pins_main_only { 0 } else { self.left_own.len() };
         let (mut items, mut left) = if own_n == 0 {
             (model::merge(&self.pins, groups, foreground), Vec::new())
+        } else if win11 {
+            // H3: in the Windows 11 look the left island holds no apps, so both saved lists appear together without mutating storage.
+            let all: Vec<PinnedApp> = self.left_own.iter().chain(&self.pins).cloned().collect();
+            (model::merge(&all, groups, foreground), Vec::new())
         } else {
             let all: Vec<PinnedApp> = self.left_own.iter().chain(&self.pins).cloned().collect();
             split_own_left(model::merge(&all, groups, foreground), own_n)
@@ -490,7 +495,9 @@ impl MiddleIsland {
         if !left.is_empty() {
             items.retain(|i| !matches!(i, DockItem::App(a) if !a.pinned && !a.running() && left.iter().any(|l| l.key == a.key || l.launch == a.launch)));
         }
-        left.extend(split_idle_pins(&mut items, self.mon.is_home(), pins_left, pins_main_only));
+        if !win11 {
+            left.extend(split_idle_pins(&mut items, self.mon.is_home(), pins_left, pins_main_only));
+        }
         self.set_left_pins(left, cx);
         let wanting = wanting_attention(&items);
         let attention_changed = wanting != self.wanting;
@@ -1694,7 +1701,8 @@ impl MiddleIsland {
             .or_else(|| self.items.iter().enumerate().find(|(_, it)| matches!(it, DockItem::App(a) if a.running())))
             .or_else(|| self.items.iter().enumerate().find(|(_, it)| matches!(it, DockItem::App(_))))?;
         let (ix, DockItem::App(app)) = pick else { return None };
-        let anchor_x = self.icon_anchor_x(ix, cx).unwrap_or(960.0);
+        // H2: use the exact same anchor calculation as real clicks/hover previews (never substitute a fake centre).
+        let anchor_x = self.icon_anchor_x(ix, cx)?;
         Some((app.clone(), self.icon_for(ix, 48.0, cx), self.icon_for(ix, 16.0, cx), anchor_x, self.glass.clone()))
     }
 
@@ -1757,9 +1765,15 @@ impl MiddleIsland {
                 mark: [x, vh, skin::CELL_SIZE, 0.0],
             });
         }
+        if self.rest_items != spans {
+            self.min_told = None;
+        }
+        self.rest_items.clone_from(&spans);
         self.last_slots = spans.clone();
         self.last_glass = [0.0, 0.0, vw, vh];
         self.last_edge = vh;
+        // H2: publish real minimize target rects for apps in the Windows 11 bar as well.
+        self.tell_min_targets(vw, &super::thin::Squeeze::default(), false, cx);
 
         let cell_top = (vh - skin::CELL_SIZE) / 2.0 + 1.0 / scale.max(1.0);
         let plate_inset = (skin::CELL_SIZE - skin::PLATE_SIZE) / 2.0;
@@ -1962,6 +1976,19 @@ impl MiddleIsland {
 
         if let Some(ox) = lay.overflow_x {
             let extra = lay.overflow_apps;
+            let overflow_items: Vec<super::overflow_popup::OverflowItem> = icon_indices[lay.visible_apps..]
+                .iter()
+                .filter_map(|&ix| {
+                    let DockItem::App(a) = self.items.get(ix)? else { return None };
+                    Some(super::overflow_popup::OverflowItem {
+                        app: a.clone(),
+                        icon: self.icon_for(ix, 24.0, cx),
+                        icon_small: self.icon_for(ix, 18.0, cx),
+                    })
+                })
+                .collect();
+            let overflow_glass = self.glass.clone();
+            let ov_center_local = ox + skin::CELL_SIZE / 2.0;
             cells.push(
                 div()
                     .id("dock-win11-overflow")
@@ -1994,8 +2021,10 @@ impl MiddleIsland {
                                     .child(div().size(px(3.0)).rounded_full().bg(icon_fg)),
                             ),
                     )
-                    .on_click(|_, _, cx| {
-                        crate::shell::task_view::toggle(cx);
+                    .on_click(move |_, _, cx| {
+                        let glass_rect = host::visible_glass_rect_on(mon, Kind::Middle, cx);
+                        let anchor_x = glass_rect.map_or(0.0, |g| g.left as f32 + ov_center_local * scale);
+                        super::overflow_popup::toggle(overflow_items.clone(), anchor_x, overflow_glass.clone(), cx);
                     })
                     .into_any_element(),
             );

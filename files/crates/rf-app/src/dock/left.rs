@@ -982,7 +982,13 @@ impl Render for LeftIsland {
             // A shortcut, a program or a folder dropped anywhere on the island becomes one of its own launchers (from a file list,
             // the desktop, or the Start panel, whose classic apps are dragged as their shortcut files). The island lights up under it.
             .when(!win11, |d| d.drag_over::<ExternalPaths>(move |s, _, _, _| s.bg(drop_fill).rounded(px(rf_win::dock::layout::radius() * k))))
-            .on_drop(cx.listener(|_, paths: &ExternalPaths, _, cx| super::own_pins::pin_left_paths(paths.paths().to_vec(), cx)))
+            .on_drop(cx.listener(|_, paths: &ExternalPaths, _, cx| {
+                if super::skin::win11() {
+                    super::own_pins::pin_middle_paths(paths.paths().to_vec(), cx);
+                } else {
+                    super::own_pins::pin_left_paths(paths.paths().to_vec(), cx);
+                }
+            }))
             .child(
                 h_flex()
                     .size_full()

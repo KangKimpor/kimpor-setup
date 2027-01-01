@@ -443,6 +443,8 @@ pub struct Host {
     /// The Dock's switch (`dock_enabled`) as this host last read it: a host that has seen it on stops when it reads it off
     /// ([`switch_stops`]).
     switch_on: bool,
+    /// Whether the running host is currently configured for the Windows 11 look (H1).
+    look_win11: bool,
     started: Instant,
     /// The size the Dock page's slider gives while it is dragged (see `rf_win::dock::size_live`): the dock follows the slider's messages
     /// and keeps the settings file from overruling it until the drag is over.
@@ -2882,6 +2884,8 @@ fn apply_reloaded(fresh: Option<Settings>, stamp: Option<SystemTime>, cx: &mut A
     }
     fresh.apply_side_effects();
     super::skin::follow(&fresh);
+    let now_win11 = super::skin::win11();
+    let look_changed = cx.try_global::<Host>().is_some_and(|h| h.look_win11 != now_win11);
     let new = Prefs::of(&fresh);
     rf_win::dock::attention::set_ignored(fresh.dock_ignore_attention);
     cx.set_global(fresh);
@@ -2925,8 +2929,12 @@ fn apply_reloaded(fresh: Option<Settings>, stamp: Option<SystemTime>, cx: &mut A
     super::look::set_popup_no_glass(new.popup_no_glass);
     super::look::set_text_color(new.text_color);
     host.prefs = new.clone();
+    host.look_win11 = now_win11;
     let left = host.home().left.clone();
     crate::settings::apply_window_theme(cx);
+    if look_changed {
+        on_look_changed(now_win11, cx);
+    }
     if popup_changed {
         // (an open panel keeps the surface it opened with: it opens again with the new one)
         let cause = rf_win::dock::panel::CloseCause::LayoutChanged;
@@ -3357,6 +3365,7 @@ pub fn run(messages: Option<UnboundedReceiver<String>>, cx: &mut App) {
         prefs: prefs.clone(),
         settings_stamp: file_stamp(),
         switch_on: cx.try_global::<Settings>().is_some_and(|s| s.dock_enabled),
+        look_win11: super::skin::win11(),
         started: Instant::now(),
         live: SizeLive::new(prefs.size.permille()),
         secondary_watch: None,
@@ -3381,30 +3390,7 @@ pub fn run(messages: Option<UnboundedReceiver<String>>, cx: &mut App) {
     }
     // Watch Windows 11's own taskbar settings (SearchboxTaskbarMode, ShowTaskViewButton, TaskbarAl, etc.) read-only.
     if super::skin::win11() {
-        let (os_tx, mut os_rx) = futures::channel::mpsc::unbounded::<()>();
-        rf_win::dock::win11_settings::watch(move |_| {
-            let _ = os_tx.unbounded_send(());
-        });
-        cx.spawn(async move |cx| {
-            use futures::StreamExt;
-            while os_rx.next().await.is_some() {
-                let _ = cx.update(|cx| {
-                    if !super::skin::win11() {
-                        return;
-                    }
-                    rf_win::dock::layout::set_win11_align_left(!super::skin::align_center());
-                    let scale = cx.try_global::<Env>().map_or(1.0, |e| e.scale);
-                    publish_env(scale, cx);
-                    if let Some(right) = cx.try_global::<Host>().and_then(|h| h.home().right.clone()) {
-                        right.update(cx, |r, cx| r.clock_setting_changed(cx));
-                    }
-                    request_layout(cx);
-                    super::band_backdrop::refresh(cx);
-                    cx.refresh_windows();
-                });
-            }
-        })
-        .detach();
+        ensure_win11_os_watcher(cx);
     }
     // the views were drawn once with the margins assumed before the layout was known
     cx.refresh_windows();
@@ -3589,11 +3575,15 @@ pub fn run(messages: Option<UnboundedReceiver<String>>, cx: &mut App) {
         .detach();
     }
 
-    // the glass of each island: looked at often until it runs, then now and then (a glass lost later is noticed)
+    // the glass of each island: looked at often until it runs, then now and then (a glass lost later is noticed).
+    // M7: Windows 11 look uses the single band backdrop rather than per-island glass, so do not poll at 10 Hz.
     cx.spawn(async move |cx| {
         loop {
             let wait = cx.update(|cx| {
                 let host = cx.try_global::<Host>()?;
+                if super::skin::win11() {
+                    return Some(Duration::from_secs(5));
+                }
                 let now = host.now_ms();
                 let mut changed = false;
                 let mut all_settled = true;
@@ -3641,10 +3631,152 @@ pub fn run(messages: Option<UnboundedReceiver<String>>, cx: &mut App) {
     .detach();
 }
 
+/// Actions required when switching between the macOS islands look and the Windows 11 taskbar look (H1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct LookTransition {
+    close_panels: bool,
+    stop_island_glass: bool,
+    start_island_glass: bool,
+    start_os_watcher: bool,
+    use_popup_style: bool,
+    clear_regions: bool,
+    sync_docks_and_layout: bool,
+    refresh_apps: bool,
+}
+
+fn plan_look_transition(from_win11: bool, to_win11: bool) -> Option<LookTransition> {
+    if from_win11 == to_win11 {
+        return None;
+    }
+    Some(LookTransition {
+        close_panels: true,
+        stop_island_glass: to_win11,
+        start_island_glass: !to_win11,
+        start_os_watcher: to_win11,
+        use_popup_style: to_win11,
+        clear_regions: to_win11,
+        sync_docks_and_layout: true,
+        refresh_apps: true,
+    })
+}
+
+/// Ensures the read-only Windows 11 taskbar registry watcher is hooked up to this host (idempotent across look toggles).
+fn ensure_win11_os_watcher(cx: &mut App) {
+    static WIRED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if WIRED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
+    let (os_tx, mut os_rx) = futures::channel::mpsc::unbounded::<()>();
+    rf_win::dock::win11_settings::watch(move |_| {
+        let _ = os_tx.unbounded_send(());
+    });
+    cx.spawn(async move |cx| {
+        use futures::StreamExt;
+        while os_rx.next().await.is_some() {
+            let _ = cx.update(|cx| {
+                if !super::skin::win11() {
+                    return;
+                }
+                rf_win::dock::layout::set_win11_align_left(!super::skin::align_center());
+                let scale = cx.try_global::<Env>().map_or(1.0, |e| e.scale);
+                publish_env(scale, cx);
+                // M15: update seconds setting on ALL monitors' right islands, not just the home dock.
+                for right in right_islands(cx) {
+                    right.update(cx, |r, cx| r.clock_setting_changed(cx));
+                }
+                request_layout(cx);
+                super::band_backdrop::refresh(cx);
+                cx.refresh_windows();
+            });
+        }
+    })
+    .detach();
+}
+
+/// Handles a live switch between the floating islands look and the Windows 11 taskbar look while the host keeps running (H1).
+fn on_look_changed(to_win11: bool, cx: &mut App) {
+    let Some(plan) = plan_look_transition(!to_win11, to_win11) else { return };
+    if plan.close_panels {
+        let cause = rf_win::dock::panel::CloseCause::LayoutChanged;
+        super::panel::close(cause, cx);
+        super::app_menu::close(cause, cx);
+        super::island_menu::close(cause, cx);
+        super::overflow_popup::close(cause, cx);
+        super::hover_preview::icon_hover(None, cx);
+    }
+    let dark = cx.try_global::<Env>().is_some_and(|e| e.dark);
+    let jobs: Vec<(isize, Rc<RefCell<IslandGlass>>, f32, Option<Vec<rf_win::dock::hit::Part>>)> = cx
+        .try_global::<Host>()
+        .map(|h| {
+            h.docks
+                .iter()
+                .flat_map(|d| {
+                    let geo = d.geo.as_ref();
+                    d.placed.iter().map(move |p| {
+                        let unit = geo.map_or(1.0, |g| if p.kind == Kind::Middle { g.unit } else { g.side_unit });
+                        let parts = geo.filter(|_| !plan.clear_regions).map(|g| {
+                            let pl = g.placement(p.kind);
+                            let drop = if p.kind == Kind::Middle { 0.0 } else { d.side_drop };
+                            side_parts(&pl, unit, drop, h.prefs.position)
+                        });
+                        (p.hwnd, p.glass.clone(), unit, parts)
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    if plan.stop_island_glass {
+        for (hwnd, glass, _, _) in &jobs {
+            glass.borrow_mut().stop();
+            let _ = island::make_popup(*hwnd);
+        }
+    }
+    if plan.start_island_glass {
+        for (hwnd, glass, unit, parts) in &jobs {
+            let _ = island::make_island(*hwnd);
+            if let Some(parts) = parts {
+                hit::set_region(*hwnd, parts);
+            }
+            glass.borrow_mut().start(*hwnd, dark, *unit, 0);
+        }
+    }
+    if plan.start_os_watcher {
+        ensure_win11_os_watcher(cx);
+    }
+    if plan.sync_docks_and_layout {
+        sync_docks(cx);
+        request_layout(cx);
+        apply_reserve(cx);
+        super::band_backdrop::refresh(cx);
+    }
+    if plan.refresh_apps {
+        refresh_apps(cx);
+    }
+    cx.refresh_windows();
+}
+
 #[cfg(test)]
 mod tests {
     use super::{Changes, Geo, Kind, MonId, Prefs, Settings, changes, file_changed, lowered, lowered_rect, panel_is_hit, region_differs, side_drop, slide_at, slide_delay, slide_enters_other, slide_offset, spring, switch_stops, HIDE_FOR, SHOW_FOR, STAGGER};
     use super::DockEdge;
+
+    #[test]
+    fn switching_looks_three_times_rebuilds_glass_and_watchers_cleanly() {
+        let mut current = false;
+        for _ in 0..3 {
+            let to_w11 = super::plan_look_transition(current, true).expect("mac -> win11");
+            assert!(to_w11.close_panels && to_w11.stop_island_glass && !to_w11.start_island_glass);
+            assert!(to_w11.start_os_watcher && to_w11.use_popup_style && to_w11.clear_regions && to_w11.sync_docks_and_layout);
+            current = true;
+            assert_eq!(super::plan_look_transition(current, true), None);
+
+            let to_mac = super::plan_look_transition(current, false).expect("win11 -> mac");
+            assert!(to_mac.close_panels && to_mac.start_island_glass && !to_mac.stop_island_glass);
+            assert!(!to_mac.start_os_watcher && !to_mac.use_popup_style && !to_mac.clear_regions && to_mac.sync_docks_and_layout);
+            current = false;
+            assert_eq!(super::plan_look_transition(current, false), None);
+        }
+    }
 
     /// A dock hides for a full-screen program, except in the moment after it was brought up over one for the Start panel.
     #[test]
