@@ -41,7 +41,7 @@
 
 use std::sync::Arc;
 
-use super::machine::{VK_D, VK_E, VK_I, VK_LWIN, VK_X, VK_OEM_PERIOD, VK_R, VK_RWIN, VK_S, VK_SPACE, VK_V, WinMachine, WinOutcome};
+use super::machine::{VK_D, VK_E, VK_F4, VK_I, VK_LEFT, VK_LWIN, VK_X, VK_OEM_PERIOD, VK_R, VK_RIGHT, VK_RWIN, VK_S, VK_SPACE, VK_V, WinMachine, WinOutcome};
 use super::mask::MaskSender;
 use super::shared::PanelMode;
 use super::queue::{ClipKey, EmojiKey, Posted};
@@ -83,7 +83,7 @@ pub struct KeyLayer {
     /// None while up, otherwise whether we took the first press. Repeats and release follow it.
     remote_keys: [Option<bool>; 2],
     /// The keys whose press was swallowed and whose release is still to come, indexed by `combo_slot`.
-    combo_down: [bool; 23],
+    combo_down: [bool; 26],
     /// The mask key was sent for the current Windows-key hold because a chord of ours took a key.
     combo_masked: bool,
     /// The clipboard panel's keys whose press was swallowed and whose release is still to come, indexed by `ClipKey::index`.
@@ -110,7 +110,7 @@ impl KeyLayer {
             held: Held { lwin: win_left, rwin: win_right, ..Held::default() },
             remote_win: [false; 2],
             remote_keys: [None; 2],
-            combo_down: [false; 23],
+            combo_down: [false; 26],
             combo_masked: false,
             clip_down: [None; ClipKey::ALL.len()],
             text_down: [0; 256],
@@ -281,43 +281,59 @@ impl KeyLayer {
             let modifier_held = k.mods.shift() || k.mods.ctrl() || alt;
             // (Win+Shift+S needs to know that Shift is the ONLY modifier held)
             let shift_only = k.mods.shift() && !k.mods.ctrl() && !alt;
-            match self.win.feed_ex(k.vk, k.down, k.injected(), modifier_held, shift_only, panel_key) {
-                WinOutcome::Tap if win_key => {
-                    // the mask goes in BEFORE the release is let through; in log-only mode nothing is sent
+            let ctrl_only = k.mods.ctrl() && !k.mods.shift() && !alt;
+            // Win+Ctrl+{D, F4, Left, Right}: virtual desktop chords, taken only while Explorer is not the shell.
+            if shell_combos && k.down && !k.injected() && self.win.one_down() && ctrl_only
+                && let Some(c) = WinMachine::ctrl_desktop_combo(k.vk)
+            {
+                let _ = self.win.feed_ex(k.vk, true, false, true, false, true);
+                if !self.combo_masked {
+                    self.combo_masked = true;
                     self.send_mask(log_only);
-                    self.shared.post(Posted::StartTap);
                 }
-                WinOutcome::Combo(c) if left(c) => {}
-                WinOutcome::Combo(c)
-                    if own_panel
-                        || (shell_combos
-                            && !matches!(c, super::machine::Combo::Search | super::machine::Combo::ControlCentre | super::machine::Combo::Notifications)
-)
-                        || (c == super::machine::Combo::Explorer && self.shared.win_e_on())
-                        || (matches!(c, super::machine::Combo::App(_)) && win_key && self.shared.digits_on())
-                        || (c == super::machine::Combo::Search && win_key && self.shared.search_on())
-                        || (win_key && self.shared.panel_on(c)) =>
-                {
-                    // A failed post must leave both halves of the shortcut to Windows.
-                    let panel = matches!(c, super::machine::Combo::InputPanel(_));
-                    if panel && !self.shared.try_post_with_mask(Posted::WinCombo(c), !self.combo_masked) {
-                        self.shared.revoke_emoji(self.shared.emoji_session());
-                        return false;
-                    }
-                    // one mask for the hold: the system will see the Windows key go down and up with nothing between
-                    if !self.combo_masked {
-                        self.combo_masked = true;
-                        if !panel { self.send_mask(log_only); }
-                    }
-                    if let Some(slot) = combo_slot(k.vk) {
-                        self.combo_down[slot] = true;
-                    }
-                    if !panel {
-                        self.shared.post(Posted::WinCombo(c));
-                    }
-                    taken = true;
+                if let Some(slot) = combo_slot(k.vk) {
+                    self.combo_down[slot] = true;
                 }
-                _ => {}
+                self.shared.post(Posted::WinCombo(c));
+                taken = true;
+            } else {
+                match self.win.feed_ex(k.vk, k.down, k.injected(), modifier_held, shift_only, panel_key) {
+                    WinOutcome::Tap if win_key => {
+                        // the mask goes in BEFORE the release is let through; in log-only mode nothing is sent
+                        self.send_mask(log_only);
+                        self.shared.post(Posted::StartTap);
+                    }
+                    WinOutcome::Combo(c) if left(c) => {}
+                    WinOutcome::Combo(c)
+                        if own_panel
+                            || (shell_combos
+                                && !matches!(c, super::machine::Combo::Search | super::machine::Combo::ControlCentre | super::machine::Combo::Notifications))
+                            || (c == super::machine::Combo::Explorer && self.shared.win_e_on())
+                            || (matches!(c, super::machine::Combo::App(_)) && win_key && self.shared.digits_on())
+                            || (c == super::machine::Combo::Search && win_key && self.shared.search_on())
+                            || (win_key && self.shared.panel_on(c)) =>
+                    {
+                        // A failed post must leave both halves of the shortcut to Windows.
+                        let panel = matches!(c, super::machine::Combo::InputPanel(_));
+                        if panel && !self.shared.try_post_with_mask(Posted::WinCombo(c), !self.combo_masked) {
+                            self.shared.revoke_emoji(self.shared.emoji_session());
+                            return false;
+                        }
+                        // one mask for the hold: the system will see the Windows key go down and up with nothing between
+                        if !self.combo_masked {
+                            self.combo_masked = true;
+                            if !panel { self.send_mask(log_only); }
+                        }
+                        if let Some(slot) = combo_slot(k.vk) {
+                            self.combo_down[slot] = true;
+                        }
+                        if !panel {
+                            self.shared.post(Posted::WinCombo(c));
+                        }
+                        taken = true;
+                    }
+                    _ => {}
+                }
             }
             if !self.win.any_down() {
                 self.combo_masked = false;
@@ -591,6 +607,10 @@ fn combo_slot(vk: u32) -> Option<usize> {
         // (Win+A and Win+N: the dock's control centre and notifications)
         super::machine::VK_A => Some(21),
         super::machine::VK_N => Some(22),
+        // (Win+Ctrl+F4, Win+Ctrl+Left, Win+Ctrl+Right: virtual desktops; Win+Ctrl+D shares slot 1)
+        VK_F4 => Some(23),
+        VK_LEFT => Some(24),
+        VK_RIGHT => Some(25),
         _ => None,
     }
 }
@@ -2615,5 +2635,43 @@ mod tests {
         r.feed.push_raw(VK_V, 0x2F, 0, false);
         r.win_up(VK_LWIN);
         assert_eq!(r.posted(), vec![Posted::WinCombo(Combo::InputPanel(View::Clipboard))]);
+    }
+
+    #[test]
+    fn win_ctrl_desktop_chords_are_taken_only_without_explorer() {
+        use crate::winkey::Combo;
+        let cases = [
+            (VK_D, 0x20, Combo::NewDesktop),
+            (VK_F4, 0x3E, Combo::CloseDesktop),
+            (VK_LEFT, 0x4B, Combo::PrevDesktop),
+            (VK_RIGHT, 0x4D, Combo::NextDesktop),
+        ];
+
+        // Beside Explorer (combos off): every chord passes untouched.
+        let mut beside = rig();
+        beside.shared.set_combos(false);
+        for (vk, scan, _) in cases {
+            beside.win_down(VK_LWIN);
+            beside.feed.push_raw(VK_LCONTROL, 0x1D, 0, true);
+            assert!(!beside.feed.push_raw(vk, scan, 0, true), "beside Explorer must pass");
+            beside.feed.push_raw(vk, scan, 0, false);
+            beside.feed.push_raw(VK_LCONTROL, 0x1D, 0, false);
+            beside.win_up(VK_LWIN);
+        }
+        assert!(beside.posted().is_empty());
+
+        // Without Explorer (combos on): swallowed, masked, posted once per press, release swallowed.
+        for (vk, scan, expected) in cases {
+            let mut r = rig();
+            r.shared.set_combos(true);
+            r.win_down(VK_LWIN);
+            assert!(!r.feed.push_raw(VK_LCONTROL, 0x1D, 0, true), "Ctrl passes");
+            assert!(r.feed.push_raw(vk, scan, 0, true), "chord press swallowed");
+            assert!(r.feed.push_raw(vk, scan, 0, true), "auto-repeat swallowed");
+            assert!(r.feed.push_raw(vk, scan, 0, false), "release swallowed");
+            assert!(!r.feed.push_raw(VK_LCONTROL, 0x1D, 0, false), "Ctrl up passes");
+            r.win_up(VK_LWIN);
+            assert_eq!(r.posted(), vec![Posted::WinCombo(expected)]);
+        }
     }
 }
