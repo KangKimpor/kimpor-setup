@@ -15813,7 +15813,8 @@ impl Render for Workspace {
                             .h_full()
                             .relative()
                             .flex_shrink_0()
-                            .when(windows_theme && !glass_peek, |d| d.border_r_1().border_color(p.divider))
+                            // (the line is laid over the list's ground, not over the wallpaper that shows through the window)
+                            .when(windows_theme && !glass_peek, |d| d.border_r_1().border_color(p.content_bg.blend(p.divider)))
                             .when(finder_chrome && !glass_peek, |d| {
                                 (if gpui::layout_rtl() { d.border_l_1() } else { d.border_r_1() }).border_color(p.finder_edge())
                             })

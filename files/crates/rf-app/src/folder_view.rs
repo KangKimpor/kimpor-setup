@@ -1396,6 +1396,20 @@ fn col_places(saved: &[String], props: &[&str]) -> Vec<ColPlace> {
     out
 }
 
+/// What the Details header and rows keep free at their two sides together, the gutter not counted: the rows of the macOS look stand in
+/// from the pane's edges.
+fn row_sides() -> f32 {
+    if finder_dates_default() { 60. } else { 20. }
+}
+
+/// The Type column's width in the macOS look when the list is too narrow for every column: it gives way first (its text ends with "…"),
+/// so that the Size column after it is not cut, and keeps at least `LEAST`. `others` are the other columns after Name, `room` is what
+/// Name leaves for them all.
+fn type_width_in(width: f32, others: f32, room: f32) -> f32 {
+    const LEAST: f32 = 96.;
+    width.min((room - others).max(LEAST))
+}
+
 /// `widths` (columns side by side from 0) with the one that `edge` cuts through narrowed to its part before the edge.
 fn cut_at(widths: &[f32], edge: f32) -> Vec<f32> {
     let mut left = 0.;
@@ -1559,6 +1573,11 @@ mod col_order_tests {
         assert_eq!(super::cut_at(&[150., 120., 100.], 270.), vec![150., 120., 100.]);
         assert_eq!(super::cut_at(&[150., 120., 100.], 500.), vec![150., 120., 100.]);
         assert_eq!(super::cut_at(&[], 100.), Vec::<f32>::new());
+        // in the macOS look the Type column gives way before the Size column is cut
+        assert_eq!(super::type_width_in(220., 250., 600.), 220., "everything fits");
+        assert_eq!(super::type_width_in(220., 250., 400.), 150.);
+        assert_eq!(super::type_width_in(220., 250., 300.), 96., "never narrower than its least width");
+        assert_eq!(super::type_width_in(80., 250., 300.), 80., "a narrow one stays as it is");
     }
 }
 /// The Details list's sideways scrollbar thumb in the hand.
@@ -10899,7 +10918,13 @@ impl FolderView {
             let free = f32::from(self.content_width) - 150. - 100. - 40. - self.gutter();
             px(location_width_now(self.location_live, self.col_prefs(cx).location_width, (free * 0.45).clamp(160., 460.)))
         } else {
-            px(self.col_widths(cx)[2])
+            let w = self.col_widths(cx);
+            // (a width the user is dragging now, or has dragged, is theirs)
+            if !finder_dates_default() || self.col_live.is_some() || self.col_dragged & (1 << 2) != 0 || self.content_width <= px(0.) {
+                return px(w[2]);
+            }
+            let room = f32::from(self.content_width) - row_sides() - 4. - self.gutter() - 180.;
+            px(type_width_in(w[2], self.used_width_but_type(cx), room))
         }
     }
 
@@ -11894,7 +11919,7 @@ impl FolderView {
             }
         })?;
         // A width saved in a wider pane is capped to this one, as the drag and the fit cap it.
-        let most = f32::from(self.content_width) - 20. - self.gutter() - 60.;
+        let most = f32::from(self.content_width) - row_sides() - self.gutter() - 60.;
         Some(if self.content_width > px(0.) { w.min(most.max(120.)) } else { w })
     }
 
@@ -11926,7 +11951,7 @@ impl FolderView {
         let take = |want: bool, _width: f32| -> bool { want };
         let size = take(c.size, w[3]);
         let modified = take(c.modified, w[0]);
-        let kind = take(c.kind, f32::from(self.type_col_w(cx)));
+        let kind = take(c.kind, w[2]);
         let git = take(c.git && self.git.is_some(), w[5]);
         // (the tag column only where an item has a tag, as the Git column only inside a repository; not in shell folders, issue 1084)
         let tags = take(tags_col_shown(c.tags, self.is_search(), self.location().path().is_some(), self.auto_cols.tags_any), w[4]);
@@ -11947,7 +11972,7 @@ impl FolderView {
     /// column. More than it shows is scrolled to (`h_off`).
     fn sideways_room(&self, cx: &App) -> (f32, f32) {
         let used = self.used_width(cx);
-        let avail = f32::from(self.content_width) - 20. - self.gutter();
+        let avail = f32::from(self.content_width) - row_sides() - self.gutter();
         (used, (avail - self.name_now(cx)).max(0.).min(used))
     }
 
@@ -12031,6 +12056,12 @@ impl FolderView {
 
     /// Width the visible Details columns after Name take together.
     fn used_width(&self, cx: &App) -> f32 {
+        let kind = if self.visible_cols(cx).kind { f32::from(self.type_col_w(cx)) } else { 0. };
+        kind + self.used_width_but_type(cx)
+    }
+
+    /// The same without the Type column (in search results the Location column stands in its place).
+    fn used_width_but_type(&self, cx: &App) -> f32 {
         let vis = self.visible_cols(cx);
         let w = self.col_widths(cx);
         let mut used = 0.;
@@ -12038,9 +12069,6 @@ impl FolderView {
             if on {
                 used += width;
             }
-        }
-        if vis.kind {
-            used += f32::from(self.type_col_w(cx));
         }
         used += self.props_used_width(cx);
         for (i, on) in vis.commit.iter().enumerate() {
@@ -12129,24 +12157,8 @@ impl FolderView {
 
     /// Width the visible Details columns leave unused (what [`Self::visible_cols`] still had free).
     fn spare_width(&self, cx: &App) -> f32 {
-        let vis = self.visible_cols(cx);
-        let w = self.col_widths(cx);
-        let mut used = 0.;
-        for (on, width) in [(vis.modified, w[0]), (vis.modified_age, w[AGE_COL]), (vis.created, w[1]), (vis.size, w[3]), (vis.duration, w[DURATION_COL]), (vis.tags, w[4]), (vis.git, w[5]), (vis.sync, w[6])] {
-            if on {
-                used += width;
-            }
-        }
-        if vis.kind {
-            used += f32::from(self.type_col_w(cx));
-        }
-        used += self.props_used_width(cx);
-        for (i, on) in vis.commit.iter().enumerate() {
-            if *on {
-                used += w[7 + i];
-            }
-        }
-        (f32::from(self.content_width) - self.name_fixed(cx).unwrap_or(180.) - 24. - self.gutter() - used).max(0.)
+        let used = self.used_width(cx);
+        (f32::from(self.content_width) - self.name_fixed(cx).unwrap_or(180.) - row_sides() - 4. - self.gutter() - used).max(0.)
     }
 
     fn render_header(&self, p: &Palette, cx: &mut Context<Self>) -> impl IntoElement + use<> {
@@ -12203,7 +12215,7 @@ impl FolderView {
                         } else if ix == LOCATION_COL {
                             f32::from(this.type_col_w(cx))
                         } else {
-                            this.col_widths(cx)[ix]
+                            if ix == 2 { f32::from(this.type_col_w(cx)) } else { this.col_widths(cx)[ix] }
                         };
                         this.drag_room = (name, this.spare_width(cx));
                         this.col_drag = Some((ix, f32::from(ev.position.x), cur));
@@ -12287,13 +12299,17 @@ impl FolderView {
                 // The columns after Name scroll sideways (issues 342, 372): a column may grow past the pane's edge, and the Name column
                 // may take the pane up to a strip of the others. Nothing is hidden any more for being too wide.
                 if ix == NAME_COL {
-                    let most = f32::from(this.content_width) - 20. - this.gutter() - 60.;
+                    let most = f32::from(this.content_width) - row_sides() - this.gutter() - 60.;
                     this.name_live = Some((sw + dx).clamp(120., most.max(120.)).round());
                 } else if ix == LOCATION_COL {
                     this.location_live = Some((sw + dx).clamp(70., 1000.).round());
                     this.col_dragged |= 1 << ix;
                 } else {
                     let mut w = this.col_widths(cx);
+                    if !this.is_search() {
+                        // (as it is shown: it may have given way for the Size column)
+                        w[2] = f32::from(this.type_col_w(cx));
+                    }
                     w[ix] = (sw + dx).clamp(70., 1000.).round();
                     this.col_live = Some(w);
                     this.col_dragged |= 1 << ix;
@@ -12476,7 +12492,7 @@ impl FolderView {
         let checkbox = if cx.global::<crate::settings::Settings>().show_checkboxes { 24. } else { 0. };
         // the icon + gap 8 + the cell's padding 16, and a little air
         let want = (widest + f32::from(icons::row_icon_side(self.row_h())) + 8. + 16. + checkbox + 12.).round();
-        let most = f32::from(self.content_width) - 20. - self.gutter() - 60.;
+        let most = f32::from(self.content_width) - row_sides() - self.gutter() - 60.;
         let w = want.clamp(120., most.max(120.));
         self.name_live = None;
         self.update_cols(cx, |c| c.name_width = w as u16);
