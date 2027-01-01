@@ -4198,7 +4198,6 @@ fn plan_look_transition(from_win11: bool, to_win11: bool) -> Option<LookTransiti
     })
 }
 
-/// Ensures the read-only Windows 11 taskbar registry watcher is hooked up to this host (idempotent across look toggles).
 /// Applies the cached Windows 11 taskbar settings to alignment, theme, clock timers (all monitors), layout, and backdrop.
 /// Shared by `ThemeChanged` and the registry watcher so whichever refreshes the cache first updates the clock cadence too.
 fn apply_win11_os_settings(cx: &mut App) {
@@ -4217,6 +4216,7 @@ fn apply_win11_os_settings(cx: &mut App) {
     cx.refresh_windows();
 }
 
+/// Ensures the read-only Windows 11 taskbar registry watcher is hooked up to this host (idempotent across look toggles).
 fn ensure_win11_os_watcher(cx: &mut App) {
     static WIRED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     if WIRED.swap(true, std::sync::atomic::Ordering::Relaxed) {

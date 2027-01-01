@@ -52,7 +52,11 @@ thread_local! {
     static ON_QUEUE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// Runs `f` on the single ordered Do not disturb worker queue and waits for its result.
+/// How long a caller waits. Longer than a save waits for the settings file; a Windows that does not answer must not keep the Dock from
+/// ending. The job itself still runs when its turn comes.
+const WAIT: std::time::Duration = std::time::Duration::from_secs(6);
+
+/// Runs `f` on the single ordered Do not disturb worker queue and waits for its result, `None` when it takes longer than [`WAIT`].
 /// Safe to call re-entrantly from within a queued job (executes inline).
 pub fn call<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> Option<T> {
     if ON_QUEUE.with(|c| c.get()) {
@@ -60,7 +64,7 @@ pub fn call<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> Option
     }
     let (tx, rx) = std::sync::mpsc::sync_channel(1);
     queue().send(Box::new(move || { let _ = tx.send(f()); })).ok()?;
-    rx.recv().ok()
+    rx.recv_timeout(WAIT).ok()
 }
 
 /// Whether the banners show ("Do not disturb" off). `None` when Windows cannot be asked.

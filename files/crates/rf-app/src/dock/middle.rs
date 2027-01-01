@@ -2703,9 +2703,6 @@ impl Render for MiddleIsland {
                         let (p, margin) = if vertical { (ev.position.y, 1) } else { (ev.position.x, 0) };
                         me.pointer_moved((f32::from(p) - host::insets_on(mon, Kind::Middle, cx).margins[margin]) / k, strength, ev.pressed_button.is_some(), cx)
                     }))
-                    .on_mouse_move(cx.listener(|me, ev: &MouseMoveEvent, _, cx| {
-                        let _ = me.drag_pointer(ev, cx);
-                    }))
                     .on_mouse_down(MouseButton::Right, cx.listener(|me, _, _, cx| me.right_down(cx)))
                     .on_mouse_up(MouseButton::Right, cx.listener(|me, ev: &MouseUpEvent, _, cx| me.row_right_click(ev.position, ev.modifiers.shift, cx)))
                     .on_mouse_down(MouseButton::Left, cx.listener(|me, ev: &MouseDownEvent, _, cx| me.pressed_at(ev.position, ev.click_count, cx)))
@@ -2852,12 +2849,7 @@ fn split_idle_pins(items: &mut Vec<DockItem>, home: bool, pins_left: bool, pins_
     left
 }
 
-/// Whether a left press on the middle island is the show-desktop gesture: the *second* press of a double click, on the island's empty
-/// glass or on the running mark strip under an icon (issue 1835). The strip has no left button action of its own and the icons fill
-/// the island, so without it the only reachable glass is a sliver under the marks. With the names on, only the mark's own band at
-/// the strip's lower edge counts: the name above it is the icon's. A right click on the strip stays the icon's (`row_right_click`).
-/// Kept apart from the press itself so a test can say what the gesture is without a window: one click never shows the desktop, and
-/// a double click on an icon belongs to the icon.
+/// Windows' own taskbar opens another window of the program on a middle click, whatever the floating look is set to.
 fn middle_click_action(win11: bool, running: bool, close_pref: bool) -> model::IconMiddleClick {
     if win11 {
         model::IconMiddleClick::NewInstance
@@ -2870,6 +2862,12 @@ fn point_in_any(boxes: &[[f32; 4]], point: (f32, f32)) -> bool {
     boxes.iter().any(|&b| rf_win::dock::empty_spot::contains(b, point))
 }
 
+/// Whether a left press on the middle island is the show-desktop gesture: the *second* press of a double click, on the island's empty
+/// glass or on the running mark strip under an icon (issue 1835). The strip has no left button action of its own and the icons fill
+/// the island, so without it the only reachable glass is a sliver under the marks. With the names on, only the mark's own band at
+/// the strip's lower edge counts: the name above it is the icon's. A right click on the strip stays the icon's (`row_right_click`).
+/// Kept apart from the press itself so a test can say what the gesture is without a window: one click never shows the desktop, and
+/// a double click on an icon belongs to the icon.
 fn shows_desktop(clicks: usize, glass: rf_win::dock::empty_spot::Box4, icons: &[super::empty::IconBox], point: (f32, f32)) -> bool {
     if clicks != 2 {
         return false;
