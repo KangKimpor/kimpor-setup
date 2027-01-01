@@ -426,6 +426,8 @@ impl Processes for RealProcesses {
             }
             Some(1) => {
                 self.ready_seen = true;
+                // From ready on, require life signs even if none arrived before ready.
+                self.alive_known = true;
                 Wait::HostReady
             }
             Some(_) => Wait::Extra,
