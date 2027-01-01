@@ -173,17 +173,19 @@ impl MsgSender for Win32Sender {
 
     fn send_without_waiting(&self, target: isize, raw: Raw) -> Outcome {
         let h = hwnd_of(target);
-        unsafe {
-            if !IsWindow(Some(h)).as_bool() {
-                return Outcome::TargetGone;
-            }
-            // A time limit of 0: the message is queued with its data copied and nothing is waited for; no answer is read.
-            let _ = SendMessageTimeoutW(h, raw.msg, WPARAM(raw.wparam), LPARAM(raw.lparam), SMTO_ABORTIFHUNG, 0, None);
-            if IsWindow(Some(h)).as_bool() {
-                Outcome::Posted
-            } else {
-                Outcome::TargetGone
-            }
+        if !unsafe { IsWindow(Some(h)).as_bool() } {
+            return Outcome::TargetGone;
+        }
+        // Copy WM_COPYDATA payload into owned memory BEFORE returning so the original sender can release its buffer safely.
+        let Some(job) = DeferredSend::capture(target, raw, self.timeout_ms) else {
+            log::warn!("tray host: deferred relay payload too large; message {:#x} to {target:#x} was not sent", raw.msg);
+            return Outcome::TimedOut;
+        };
+        if enqueue_deferred_send(job) {
+            Outcome::Posted
+        } else {
+            log::warn!("tray host: deferred relay queue unavailable; message {:#x} to {target:#x} was not sent", raw.msg);
+            Outcome::TimedOut
         }
     }
 
@@ -200,6 +202,120 @@ impl MsgSender for Win32Sender {
 
     fn post(&self, target: isize, raw: Raw) -> bool {
         unsafe { PostMessageW(Some(hwnd_of(target)), raw.msg, WPARAM(raw.wparam), LPARAM(raw.lparam)) }.is_ok()
+    }
+}
+
+/// Upper bound on copied `WM_COPYDATA` bytes for deferred relay (shell tray payloads are a few KB).
+const MAX_DEFERRED_COPYDATA_BYTES: usize = 4 * 1024 * 1024;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct DeferredSend {
+    target: isize,
+    msg: u32,
+    wparam: usize,
+    lparam: isize,
+    copydata: Option<(usize, Vec<u8>)>,
+    timeout_ms: u32,
+}
+
+impl DeferredSend {
+    fn capture(target: isize, raw: Raw, timeout_ms: u32) -> Option<DeferredSend> {
+        let copydata = if raw.msg == WM_COPYDATA && raw.lparam != 0 {
+            let cds = unsafe { &*(raw.lparam as *const COPYDATASTRUCT) };
+            let bytes = copy_copydata_bytes(cds)?;
+            Some((cds.dwData, bytes))
+        } else {
+            None
+        };
+        Some(DeferredSend { target, msg: raw.msg, wparam: raw.wparam, lparam: raw.lparam, copydata, timeout_ms: timeout_ms.max(1) })
+    }
+}
+
+fn copy_copydata_bytes(cds: &COPYDATASTRUCT) -> Option<Vec<u8>> {
+    let len = cds.cbData as usize;
+    if len == 0 || cds.lpData.is_null() {
+        return Some(Vec::new());
+    }
+    if len > MAX_DEFERRED_COPYDATA_BYTES {
+        return None;
+    }
+    // SAFETY: valid for the duration of the synchronous WM_COPYDATA call we are inside.
+    Some(unsafe { std::slice::from_raw_parts(cds.lpData.cast::<u8>(), len).to_vec() })
+}
+
+fn dispatch_deferred(job: DeferredSend) {
+    let h = hwnd_of(job.target);
+    unsafe {
+        if !IsWindow(Some(h)).as_bool() {
+            log::debug!("tray host: deferred message {:#x} dropped, target {:#x} is gone", job.msg, job.target);
+            return;
+        }
+        let mut result = 0usize;
+        let sent = if let Some((dw_data, mut bytes)) = job.copydata {
+            let cds = COPYDATASTRUCT {
+                dwData: dw_data,
+                cbData: bytes.len() as u32,
+                lpData: if bytes.is_empty() { std::ptr::null_mut() } else { bytes.as_mut_ptr().cast() },
+            };
+            SendMessageTimeoutW(
+                h,
+                job.msg,
+                WPARAM(job.wparam),
+                LPARAM(&cds as *const COPYDATASTRUCT as isize),
+                SMTO_ABORTIFHUNG,
+                job.timeout_ms,
+                Some(&mut result),
+            )
+        } else {
+            SendMessageTimeoutW(h, job.msg, WPARAM(job.wparam), LPARAM(job.lparam), SMTO_ABORTIFHUNG, job.timeout_ms, Some(&mut result))
+        };
+        if sent.0 == 0 {
+            log::warn!("tray host: deferred message {:#x} to {:#x} failed or timed out after {} ms", job.msg, job.target, job.timeout_ms);
+        }
+    }
+}
+
+fn enqueue_deferred_send(job: DeferredSend) -> bool {
+    use std::sync::OnceLock;
+    use std::sync::mpsc::SyncSender;
+    static QUEUE: OnceLock<Option<SyncSender<DeferredSend>>> = OnceLock::new();
+    let tx = QUEUE.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<DeferredSend>(256);
+        std::thread::Builder::new()
+            .name("rf-tray-deferred".into())
+            .spawn(move || {
+                while let Ok(job) = rx.recv() {
+                    dispatch_deferred(job);
+                }
+            })
+            .ok()
+            .map(|_| tx)
+    });
+    tx.as_ref().is_some_and(|tx| tx.try_send(job).is_ok())
+}
+
+#[cfg(test)]
+mod deferred_send_tests {
+    use super::*;
+
+    #[test]
+    fn copydata_bytes_are_copied_safely_and_ordered() {
+        let payload = vec![1u8, 2, 3, 4];
+        let cds = COPYDATASTRUCT { dwData: 42, cbData: payload.len() as u32, lpData: payload.as_ptr() as *mut c_void };
+        let captured = DeferredSend::capture(0x100, Raw { msg: WM_COPYDATA, wparam: 0x200, lparam: &cds as *const _ as isize }, 500).unwrap();
+        assert_eq!(captured.copydata, Some((42, vec![1, 2, 3, 4])));
+        assert_eq!(captured.timeout_ms, 500);
+
+        let empty = COPYDATASTRUCT { dwData: 1, cbData: 0, lpData: std::ptr::null_mut() };
+        assert_eq!(copy_copydata_bytes(&empty), Some(Vec::new()));
+        let too_big = COPYDATASTRUCT { dwData: 1, cbData: (MAX_DEFERRED_COPYDATA_BYTES + 1) as u32, lpData: payload.as_ptr() as *mut c_void };
+        assert_eq!(copy_copydata_bytes(&too_big), None);
+
+        let (tx, rx) = std::sync::mpsc::sync_channel::<u32>(4);
+        tx.try_send(1).unwrap();
+        tx.try_send(2).unwrap();
+        tx.try_send(3).unwrap();
+        assert_eq!(vec![rx.recv().unwrap(), rx.recv().unwrap(), rx.recv().unwrap()], vec![1, 2, 3]);
     }
 }
 
