@@ -12366,7 +12366,7 @@ impl Workspace {
             .h(if finder_footer { finder::FOOTER_ROW } else if explorer_status { theme::explorer_status_bar_h() } else { px(28.) })
             .when(explorer_status, |d| d.bg(p.bar_bg))
             .flex_shrink_0()
-            .when(explorer_status, |d| d.pl(px(12.)).pr(px(4.))).when(!explorer_status, |d| d.px(if finder_footer { px(20.) } else { px(12.) }))
+            .when(explorer_status, |d| d.pl(px(21.)).pr(px(4.))).when(!explorer_status, |d| d.px(if finder_footer { px(20.) } else { px(12.) }))
             .items_center()
             .justify_between()
             .when(!explorer_status, |d| d.border_t_1().border_color(if finder_footer { p.finder_edge() } else { p.divider }))
@@ -14867,6 +14867,7 @@ impl Render for Workspace {
         let finder_footer = finder_window && shows_files;
         let show_footer = show_statusbar && !(finder_chrome && self.picker.is_some());
         let status = self.render_statusbar(&p, finder_footer, show_statusbar, strip_bar_w, handle, cx);
+        let (inner_status, outer_status) = if show_footer && windows_theme { (None, Some(status)) } else if show_footer { (Some(status), None) } else { (None, None) };
         let picker_footer = self.picker.clone().map(|pk| {
             if finder_chrome {
                 crate::picker::finder_footer(self, &pk, (self.viewport_w - side_used - vtab_w).max(0.), &p, window, cx)
@@ -15890,7 +15891,7 @@ impl Render for Workspace {
                             .children(tip_strip)
                             .children(star_strip)
                             .children(donate_strip)
-                            .when(show_footer, |d| d.child(status))
+                            .children(inner_status)
                             .children(picker_footer)
                             // Windows' own Open / Save keys in rustyfiles' dialog (issue 389): Alt+S saves, Alt+O opens (a folder dialog
                             // takes either), Alt+N goes to the name box; from the list or from the box
@@ -15988,6 +15989,7 @@ impl Render for Workspace {
                     .children(top_commandbar)
                     .children(search_options_top)
                     .child(content_area)
+                    .children(outer_status)
                     .when(!finder_chrome && !windows_theme && !compact, |d| d.child(div().h(px(8.))));
                 let row = h_flex().flex_1().min_h_0().min_w_0().items_stretch()
                     .on_drag_move(cx.listener(|this, e: &DragMoveEvent<ResizeSidebar>, _, cx| {
