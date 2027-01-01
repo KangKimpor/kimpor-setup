@@ -33,3 +33,9 @@ Panel 641 wide, centred on the screen, its bottom 12 above the bar, height about
 - "Recommended" heading the same, "Show all" at the right; two columns of rows 268 x 56, 20 between the columns; icon 32, name 12 dip, second line in secondary text. (The user's own recent files: ours already has that list.)
 - "All" heading, at its right the view chooser (button 142 x 34: "View: Category", choices Category, Grid, List). Category view: cards 156 x 104, 22 between them, radius 8, each with two big icons 68 x 68 and a row of small ones, its category name under it. The whole page under the search field scrolls.
 - Footer: 537 x 40 at the bottom: the user's picture and name (145 wide) at the left, Power 40 x 40 at the right.
+
+## Clock panel (native\native-clock.txt, physical px at 125 %; here in dip)
+Two separate cards at the right edge, 336 wide, 12 from the screen's right edge, 12 between them, radius 8, acrylic, 1 px edge. The lower one ends 12 above the bar.
+- Calendar card: 336 x 462 open. Head 52 high: the date written out ("Friday, January 1") 14 dip at 17 from the left, a round-cornered button 24 x 24 at the right that folds the calendar. Then the month name button (237 x 38) and the two arrows (35 x 38 each), the weekday line, 6 rows of days; today is a filled accent circle. At the bottom the Focus row (see the file for the rectangles).
+- Notifications card above it, as tall as its content, at most up to 8 from the top: head "Notifications" 14 dip, Do Not Disturb toggle 40 x 40, "Clear all" 64 x 24; groups by program: program line 40 high with picture 16, name, settings and close buttons (47 x 40, 48 x 40); each message: time line, title 14 semibold, text, picture full width; "See more / less".
+Quick Settings follows as a picture, native\native-quick.png, and the calendar as native\native-calendar.png.
