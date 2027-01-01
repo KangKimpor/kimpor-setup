@@ -7231,7 +7231,7 @@ impl Workspace {
                             .group_hover("tab", |s| s.visible())
                             .hover(|s| s.bg(if finder_tabs { p.finder_control_strong() } else { p.pressed }))
                             .when(finder_tabs, |d| d.active(|s| s.bg(p.finder_control_pressed())))
-                            .child(if windows_theme && cfg!(target_os = "windows") { crate::icons::windows_theme_glyph("\u{E8BB}", px(9.)) } else { Icon::new(L::X).size(icon::XS).into_any_element() })
+                            .child(if windows_theme && cfg!(target_os = "windows") { crate::icons::windows_theme_glyph("\u{E8BB}", px(8.5)) } else { Icon::new(L::X).size(icon::XS).into_any_element() })
                             // the press stays with the x: the tab's own press would bring the tab forward first, so closing a tab in the
                             // back showed it for a moment (#145)
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -7337,7 +7337,7 @@ impl Workspace {
             #[cfg(target_os = "windows")]
             {
                 crate::icons::windows_theme_icon_glyph(L::Plus)
-                    .map(|glyph| crate::icons::windows_theme_glyph(glyph, px(11.)))
+                    .map(|glyph| div().font_weight(FontWeight::MEDIUM).child(crate::icons::windows_theme_glyph(glyph, px(12.))).into_any_element())
                     .unwrap_or_else(fluent_plus)
             }
             #[cfg(not(target_os = "windows"))]
@@ -9033,7 +9033,7 @@ impl Workspace {
         let windows_nav_icon = explorer_nav
             .then(|| crate::icons::windows_theme_icon_glyph(icon))
             .flatten()
-            .map(|glyph| crate::icons::windows_theme_glyph(glyph, px(12.5)));
+            .map(|glyph| if id == "up" { crate::icons::windows_theme_glyph(glyph, px(11.5)) } else { crate::icons::windows_theme_glyph(glyph, px(12.5)) });
         #[cfg(not(target_os = "windows"))]
         let windows_nav_icon = None;
         div()
