@@ -1907,7 +1907,7 @@ pub(crate) fn footer(ws: &mut Workspace, s: &Rc<PickSession>, p: &Palette, windo
             button("pick-ok", ok, true)
                 .relative()
                 .aria_disabled(!can_accept)
-                .when(!can_accept, |d| d.opacity(0.45).cursor_default())
+                .when(!can_accept, |d| d.opacity(if crate::settings::windows_file_explorer_theme() { 0.65 } else { 0.45 }).cursor_default())
                 .child(canvas(move |b, _, _| at.set(Some(b)), |_, _, _, _| {}).absolute().top_0().left_0().size_full())
                 .child(uia_place(s, rf_win::picker_uia::PickerPart::Accept))
                 .when(can_accept, |d| d.on_click(cx.listener(|ws, _, window, cx| accept(ws, window, cx))))

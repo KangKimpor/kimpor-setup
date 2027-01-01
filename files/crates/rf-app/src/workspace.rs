@@ -9566,6 +9566,7 @@ impl Workspace {
                         .h(px(43.))
                         .w(px(89.))
                         .mr(px(10.))
+                        .pt(px(2.))
                         .gap_1p5()
                         .flex_shrink_0()
                         .items_center()

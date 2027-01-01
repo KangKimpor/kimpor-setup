@@ -11873,7 +11873,13 @@ impl FolderView {
             if w > 0 {
                 Some(f32::from(w))
             } else if cx.global::<crate::settings::Settings>().windows_file_explorer_theme {
-                Some(264.)
+                let cw = f32::from(self.content_width);
+                // Keep Date, Type, and Size readable inside narrow windows (e.g. --pick with preview open).
+                if cw > 0. && cw < 680. {
+                    Some((cw - 360.).max(120.))
+                } else {
+                    Some(264.)
+                }
             } else {
                 None
             }
@@ -12146,7 +12152,7 @@ impl FolderView {
         // (inside the column, with the line at its edge: the part of a handle that reached into the next column lay under that
         // column's header, which takes the press)
         let finder = self.finder_mode(cx);
-        let divider = p.divider;
+        let divider = if explorer_hdr && p.dark { rgb(0x636363).into() } else { p.divider };
         let handle = |ix: usize, cx: &mut Context<Self>| {
             crate::rtl::at_trailing_edge(div().id(("col-resize", ix)), gpui::layout_rtl())
                 .when(cut == Some(ix), |d| d.invisible())
@@ -12219,13 +12225,13 @@ impl FolderView {
                 .id(id)
                 .relative()
                 .h_full()
-                .when(explorer_hdr, |d| d.pl(px(8.)).pr_2().gap_1())
+                .when(explorer_hdr, |d| d.pl(px(8.)).pr_2().pt(px(4.)).gap_1())
                 .when(!explorer_hdr, |d| d.px_2().gap_2())
                 .items_center()
                 // Square, so the hover fills the cell to its edges.
                 .cursor_pointer()
                 .hover(|s| s.bg(p.hover))
-                .text_color(if active { p.text } else { p.text_secondary })
+                .text_color(if explorer_hdr { if p.dark { rgb(0xDEDEDE).into() } else { p.text_secondary } } else if active { p.text } else { p.text_secondary })
                 .when(right, |d| d.justify_end())
                 .overflow_hidden()
                 .child(div().min_w_0().whitespace_nowrap().overflow_hidden().text_ellipsis().child(label))
@@ -12239,7 +12245,11 @@ impl FolderView {
                             .right_0()
                             .flex()
                             .justify_center()
-                            .child(Icon::new(arrow).size(px(10.)).text_color(p.text_secondary)),
+                            .child(if cfg!(target_os = "windows") {
+                                crate::icons::windows_theme_glyph(if place.1 == SortDir::Asc { "\u{E70E}" } else { "\u{E70D}" }, px(8.))
+                            } else {
+                                Icon::new(arrow).size(px(9.)).text_color(p.text_secondary).into_any_element()
+                            }),
                     )
                 })
                 .when_some(place.filter(|_| !explorer_hdr), |d, place| d.child(self.sort_mark(place, p)))

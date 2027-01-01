@@ -354,6 +354,7 @@ pub const EN: &[(&str, &str)] = &[
     ("Yazar", "Author"),
     ("Geri Dönüşüm Kutusu", "Recycle Bin"),
     ("Kenar çubuğunu göster/gizle", "Toggle sidebar"),
+    ("Daha fazla bilgi almak ve bulut içeriğinizi paylaşmak için tek bir dosya seçin.", "Select a single file to get more information and share your cloud content."),
     ("Önizleme bölmesi", "Preview pane"),
     ("Liste değişti. Öğeleri yeniden seçin.", "The list changed. Select the items again."),
     ("Geri Dönüşüm Kutusu'nun tamamı okunamadı", "Some Recycle Bin items could not be read"),

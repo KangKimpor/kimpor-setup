@@ -350,9 +350,42 @@ impl Render for DetailsPane {
                             .child(leading),
                     )
                     .child(
-                        v_flex().px(px(20.)).pt(px(18.)).pb(px(16.)).gap(px(14.))
+                        v_flex().px(px(20.)).pt(px(24.)).pb(px(16.)).gap(px(18.))
                             .child(div().text_size(px(16.)).font_weight(FontWeight::SEMIBOLD).child(heading))
-                            .child(
+                            .child(if entry.is_dir() && item_count.is_some() {
+                                h_flex()
+                                    .p(px(16.))
+                                    .gap(px(12.))
+                                    .items_center()
+                                    .rounded(theme::explorer_radius())
+                                    .bg(p.content_bg)
+                                    .border_1()
+                                    .border_color(if p.dark { rgb(0x333333).into() } else { p.border })
+                                    .child(
+                                        div()
+                                            .size(px(18.))
+                                            .flex_shrink_0()
+                                            .rounded_full()
+                                            .bg(p.text_secondary)
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .text_size(px(11.))
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(p.content_bg)
+                                            .child("i"),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .text_size(px(12.))
+                                            .line_height(px(18.))
+                                            .text_color(p.text)
+                                            .child(t!("Daha fazla bilgi almak ve bulut içeriğinizi paylaşmak için tek bir dosya seçin.")),
+                                    )
+                                    .into_any_element()
+                            } else {
                                 v_flex()
                                     .p(px(14.))
                                     .gap(px(10.))
@@ -376,8 +409,9 @@ impl Render for DetailsPane {
                                     .children(timestamps.into_iter().filter(|(_, time)| *time != 0).map(|(label, time)| fact(label, format::datetime_full(time), &p)))
                                     .child(fact(t!("Yol"), path_label, &p))
                                     .when(*local, |d| d.child(h_flex().flex_wrap().gap_1().child(button("details-copy-path", t!("Yolu kopyala"), L::Copy, &p)
-                                        .on_click(move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(copy.clone()))))).child(actions)),
-                            )
+                                        .on_click(move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(copy.clone()))))).child(actions))
+                                    .into_any_element()
+                            })
                             .when(*local, |d| d.children(tags(path, &p, cx))),
                     ),
             );
