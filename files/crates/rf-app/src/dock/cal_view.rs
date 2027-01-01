@@ -234,6 +234,10 @@ pub struct CalView {
     /// The day under the pointer (cell index in the grid). The hover look comes from this state and a repaint at once: a style-only
     /// hover waited for the next tick of the seconds (up to a second or two) before it showed.
     hot_day: Option<usize>,
+    /// Windows 11 look: whether the month grid is collapsed by the header chevron.
+    collapsed: bool,
+    /// Windows 11 look: Focus timer duration in minutes (5..=120).
+    focus_mins: u32,
 }
 
 impl CalView {
@@ -247,6 +251,8 @@ impl CalView {
             anim: None,
             focus: cx.focus_handle(),
             hot_day: None,
+            collapsed: false,
+            focus_mins: 30,
             stops: RefCell::new(HashMap::new()),
             model: CalModel::new(calendar::today()),
             first_dow: 0,
@@ -725,6 +731,7 @@ impl Render for CalView {
                         .text_color(secondary)
                         .child(summary),
                 );
+            let focus_label = format!("{} {}", self.focus_mins, t!("dk"));
             let focus_row = h_flex()
                 .h(px(44.0))
                 .px(px(16.0))
@@ -737,9 +744,43 @@ impl Render for CalView {
                     h_flex()
                         .gap(px(8.0))
                         .items_center()
-                        .child(div().size(px(24.0)).rounded(px(4.0)).bg(card_bg_subtle).flex().items_center().justify_center().text_xs().child("−"))
-                        .child(div().text_xs().text_color(look.pal.text().hsla()).child("30 mins"))
-                        .child(div().size(px(24.0)).rounded(px(4.0)).bg(card_bg_subtle).flex().items_center().justify_center().text_xs().child("+")),
+                        .child(
+                            div()
+                                .id("cal-focus-dec")
+                                .size(px(24.0))
+                                .rounded(px(4.0))
+                                .bg(card_bg_subtle)
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .cursor_pointer()
+                                .hover(|s| s.bg(look.pal.hover_fill().hsla()))
+                                .text_xs()
+                                .child("−")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.focus_mins = this.focus_mins.saturating_sub(5).max(5);
+                                    cx.notify();
+                                })),
+                        )
+                        .child(div().min_w(px(52.0)).text_center().text_xs().text_color(look.pal.text().hsla()).child(focus_label))
+                        .child(
+                            div()
+                                .id("cal-focus-inc")
+                                .size(px(24.0))
+                                .rounded(px(4.0))
+                                .bg(card_bg_subtle)
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .cursor_pointer()
+                                .hover(|s| s.bg(look.pal.hover_fill().hsla()))
+                                .text_xs()
+                                .child("+")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.focus_mins = (this.focus_mins + 5).min(120);
+                                    cx.notify();
+                                })),
+                        ),
                 )
                 .child(
                     h_flex()
@@ -753,14 +794,16 @@ impl Render for CalView {
                         .border_color(border)
                         .items_center()
                         .cursor_pointer()
+                        .hover(|s| s.bg(look.pal.hover_fill().hsla()))
                         .text_xs()
                         .child(Icon::new(L::Play).size(px(10.0)).text_color(look.pal.text().hsla()))
                         .child(t!("Odak"))
                         .on_click(cx.listener(|this, _, _, cx| this.open_settings(cx))),
                 );
+            let cal_h = if self.collapsed { 52.0 + 44.0 } else { 462.0 };
             let cal_card = v_flex()
                 .w_full()
-                .h(px(462.0))
+                .h(px(cal_h))
                 .flex_shrink_0()
                 .bg(fill)
                 .rounded(px(super::skin::FLYOUT_RADIUS))
@@ -781,23 +824,32 @@ impl Render for CalView {
                                 .child(div().text_size(px(14.0)).font_weight(FontWeight::SEMIBOLD).child(labels.long_date().to_owned()))
                                 .child(
                                     div()
+                                        .id("cal-collapse")
                                         .size(px(24.0))
                                         .rounded(px(4.0))
                                         .bg(card_bg_subtle)
                                         .flex()
                                         .items_center()
                                         .justify_center()
-                                        .child(Icon::new(L::ChevronDown).size(px(12.0)).text_color(secondary)),
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(look.pal.hover_fill().hsla()))
+                                        .child(Icon::new(if self.collapsed { L::ChevronUp } else { L::ChevronDown }).size(px(12.0)).text_color(secondary))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.collapsed = !this.collapsed;
+                                            cx.notify();
+                                        })),
                                 ),
                         )
-                        .child(self.render_nav(&look, labels, cx))
-                        .child(self.render_grid(&look, labels, cx)),
+                        .when(!self.collapsed, |d| {
+                            d.child(self.render_nav(&look, labels, cx)).child(self.render_grid(&look, labels, cx))
+                        }),
                 )
                 .child(focus_row);
             return v_flex()
                 .id("calendar-panel")
                 .relative()
                 .size_full()
+                .justify_end()
                 .font_family(super::skin::FONT_FAMILY)
                 .gap(px(super::skin::FLYOUT_GAP))
                 .opacity(frame.opacity)
@@ -827,42 +879,6 @@ impl Render for CalView {
                 .child(cal_card)
                 .into_any_element();
         }
-        let notif_header = win11.then(|| {
-            let count = super::notif_state::badge(cx);
-            let border = super::skin::flyout_border(look.dark).hsla();
-            let secondary = look.pal.text_secondary().hsla();
-            let summary = match count {
-                Some(n) if n > 0 => format!("{} ({n})", t!("Bildirimler")),
-                _ => t!("Bildirim yok").to_string(),
-            };
-            v_flex()
-                .flex_shrink_0()
-                .pb(px(10.))
-                .mb(px(6.))
-                .border_b_1()
-                .border_color(border)
-                .gap(px(6.))
-                .child(
-                    h_flex()
-                        .items_center()
-                        .justify_between()
-                        .child(div().text_size(px(14.)).font_weight(FontWeight::SEMIBOLD).child(t!("Bildirimler")))
-                        .child(
-                            div()
-                                .id("cal-open-notifs")
-                                .px(px(8.))
-                                .py(px(3.))
-                                .rounded(px(4.))
-                                .cursor_pointer()
-                                .text_xs()
-                                .text_color(secondary)
-                                .hover(|s| s.bg(look.pal.hover_fill().hsla()))
-                                .child(t!("Tümü"))
-                                .on_click(|_, _, cx| super::panel::toggle_notifications_on(super::host::MonId::HOME, cx)),
-                        ),
-                )
-                .child(div().text_xs().text_color(secondary).child(summary))
-        });
 
         let body = v_flex()
             .size_full()
@@ -870,26 +886,13 @@ impl Render for CalView {
             .gap(px(GAP))
             .opacity(frame.opacity)
             .mt(px(frame.drop_px))
-            .children(notif_header)
             .child(
                 h_flex()
-                    .h(px(if win11 { 36.0 } else { DATE_H }))
+                    .h(px(DATE_H))
                     .flex_shrink_0()
                     .items_center()
                     .justify_between()
-                    .child(div().text_size(px(if win11 { 14.0 } else { 15.0 })).font_weight(FontWeight::SEMIBOLD).child(labels.long_date().to_owned()))
-                    .when(win11, |h| {
-                        h.child(
-                            div()
-                                .size(px(24.0))
-                                .rounded(px(4.0))
-                                .bg(if look.dark { hsla(0.0, 0.0, 1.0, 0.06) } else { hsla(0.0, 0.0, 0.0, 0.04) })
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .child(Icon::new(L::ChevronDown).size(px(12.0)).text_color(look.pal.text_secondary().hsla())),
-                        )
-                    }),
+                    .child(div().text_size(px(15.0)).font_weight(FontWeight::SEMIBOLD).child(labels.long_date().to_owned())),
             )
             .child(self.render_nav(&look, labels, cx))
             .child(self.render_grid(&look, labels, cx))

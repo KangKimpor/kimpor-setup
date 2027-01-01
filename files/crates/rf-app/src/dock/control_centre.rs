@@ -565,7 +565,23 @@ impl CcView {
 
     /// Give the host one destination, even when a snapshot arrives halfway through the motion.
     pub fn height(&self, cx: &App) -> f32 {
-        self.unfold.host_height(&self.shown_now(cx), super::grow_host::active_for(PanelId::CONTROL_CENTRE, cx), self.now_ms())
+        let shown = self.shown_now(cx);
+        let base_h = self.unfold.host_height(&shown, super::grow_host::active_for(PanelId::CONTROL_CENTRE, cx), self.now_ms());
+        if super::skin::win11() {
+            // B-FIX D: Windows 11 Quick Settings renders 3-col 96×48 tiles (+ label below = 70 dip/row) including
+            // all `quick_now` switches, direct sliders without card padding, a flush 48 dip bottom band, and a
+            // separate Media card floating 12 dip above the main panel.
+            let tile_count = shown.tiles + self.quick_now(cx).len();
+            let tile_rows = tile_count.div_ceil(3);
+            let win11_tiles_h = if tile_rows == 0 { 0.0 } else { tile_rows as f32 * 70.0 + (tile_rows - 1) as f32 * 12.0 };
+            let tiles_h = win11_tiles_h.min(240.0);
+            let sliders_h = if shown.brightness > 0 { 36.0 + 12.0 } else { 0.0 } + if shown.sound { 36.0 + 12.0 } else { 0.0 };
+            let in_use_h = if shown.in_use { cc_model::IN_USE_H + 12.0 } else { 0.0 };
+            let media_h = if shown.media { cc_model::MEDIA_H + super::skin::FLYOUT_GAP } else { 0.0 };
+            let qs_h = (20.0 + in_use_h + tiles_h + 16.0 + sliders_h + 12.0 + 48.0).max(base_h * 0.85);
+            return qs_h + media_h;
+        }
+        base_h
     }
 
     /// Tells the panel when what is shown wants another height.
@@ -1528,7 +1544,7 @@ impl CcView {
                         .w_full()
                         .text_xs()
                         .text_center()
-                        .truncate()
+                        .line_height(px(14.))
                         .text_color(label_fg)
                         .child(text.title),
                 )
@@ -1623,12 +1639,57 @@ impl CcView {
                 }
             });
         }
-        // 3 per row in Windows 11 Quick Settings; 2 per row otherwise.
-        let per_row = if super::skin::win11() { 3 } else { 2 };
+        // 3 per row in Windows 11 Quick Settings (96×48 tiles with label below, including extra quick switches); 2 per row otherwise.
+        let win11 = super::skin::win11();
+        if win11 {
+            let dark = look.pal.mix < 0.5;
+            let active_bg = look.accent;
+            let idle_bg = if dark { gpui::hsla(0., 0., 1., 0.06) } else { gpui::hsla(0., 0., 0., 0.04) };
+            let hover_bg = if dark { gpui::hsla(0., 0., 1., 0.10) } else { gpui::hsla(0., 0., 0., 0.07) };
+            let border = super::skin::plate_border(dark).hsla();
+            let ring = look.pal.ring();
+            let label_fg = look.pal.text().hsla();
+            let state = self.quick_state();
+            for q in self.quick_now(cx) {
+                let on = q.lit(&state);
+                let fg = if on { look.on_accent } else { label_fg };
+                let focus = self.stop("cc-quick", q as usize, cx);
+                let tile_bg = if on { active_bg } else { idle_bg };
+                let btn = div()
+                    .id(("cc-quick", q as usize))
+                    .w_full()
+                    .h(px(48.))
+                    .rounded(px(6.))
+                    .bg(tile_bg)
+                    .border_1()
+                    .border_color(border)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .track_focus(&focus)
+                    .focus_visible(move |s| s.border_2().border_color(ring))
+                    .when(!on, |d| d.hover(move |s| s.bg(hover_bg)))
+                    .child(Icon::new(q.icon(&state)).size(icon::SM).text_color(fg))
+                    .on_click(cx.listener(move |this, _, _, cx| this.press_quick(q, cx)));
+                items.push(
+                    v_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .gap(px(5.))
+                        .items_center()
+                        .child(btn)
+                        .child(div().w_full().text_xs().text_center().line_height(px(14.)).text_color(label_fg).child(q.name(words)))
+                        .into_any_element(),
+                );
+            }
+        }
+        let per_row = if win11 { 3 } else { 2 };
+        let gap = if win11 { 16.0 } else { cc_model::GAP };
         let mut rows = Vec::new();
         let mut it = items.into_iter();
         while let Some(first) = it.next() {
-            let mut row = h_flex().flex_shrink_0().gap(px(cc_model::GAP)).child(first);
+            let mut row = h_flex().flex_shrink_0().gap(px(gap)).child(first);
             let mut filled = 1usize;
             for _ in 1..per_row {
                 if let Some(next) = it.next() {
@@ -1642,6 +1703,19 @@ impl CcView {
                 }
             }
             rows.push(row.into_any_element());
+        }
+        if win11 {
+            // Keep Quick Settings bounded by scrolling when extra quick switches add more rows (as Windows 11 24H2 does).
+            return vec![
+                v_flex()
+                    .id("cc-win11-tiles")
+                    .max_h(px(240.))
+                    .overflow_y_scroll()
+                    .gap(px(12.))
+                    .flex_shrink_0()
+                    .children(rows)
+                    .into_any_element(),
+            ];
         }
         rows
     }
@@ -2544,17 +2618,14 @@ impl CcView {
             });
             return h_flex()
                 .h(px(48.))
-                .w(relative(1.0))
-                .mx(px(-cc_model::PAD))
-                .mb(px(-cc_model::PAD))
-                .px(px(16.))
+                .w_full()
+                .px(px(20.))
                 .flex_shrink_0()
                 .items_center()
                 .justify_between()
                 .bg(band_bg)
                 .border_t_1()
                 .border_color(sep)
-                .rounded_b(px(super::skin::FLYOUT_RADIUS))
                 .child(div().children(bat_el))
                 .child(
                     self.round_button("cc-gear", L::Settings, 32.0, false, look, (Some(&focus), Some(t!("Ayarlar"))))
@@ -2668,31 +2739,42 @@ impl Render for CcView {
 
         if win11 {
             // B-FIX D: separate Media card floats 12 dip ABOVE the Quick Settings panel (two distinct cards).
+            // Exact 96×48 dip tile grid: 360 - 2*20 padding - 2*16 gap = 288 = 3*96.
             let media_card = self.render_media(&look, words, cx);
-            let mut qs_body = v_flex()
+            let mut inner = v_flex().w_full().px(px(20.)).pt(px(20.)).pb(px(16.)).gap(px(14.));
+            let mut footer = None;
+            let layout = cc_model::layout(&self.shown_now(cx));
+            for s in layout.before {
+                if !matches!(s, Section::Media) {
+                    if matches!(s, Section::Bottom) {
+                        footer = Some(self.render_bottom(panel_width, &look, words, cx));
+                    } else {
+                        inner = inner.children(self.section(s, panel_width, &look, words, cx));
+                    }
+                }
+            }
+            if let Some(area) = &layout.area {
+                inner = inner.child(self.render_area(area, now, panel_width, &look, words, cx));
+            }
+            for s in layout.after {
+                if !matches!(s, Section::Media) {
+                    if matches!(s, Section::Bottom) {
+                        footer = Some(self.render_bottom(panel_width, &look, words, cx));
+                    } else {
+                        inner = inner.children(self.section(s, panel_width, &look, words, cx));
+                    }
+                }
+            }
+            let qs_body = v_flex()
                 .w_full()
-                .p(px(cc_model::PAD))
-                .gap(px(cc_model::GAP))
                 .bg(fill)
                 .font_family(super::skin::FONT_FAMILY)
                 .rounded(px(super::skin::FLYOUT_RADIUS))
                 .border_1()
                 .border_color(super::skin::flyout_border(dark).hsla())
-                .overflow_hidden();
-            let layout = cc_model::layout(&self.shown_now(cx));
-            for s in layout.before {
-                if !matches!(s, Section::Media) {
-                    qs_body = qs_body.children(self.section(s, panel_width, &look, words, cx));
-                }
-            }
-            if let Some(area) = &layout.area {
-                qs_body = qs_body.child(self.render_area(area, now, panel_width, &look, words, cx));
-            }
-            for s in layout.after {
-                if !matches!(s, Section::Media) {
-                    qs_body = qs_body.children(self.section(s, panel_width, &look, words, cx));
-                }
-            }
+                .overflow_hidden()
+                .child(inner)
+                .children(footer);
             let media_wrapped = media_card.map(|m| {
                 div()
                     .w_full()
