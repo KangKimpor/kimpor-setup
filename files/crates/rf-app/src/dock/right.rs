@@ -281,7 +281,10 @@ impl RightIsland {
         }
         let (removable, languages, mode) = (!super::eject_view::drives(cx).is_empty(), self.lang.languages(), !self.lang.ime.is_empty() || self.ime_off());
         let list = match cx.try_global::<crate::settings::Settings>() {
-            Some(s) => status_order::drawn(&s.dock_status_order, &s.dock_status_hidden, removable, languages, mode, super::sysstate::has_battery(cx)),
+            Some(s) => {
+                let eff = super::skin::effective_settings(s);
+                status_order::drawn(&eff.dock_status_order, &eff.dock_status_hidden, removable, languages, mode, super::sysstate::has_battery(cx))
+            }
             None => status_order::drawn(&[], &[], removable, languages, mode, super::sysstate::has_battery(cx)),
         };
         // the tray strip leaves Windows' own icon out while its button is drawn here, and takes it back when the user hides the
@@ -1168,19 +1171,25 @@ impl OwnTip {
 
 /// The bell, wearing its badge while there are notifications: the count on an accent pill at the glyph's top-right corner, in the
 /// colour that goes on the accent, as macOS' dock badge (issue 1953, where it was an 8-unit dot and easy to miss).
-fn bell_button(pal: Palette, badge: Option<usize>, k: f32, on_click: impl Fn(&mut App) + 'static) -> impl IntoElement {
+fn bell_button(pal: Palette, badge: Option<usize>, k: f32, win11: bool, on_click: impl Fn(&mut App) + 'static) -> impl IntoElement {
     let (hover, pressed) = (pal.hover_fill().hsla(), pal.press_plate().hsla());
     // the accent the app wears (Settings > Appearance moves it, and the Windows accent is the default) with the colour that goes on
     // it, as the dock's panels take their pair: `Look`'s two colours.
     let look = super::panel_parts::Look::of(pal);
+    let (bw, bh, br) = if win11 {
+        (super::skin::BELL_BTN_W, super::skin::PLATE_SIZE, super::skin::PLATE_RADIUS)
+    } else {
+        (plan::BUTTON, plan::BUTTON, 8.0)
+    };
     div()
         .id("dock-bell")
         .relative()
-        .size(px(plan::BUTTON * k))
+        .w(px(bw * k))
+        .h(px(bh * k))
         .flex()
         .items_center()
         .justify_center()
-        .rounded(px(8. * k))
+        .rounded(px(br * k))
         .cursor_pointer()
         .hover(move |s| s.bg(hover))
         .active(move |s| s.bg(pressed))
@@ -1739,7 +1748,7 @@ impl Render for RightIsland {
                             .when(vertical, |d| d.mt(px(plan::RIGHT_GAP * k)))
                             .on_hover(cx.listener(|me, on: &bool, _, cx| me.own_hover(OwnTip::Bell, *on, cx)))
                             .on_mouse_down(MouseButton::Left, |_, _, cx| super::tray_tip::press(cx))
-                            .child(bell_button(pal, badge, k, move |cx| open_notifications(mon, cx))),
+                            .child(bell_button(pal, badge, k, win11, move |cx| open_notifications(mon, cx))),
                     )
                 })
                 .when(show_sd, |d| {

@@ -226,28 +226,38 @@ fn mirrored(glass: Rect, r: Rect, rtl: bool) -> Rect {
 }
 
 fn cell_rect_ltr(glass: Rect, scale: f32, j: usize) -> Rect {
-    // (each cell rounded on its own and added up, as the strip always was)
+    // Round absolute endpoints rather than multiplying an already-rounded cell width so fractional scaling never drifts.
     let r = rows();
-    let (w, h) = (px(cell_w(), scale), px(cell_height_for(r), scale));
-    let lead = if super::layout::win11() && WIN11_CHEVRON.load(std::sync::atomic::Ordering::Relaxed) {
-        px(WIN11_CHEVRON_W, scale)
+    let lead_u = if super::layout::win11() && WIN11_CHEVRON.load(std::sync::atomic::Ordering::Relaxed) {
+        WIN11_CHEVRON_W
     } else {
-        0
+        0.0
     };
-    let block_top = glass.top + (glass.height() - r as i32 * h) / 2;
-    Rect::from_xywh(glass.left + px(side_pad(), scale) + lead + (j / r) as i32 * w, block_top + (j % r) as i32 * h, w, h)
+    let cw = cell_w();
+    let ch = cell_height_for(r);
+    let col = (j / r) as f32;
+    let row = (j % r) as f32;
+    let x0 = px(side_pad() + lead_u + col * cw, scale);
+    let x1 = px(side_pad() + lead_u + (col + 1.0) * cw, scale);
+    let total_h = px(r as f32 * ch, scale);
+    let block_top = glass.top + (glass.height() - total_h) / 2;
+    let y0 = block_top + px(row * ch, scale);
+    let y1 = block_top + px((row + 1.0) * ch, scale);
+    Rect::from_xywh(glass.left + x0, y0, x1 - x0, y1 - y0)
 }
 
 /// The chevron's cell when `visible` cells stand before it: one ordinary cell high, centred in the island.
 /// In Windows 11 the chevron stands on the left before the visible tray cells.
 pub fn chevron_rect(glass: Rect, scale: f32, visible: usize) -> Rect {
     let h = px(CELL, scale);
-    let left = if super::layout::win11() {
-        glass.left + px(side_pad(), scale)
+    let (x0, x1) = if super::layout::win11() {
+        let s = side_pad();
+        (px(s, scale), px(s + chevron_w(), scale))
     } else {
-        glass.left + px(SIDE_PAD, scale) + cols_for(visible, rows()) as i32 * px(cell_w(), scale)
+        let start = SIDE_PAD + cols_for(visible, rows()) as f32 * cell_w();
+        (px(start, scale), px(start + chevron_w(), scale))
     };
-    let r = Rect::from_xywh(left, glass.top + (glass.height() - h) / 2, px(chevron_w(), scale), h);
+    let r = Rect::from_xywh(glass.left + x0, glass.top + (glass.height() - h) / 2, x1 - x0, h);
     mirrored(glass, r, super::layout::win11() && super::layout::rtl())
 }
 
@@ -1517,6 +1527,24 @@ mod tests {
     }
 
     // ---- pictures
+
+    #[test]
+    fn cell_rects_share_exact_boundaries_without_drift_at_fractional_scale() {
+        let glass = Rect::from_xywh(100, 1020, 400, 60);
+        for scale in [1.25_f32, 1.5, 1.75] {
+            let mut prev_right = None;
+            for j in 0..6 {
+                let r = cell_rect_ltr(glass, scale, j);
+                if let Some(pr) = prev_right {
+                    assert_eq!(r.left, pr, "gap or overlap between cell {} and {j} at scale {scale}", j - 1);
+                }
+                prev_right = Some(r.right);
+            }
+            let total = prev_right.unwrap() - cell_rect_ltr(glass, scale, 0).left;
+            let expected = (6.0 * cell_w() * scale).round() as i32;
+            assert!((total - expected).abs() <= 1, "total={total} expected={expected} at scale {scale}");
+        }
+    }
 
     #[test]
     fn red_and_blue_change_places_and_alpha_stays() {

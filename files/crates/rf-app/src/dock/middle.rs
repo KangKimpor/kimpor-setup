@@ -203,6 +203,8 @@ pub struct MiddleIsland {
     /// "empty glass" or "an icon" by, and where an edge click is routed.
     last_glass: [f32; 4],
     last_icons: Vec<super::empty::IconBox>,
+    /// Non-app occupied controls in the Windows 11 middle bar (Task View, overflow) so double/right clicks treat them as occupied.
+    win11_controls: Vec<[f32; 4]>,
     /// Inward coordinate of the window edge the dock stands at (the item hit regions end here).
     last_edge: f32,
     edge_pressed_ix: Option<usize>,
@@ -320,6 +322,7 @@ impl MiddleIsland {
             min_told: None,
             last_glass: [0.0; 4],
             last_icons: Vec::new(),
+            win11_controls: Vec::new(),
             last_edge: 0.0,
             edge_pressed_ix: None,
             feedback: feedback::Feedback::default(),
@@ -760,7 +763,7 @@ impl MiddleIsland {
         self.edge_pressed_ix = edge_ix;
         if let Some(ix) = edge_ix {
             self.item_pressed(ix, raw_at, cx);
-        } else if shows_desktop(clicks, self.last_glass, &self.last_icons, point) {
+        } else if !point_in_any(&self.win11_controls, point) && shows_desktop(clicks, self.last_glass, &self.last_icons, point) {
             // While HyperIsland has something (shown, or closed by the user), the double click on the island's empty glass is
             // HyperIsland's: it goes round what is there, closed included (user, 2026-12-13). With nothing there it shows the desktop,
             // as it always did (issue 1835).
@@ -1161,7 +1164,7 @@ impl MiddleIsland {
         // the icon's: its menu
         if let Some(ix) = super::empty::mark_owner(&self.last_icons, point) {
             self.right_click(ix, cx);
-        } else if super::empty::middle_is_empty(self.last_glass, &self.last_icons, point) {
+        } else if !point_in_any(&self.win11_controls, point) && super::empty::middle_is_empty(self.last_glass, &self.last_icons, point) {
             open_glass(self, cx);
         }
     }
@@ -1522,7 +1525,7 @@ impl MiddleIsland {
     fn middle_click(&mut self, ix: usize, cx: &mut Context<Self>) {
         let Some(DockItem::App(app)) = self.items.get(ix) else { return };
         let close = cx.global::<Settings>().dock_middle_click_close;
-        match model::icon_middle_click(!app.windows.is_empty(), close) {
+        match middle_click_action(super::skin::win11(), !app.windows.is_empty(), close) {
             model::IconMiddleClick::CloseLast => super::actions::close_last_window(app),
             model::IconMiddleClick::NewInstance => super::actions::middle_click_app(app),
         }
@@ -1760,6 +1763,13 @@ impl MiddleIsland {
 
         let mut spans = vec![(0.0, 0.0); self.items.len()];
         self.last_icons.clear();
+        self.win11_controls.clear();
+        if show_tv {
+            self.win11_controls.push([lay.task_view_x, 0.0, skin::CELL_SIZE, vh]);
+        }
+        if let Some(ox) = lay.overflow_x {
+            self.win11_controls.push([ox, 0.0, skin::CELL_SIZE, vh]);
+        }
         for pos in 0..lay.visible_apps {
             let ix = icon_indices[pos];
             let x = lay.app_xs[pos];
@@ -2045,6 +2055,9 @@ impl MiddleIsland {
                     .id("dock-row")
                     .relative()
                     .size_full()
+                    .on_mouse_move(cx.listener(|me, ev: &MouseMoveEvent, _, cx| {
+                        let _ = me.drag_pointer(ev, cx);
+                    }))
                     .on_mouse_down(MouseButton::Right, cx.listener(|me, _, _, cx| me.right_down(cx)))
                     .on_mouse_up(MouseButton::Right, cx.listener(|me, ev: &MouseUpEvent, _, cx| me.row_right_click(ev.position, ev.modifiers.shift, cx)))
                     .on_mouse_down(MouseButton::Left, cx.listener(|me, ev: &MouseDownEvent, _, cx| me.pressed_at(ev.position, ev.click_count, cx)))
@@ -2690,6 +2703,9 @@ impl Render for MiddleIsland {
                         let (p, margin) = if vertical { (ev.position.y, 1) } else { (ev.position.x, 0) };
                         me.pointer_moved((f32::from(p) - host::insets_on(mon, Kind::Middle, cx).margins[margin]) / k, strength, ev.pressed_button.is_some(), cx)
                     }))
+                    .on_mouse_move(cx.listener(|me, ev: &MouseMoveEvent, _, cx| {
+                        let _ = me.drag_pointer(ev, cx);
+                    }))
                     .on_mouse_down(MouseButton::Right, cx.listener(|me, _, _, cx| me.right_down(cx)))
                     .on_mouse_up(MouseButton::Right, cx.listener(|me, ev: &MouseUpEvent, _, cx| me.row_right_click(ev.position, ev.modifiers.shift, cx)))
                     .on_mouse_down(MouseButton::Left, cx.listener(|me, ev: &MouseDownEvent, _, cx| me.pressed_at(ev.position, ev.click_count, cx)))
@@ -2842,6 +2858,18 @@ fn split_idle_pins(items: &mut Vec<DockItem>, home: bool, pins_left: bool, pins_
 /// the strip's lower edge counts: the name above it is the icon's. A right click on the strip stays the icon's (`row_right_click`).
 /// Kept apart from the press itself so a test can say what the gesture is without a window: one click never shows the desktop, and
 /// a double click on an icon belongs to the icon.
+fn middle_click_action(win11: bool, running: bool, close_pref: bool) -> model::IconMiddleClick {
+    if win11 {
+        model::IconMiddleClick::NewInstance
+    } else {
+        model::icon_middle_click(running, close_pref)
+    }
+}
+
+fn point_in_any(boxes: &[[f32; 4]], point: (f32, f32)) -> bool {
+    boxes.iter().any(|&b| rf_win::dock::empty_spot::contains(b, point))
+}
+
 fn shows_desktop(clicks: usize, glass: rf_win::dock::empty_spot::Box4, icons: &[super::empty::IconBox], point: (f32, f32)) -> bool {
     if clicks != 2 {
         return false;
@@ -2863,6 +2891,16 @@ mod tests {
     use super::format_task_title;
     use super::nth_app;
     use super::split_idle_pins;
+
+    #[test]
+    fn win11_middle_click_always_opens_new_instance_and_controls_block_empty_hits() {
+        assert_eq!(super::middle_click_action(true, true, true), super::model::IconMiddleClick::NewInstance);
+        assert_eq!(super::middle_click_action(false, true, true), super::model::IconMiddleClick::CloseLast);
+        let controls = [[44.0, 0.0, 44.0, 48.0], [220.0, 0.0, 44.0, 48.0]];
+        assert!(super::point_in_any(&controls, (50.0, 24.0)));
+        assert!(super::point_in_any(&controls, (240.0, 10.0)));
+        assert!(!super::point_in_any(&controls, (10.0, 24.0)));
+    }
     use super::split_own_left;
     use super::take_idle_pins;
 

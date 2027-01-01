@@ -500,6 +500,8 @@ pub(crate) fn apply_fixed(s: &mut Settings) {
     s.dock_recent_apps = false;
     s.dock_tray_compact = false;
     s.dock_tray_two_rows = false;
+    s.dock_status_order = Vec::new();
+    s.dock_status_hidden = Vec::new();
     s.dock_clock_seconds = false;
     s.dock_clock_hide_date = false;
     s.dock_battery_block = false;

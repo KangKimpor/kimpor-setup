@@ -663,6 +663,8 @@ pub fn strip_element(pal: Palette, cx: &App) -> Option<AnyElement> {
     if st.snap.is_none() || (st.lay.visible.is_empty() && !st.lay.chevron) {
         return None;
     }
+    // Update the chevron flag BEFORE reporting screen rects so reported anchors never lag by one full cell.
+    ts::set_win11_chevron(st.lay.chevron);
     report_rects(cx);
     // every length below is a dock unit (the default size's logical px) times the side islands' size factor
     let k = host::side_size_on(host::MonId::HOME, cx);
@@ -680,7 +682,6 @@ pub fn strip_element(pal: Palette, cx: &App) -> Option<AnyElement> {
     let target = st.drag.as_ref().map(|d| d.target);
     let vertical = host::vertical(cx);
     let shadow = super::icon_shadow::opacity(pal, cx);
-    ts::set_win11_chevron(st.lay.chevron);
     let mut row = div().id("tray-strip").relative().flex_shrink_0().when(!vertical, |d| d.w(px(st.lay.block_width() * k)).h(px(ts::strip_h() * k))).when(vertical, |d| d.h(px(st.lay.block_width() * k)).w(px(ts::strip_h() * k)));
     for (j, &i) in st.lay.visible.iter().enumerate() {
         let key = st.icons()[i].key;

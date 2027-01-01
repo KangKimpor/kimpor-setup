@@ -2878,10 +2878,10 @@ fn apply_reloaded(fresh: Option<Settings>, stamp: Option<SystemTime>, cx: &mut A
         return;
     }
     let mut fresh = fresh;
-    // (the compact tray: the strip is laid out again when the switch changed)
-    super::tray_strip::apply_compact(fresh.dock_tray_compact, fresh.dock_tray_two_rows, cx);
-    // (the same for "show all tray icons": the strip has no cap then, and the island grows to the left as far as its icons need)
-    super::tray_strip::apply_all_icons(fresh.dock_tray_all_icons, cx);
+    // (the compact tray and "show all tray icons" follow effective settings so Windows 11 ignores floating-look tray prefs)
+    let eff = super::skin::effective_settings(&fresh);
+    super::tray_strip::apply_compact(eff.dock_tray_compact, eff.dock_tray_two_rows, cx);
+    super::tray_strip::apply_all_icons(eff.dock_tray_all_icons, cx);
     // A size slider that is being dragged (or just was) is ahead of the file: the file may hold an earlier step of the same drag.
     let size_verdict = host_mut(cx).map(|h| h.live.file(Instant::now(), fresh.dock_size.permille()));
     if let Some(SizeFile::Keep { recheck }) = size_verdict
@@ -3539,6 +3539,11 @@ fn start_win11_bar(cx: &mut App) {
     super::band_backdrop::start(cx);
     super::lang_hint::start(cx);
     if let Some(right) = tray_right {
+        let eff = cx.try_global::<Settings>().map(super::skin::effective_settings);
+        if let Some(eff) = &eff {
+            super::tray_strip::apply_compact(eff.dock_tray_compact, eff.dock_tray_two_rows, cx);
+            super::tray_strip::apply_all_icons(eff.dock_tray_all_icons, cx);
+        }
         super::tray_strip::start(right, cx);
     }
     sync_docks(cx);
@@ -4280,6 +4285,11 @@ fn on_look_changed(to_win11: bool, cx: &mut App) {
         ensure_win11_os_watcher(cx);
     }
     if plan.sync_docks_and_layout {
+        let eff = cx.try_global::<Settings>().map(super::skin::effective_settings);
+        if let Some(eff) = &eff {
+            super::tray_strip::apply_compact(eff.dock_tray_compact, eff.dock_tray_two_rows, cx);
+            super::tray_strip::apply_all_icons(eff.dock_tray_all_icons, cx);
+        }
         sync_tone_watch(cx);
         super::bin_feed::on_settings(cx);
         super::thin::on_settings(cx);
