@@ -32,7 +32,7 @@ pub struct HostLaunch {
     /// Name of the event the host signals when its desktop is usable. The guard creates it and hands the name over
     /// in the environment variable `RUSTYFILES_SHELL_READY_EVENT`.
     pub ready_event: String,
-    /// Settings/state folder passed to the host via `KIMPORS_FILES_CONFIG_DIR` so both share one `vdesk.json`.
+    /// Settings/state folder passed to the host via `--state-dir` (M10: never `KIMPORS_FILES_CONFIG_DIR`).
     pub state_dir: Option<PathBuf>,
 }
 

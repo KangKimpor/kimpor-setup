@@ -419,7 +419,7 @@ mod tests {
         let mut ops = FakeOps::new();
         ops.marks.insert(20, (2, 1)); // dialog
         ops.marks.insert(10, (2, 0)); // owner
-        ops.vis.insert(10); // already visible (in-flight SW_HIDE possible!)
+        ops.vis.insert(10); // already visible (in-flight hide possible!)
         ops.min.insert(20);
 
         let (queued, failed) = queue_shows_with(&mut ops);
