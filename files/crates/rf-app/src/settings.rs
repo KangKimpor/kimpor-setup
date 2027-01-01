@@ -277,9 +277,10 @@ pub(crate) fn refresh_interface_font(cx: &mut App) -> SharedString {
         crate::ui_font::prepare(&f, cx);
         f.into()
     } else if explorer_font {
-        // Windows 11 24H2 File Explorer uses Segoe UI Variable Text (Segoe UI on Windows 10).
+        // Windows 11 24H2 File Explorer uses Segoe UI Variable Small optical sizing at 12 DIP
+        // (measured against native File Explorer: "Downloads" 76.7 vs 78 px, "Documents" 78.3 vs 78/79 px).
         #[cfg(windows)]
-        let face = if rf_win::osver::build() >= 22000 { "Segoe UI Variable Text" } else { "Segoe UI" };
+        let face = if rf_win::osver::build() >= 22000 { "Segoe UI Variable Small" } else { "Segoe UI" };
         #[cfg(not(windows))]
         let face = "Segoe UI";
         face.into()

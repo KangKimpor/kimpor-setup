@@ -4268,6 +4268,7 @@ impl FolderView {
             let plain = (s.len() >= 2 && s.as_bytes()[1] == b':') || (s.starts_with(r"\\") && !s.starts_with(r"\\?\"));
             plain && !self.is_search() && !crate::nav_touch::may_hold_archive(d)
         }).filter(|_| cx.global::<crate::settings::Settings>().show_overlays);
+        self.warm_type_names(cx);
         if self.overlay_dir.is_none() {
             self.overlays = None;
         }
@@ -4276,6 +4277,31 @@ impl FolderView {
     }
 
     /// Asks for the overlays of the names drawn and not asked yet, a batch at a time, until none are left.
+    /// Resolves Windows shell display names for file extensions in this listing off the UI thread.
+    fn warm_type_names(&self, cx: &mut Context<Self>) {
+        #[cfg(windows)]
+        {
+            let exts: Vec<String> = self
+                .entries
+                .iter()
+                .filter(|e| !e.is_dir() && !e.ext.is_empty())
+                .map(|e| e.ext.as_ref().to_ascii_lowercase())
+                .collect();
+            if exts.is_empty() {
+                return;
+            }
+            cx.spawn(async move |this, cx| {
+                let changed = cx.background_spawn(async move { icons::warm_type_names(exts) }).await;
+                if changed {
+                    let _ = this.update(cx, |_, cx| cx.notify());
+                }
+            })
+            .detach();
+        }
+        #[cfg(not(windows))]
+        let _ = cx;
+    }
+
     fn ask_overlays(&mut self, cx: &mut Context<Self>) {
         if self._overlay_task.is_some() {
             return;

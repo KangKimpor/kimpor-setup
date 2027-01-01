@@ -531,10 +531,65 @@ pub fn part_label(ext: &str) -> String {
     format!("{} {}", ext.to_uppercase(), t!("arşiv parçası"))
 }
 
+#[cfg(windows)]
+fn type_name_cache() -> &'static std::sync::Mutex<std::collections::HashMap<String, Option<String>>> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, Option<String>>>> = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+/// Resolves Windows shell file-type display names for `exts` on a worker thread (never on the UI
+/// thread) and caches them by lower-case extension. Returns `true` if any new name was resolved.
+#[cfg(windows)]
+pub fn warm_type_names(exts: Vec<String>) -> bool {
+    let mut missing = Vec::new();
+    {
+        let cache = type_name_cache().lock().unwrap_or_else(|e| e.into_inner());
+        for ext in exts {
+            let key = ext.to_ascii_lowercase();
+            if !key.is_empty() && !cache.contains_key(&key) && !missing.contains(&key) {
+                missing.push(key);
+            }
+        }
+    }
+    if missing.is_empty() {
+        return false;
+    }
+    let resolved: Vec<(String, Option<String>)> = missing
+        .into_iter()
+        .map(|ext| {
+            let name = rf_win::fileinfo::type_name_for_ext(&ext);
+            (ext, name)
+        })
+        .collect();
+    let mut changed = false;
+    let mut cache = type_name_cache().lock().unwrap_or_else(|e| e.into_inner());
+    for (ext, name) in resolved {
+        if cache.insert(ext, name.clone()).is_none() && name.is_some() {
+            changed = true;
+        }
+    }
+    changed
+}
+
+#[cfg(not(windows))]
+pub fn warm_type_names(_exts: Vec<String>) -> bool {
+    false
+}
+
 /// [`type_label`] for a folder or for a file's extension (lower case, no dot).
+/// On Windows, returns the shell's registered type name (e.g. `"Adobe Acrobat Document"`) once
+/// cached by [`warm_type_names`], falling back to the built-in label until resolved.
 pub fn type_label_of(dir: bool, ext: &str) -> String {
     if dir {
         return t!("Dosya klasörü").into();
+    }
+    #[cfg(windows)]
+    if !ext.is_empty() {
+        let key = ext.to_ascii_lowercase();
+        let hit = type_name_cache().lock().unwrap_or_else(|e| e.into_inner()).get(&key).cloned();
+        if let Some(Some(name)) = hit {
+            return name;
+        }
     }
     match ext {
         "" => t!("Dosya").into(),

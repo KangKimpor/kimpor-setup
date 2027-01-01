@@ -132,6 +132,34 @@ pub fn type_name(path: &Path) -> Option<String> {
     assoc_string(path, ASSOCSTR_FRIENDLYDOCNAME, PCWSTR::null())
 }
 
+/// The shell's own display name for a file extension (e.g. `"txt"` -> `"Text Source File"`),
+/// following the program the user chose. Uses `SHGetFileInfoW` with `SHGFI_USEFILEATTRIBUTES`
+/// so no disk access happens. Call on a worker thread, never on the UI thread.
+pub fn type_name_for_ext(ext: &str) -> Option<String> {
+    use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_NORMAL;
+    use windows::Win32::UI::Shell::{SHFILEINFOW, SHGFI_TYPENAME, SHGFI_USEFILEATTRIBUTES, SHGetFileInfoW};
+    let ext = ext.trim().trim_start_matches('.');
+    if ext.is_empty() {
+        return None;
+    }
+    let dummy = wide(format!("file.{ext}"));
+    let mut info = SHFILEINFOW::default();
+    let ok = unsafe {
+        SHGetFileInfoW(
+            PCWSTR(dummy.as_ptr()),
+            FILE_ATTRIBUTE_NORMAL,
+            Some(&mut info),
+            std::mem::size_of::<SHFILEINFOW>() as u32,
+            SHGFI_TYPENAME | SHGFI_USEFILEATTRIBUTES,
+        )
+    };
+    if ok == 0 {
+        return None;
+    }
+    let s = from_wide(&info.szTypeName);
+    (!s.trim().is_empty()).then_some(s)
+}
+
 fn assoc_string(path: &Path, what: ASSOCSTR, verb: PCWSTR) -> Option<String> {
     let ext = path.extension()?.to_string_lossy().to_string();
     let ext = wide(format!(".{ext}"));
@@ -526,6 +554,8 @@ mod tests {
         }
         let full = info(&f).unwrap();
         assert_eq!((full.opens_with, full.type_name), (opens_with(&f), type_name(&f)));
+        assert!(type_name_for_ext("txt").is_some_and(|s| !s.trim().is_empty()));
+        assert_eq!(type_name_for_ext(""), None);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }
