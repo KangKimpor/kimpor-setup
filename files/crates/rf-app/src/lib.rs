@@ -352,6 +352,8 @@ pub(crate) fn install_panic_log() {
         shell::exits::on_panic(info);
         // Explorer's desktop icons, if a see-through desktop of this process hid them (issue 2782)
         rf_win::desktop::explorer_icons::show_back_now();
+        // Restore any windows our virtual desktop service hid (shell mode).
+        rf_win::vdesk::restore_on_panic();
         prev(info);
     }));
 }

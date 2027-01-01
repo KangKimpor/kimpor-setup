@@ -136,6 +136,11 @@ const CODE_COMBO_CONTROL_CENTRE: u32 = 24;
 const CODE_COMBO_NOTIFICATIONS: u32 = 25;
 /// Ctrl+Shift+Esc: the task manager (below the chord codes, which start at 0x20).
 const CODE_TASK_MANAGER: u32 = 26;
+/// Virtual desktop chords (only while no Explorer is the shell).
+const CODE_COMBO_NEW_DESKTOP: u32 = 27;
+const CODE_COMBO_CLOSE_DESKTOP: u32 = 28;
+const CODE_COMBO_PREV_DESKTOP: u32 = 29;
+const CODE_COMBO_NEXT_DESKTOP: u32 = 30;
 
 fn effect_code(e: Effect) -> u32 {
     match e {
@@ -187,6 +192,10 @@ impl Posted {
             Posted::WinCombo(Combo::TaskView) => CODE_COMBO_TASK_VIEW,
             Posted::WinCombo(Combo::ControlCentre) => CODE_COMBO_CONTROL_CENTRE,
             Posted::WinCombo(Combo::Notifications) => CODE_COMBO_NOTIFICATIONS,
+            Posted::WinCombo(Combo::NewDesktop) => CODE_COMBO_NEW_DESKTOP,
+            Posted::WinCombo(Combo::CloseDesktop) => CODE_COMBO_CLOSE_DESKTOP,
+            Posted::WinCombo(Combo::PrevDesktop) => CODE_COMBO_PREV_DESKTOP,
+            Posted::WinCombo(Combo::NextDesktop) => CODE_COMBO_NEXT_DESKTOP,
             Posted::ClipKey(k) => CODE_CLIP + k.index() as u32,
             Posted::EmojiKey { key, session } => {
                 let tag = u64::from(session) << 16;
@@ -227,6 +236,10 @@ impl Posted {
             CODE_COMBO_TASK_VIEW => Some(Posted::WinCombo(Combo::TaskView)),
             CODE_COMBO_CONTROL_CENTRE => Some(Posted::WinCombo(Combo::ControlCentre)),
             CODE_COMBO_NOTIFICATIONS => Some(Posted::WinCombo(Combo::Notifications)),
+            CODE_COMBO_NEW_DESKTOP => Some(Posted::WinCombo(Combo::NewDesktop)),
+            CODE_COMBO_CLOSE_DESKTOP => Some(Posted::WinCombo(Combo::CloseDesktop)),
+            CODE_COMBO_PREV_DESKTOP => Some(Posted::WinCombo(Combo::PrevDesktop)),
+            CODE_COMBO_NEXT_DESKTOP => Some(Posted::WinCombo(Combo::NextDesktop)),
             CODE_TASK_MANAGER => Some(Posted::TaskManager),
             c @ CODE_COMBO_APP..=14 => Some(Posted::WinCombo(Combo::App((c - CODE_COMBO_APP) as u8))),
             c @ CODE_EMOJI_KEY..=0x5B => emoji(EmojiKey::Nav(ClipKey::ALL[(c - CODE_EMOJI_KEY) as usize])),

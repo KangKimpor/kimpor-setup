@@ -29,6 +29,7 @@ pub mod lost_guard;
 pub mod managed_dock;
 pub mod probe;
 pub mod startup;
+pub mod task_view;
 pub mod theme;
 pub mod timing;
 pub mod switcher;

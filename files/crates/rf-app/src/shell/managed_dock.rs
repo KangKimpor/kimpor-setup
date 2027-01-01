@@ -95,7 +95,7 @@ pub struct AllWindowsProvider;
 impl WindowProvider for AllWindowsProvider {
     fn windows(&self) -> Vec<WindowEntry> {
         let active_hwnd = rf_win::window::foreground();
-        rf_win::tasklist::tasks_on(true)
+        rf_win::tasklist::tasks_on(false)
             .into_iter()
             .map(|t| WindowEntry {
                 hwnd: t.hwnd as i64,

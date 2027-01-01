@@ -1,6 +1,7 @@
 //! Why no test and no example of this crate can hide, show or message a window of Explorer's: the sources are scanned.
 //!
 //! * Only `src/win/tbwin.rs` calls `SetWindowPos` (and only with the hide / show flags, queued, after checking class and owner).
+//! * Only `src/vdesk_journal.rs` calls `ShowWindowAsync`, and only to SHOW a window our own virtual desktops had hidden (marked by us).
 //! * Nothing in `tests/` or `examples/` names the functions that act on a foreign window, or the Win32 calls that could.
 //! * The guard never writes an app-bar state (`ABM_SETSTATE`), a registry value of the taskbar, or sends a window message.
 
@@ -46,7 +47,8 @@ fn only_tbwin_changes_a_window_and_only_once_in_one_place() {
             // test modules of the files below only contain fakes)
             if code.contains(bad) && name != "src/win/tbwin.rs" {
                 // the guard's other real files (hotkey) post to their own thread; those are listed, nothing else may
-                let allowed = matches!(name.as_str(), "src/win/hotkey.rs" | "src/win/ui.rs" | "src/win/procs.rs") && !bad.contains("SetWindowPos");
+                let allowed = matches!(name.as_str(), "src/win/hotkey.rs" | "src/win/ui.rs" | "src/win/procs.rs") && !bad.contains("SetWindowPos")
+                    || name == "src/vdesk_journal.rs" && *bad == "ShowWindow";
                 assert!(allowed, "{name} mentions {bad}");
             }
         }
@@ -57,6 +59,20 @@ fn only_tbwin_changes_a_window_and_only_once_in_one_place() {
     for bad in ["ShowWindow", "SendMessage", "PostMessage", "ABM_", "SHAppBarMessage", "SystemParametersInfo", "Reg", "SetWindowLong", "MoveWindow"] {
         assert!(!tb.contains(bad), "tbwin.rs mentions {bad}");
     }
+}
+
+/// The one other place that changes a window: it brings back what our own virtual desktops had hidden. It never hides, never waits for
+/// the window's program, never activates, and only acts after the window was recognised by the mark the host had set on it.
+#[test]
+fn the_virtual_desktops_list_only_ever_shows_windows() {
+    let code = code_of(&root().join("src/vdesk_journal.rs"));
+    assert_eq!(code.matches("ShowWindowAsync(").count(), 1, "one call, in one place");
+    assert!(!code.replace("ShowWindowAsync", "").contains("ShowWindow"), "only the queued call: a hung program must not hold the guard up");
+    assert!(code.contains("if min { SW_SHOWMINNOACTIVE } else { SW_SHOWNA }"));
+    for bad in ["SW_HIDE", "SW_FORCEMINIMIZE", "SetForegroundWindow", "SendMessage", "PostMessage", "DestroyWindow"] {
+        assert!(!code.contains(bad), "vdesk_journal.rs mentions {bad}");
+    }
+    assert!(code.contains("Kimpors.VdeskMarker"));
 }
 
 #[test]
