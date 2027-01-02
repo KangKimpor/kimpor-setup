@@ -23,6 +23,19 @@ use windows::Win32::System::Com::*;
 pub use audio::Output;
 pub use media::{Media, MediaKey};
 
+/// Identifies an optimistic toggle so stale poll replies never flicker over it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Ack {
+    Wifi,
+    Bluetooth,
+    Dark,
+    Night,
+    Focus,
+    Mute,
+    Media,
+    Output,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Cmd {
     /// Read everything (panel opened).
@@ -43,6 +56,8 @@ pub enum Cmd {
     Dark,
     Media(MediaKey),
     Output(String),
+    /// FIFO fence posted immediately after an optimistic toggle finishes on the worker.
+    Ack(Ack),
 }
 
 pub enum Reply {
@@ -65,6 +80,8 @@ pub enum Reply {
     Trash(bool),
     /// First-run pins resolved off the message-loop thread with COM.
     DefaultPins(Vec<String>),
+    /// Confirms the preceding optimistic command for this field has completed.
+    Ack(Ack),
 }
 
 #[derive(Clone)]
@@ -133,20 +150,42 @@ fn next(inbox: &Inbox) -> Option<Cmd> {
     cmd
 }
 
-/// While a slider is dragged only the newest value matters.
+/// While a slider is dragged only the newest value matters (even across `Poll` commands).
 fn coalesce(q: &mut VecDeque<Cmd>) {
-    let mut i = 0;
-    while i + 1 < q.len() {
-        let stale = matches!(
-            (&q[i], &q[i + 1]),
-            (Cmd::Volume(_), Cmd::Volume(_)) | (Cmd::Brightness(_), Cmd::Brightness(_)) | (Cmd::Poll, Cmd::Poll)
-        );
-        if stale {
-            q.remove(i);
-        } else {
-            i += 1;
+    let mut drop_idx = vec![false; q.len()];
+    let mut seen_vol = false;
+    let mut seen_bright = false;
+    let mut seen_poll = false;
+    for i in (0..q.len()).rev() {
+        match q[i] {
+            Cmd::Volume(_) => {
+                if seen_vol {
+                    drop_idx[i] = true;
+                }
+                seen_vol = true;
+            }
+            Cmd::ToggleMute | Cmd::VolumeStep(_) => seen_vol = false,
+            Cmd::Brightness(_) => {
+                if seen_bright {
+                    drop_idx[i] = true;
+                }
+                seen_bright = true;
+            }
+            Cmd::Poll => {
+                if seen_poll {
+                    drop_idx[i] = true;
+                }
+                seen_poll = true;
+            }
+            _ => {}
         }
     }
+    let mut i = 0;
+    q.retain(|_| {
+        let keep = !drop_idx[i];
+        i += 1;
+        keep
+    });
 }
 
 #[derive(Default)]
@@ -224,6 +263,7 @@ impl State {
                 volume(out, false);
                 out.send(Reply::Outputs(audio::outputs().unwrap_or_default()));
             }
+            Cmd::Ack(a) => out.send(Reply::Ack(a)),
         }
     }
 
@@ -246,8 +286,8 @@ mod tests {
 
     #[test]
     fn coalesce_keeps_newest_of_a_run_only() {
-        let mut q = [Cmd::Volume(0.1), Cmd::Volume(0.2), Cmd::ToggleMute, Cmd::Volume(0.3), Cmd::Brightness(0.5), Cmd::Brightness(0.6)].into();
+        let mut q = [Cmd::Volume(0.1), Cmd::Poll, Cmd::Volume(0.2), Cmd::ToggleMute, Cmd::Volume(0.3), Cmd::Brightness(0.5), Cmd::Poll, Cmd::Brightness(0.6)].into();
         coalesce(&mut q);
-        assert_eq!(q, [Cmd::Volume(0.2), Cmd::ToggleMute, Cmd::Volume(0.3), Cmd::Brightness(0.6)]);
+        assert_eq!(q, [Cmd::Volume(0.2), Cmd::ToggleMute, Cmd::Volume(0.3), Cmd::Poll, Cmd::Brightness(0.6)]);
     }
 }
