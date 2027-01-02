@@ -12,7 +12,7 @@ use crate::pad::{self, Pad};
 use crate::switch::{self, Switch};
 use crate::panel::{Action, Hud, Panel, State, Tile};
 use crate::preview::{self, Preview};
-use crate::sys::{Cmd, Poster, Reply, Worker};
+use crate::sys::{Ack, Cmd, Poster, Reply, Worker};
 use crate::text::Text;
 use crate::tip::Tip;
 use crate::wnd::{self, Event, HookKey, Id};
@@ -164,8 +164,26 @@ pub struct App {
     active: Option<usize>,
     /// Work area currently reserved for the dock, px.
     space: i32,
+    /// Tracks in-flight optimistic toggles so stale worker polls never flicker them.
+    pending: Pending,
+    /// Set when a menu-bar button-down opened a menu or panel and the pointer is still held.
+    bar_drag: Option<Spot>,
+    /// True when the bar item was clicked down solely to close what was already open.
+    bar_closed_on_down: bool,
     ending_session: bool,
     pub running: bool,
+}
+
+#[derive(Default)]
+struct Pending {
+    wifi: (u32, Option<(Option<bool>, String)>),
+    bluetooth: (u32, Option<Option<bool>>),
+    dark: (u32, Option<bool>),
+    night: (u32, Option<Option<bool>>),
+    focus: (u32, Option<Option<bool>>),
+    mute: (u32, Option<(f32, bool)>),
+    media: (u32, Option<Option<crate::sys::Media>>),
+    output: (u32, Option<Vec<crate::sys::Output>>),
 }
 
 /// HEAP_OPTIMIZE_RESOURCES_INFORMATION: version 1, no flags.
@@ -235,6 +253,9 @@ impl App {
             peeking: None,
             active: None,
             space: 0,
+            pending: Pending::default(),
+            bar_drag: None,
+            bar_closed_on_down: false,
             ending_session: false,
             running: true,
             ctx: Ctx { text: Text::new(), g, cfg, worker: Worker::new(out.clone()), scale, monitor, monitor_name, quads: Quads::default(), shapes: vec![] },
@@ -1259,11 +1280,13 @@ impl App {
 
     fn toggle_panel(&mut self) {
         if self.panel.open {
-            self.panel.close();
-            self.bar.control_open = false;
-            self.bar.dirty = true;
+            self.close_panel();
             return;
         }
+        self.open_panel(Spot::Control);
+    }
+
+    fn open_panel(&mut self, spot: Spot) {
         if !self.dock.visible {
             return;
         }
@@ -1276,6 +1299,13 @@ impl App {
             self.show_bar();
             let _ = self.bar.draw(&mut self.ctx, &self.st);
         }
+        if self.panel.visible() {
+            // Reverse a closing fade-out in place without jumping or rebuilding the surface.
+            self.panel.reopen();
+            wnd::focus(self.panel.hwnd);
+            self.bar.set_active(Some(spot));
+            return;
+        }
         let anchor = self.bar.control_anchor();
         if self.panel.prepare(&self.ctx, &self.st, anchor).is_err() || !self.prime() {
             return self.panel.vanish();
@@ -1284,8 +1314,7 @@ impl App {
         let _ = self.panel.draw(&mut self.ctx, &self.st);
         wnd::show(self.panel.hwnd, true);
         wnd::focus(self.panel.hwnd);
-        self.bar.control_open = true;
-        self.bar.dirty = true;
+        self.bar.set_active(Some(spot));
         self.ctx.worker.send(Cmd::Refresh);
         self.arm(Timer::Poll, 1000);
     }
@@ -1482,7 +1511,34 @@ impl App {
 
     /// Drops down from one of the bar's buttons.
     fn bar_menu(&mut self, rows: Vec<Row>, from: Spot) {
+        self.close_panel();
         self.open_menu(rows, self.bar.left_of(from), self.bar.win.bottom as f32 + self.ctx.px(6.0), At::Right);
+        if self.menu.open {
+            self.menu.bar_menu = true;
+            self.bar.set_active(Some(from));
+        }
+    }
+
+    fn open_bar_spot(&mut self, spot: Spot) {
+        match spot {
+            Spot::Start => {
+                let rows = self.system_rows();
+                self.bar_menu(rows, Spot::Start);
+            }
+            Spot::App => {
+                let rows = self.settings_rows();
+                self.bar_menu(rows, Spot::App);
+            }
+            Spot::Volume | Spot::Control => self.open_panel(spot),
+            _ => {}
+        }
+    }
+
+    fn switch_bar_neighbor(&mut self, dir: i32) {
+        let Some(cur) = self.bar.active_spot else { return };
+        if let Some(next) = self.bar.neighbor_menu_spot(cur, dir) {
+            self.open_bar_spot(next);
+        }
     }
 
     fn open_menu(&mut self, rows: Vec<Row>, x: f32, y: f32, at: At) {
@@ -1751,7 +1807,15 @@ impl App {
                     }
                 }
             }
-            Do::SetOutput(id) => self.ctx.worker.send(Cmd::Output(id)),
+            Do::SetOutput(id) => {
+                for o in &mut self.st.outputs {
+                    o.current = o.id == id;
+                }
+                self.pending.output.0 += 1;
+                self.ctx.worker.send(Cmd::Output(id));
+                self.ctx.worker.send(Cmd::Ack(Ack::Output));
+                self.panel.sync(&self.st);
+            }
             Do::Quit => self.running = false,
             Do::Size | Do::Magnify => {}
         }
@@ -1810,25 +1874,50 @@ impl App {
                 self.ctx.worker.send(Cmd::Brightness(v));
                 self.panel.sync(&self.st);
             }
-            Action::Mute => self.ctx.worker.send(Cmd::ToggleMute),
-            Action::Media(k) => self.ctx.worker.send(Cmd::Media(k)),
-            Action::LayoutChanged => self.ctx.cfg.save(),
-            Action::Close => self.close_panel(),
-            Action::Outputs(x, y) => {
-                let rows: Vec<Row> = self.st.outputs.iter().map(|o| Row::Check(o.name.clone(), o.current, Do::SetOutput(o.id.clone()))).collect();
-                if !rows.is_empty() {
-                    let x = x + self.ctx.px(292.0);
-                    self.open_menu(rows, x, y + self.ctx.px(6.0), At::Left);
+            Action::Mute => {
+                self.st.muted = !self.st.muted;
+                self.pending.mute.0 += 1;
+                self.bar.dirty = true;
+                self.ctx.worker.send(Cmd::ToggleMute);
+                self.ctx.worker.send(Cmd::Ack(Ack::Mute));
+                self.panel.sync(&self.st);
+            }
+            Action::Media(k) => {
+                if k == crate::sys::MediaKey::PlayPause {
+                    if let Some(m) = &mut self.st.media {
+                        m.playing = !m.playing;
+                    }
+                    self.pending.media.0 += 1;
+                    self.panel.sync(&self.st);
+                    self.ctx.worker.send(Cmd::Media(k));
+                    self.ctx.worker.send(Cmd::Ack(Ack::Media));
+                } else {
+                    self.ctx.worker.send(Cmd::Media(k));
                 }
             }
+            Action::SetOutput(id) => self.run(Do::SetOutput(id)),
+            Action::OpenUri(uri) => {
+                apps::launch(uri);
+                self.close_panel();
+            }
+            Action::LayoutChanged => self.ctx.cfg.save(),
+            Action::Close => self.close_panel(),
             Action::Toggle(t) => self.toggle(t),
         }
     }
 
     fn close_panel(&mut self) {
         self.panel.close();
-        self.bar.control_open = false;
-        self.bar.dirty = true;
+        if matches!(self.bar.active_spot, Some(Spot::Control | Spot::Volume)) || self.bar.control_open {
+            self.bar.set_active(None);
+        }
+    }
+
+    fn close_menu(&mut self) {
+        self.menu.close();
+        if matches!(self.bar.active_spot, Some(Spot::Start | Spot::App)) {
+            self.bar.set_active(None);
+        }
     }
 
     fn toggle(&mut self, t: Tile) {
@@ -1841,7 +1930,9 @@ impl App {
             Tile::Wifi => match self.st.wifi {
                 Some(on) => {
                     self.st.wifi = Some(!on);
+                    self.pending.wifi.0 += 1;
                     self.ctx.worker.send(Cmd::Wifi(!on));
+                    self.ctx.worker.send(Cmd::Ack(Ack::Wifi));
                     false
                 }
                 None => settings_page(t),
@@ -1849,20 +1940,26 @@ impl App {
             Tile::Bluetooth => match self.st.bluetooth {
                 Some(on) => {
                     self.st.bluetooth = Some(!on);
+                    self.pending.bluetooth.0 += 1;
                     self.ctx.worker.send(Cmd::Bluetooth(!on));
+                    self.ctx.worker.send(Cmd::Ack(Ack::Bluetooth));
                     false
                 }
                 None => settings_page(t),
             },
             Tile::Dark => {
                 self.st.dark ^= true;
+                self.pending.dark.0 += 1;
                 self.ctx.worker.send(Cmd::Dark);
+                self.ctx.worker.send(Cmd::Ack(Ack::Dark));
                 false
             }
             Tile::Night => match &mut self.st.night {
                 Some(on) => {
                     *on ^= true;
+                    self.pending.night.0 += 1;
                     self.ctx.worker.send(Cmd::Night);
+                    self.ctx.worker.send(Cmd::Ack(Ack::Night));
                     false
                 }
                 None => settings_page(t),
@@ -1870,7 +1967,9 @@ impl App {
             Tile::Focus => match &mut self.st.focus {
                 Some(on) => {
                     *on ^= true;
+                    self.pending.focus.0 += 1;
                     self.ctx.worker.send(Cmd::Focus);
+                    self.ctx.worker.send(Cmd::Ack(Ack::Focus));
                     false
                 }
                 None => settings_page(t),
@@ -1896,18 +1995,11 @@ impl App {
     }
 
     fn click_bar(&mut self, spot: Spot) {
-        if spot != Spot::Control && self.panel.open {
+        if spot != Spot::Control && spot != Spot::Volume && self.panel.open {
             self.close_panel();
         }
         match spot {
-            Spot::Start => {
-                let rows = self.system_rows();
-                self.system_menu(rows);
-            }
-            Spot::App => {
-                let rows = self.settings_rows();
-                self.bar_menu(rows, Spot::App);
-            }
+            Spot::Start | Spot::App | Spot::Volume | Spot::Control => self.open_bar_spot(spot),
             Spot::Icon(key) => {
                 let (x, y) = cursor();
                 tray::click(key, false, x as i32, y as i32);
@@ -1921,7 +2013,6 @@ impl App {
                     hooks::tap(&[VK_LWIN, VK_B]);
                 }
             }
-            Spot::Volume | Spot::Control => self.toggle_panel(),
             Spot::Wifi => apps::launch("ms-availablenetworks:"),
             Spot::Battery => apps::launch("ms-settings:powersleep"),
             Spot::Clock => hooks::tap(&[VK_LWIN, VK_N]),
@@ -2066,12 +2157,32 @@ impl App {
             Event::Move(Id::Edge, x, _) => {
                 self.touch(ABE_TOP, if self.in_corner(x) { DWELL_CORNER } else { DWELL_TOP });
             }
-            Event::Move(Id::Bar, x, _) => {
+            Event::Move(Id::Bar, x, y) => {
                 self.cancel(Timer::HideBar);
                 if self.bar.slide.to > 0.5 {
                     self.show_bar(); // caught on its way out
                 }
                 self.bar.on_move(x);
+                let inside_bar = y >= self.bar.win.top as f32 && y < self.bar.win.bottom as f32;
+                let spot = inside_bar.then(|| self.bar.spot_at(x)).flatten();
+                if self.bar_drag.is_some() {
+                    if let Some(s) = spot.filter(|s| matches!(s, Spot::Start | Spot::App | Spot::Volume | Spot::Control)) {
+                        if self.bar.active_spot != Some(s) {
+                            self.bar_drag = Some(s);
+                            self.open_bar_spot(s);
+                        }
+                    } else if self.menu.open {
+                        let out = self.menu.on_move(self.ctx.scale, x, y);
+                        self.menu_out(out);
+                    }
+                } else if self.bar.active_spot.is_some() && (self.menu.open && self.menu.bar_menu || self.panel.open) {
+                    // Scrubbing across the bar while a menu or Control Center is open switches at once.
+                    if let Some(s) = spot.filter(|s| matches!(s, Spot::Start | Spot::App | Spot::Volume | Spot::Control)) {
+                        if self.bar.active_spot != Some(s) {
+                            self.open_bar_spot(s);
+                        }
+                    }
+                }
             }
             Event::Leave(Id::Bar) => {
                 self.bar.on_leave();
@@ -2080,17 +2191,66 @@ impl App {
                 }
             }
             Event::Down(Id::Bar, x, _) => {
-                self.menu.close();
                 self.bar.clear_tray_focus();
-                self.bar.down = self.bar.spot_at(x);
+                let spot = self.bar.spot_at(x);
+                self.bar.down = spot;
+                self.bar_drag = None;
+                self.bar_closed_on_down = false;
                 self.tip.quiet = self.bar.pointed().map(|p| p.0);
+                match spot {
+                    Some(s @ (Spot::Start | Spot::App | Spot::Volume | Spot::Control)) => {
+                        let already_open = match s {
+                            Spot::Start | Spot::App => self.menu.open && self.bar.active_spot == Some(s),
+                            Spot::Volume | Spot::Control => self.panel.open && self.bar.active_spot == Some(s),
+                            _ => false,
+                        };
+                        if already_open {
+                            self.close_menu();
+                            self.close_panel();
+                            self.bar_closed_on_down = true;
+                        } else {
+                            self.bar_drag = Some(s);
+                            self.open_bar_spot(s);
+                        }
+                    }
+                    _ => {
+                        self.close_menu();
+                        if self.panel.open {
+                            self.close_panel();
+                        }
+                    }
+                }
             }
             Event::Key(Id::Bar, k) => self.bar_tray_key(k),
             Event::Deactivated(Id::Bar) => self.bar.clear_tray_focus(),
-            Event::Up(Id::Bar, x, _) => {
-                if let Some(s) = self.bar.down.take().filter(|s| Some(*s) == self.bar.spot_at(x)) {
-                    self.click_bar(s);
+            Event::Up(Id::Bar, x, y) => {
+                let drag = self.bar_drag.take();
+                let closed_on_down = std::mem::take(&mut self.bar_closed_on_down);
+                let up_spot = self.bar.spot_at(x);
+                let down_spot = self.bar.down.take();
+                if let Some(d) = drag {
+                    // Released inside the open menu after press-and-hold drag: choose the row.
+                    if self.menu.open && self.menu.contains_screen(self.ctx.scale, x, y) {
+                        let out = self.menu.on_up(self.ctx.scale, x, y);
+                        self.menu_out(out);
+                        if !self.menu.open {
+                            self.bar.set_active(None);
+                        }
+                    } else if matches!(d, Spot::Start | Spot::App) && up_spot != Some(d) {
+                        // Dragged off the bar item onto empty space: cancel.
+                        if self.menu.open {
+                            self.close_menu();
+                        }
+                    }
+                } else if !closed_on_down {
+                    if let Some(s) = down_spot.filter(|s| Some(*s) == up_spot && !matches!(s, Spot::Start | Spot::App | Spot::Volume | Spot::Control)) {
+                        self.click_bar(s);
+                    }
                 }
+            }
+            Event::CaptureLost(Id::Bar) => {
+                self.bar_drag = None;
+                self.bar.down = None;
             }
             Event::RightUp(Id::Bar, x, y) => {
                 self.tip.quiet = self.bar.pointed().map(|p| p.0);
@@ -2111,14 +2271,14 @@ impl App {
             }
 
             Event::Move(Id::Panel, x, y) => {
-                if let Some(a) = self.panel.on_move(&self.ctx, x, y) {
+                if let Some(a) = self.panel.on_move(&self.ctx, &self.st, x, y) {
                     self.act(a);
                 }
             }
             Event::Leave(Id::Panel) => self.panel.on_leave(),
             Event::Down(Id::Panel, x, y) => {
-                self.menu.close();
-                if let Some(a) = self.panel.on_down(&self.ctx, x, y) {
+                self.close_menu();
+                if let Some(a) = self.panel.on_down(&self.ctx, &self.st, x, y) {
                     self.act(a);
                 }
             }
@@ -2133,7 +2293,11 @@ impl App {
                     self.act(a);
                 }
             }
-            Event::Key(Id::Panel, k) if k == VK_ESCAPE.0 => self.close_panel(),
+            Event::Key(Id::Panel, k) if k == VK_ESCAPE.0 => {
+                if !self.panel.close_detail() {
+                    self.close_panel();
+                }
+            }
             Event::Deactivated(Id::Panel) => {
                 // Our own output-device menu taking focus is not "clicking elsewhere", and neither is
                 // the back and forth while the panel is getting it.
@@ -2187,26 +2351,36 @@ impl App {
             Event::Down(Id::Menu, x, y) => {
                 let out = self.menu.on_down(self.ctx.scale, x, y);
                 self.menu_out(out);
+                if !self.menu.open {
+                    self.bar.set_active(None);
+                }
             }
             Event::Up(Id::Menu, x, y) => {
                 let out = self.menu.on_up(self.ctx.scale, x, y);
                 self.menu_out(out);
+                if !self.menu.open && matches!(self.bar.active_spot, Some(Spot::Start | Spot::App)) {
+                    self.bar.set_active(None);
+                }
                 self.ctx.cfg.save();
                 if self.space != self.dock_space() {
                     self.reserve(); // the size slider was let go
                 }
                 self.focus_panel();
             }
+            Event::Char(Id::Menu, c) => self.menu.on_char(c),
             Event::Key(Id::Menu, k) => {
                 let out = self.menu.on_key(VIRTUAL_KEY(k));
                 self.menu_out(out);
+                if !self.menu.open && matches!(self.bar.active_spot, Some(Spot::Start | Spot::App)) {
+                    self.bar.set_active(None);
+                }
                 self.focus_panel();
             }
             Event::CaptureLost(Id::Menu) => self.menu.cancel_drag(),
             Event::Deactivated(Id::Menu) => {
                 let fg = unsafe { GetForegroundWindow() };
                 if self.menu.open && fg != self.menu.hwnd {
-                    self.menu.close();
+                    self.close_menu();
                 }
                 if self.panel.open && fg != self.panel.hwnd && fg != self.menu.hwnd {
                     self.close_panel();
@@ -2345,6 +2519,7 @@ impl App {
         match out {
             Some(menu::Out::Run(d)) => self.run(d),
             Some(menu::Out::Slide(d, v)) => self.slide(d, v),
+            Some(menu::Out::Neighbor(dir)) => self.switch_bar_neighbor(dir),
             None => {}
         }
     }
@@ -2396,6 +2571,10 @@ impl App {
                     continue;
                 }
                 Reply::Volume { level, muted, from_keys } => {
+                    if self.pending.mute.0 > 0 && !from_keys {
+                        self.pending.mute.1 = Some((level, muted));
+                        continue;
+                    }
                     let same = self.st.volume == level && self.st.muted == muted;
                     (self.st.volume, self.st.muted) = (level, muted);
                     self.bar.dirty |= !same;
@@ -2403,7 +2582,13 @@ impl App {
                         self.show_hud();
                     }
                 }
-                Reply::Outputs(o) => self.st.outputs = o,
+                Reply::Outputs(o) => {
+                    if self.pending.output.0 > 0 {
+                        self.pending.output.1 = Some(o);
+                        continue;
+                    }
+                    self.st.outputs = o;
+                }
                 Reply::Brightness(b) => {
                     // Without a screen that can be dimmed there is no tile for it.
                     let other = self.st.brightness.is_some() != b.is_some();
@@ -2412,28 +2597,137 @@ impl App {
                         self.panel.relayout(&self.ctx, &self.st);
                     }
                 }
-                Reply::Bluetooth(b) => self.st.bluetooth = b,
+                Reply::Bluetooth(b) => {
+                    if self.pending.bluetooth.0 > 0 {
+                        self.pending.bluetooth.1 = Some(b);
+                        continue;
+                    }
+                    self.st.bluetooth = b;
+                }
                 Reply::Wifi(w, name) => {
+                    if self.pending.wifi.0 > 0 {
+                        self.pending.wifi.1 = Some((w, name));
+                        continue;
+                    }
                     (self.st.wifi, self.st.network) = (w, name);
                     self.bar.dirty = true;
                 }
                 Reply::WifiOn(w) => {
+                    if self.pending.wifi.0 > 0 {
+                        continue;
+                    }
                     self.bar.dirty |= self.st.wifi != w;
                     self.st.wifi = w;
                 }
-                Reply::Night(n) => self.st.night = n,
-                Reply::Focus(f) => self.st.focus = f,
+                Reply::Night(n) => {
+                    if self.pending.night.0 > 0 {
+                        self.pending.night.1 = Some(n);
+                        continue;
+                    }
+                    self.st.night = n;
+                }
+                Reply::Focus(f) => {
+                    if self.pending.focus.0 > 0 {
+                        self.pending.focus.1 = Some(f);
+                        continue;
+                    }
+                    self.st.focus = f;
+                }
                 Reply::Dark(d) => {
+                    if self.pending.dark.0 > 0 {
+                        self.pending.dark.1 = Some(d);
+                        continue;
+                    }
                     self.bar.dirty |= self.bar.solid && self.st.dark != d;
                     self.st.dark = d;
                 }
                 Reply::Media(mut m) => {
+                    if self.pending.media.0 > 0 {
+                        self.pending.media.1 = Some(m);
+                        continue;
+                    }
                     match &mut m {
                         Some(m) if m.art.is_some() => self.st.art = m.art.take().map(|a| self.ctx.g.icon(Source::Pixels(a))),
                         Some(m) if m.has_art => {}
                         _ => self.st.art = None,
                     }
                     self.st.media = m;
+                }
+                Reply::Ack(ack) => {
+                    match ack {
+                        Ack::Wifi => {
+                            self.pending.wifi.0 = self.pending.wifi.0.saturating_sub(1);
+                            if self.pending.wifi.0 == 0 {
+                                if let Some((w, name)) = self.pending.wifi.1.take() {
+                                    (self.st.wifi, self.st.network) = (w, name);
+                                    self.bar.dirty = true;
+                                }
+                            }
+                        }
+                        Ack::Bluetooth => {
+                            self.pending.bluetooth.0 = self.pending.bluetooth.0.saturating_sub(1);
+                            if self.pending.bluetooth.0 == 0 {
+                                if let Some(b) = self.pending.bluetooth.1.take() {
+                                    self.st.bluetooth = b;
+                                }
+                            }
+                        }
+                        Ack::Dark => {
+                            self.pending.dark.0 = self.pending.dark.0.saturating_sub(1);
+                            if self.pending.dark.0 == 0 {
+                                if let Some(d) = self.pending.dark.1.take() {
+                                    self.bar.dirty |= self.bar.solid && self.st.dark != d;
+                                    self.st.dark = d;
+                                }
+                            }
+                        }
+                        Ack::Night => {
+                            self.pending.night.0 = self.pending.night.0.saturating_sub(1);
+                            if self.pending.night.0 == 0 {
+                                if let Some(n) = self.pending.night.1.take() {
+                                    self.st.night = n;
+                                }
+                            }
+                        }
+                        Ack::Focus => {
+                            self.pending.focus.0 = self.pending.focus.0.saturating_sub(1);
+                            if self.pending.focus.0 == 0 {
+                                if let Some(f) = self.pending.focus.1.take() {
+                                    self.st.focus = f;
+                                }
+                            }
+                        }
+                        Ack::Mute => {
+                            self.pending.mute.0 = self.pending.mute.0.saturating_sub(1);
+                            if self.pending.mute.0 == 0 {
+                                if let Some((level, muted)) = self.pending.mute.1.take() {
+                                    self.bar.dirty |= self.st.volume != level || self.st.muted != muted;
+                                    (self.st.volume, self.st.muted) = (level, muted);
+                                }
+                            }
+                        }
+                        Ack::Output => {
+                            self.pending.output.0 = self.pending.output.0.saturating_sub(1);
+                            if self.pending.output.0 == 0 {
+                                if let Some(o) = self.pending.output.1.take() {
+                                    self.st.outputs = o;
+                                }
+                            }
+                        }
+                        Ack::Media => {
+                            self.pending.media.0 = self.pending.media.0.saturating_sub(1);
+                            if self.pending.media.0 == 0 {
+                                if let Some(mut m) = self.pending.media.1.take() {
+                                    match &mut m {
+                                        Some(m) if m.art.is_some() => self.st.art = m.art.take().map(|a| self.ctx.g.icon(Source::Pixels(a))),
+                                        Some(m) if m.has_art => {}
+                                        _ => self.st.art = None,
+                                    }
+                                    self.st.media = m;
+                                }
+                            }
+                        }
+                    }
                 }
             }
             self.panel.sync(&self.st);
@@ -2739,6 +3033,21 @@ impl App {
 
     pub fn clear_icons(&mut self) {
         self.run(Do::ClearIcons);
+    }
+
+    pub fn bar_spot_center(&self, spot: Spot) -> Option<(f32, f32)> {
+        let x = self.bar.left_of(spot) + self.ctx.px(16.0);
+        let y = (self.bar.win.top + self.bar.win.bottom) as f32 * 0.5;
+        Some((x, y))
+    }
+
+    pub fn trigger_hud(&mut self, level: f32, muted: bool) {
+        (self.st.volume, self.st.muted) = (level, muted);
+        self.show_hud();
+    }
+
+    pub fn panel_detail_open(&self) -> bool {
+        self.panel.in_detail()
     }
 
     pub fn composite(&self, file: &str) -> Result<()> {

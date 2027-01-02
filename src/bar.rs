@@ -6,7 +6,7 @@ use crate::gfx::*;
 use crate::paper::{self, Paper};
 use crate::panel::{volume_icon, State};
 use crate::sys::power::{self, Power};
-use crate::text::{Face, Mask};
+use crate::text::{concentric, snap, Face, Mask};
 use crate::tray;
 use crate::wnd::{self, Id};
 use windows::core::{w, Result, PCWSTR};
@@ -43,6 +43,8 @@ pub struct Bar {
     pub app: String,
     clock: String,
     pub power: Power,
+    /// Currently open menu-bar item (shows the active highlight capsule).
+    pub active_spot: Option<Spot>,
     pub control_open: bool,
     pub dirty: bool,
     pub visible: bool,
@@ -60,7 +62,7 @@ pub struct Bar {
 
 impl Bar {
     pub fn new() -> Result<Self> {
-        Ok(Self { hwnd: wnd::create(Id::Bar)?, back: Backdrop::new(1, 1), win: RECT::default(), spots: vec![], hover: None, tray_focus: None, down: None, app: String::new(), clock: String::new(), power: power::status(), control_open: false, dirty: true, visible: false, shown: false, slide: Spring::new(0.0, 30.0, 1.0), solid: false, roof: false, #[cfg(feature = "snapshot")] shot: None })
+        Ok(Self { hwnd: wnd::create(Id::Bar)?, back: Backdrop::new(1, 1), win: RECT::default(), spots: vec![], hover: None, tray_focus: None, down: None, app: String::new(), clock: String::new(), power: power::status(), active_spot: None, control_open: false, dirty: true, visible: false, shown: false, slide: Spring::new(0.0, 30.0, 1.0), solid: false, roof: false, #[cfg(feature = "snapshot")] shot: None })
     }
 
     pub fn resize(&mut self, ctx: &Ctx) {
@@ -196,6 +198,39 @@ impl Bar {
         self.win.left as f32 + self.spots.iter().find(|s| s.0 == spot).map_or(0.0, |s| s.1)
     }
 
+    /// Sets the highlighted menu-bar item (or clears it).
+    pub fn set_active(&mut self, spot: Option<Spot>) {
+        let control = spot == Some(Spot::Control);
+        if self.active_spot != spot || self.control_open != control {
+            self.active_spot = spot;
+            self.control_open = control;
+            self.dirty = true;
+        }
+    }
+
+    /// Menu-owning bar spots ordered left to right on screen (for scrubbing and Left/Right keys).
+    pub fn menu_spots(&self) -> Vec<Spot> {
+        let mut out: Vec<(f32, Spot)> = self
+            .spots
+            .iter()
+            .filter(|(s, ..)| matches!(s, Spot::Start | Spot::App | Spot::Volume | Spot::Control))
+            .map(|(s, x0, _)| (*x0, *s))
+            .collect();
+        out.sort_by(|a, b| a.0.total_cmp(&b.0));
+        out.into_iter().map(|(_, s)| s).collect()
+    }
+
+    /// Returns the neighbouring menu-owning spot (`dir` = -1 left, +1 right), wrapping around.
+    pub fn neighbor_menu_spot(&self, current: Spot, dir: i32) -> Option<Spot> {
+        let spots = self.menu_spots();
+        if spots.is_empty() {
+            return None;
+        }
+        let idx = spots.iter().position(|s| *s == current)?;
+        let next = (idx as i32 + dir).rem_euclid(spots.len() as i32) as usize;
+        Some(spots[next])
+    }
+
     /// Centre of the Control Center button in screen px: the panel grows out of it.
     pub fn control_anchor(&self) -> (f32, f32) {
         let x = self.spots.iter().find(|s| s.0 == Spot::Control).map_or(self.win.right as f32 - 40.0, |s| (s.1 + s.2) * 0.5);
@@ -237,41 +272,41 @@ impl Bar {
 
         let hover = self.hover;
         let tray_focus = self.tray_focus;
-        let open = self.control_open;
+        let active = self.active_spot.or_else(|| self.control_open.then_some(Spot::Control));
         let glow = |q: &mut Paper, spot: Spot, x0: f32, x1: f32, c: Color| {
             let focused = matches!(spot, Spot::Icon(k) if tray_focus == Some(k));
-            let on = if (spot == Spot::Control && open) || focused { 0.24 } else if hover == Some(spot) { 0.15 } else { 0.0 };
-            q.pill(x0, x1, 3.0 * s, c, on);
+            let on = if active == Some(spot) || focused { 0.24 } else if hover == Some(spot) { 0.15 } else { 0.0 };
+            q.pill(snap(x0), snap(x1), snap(3.0 * s), c, on);
         };
 
         // Left: Start, then the active app.
-        let mut x = 8.0 * s;
-        let x1 = x + 32.0 * s;
+        let mut x = snap(8.0 * s);
+        let x1 = snap(x + 32.0 * s);
         glow(q, Spot::Start, x, x1, left);
         let (mx, d) = ((x + x1) * 0.5, 3.6 * s);
         for (i, j) in [(-1.0, -1.0), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {
             q.fill(mx + i * d, cy + j * d, 3.0 * s, 3.0 * s, 0.9 * s, left);
         }
         self.spots.push((Spot::Start, x, x1));
-        x = x1 + 2.0 * s;
+        x = x1 + snap(2.0 * s);
         if !self.app.is_empty() {
             let t = ctx.text_mask(&self.app, Face::Semibold, 13.0, 260.0);
-            let x1 = x + t.w as f32 + 18.0 * s;
+            let x1 = snap(x + t.w as f32 + 18.0 * s);
             glow(q, Spot::App, x, x1, left);
-            q.mask(&t, x + 9.0 * s, cy - t.h as f32 * 0.5 - 0.5 * s, left);
+            q.mask_cap(&t, x + 9.0 * s, cy, left);
             self.spots.push((Spot::App, x, x1));
         }
 
         // Right to left: clock, Control Center, battery, Wi-Fi, volume, tray.
-        let mut x = w - 8.0 * s;
+        let mut x = snap(w - 8.0 * s);
         let t = ctx.text_mask(&self.clock, Face::Regular, 13.0, 0.0);
-        let x0 = x - t.w as f32 - 18.0 * s;
+        let x0 = snap(x - t.w as f32 - 18.0 * s);
         glow(q, Spot::Clock, x0, x, right);
-        q.mask(&t, x0 + 9.0 * s, cy - t.h as f32 * 0.5 - 0.5 * s, right);
+        q.mask_cap(&t, x0 + 9.0 * s, cy, right);
         self.spots.push((Spot::Clock, x0, x));
-        x = x0 - 2.0 * s;
+        x = x0 - snap(2.0 * s);
 
-        let x0 = x - 34.0 * s;
+        let x0 = snap(x - 34.0 * s);
         glow(q, Spot::Control, x0, x, right);
         let mx = (x0 + x) * 0.5;
         for (y, side) in [(-3.6, 1.0), (3.6, -1.0)] {
@@ -279,32 +314,35 @@ impl Bar {
             q.disc(mx + side * 4.3 * s, cy + y * s, 2.9 * s, right);
         }
         self.spots.push((Spot::Control, x0, x));
-        x = x0 - 2.0 * s;
+        x = x0 - snap(2.0 * s);
 
         if let Some(pct) = self.power.battery {
             let t = ctx.text_mask(&format!("{pct}%"), Face::Regular, 12.0, 0.0);
-            let x0 = x - t.w as f32 - 45.0 * s;
+            // Icon side gets slightly less padding (4 px inner gap vs 8 px outer).
+            let x0 = snap(x - t.w as f32 - 44.0 * s);
             glow(q, Spot::Battery, x0, x, right);
-            q.mask(&t, x0 + 8.0 * s, cy - t.h as f32 * 0.5 - 0.5 * s, right);
+            q.mask_cap(&t, x0 + 8.0 * s, cy, right);
             let bx = x - 21.0 * s;
-            let (hw, hh) = (11.0 * s, 5.8 * s);
-            q.stroke(bx, cy, hw, hh, 3.6 * s, 1.1 * s, alpha(right, 0.55));
+            let (hw, hh) = (11.0 * s, 5.6 * s);
+            let outer_r = 3.5 * s;
+            let inset = 2.0 * s;
+            q.stroke(bx, cy, hw, hh, outer_r, 1.1 * s, alpha(right, 0.55));
             q.fill(bx + hw + 2.0 * s, cy, 0.9 * s, 2.0 * s, 0.9 * s, alpha(right, 0.55));
-            let full = (hw - 2.0 * s) * 2.0;
+            let full = (hw - inset) * 2.0;
             let level = full * (pct as f32 / 100.0).clamp(0.06, 1.0);
             let c = if self.power.plugged { [0.20, 0.82, 0.36, 1.0] } else if pct <= 20 { [1.0, 0.27, 0.23, 1.0] } else { right };
-            q.fill(bx - hw + 2.0 * s + level * 0.5, cy, level * 0.5, hh - 2.0 * s, 2.0 * s, c);
+            q.fill(bx - hw + inset + level * 0.5, cy, level * 0.5, hh - inset, concentric(outer_r, inset), c);
             self.spots.push((Spot::Battery, x0, x));
-            x = x0 - 2.0 * s;
+            x = x0 - snap(2.0 * s);
         }
         let icons = [(Spot::Wifi, if st.wifi == Some(false) { '\u{EB5E}' } else { '\u{E701}' }), (Spot::Volume, volume_icon(st.volume, st.muted)), (Spot::Tray, if !tray::running() { '\u{E70E}' } else if ctx.cfg.tray { '\u{E76C}' } else { '\u{E76B}' })];
         for (spot, icon) in icons {
-            let x0 = x - 30.0 * s;
+            let x0 = snap(x - 30.0 * s);
             glow(q, spot, x0, x, right);
             let g = ctx.glyph_mask(icon, if spot == Spot::Tray { 10.0 } else { 15.0 });
             q.mask_centered(&g, (x0 + x) * 0.5, cy, right);
             self.spots.push((spot, x0, x));
-            x = x0 - 2.0 * s;
+            x = x0 - snap(2.0 * s);
         }
         let mut places = vec![];
         if ctx.cfg.tray {
@@ -321,7 +359,7 @@ impl Bar {
                     let (px, py) = (((x0 + x - n as f32) * 0.5).round(), ((h - n as f32) * 0.5).round());
                     if i.plain {
                         let a8: Vec<u8> = i.px.iter().skip(3).step_by(4).copied().collect();
-                        q.mask(&Mask { w: n as u32, h: n as u32, a8: &a8 }, px, py, right);
+                        q.mask(&Mask { w: n as u32, h: n as u32, cap_center: n as f32 * 0.5, ink_cx: n as f32 * 0.5, ink_cy: n as f32 * 0.5, a8: &a8 }, px, py, right);
                     } else {
                         q.picture(&i.px, n, px as usize, py as usize);
                     }
