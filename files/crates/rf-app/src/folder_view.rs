@@ -4234,11 +4234,13 @@ impl FolderView {
                 cx.stop_propagation();
                 this.grant_access(cx);
             }));
+        let bias = rf_ui::optical::empty_state_bias();
         v_flex()
             .flex_1()
             .size_full()
             .items_center()
             .justify_center()
+            .when(bias > 0.0, |d| d.pb(relative(bias * 2.0)))
             .gap_2()
             .child(Icon::new(L::TriangleAlert).size(px(40.)).text_color(p.text_tertiary))
             .child(div().text_color(p.text_secondary).child(t!("Erişim reddedildi")))
@@ -13497,7 +13499,8 @@ impl FolderView {
                 };
                 #[cfg(not(windows))]
                 let label = t!("Yeniden dene");
-                v_flex().size_full().items_center().justify_center().gap_2()
+                let bias = rf_ui::optical::empty_state_bias();
+                v_flex().size_full().items_center().justify_center().when(bias > 0.0, |d| d.pb(relative(bias * 2.0))).gap_2()
                     .child(Icon::new(L::Cloud).size(px(40.)).text_color(p.text_tertiary))
                     .child(div().text_color(p.text_secondary).child(err.clone()))
                     .child(div().id("retry-cloud").role(Role::Button).cursor_pointer().text_color(p.accent)

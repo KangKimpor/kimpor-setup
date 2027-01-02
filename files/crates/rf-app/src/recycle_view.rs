@@ -1581,16 +1581,18 @@ impl RecycleView {
 }
 
 fn button(id: &'static str, icon: L, label: &'static str, enabled: bool, p: &Palette) -> Stateful<Div> {
+    let (pl, pr) = rf_ui::optical::icon_label_padding(12.0);
     h_flex()
         .id(id)
         .h(px(30.))
-        .px_3()
+        .pl(px(pl))
+        .pr(px(pr))
         .gap_2()
         .items_center()
         .rounded(theme::RADIUS_SM)
         .text_sm()
         .bg(p.hover)
-        .when(enabled, |d| d.hover(|s| s.bg(p.pressed)).cursor_pointer())
+        .when(enabled, |d| d.hover(|s| s.bg(p.pressed)).active(|s| s.bg(p.finder_control_pressed())).cursor_pointer())
         .when(!enabled, |d| d.opacity(0.5))
         .child(Icon::new(icon).size(icon::SM))
         .child(label)
@@ -1938,10 +1940,12 @@ impl Render for RecycleView {
         } else if self.items.is_empty() && self.incomplete {
             div().p_6().text_sm().text_color(p.text_secondary).child(t!("Geri Dönüşüm Kutusu'nun tamamı okunamadı")).into_any_element()
         } else if self.items.is_empty() {
+            let bias = rf_ui::optical::empty_state_bias();
             v_flex()
                 .flex_1()
                 .items_center()
                 .justify_center()
+                .when(bias > 0.0, |d| d.pb(gpui::relative(bias * 2.0)))
                 .gap_2()
                 .child(Icon::new(L::Trash).size(px(40.)).text_color(p.text_tertiary))
                 .child(div().text_color(p.text_secondary).child(t!("Geri dönüşüm kutusu boş")))
