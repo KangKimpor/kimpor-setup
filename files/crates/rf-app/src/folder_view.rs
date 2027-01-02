@@ -20557,13 +20557,13 @@ mod explorer_d_code_tests {
             sorted: std::sync::Arc::new(vec![]),
             rows: vec![],
             row_of_vi: vec![],
-            spec: (super::Narrow::default(), rf_core::SortSpec::default(), rf_core::GroupBy::None, rf_core::SortThen::NONE),
+            spec: (super::Narrow::default(), rf_core::SortSpec::default(), super::GroupBy::None, rf_core::SortThen::NONE),
             len: 0,
         })]));
 
         // Frozen rows keep their own origin directory so icon lookups never mix the old name with the new folder.
         let dir_a: std::sync::Arc<std::path::Path> = std::path::Path::new(r"C:\folder_a").into();
-        let entry = file("same.txt");
+        let entry = rf_core::Entry::new("same.txt", rf_core::EntryKind::File, 0, 0, 0, 0);
         let row = super::FrozenRow { entry, origin_dir: Some(dir_a.clone()) };
         assert_eq!(row.origin_dir.as_deref(), Some(std::path::Path::new(r"C:\folder_a")));
     }
@@ -20575,7 +20575,7 @@ mod explorer_d_code_tests {
         // return nothing while the inert `last_drawn` snapshot is painted.
         let cleared_selected: std::collections::HashSet<u32> = std::collections::HashSet::new();
         let cleared_visible: Vec<u32> = Vec::new();
-        let cleared_entries: Vec<Entry> = Vec::new();
+        let cleared_entries: Vec<rf_core::Entry> = Vec::new();
         assert!(super::acted_on_of(&cleared_selected, true, None, &cleared_visible).is_empty());
         assert!(cleared_entries.get(0).is_none());
         // Even if someone asked `acted_on_of` with a leftover index while entries are cleared,

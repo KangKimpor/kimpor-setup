@@ -1807,7 +1807,7 @@ mod tests {
         s.go(50., t0, false);
         assert_eq!(s.at(t0), (50., false));
         s.go(50.3, t0, true);
-        assert_eq!(s, Slide { from: 0., to: 50., since: None });
+        assert_eq!(s, Slide { track: rf_ui::motion::Track::at(50., std::time::Duration::from_millis(SLIDE_MS as u64)) });
     }
 
     #[test]
