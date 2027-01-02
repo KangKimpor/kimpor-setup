@@ -90,10 +90,8 @@ pub fn slide_progress(from: f32, on: bool, elapsed: Duration, animate: bool) -> 
 /// page is rebuilt from the setting on every draw, so the slide has to live outside it.)
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SwitchMotion {
+    track: rf_ui::motion::Track,
     on: bool,
-    from: f32,
-    /// When it last flipped; `None`: it has not moved since it was first seen.
-    since: Option<Instant>,
     /// When it was last built (see [`SW_STALE`]).
     seen: Instant,
 }
@@ -101,19 +99,16 @@ pub struct SwitchMotion {
 impl SwitchMotion {
     /// A switch seen for the first time: at its end, no slide (a page that opens does not animate its switches).
     pub fn new(on: bool, now: Instant) -> SwitchMotion {
-        SwitchMotion { on, from: if on { 1.0 } else { 0.0 }, since: None, seen: now }
+        SwitchMotion { track: rf_ui::motion::Track::at(if on { 1.0 } else { 0.0 }, SW_SLIDE), on, seen: now }
     }
 
     pub fn at(&self, now: Instant, animate: bool) -> f32 {
-        match self.since {
-            None => slide_progress(self.from, self.on, SW_SLIDE, false),
-            Some(s) => slide_progress(self.from, self.on, now.saturating_duration_since(s), animate),
-        }
+        self.track.value(now, animate)
     }
 
     /// Whether the thumb is still on its way (a frame has to be asked for).
     pub fn running(&self, now: Instant, animate: bool) -> bool {
-        animate && self.since.is_some_and(|s| now.saturating_duration_since(s) < SW_SLIDE)
+        self.track.running(now, animate)
     }
 
     /// Takes what the setting says now. When it flipped, a new slide starts from wherever the thumb is (a click in mid-slide turns it
@@ -124,11 +119,10 @@ impl SwitchMotion {
         }
         self.seen = now;
         if on != self.on {
-            self.from = self.at(now, animate);
             self.on = on;
-            self.since = Some(now);
+            self.track.aim(if on { 1.0 } else { 0.0 }, now, animate);
         }
-        self.at(now, animate)
+        self.track.value(now, animate)
     }
 }
 
@@ -458,42 +452,32 @@ pub fn glide_pos(from: f32, to: f32, elapsed: Duration, animate: bool) -> f32 {
 /// capsule is at that moment.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Glide {
-    from: f32,
-    to: f32,
-    since: Option<Instant>,
+    track: rf_ui::motion::Track,
 }
 
 impl Glide {
     /// The capsule at rest at `to` (its first sight: it appears there, it does not glide in).
     pub fn at(to: f32) -> Glide {
-        Glide { from: to, to, since: None }
+        Glide { track: rf_ui::motion::Track::at(to, GLIDE) }
     }
 
     pub fn pos(&self, now: Instant, animate: bool) -> f32 {
-        match self.since {
-            None => self.to,
-            Some(s) => glide_pos(self.from, self.to, now.saturating_duration_since(s), animate),
-        }
+        self.track.value(now, animate)
     }
 
     /// Still on its way (a frame has to be asked for).
     pub fn running(&self, now: Instant, animate: bool) -> bool {
-        animate && self.since.is_some_and(|s| now.saturating_duration_since(s) < GLIDE)
+        self.track.running(now, animate)
     }
 
     /// Aims the capsule at `to`; returns where to draw it now.
     pub fn aim(&mut self, to: f32, now: Instant, animate: bool) -> f32 {
-        if (to - self.to).abs() > 0.01 {
-            self.from = self.pos(now, animate);
-            self.to = to;
-            self.since = Some(now);
-        }
-        self.pos(now, animate)
+        self.track.aim(to, now, animate)
     }
 
     /// Puts it at `to` without a glide (the list changed under it: a filter, a new menu).
     pub fn jump(&mut self, to: f32) {
-        *self = Glide::at(to);
+        self.track.jump(to);
     }
 }
 

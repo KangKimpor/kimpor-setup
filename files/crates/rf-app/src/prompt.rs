@@ -731,6 +731,7 @@ impl DialogView {
                     .flex_shrink_0()
                     .cursor_pointer()
                     .hover(|s| s.bg(p.hover))
+                    .active(|s| s.bg(p.pressed))
                     .child(mark)
                     .child(div().flex_1().min_w_0().truncate().text_sm().child(c.label.clone()))
                     .child(div().flex_shrink_0().text_xs().text_color(p.text_secondary).child(c.note.clone()))
@@ -929,8 +930,15 @@ impl Render for DialogView {
                             .when(!self.checks.is_empty(), |d| d.child(self.check_list(&p, cx))),
                     ))
                     .child(div().flex_shrink_0().px_6().py_4().bg(p.hover).border_t_1().border_color(p.divider).child(self.button_row(buttons, &p, cx)))
-                    .with_animation("dialog-in", Animation::new(std::time::Duration::from_millis(160)).with_easing(ease_out_quint()), move |el, t| {
-                        if windowed { el.opacity(t) } else { el.opacity(t).mt(px(10. * (1. - t))) }
+                    .map(|d| {
+                        if crate::settings::animations() {
+                            d.with_animation("dialog-in", Animation::new(rf_ui::tokens::motion::DIALOG_IN).with_easing(ease_out_quint()), move |el, t| {
+                                if windowed { el.opacity(t) } else { el.opacity(t).mt(px(10. * (1. - t))) }
+                            })
+                            .into_any_element()
+                        } else {
+                            d.into_any_element()
+                        }
                     }),
             )
     }
@@ -957,7 +965,7 @@ pub(crate) fn segmented(id: impl Into<SharedString>, options: &[SharedString], s
                 .text_sm()
                 .cursor_pointer()
                 .border_1().border_color(transparent_black())
-                .when(on, |d| d.bg(p.card_bg).shadow_sm().font_weight(FontWeight::MEDIUM).hover(|s| s.border_color(p.text)))
+                .when(on, |d| d.bg(p.card_bg).shadow_sm().font_weight(FontWeight::MEDIUM).active(|s| s.bg(pressed)))
                 .when(!on, |d| d.text_color(p.text_secondary).hover(|s| s.bg(hover)).active(|s| s.bg(pressed)))
                 .child(o.clone())
                 .on_click(move |_, window, cx| pick(oi, window, cx)),

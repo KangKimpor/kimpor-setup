@@ -223,26 +223,8 @@ fn start(cx: &mut App) {
                 break;
             }
         }
-        replay_frames(cx).await;
     })
     .detach();
-}
-
-/// Redraws while the race replays.
-async fn replay_frames(cx: &mut AsyncApp) {
-    loop {
-        let more = cx.update(|cx| {
-            let st = cx.global::<State>();
-            let longest = st.results.as_ref().map_or(0.0, |r| race_longest(r, st.race));
-            let going = st.replay.elapsed().as_secs_f64() * 1000.0 < longest + 300.0;
-            cx.refresh_windows();
-            going
-        });
-        if !more {
-            break;
-        }
-        cx.background_executor().timer(Duration::from_millis(33)).await;
-    }
 }
 
 fn race_longest(r: &Results, test: OpenTest) -> f64 {
@@ -256,7 +238,7 @@ fn replay(test: OpenTest, cx: &mut App) {
     let st = state(cx);
     st.race = test;
     st.replay = Instant::now();
-    cx.spawn(async move |cx| replay_frames(cx).await).detach();
+    cx.refresh_windows();
 }
 
 // ---------------------------------------------------------------- sharing
@@ -987,7 +969,7 @@ fn race_card(p: &Palette, r: &Results, race: OpenTest, elapsed: f64) -> AnyEleme
                 .rounded(theme::RADIUS_SM)
                 .text_sm()
                 .when(on, |d| d.bg(p.selection).text_color(p.text))
-                .when(!on, |d| d.text_color(p.text_secondary).hover(|s| s.bg(p.pressed)))
+                .when(!on, |d| d.text_color(p.text_secondary).hover(|s| s.bg(p.pressed)).active(|s| s.bg(p.finder_control_pressed())))
                 .child(test_label(t))
                 .on_click(move |_, _, cx| replay(t, cx)),
         );
@@ -1034,7 +1016,9 @@ fn race_card(p: &Palette, r: &Results, race: OpenTest, elapsed: f64) -> AnyEleme
                 ),
         );
     }
+    let replaying = elapsed < race_longest(r, race) + 300.0;
     shell(p)
+        .relative()
         .p_4()
         .gap_4()
         .child(
@@ -1046,6 +1030,16 @@ fn race_card(p: &Palette, r: &Results, race: OpenTest, elapsed: f64) -> AnyEleme
         )
         .child(tabs)
         .child(lanes)
+        // Drive the replay at display refresh rate and only redraw this window.
+        .when(replaying, |d| {
+            d.child(
+                canvas(|_, _, _| (), |_, _, window, _| window.request_animation_frame())
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .size_full(),
+            )
+        })
         .into_any_element()
 }
 

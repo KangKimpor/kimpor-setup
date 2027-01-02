@@ -28,6 +28,8 @@ struct Item {
     moved: Instant,
     /// When it came, for a new one.
     came: Option<Instant>,
+    /// When a confirmation highlight began (created / renamed / pasted / dropped).
+    flash: Option<Instant>,
 }
 
 impl Item {
@@ -36,9 +38,16 @@ impl Item {
         Pose { dx: fade(self.dx, 0., self.moved), dy: fade(self.dy, 0., self.moved), opacity: self.came.map_or(1., |c| fade(0., 1., c)) }
     }
 
+    fn flash_alpha(&self, now: Instant, animate: bool) -> f32 {
+        self.flash.map_or(0.0, |since| {
+            rf_ui::motion::flash_alpha(now.saturating_duration_since(since), rf_ui::tokens::motion::ITEM_FLASH, 0.16, animate)
+        })
+    }
+
     fn over(&self, now: Instant) -> bool {
         let done = |since: Instant| now.saturating_duration_since(since) >= DURATION;
-        done(self.moved) && self.came.is_none_or(done)
+        let flash_done = self.flash.is_none_or(|since| now.saturating_duration_since(since) >= rf_ui::tokens::motion::ITEM_FLASH);
+        done(self.moved) && self.came.is_none_or(done) && flash_done
     }
 }
 
@@ -53,22 +62,26 @@ impl ListMotion {
     /// the change before goes on from where it is.
     pub fn change(&mut self, old: &[Seat], new: &[Seat], renamed: Option<(&str, &str)>, reach: f32, now: Instant) {
         let before: HashMap<&str, (f32, f32)> = old.iter().map(|(n, x, y)| (&**n, (*x, *y))).collect();
+        // Only flash confirmation highlights for small user-scale edits, never mass folder loads/unpacks.
+        let allow_flash = !old.is_empty() && new.len().abs_diff(old.len()) <= 20;
         let mut items = HashMap::new();
         for (name, x, y) in new {
+            let was_renamed = matches!(renamed, Some((from, to)) if to == &**name && !before.contains_key(to) && before.contains_key(from));
             let was = match renamed {
                 Some((from, to)) if to == &**name && !before.contains_key(to) => from,
                 _ => &**name,
             };
             let item = match before.get(was) {
-                None => Item { dx: 0., dy: 0., moved: now, came: Some(now) },
+                None => Item { dx: 0., dy: 0., moved: now, came: Some(now), flash: allow_flash.then_some(now) },
                 Some(&(old_x, old_y)) => {
-                    let (last, came) = self.items.get(was).map_or((None, None), |i| (Some(i.pose(now)), i.came));
+                    let (last, came, prev_flash) = self.items.get(was).map_or((None, None, None), |i| (Some(i.pose(now)), i.came, i.flash));
                     let (dx, dy) = last.map_or((0., 0.), |p| (p.dx, p.dy));
                     let (dx, dy) = ((old_x + dx - x).clamp(-reach, reach), (old_y + dy - y).clamp(-reach, reach));
-                    Item { dx, dy, moved: now, came }
+                    let flash = if allow_flash && was_renamed { Some(now) } else { prev_flash };
+                    Item { dx, dy, moved: now, came, flash }
                 }
             };
-            if item.came.is_some() || item.dx.abs() > 0.5 || item.dy.abs() > 0.5 {
+            if item.came.is_some() || item.flash.is_some() || item.dx.abs() > 0.5 || item.dy.abs() > 0.5 {
                 items.insert(name.clone(), item);
             }
         }
@@ -91,6 +104,11 @@ impl ListMotion {
     pub fn pose(&self, name: &str, now: Instant) -> Option<Pose> {
         self.items.get(name).filter(|i| !i.over(now)).map(|i| i.pose(now))
     }
+
+    /// Brief neutral confirmation highlight opacity for a created/renamed/pasted/dropped item.
+    pub fn flash_alpha(&self, name: &str, now: Instant, animate: bool) -> f32 {
+        self.items.get(name).map_or(0.0, |i| i.flash_alpha(now, animate))
+    }
 }
 
 /// The one item that was renamed between two listings of the same length: exactly one name went and one came. Read from the names near the screen, so a
@@ -110,7 +128,7 @@ pub fn renamed<'a>(old: &'a [Seat], new: &'a [Seat]) -> Option<(&'a str, &'a str
 #[cfg(test)]
 mod tests {
     use super::{DURATION, ListMotion, Pose, Seat, renamed};
-    use std::time::Instant;
+    use std::time::{Duration, Instant};
 
     const ROW: f32 = 28.0;
 
@@ -152,10 +170,14 @@ mod tests {
         let (mut m, t) = (ListMotion::default(), Instant::now());
         change(&mut m, &["a", "b", "c"], &["b", "c", "z"], t);
         assert_eq!(m.pose("z", t), Some(Pose { dx: 0., dy: -2. * ROW, opacity: 1. }));
-        // in place: nothing is seen of it at all
+        assert!(m.flash_alpha("z", t + Duration::from_millis(120), true) > 0.0);
+        assert_eq!(m.flash_alpha("z", t + Duration::from_millis(120), false), 0.0);
+        // in place: does not glide or fade, only shows a brief confirmation flash
         let mut m = ListMotion::default();
         change(&mut m, &["a", "b"], &["a", "b2"], t);
-        assert!(!m.running(t));
+        assert_eq!(m.pose("b2", t), Some(Pose { dx: 0., dy: 0., opacity: 1. }));
+        assert!(m.flash_alpha("b2", t + Duration::from_millis(120), true) > 0.0);
+        assert!(!m.running(t + rf_ui::tokens::motion::ITEM_FLASH));
     }
 
     #[test]

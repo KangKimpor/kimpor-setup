@@ -172,10 +172,10 @@ fn light_segment_shadow(p: &Palette) -> Option<Vec<BoxShadow>> {
     })
 }
 
-/// 3 px solid accent focus ring drawn without shifting layout.
+/// 3 px neutral focus ring drawn without shifting layout (never an accent outline).
 pub(crate) fn focus_ring_shadow(p: &Palette) -> Vec<BoxShadow> {
     vec![BoxShadow {
-        color: p.accent,
+        color: p.ring(),
         offset: point(px(0.), px(0.)),
         blur_radius: px(0.),
         spread_radius: px(3.),
@@ -370,7 +370,7 @@ pub(crate) fn render_sidebar(p: &Palette, window: &mut Window, cx: &mut App, _le
             .when(!strip, |d| d.px(px(if explorer { 12. } else { 10. })))
             .when(strip, |d| d.justify_center())
             .when(selected, |d| d.bg(pill_fill).text_color(p.text).when(explorer, |d| d.child(theme::selection_pill(p))))
-            .when(!selected, |d| d.hover(move |st| st.bg(hover_fill)))
+            .when(!selected, |d| d.hover(move |st| st.bg(hover_fill)).active(move |st| st.bg(pill_fill)))
             .when(strip, |d| d.tooltip(move |_, cx| rf_ui::tooltip::label(crate::i18n::t(label), cx)))
             .when(explorer, |d| d.child(div().flex_shrink_0().flex().items_center().child(Icon::new(icon).size(px(16.)).text_color(if selected { p.text } else { p.text_secondary }))))
             .when(!explorer, |d| d.children(img.map(|image| gpui::img(image).size(px(20.)).flex_shrink_0())))
@@ -824,6 +824,7 @@ fn result_rows(p: &Palette, found: Vec<(Found, crate::settings_search::Hit)>, qu
                     .rounded(SETTINGS_ROW_RADIUS)
                     .cursor_pointer()
                     .hover(move |s| s.bg(pill_fill))
+                    .active(|s| s.bg(p.finder_control_pressed()))
                     .on_click(move |_, window, cx| open_found(&target, &q, window, cx))
                     .child(
                         h_flex()
@@ -885,6 +886,7 @@ fn no_results(p: &Palette, all: &[Found], query: &str) -> Vec<AnyElement> {
                     .rounded(SETTINGS_ROW_RADIUS)
                     .cursor_pointer()
                     .hover(move |s| s.bg(pill_fill))
+                    .active(|s| s.bg(p.finder_control_pressed()))
                     .on_click(move |_, window, cx| open_found(&target, &q, window, cx))
                     .child(
                         h_flex()
@@ -1317,17 +1319,10 @@ pub fn go_up(cx: &mut App) -> bool {
 /// Animated macOS-style switch: 36 x 21, full accent when on, solid neutral track when off.
 /// The thumb slides in 160 ms, starts from its current on-screen position if reversed mid-flight,
 /// and snaps immediately when animations are turned off.
-#[derive(Clone, Copy)]
-struct SwitchAnim {
-    from: f32,
-    target: f32,
-    started_at: std::time::Instant,
-}
-
-const SWITCH_ANIM_MS: f32 = 160.0;
+const SWITCH_ANIM_DUR: std::time::Duration = std::time::Duration::from_millis(160);
 
 thread_local! {
-    static SWITCH_ANIMS: std::cell::RefCell<HashMap<ElementId, SwitchAnim>> = std::cell::RefCell::new(HashMap::new());
+    static SWITCH_ANIMS: std::cell::RefCell<HashMap<ElementId, rf_ui::motion::Track>> = std::cell::RefCell::new(HashMap::new());
 }
 
 fn switch_pos(id: &ElementId, on: bool, now: std::time::Instant, animate: bool) -> (f32, bool) {
@@ -1340,28 +1335,9 @@ fn switch_pos(id: &ElementId, on: bool, now: std::time::Instant, animate: bool) 
     }
     SWITCH_ANIMS.with(|m| {
         let mut map = m.borrow_mut();
-        match map.get_mut(id) {
-            None => {
-                map.insert(id.clone(), SwitchAnim { from: target, target, started_at: now });
-                (target, false)
-            }
-            Some(a) => {
-                let t = ((now.saturating_duration_since(a.started_at).as_secs_f32() * 1000.0) / SWITCH_ANIM_MS).clamp(0.0, 1.0);
-                // Smooth ease-out cubic so reversing mid-flight feels natural.
-                let eased = 1.0 - (1.0 - t).powi(3);
-                let cur = a.from + (a.target - a.from) * eased;
-                if (a.target - target).abs() > f32::EPSILON {
-                    a.from = cur;
-                    a.target = target;
-                    a.started_at = now;
-                    (cur, true)
-                } else if t < 1.0 {
-                    (cur, true)
-                } else {
-                    (target, false)
-                }
-            }
-        }
+        let track = map.entry(id.clone()).or_insert_with(|| rf_ui::motion::Track::at(target, SWITCH_ANIM_DUR));
+        let pos = track.aim(target, now, true);
+        (pos, track.running(now, true))
     })
 }
 
@@ -1625,8 +1601,8 @@ fn button_colored(id: impl Into<ElementId>, p: &Palette, fg: Hsla, label: impl I
         .cursor_pointer()
         // Tab reaches the button, Enter / Space presses it
         .tab_index(0)
-        .hover(move |s| s.bg(press_bg))
-        .active(move |s| s.bg(press_bg))
+        .hover(|s| s.bg(press_bg))
+        .active(|s| s.bg(p.finder_control_pressed()))
         .child(label.into())
         .on_click(move |_, window, cx| run(window, cx))
         .into_any_element()
@@ -1635,7 +1611,6 @@ fn button_colored(id: impl Into<ElementId>, p: &Palette, fg: Hsla, label: impl I
 pub(crate) fn icon_button(id: impl Into<ElementId>, p: &Palette, icon: L, tip: impl Into<SharedString>, run: impl Fn(&mut Window, &mut App) + 'static) -> AnyElement {
     let tip: SharedString = tip.into();
     let dark = p.dark;
-    let press_bg = control_press_bg(p);
     let base = div()
         .id(id)
         .size(px(24.))
@@ -1648,10 +1623,13 @@ pub(crate) fn icon_button(id: impl Into<ElementId>, p: &Palette, icon: L, tip: i
         base.rounded_full()
             .bg(crate::liquid::dropdown_fill(dark, false))
             .hover(move |s| s.bg(crate::liquid::dropdown_fill(dark, true)))
+            .active(move |s| s.bg(crate::liquid::dropdown_fill(dark, true)))
     } else {
+        let hover_bg = control_press_bg(p);
+        let press_bg = p.finder_control_pressed();
         base.rounded(px(7.))
             .bg(p.finder_control_strong())
-            .hover(move |s| s.bg(press_bg))
+            .hover(move |s| s.bg(hover_bg))
             .active(move |s| s.bg(press_bg))
     };
     styled
@@ -2132,6 +2110,7 @@ fn expander_head(key: &'static str, p: &Palette, icon: L, title: &str, desc: Opt
         .rounded(if grouped { SETTINGS_ROW_RADIUS } else { theme::RADIUS })
         .cursor_pointer()
         .hover(move |s| s.bg(hover_bg))
+        .active(|s| s.bg(p.finder_control_pressed()))
         .on_click(move |_, window, cx| {
             let u = ui(cx);
             if !u.open.remove(key) {
@@ -2435,6 +2414,7 @@ pub(crate) fn link_row(p: &Palette, id: &'static str, icon: L, title: &str, desc
         .when(grouped, |d| d.rounded(SETTINGS_ROW_RADIUS))
         .when(explorer, |d| d.rounded(theme::explorer_radius()))
         .hover(move |s| s.bg(hover_bg))
+        .active(|s| s.bg(p.finder_control_pressed()))
         .on_click(move |_, window, cx| run(window, cx))
         .child(card_body(
             p,
@@ -2528,27 +2508,73 @@ fn render_page_tabs(p: &Palette, at: Place, pane_w: f32, focus: &FocusHandle, wi
     let cur_ix = cats.iter().position(|(c, _, _)| *c == at.cat && at.sub != Some(Sub::ContextMenu));
     let cat_ids: Vec<Cat> = cats.iter().map(|(c, _, _)| *c).collect();
 
+    thread_local! {
+        static SETTINGS_TAB_PILL: std::cell::RefCell<(rf_ui::motion::Track, rf_ui::motion::Track)> = std::cell::RefCell::new((
+            rf_ui::motion::Track::at(0.0, rf_ui::tokens::motion::STANDARD),
+            rf_ui::motion::Track::at(0.0, rf_ui::tokens::motion::STANDARD),
+        ));
+    }
+    let active_ix = cur_ix.unwrap_or(0);
+    let target_x: f32 = layout.widths.iter().take(active_ix).sum::<f32>() + (active_ix as f32) * SETTINGS_TAB_GAP;
+    let target_w: f32 = layout.widths.get(active_ix).copied().unwrap_or(0.0);
+    let animate = crate::settings::animations();
+    let now = std::time::Instant::now();
+    let (pill_x, pill_w, pill_running) = SETTINGS_TAB_PILL.with(|cell| {
+        let mut st = cell.borrow_mut();
+        if st.0.target() == 0.0 && st.1.target() == 0.0 {
+            st.0.jump(target_x);
+            st.1.jump(target_w);
+        }
+        let x = st.0.aim(target_x, now, animate);
+        let w = st.1.aim(target_w, now, animate);
+        (x, w, st.0.running(now, animate) || st.1.running(now, animate))
+    });
+    let pill_r = rf_ui::optical::inner_radius(8.0, SETTINGS_TAB_TRACK_PAD);
+
     let mut track = h_flex()
         .id("settings-tabs")
         .role(Role::TabList)
         .aria_label(t!("Ayarlar"))
         .track_focus(focus)
         .tab_stop(true)
+        .relative()
         .flex_shrink_0()
         .h(px(SETTINGS_TAB_TRACK_H))
         .p(px(SETTINGS_TAB_TRACK_PAD))
         .gap(px(SETTINGS_TAB_GAP))
         .rounded(px(8.))
         .bg(p.finder_track())
-        // (a click takes the focus too, but only the keyboard needs to see where it is)
+        // (a click takes the focus too, but only the keyboard needs to see where it is; neutral ring only)
         .when(focused && window.last_input_was_keyboard(), |d| {
             d.shadow(vec![BoxShadow {
-                color: p.accent,
+                color: p.ring(),
                 offset: point(px(0.), px(0.)),
                 blur_radius: px(0.),
                 spread_radius: px(2.),
                 inset: false,
             }])
+        })
+        .when(cur_ix.is_some() && pill_w > 0.0, |d| {
+            d.child(
+                div()
+                    .absolute()
+                    .top(px(SETTINGS_TAB_TRACK_PAD))
+                    .left(px(SETTINGS_TAB_TRACK_PAD + pill_x))
+                    .w(px(pill_w))
+                    .h(px(SETTINGS_TAB_H))
+                    .rounded(px(pill_r))
+                    .bg(seg_bg)
+                    .when_some(seg_shadow.clone(), |d, sh| d.shadow(sh)),
+            )
+        })
+        .when(pill_running, |d| {
+            d.child(
+                canvas(|_, _, _| (), |_, _, window, _| window.request_animation_frame())
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .size_full(),
+            )
         })
         .on_key_down(move |ev: &KeyDownEvent, window, cx| {
             let m = &ev.keystroke.modifiers;
@@ -2563,6 +2589,7 @@ fn render_page_tabs(p: &Palette, at: Place, pane_w: f32, focus: &FocusHandle, wi
             }
         });
 
+    let cap_shift = rf_ui::optical::text_cap_shift(window, &measure_style.font(), text_px);
     for (i, ((cat, _icon, _), label)) in cats.into_iter().zip(labels).enumerate() {
         let selected = cur_ix == Some(i);
         let seg_w = layout.widths[i];
@@ -2584,18 +2611,18 @@ fn render_page_tabs(p: &Palette, at: Place, pane_w: f32, focus: &FocusHandle, wi
                 .whitespace_nowrap()
                 .cursor_pointer()
                 .when(selected, |d| {
-                    d.bg(seg_bg)
-                        .font_weight(FontWeight::SEMIBOLD)
+                    d.font_weight(FontWeight::SEMIBOLD)
                         .text_color(p.text)
-                        .when_some(seg_shadow.clone(), |d, sh| d.shadow(sh))
                 })
                 .when(!selected, |d| {
+                    let press_bg = p.finder_control_pressed();
                     d.font_weight(FontWeight::MEDIUM)
                         .text_color(p.text_secondary)
                         .hover(move |s| s.text_color(hover_text))
+                        .active(move |s| s.bg(press_bg))
                 })
                 .children(img.map(|image| gpui::img(image).size(px(SETTINGS_TAB_ICON)).flex_shrink_0()))
-                .child(div().whitespace_nowrap().child(label))
+                .child(div().relative().when(cap_shift != 0.0, |d| d.top(px(cap_shift))).whitespace_nowrap().child(label))
                 .on_click(move |_, window, cx| {
                     open_place(Place::cat(cat), cx);
                     window.refresh();
@@ -3025,7 +3052,7 @@ fn page_pills(p: &Palette, at: Place) -> AnyElement {
                                 .text_color(p.text)
                                 .when_some(seg_shadow.clone(), |d, sh| d.shadow(sh))
                         })
-                        .when(!on, |d| d.text_color(p.text_secondary).hover(move |s| s.text_color(hover_text)))
+                        .when(!on, |d| d.text_color(p.text_secondary).hover(move |s| s.text_color(hover_text)).active(|s| s.bg(p.finder_control_pressed())))
                         .on_click(move |_, window, cx| {
                             open_place(Place::sub(sub), cx);
                             window.refresh();
@@ -3066,6 +3093,7 @@ fn quick_search_cards(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement
         .cursor_pointer()
         .text_color(if waiting { p.accent } else { p.text })
         .hover(|d| d.bg(p.pressed))
+        .active(|d| d.bg(p.finder_control_pressed()))
         .when(waiting, |d| d.bg(p.selection))
         .child(shown)
         .on_click(move |_, window, cx| {
@@ -3084,7 +3112,7 @@ fn quick_search_cards(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement
         .text_sm()
         .text_color(if moved { p.text } else { p.text_tertiary })
         .when(moved, |d| {
-            d.cursor_pointer().hover(|d| d.bg(p.pressed)).on_click(|_, window, cx| {
+            d.cursor_pointer().hover(|d| d.bg(p.pressed)).active(|d| d.bg(p.finder_control_pressed())).on_click(|_, window, cx| {
                 crate::settings::update(cx, |s| s.quick_search_bar_moved = None);
                 window.refresh();
             })
@@ -4015,6 +4043,7 @@ fn hidden_drives_card(p: &Palette, s: &Settings) -> AnyElement {
                 .when(off || forced, |d| d.text_color(p.text_secondary))
                 .cursor_pointer()
                 .hover(|d| d.bg(control_press_bg(p)))
+                .active(|d| d.bg(p.finder_control_pressed()))
                 .child(Icon::new(if off || forced { L::EyeOff } else { L::Eye }).size(icon::SM))
                 .child(format!("{letter}:"))
                 .on_click(move |_, _, cx| settings::update(cx, move |s| set_drive_hidden(s, letter, !off))),
@@ -4063,6 +4092,7 @@ fn more_hidden_row(p: &Palette, bar_hidden: &[String]) -> AnyElement {
                 .when(off, |d| d.text_color(p.text_secondary))
                 .cursor_pointer()
                 .hover(|d| d.bg(control_press_bg(p)))
+                .active(|d| d.bg(p.finder_control_pressed()))
                 .child(Icon::new(if off { L::EyeOff } else { L::Eye }).size(icon::SM))
                 .child(crate::i18n::t(label).to_string())
                 .on_click(move |_, _, cx| {
@@ -4113,6 +4143,7 @@ pub(crate) fn hidden_commands_card(p: &Palette, s: &Settings) -> AnyElement {
                 .when(off, |d| d.text_color(p.text_secondary))
                 .cursor_pointer()
                 .hover(|d| d.bg(control_press_bg(p)))
+                .active(|d| d.bg(p.finder_control_pressed()))
                 .tooltip(move |_, cx| rf_ui::tooltip::text(&tip, cx))
                 .child(Icon::new(if off { L::EyeOff } else { L::Eye }).size(icon::SM))
                 .child(div().max_w(px(260.)).overflow_hidden().text_ellipsis().whitespace_nowrap().child(shown))
@@ -4156,6 +4187,7 @@ fn hidden_places_card(p: &Palette, s: &Settings) -> AnyElement {
                 .text_color(p.text_secondary)
                 .cursor_pointer()
                 .hover(|d| d.bg(control_press_bg(p)))
+                .active(|d| d.bg(p.finder_control_pressed()))
                 .child(Icon::new(L::EyeOff).size(icon::SM))
                 .child(name)
                 .on_click(move |_, _, cx| {
@@ -7635,6 +7667,7 @@ fn shortcut_grid(p: &Palette, entries: Vec<(&'static str, &'static str, String)>
                 .text_sm()
                 .cursor_pointer()
                 .hover(|s| s.bg(p.pressed))
+                .active(|s| s.bg(p.finder_control_pressed()))
                 .when(waiting, |d| d.bg(p.selection))
                 .on_click(move |_, window, cx| {
                     crate::keymap_editor::start(act.clone(), cx);
@@ -7676,6 +7709,7 @@ fn shortcut_grid(p: &Palette, entries: Vec<(&'static str, &'static str, String)>
                                     .text_xs()
                                     .text_color(p.text_secondary)
                                     .hover(|s| s.bg(p.pressed))
+                                    .active(|s| s.bg(p.finder_control_pressed()))
                                     .child("↺")
                                     .on_click(move |_, window, cx| {
                                         cx.stop_propagation();
@@ -8418,8 +8452,8 @@ fn menu_button(id: &'static str, p: &Palette, label: impl Into<SharedString>, it
         .cursor_pointer()
         // Tab reaches the button, Enter / Space opens the menu
         .tab_index(0)
-        .hover(move |s| s.bg(press_bg))
-        .active(move |s| s.bg(press_bg))
+        .hover(|s| s.bg(press_bg))
+        .active(|s| s.bg(p.finder_control_pressed()))
         .child(label.into())
         .child(Icon::new(L::ChevronDown).size(px(12.)).text_color(p.text_secondary))
         .child(canvas(move |b, _, _| seen.set(b), |_, _, _, _| {}).absolute().top_0().left_0().size_full())
@@ -9460,6 +9494,7 @@ fn privacy(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
                 .id(("privacy-row", i))
                 .cursor_pointer()
                 .hover(|d| d.bg(p.pressed))
+                .active(|d| d.bg(p.finder_control_pressed()))
                 .on_click(move |_, window, cx| {
                     open_place(Place::sub(to), cx);
                     if let Some(m) = mark {
@@ -10405,6 +10440,7 @@ fn index_exclusions(p: &Palette, s: &Settings) -> AnyElement {
                         .p_1()
                         .rounded(theme::RADIUS_SM)
                         .hover(|st| st.bg(p.pressed))
+                        .active(|st| st.bg(p.finder_control_pressed()))
                         .child(Icon::new(L::X).size(icon::SM).text_color(p.text_secondary))
                         .on_click(move |_, _, cx| {
                             let d = d.clone();

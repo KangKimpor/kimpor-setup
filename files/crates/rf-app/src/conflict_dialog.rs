@@ -486,8 +486,15 @@ impl Render for ConflictView {
                     .children(single)
                     .child(v_flex().min_h_0().flex_1().child(body))
                     .child(div().px_6().py_4().mt_3().bg(p.hover).border_t_1().border_color(p.divider).child(footer))
-                    .with_animation("conflict-in", Animation::new(std::time::Duration::from_millis(160)).with_easing(ease_out_quint()), |el, t| {
-                        el.opacity(t).mt(px(10. * (1. - t)))
+                    .map(|d| {
+                        if crate::settings::animations() {
+                            d.with_animation("conflict-in", Animation::new(rf_ui::tokens::motion::DIALOG_IN).with_easing(ease_out_quint()), |el, t| {
+                                el.opacity(t).mt(px(10. * (1. - t)))
+                            })
+                            .into_any_element()
+                        } else {
+                            d.into_any_element()
+                        }
                     }),
             )
     }

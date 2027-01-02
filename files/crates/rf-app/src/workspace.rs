@@ -59,6 +59,10 @@ mod drive_picker;
 mod bookmarks_bar;
 mod finder_toolbar;
 
+thread_local! {
+    static NAV_SHAKE: std::cell::Cell<Option<std::time::Instant>> = const { std::cell::Cell::new(None) };
+}
+
 /// The thin edge of what follows the pointer in a drag: neutral in the Finder look, which has no accent outlines, the accent in the
 /// Explorer look.
 fn drag_ghost_edge(p: &Palette) -> Hsla {
@@ -919,7 +923,8 @@ fn show_tab_drag_popup(
                 }
                 TabDragStep::Noop => {}
             }
-            cx.background_executor().timer(std::time::Duration::from_millis(16)).await;
+            // Match 165 Hz display refresh (~6 ms) so the floating dragged tab pill never stutters at 60 Hz.
+            cx.background_executor().timer(std::time::Duration::from_millis(6)).await;
         }
     });
     cx.global_mut::<TabDragPopupHost>()._tracker = Some(task);
@@ -1244,6 +1249,8 @@ pub struct Workspace {
     glass_capture: rf_win::glass::CaptureMode,
     /// Counts the attach attempts; a watcher of an older attempt stops.
     glass_gen: u32,
+    /// Shared with `on_next_frame` callbacks so a cancelled/stopped glass never turns the window transparent.
+    glass_live_gen: std::rc::Rc<std::cell::Cell<u32>>,
     /// Set by `render` around the call that builds the sidebar: the selected row of that sidebar is a glass lens (the engine draws the
     /// pill behind the scene) instead of the Fluent fill. False for the rail and for the rail's peek over the content, which is opaque.
     sidebar_lens: bool,
@@ -3132,12 +3139,21 @@ impl Workspace {
         let should_cloak = hwnd != 0 && !matches!(crate::settings::backdrop_kind(), crate::settings::BackdropPref::Glass) && !crate::glass::forced();
         if should_cloak {
             rf_win::window::set_cloaked(hwnd, true);
+            let pending = std::rc::Rc::new(std::cell::Cell::new(true));
+            let pending_frame = pending.clone();
             window.on_next_frame(move |_, _| {
-                rf_win::window::set_cloaked(hwnd, false);
+                if pending_frame.replace(false) && rf_win::glass::state(hwnd) == rf_win::glass::GlassState::Off {
+                    rf_win::window::set_cloaked(hwnd, false);
+                    crate::start_mark("startup on_next_frame uncloaked");
+                }
             });
             cx.spawn_in(window, async move |_, cx| {
                 cx.background_executor().timer(std::time::Duration::from_millis(200)).await;
-                rf_win::window::set_cloaked(hwnd, false);
+                // Only uncloak if on_next_frame did not fire and glass is not holding the window.
+                if pending.replace(false) && rf_win::glass::state(hwnd) == rf_win::glass::GlassState::Off {
+                    rf_win::window::set_cloaked(hwnd, false);
+                    crate::start_mark("startup fallback timer uncloaked");
+                }
             })
             .detach();
         }
@@ -3376,12 +3392,15 @@ impl Workspace {
         cx.observe_global::<crate::tags::Tags>(|_, cx| cx.notify()).detach();
         // The system's light / dark switch reaches the window as an event only; nothing else redraws it. The palette and the glass's tint
         // (`set_dark`) are decided in `render`, so a window left alone would keep the old theme until the next click.
+        // Seed `system_dark_changed` once with the OS setting read at start so the initial notification is ignored
+        // unless Windows actually flipped appearance between start and the first callback.
+        static APPEARANCE_SEEDED: std::sync::Once = std::sync::Once::new();
+        APPEARANCE_SEEDED.call_once(|| {
+            let _ = crate::settings::system_dark_changed(rf_win::accent::system_is_dark());
+        });
         cx.observe_window_appearance(window, |_: &mut Self, window, cx| {
             let dark = matches!(window.appearance(), WindowAppearance::Dark | WindowAppearance::VibrantDark);
-            // Ignore the initial appearance notification (LAST starts at 0) and only clear themed icon caches when following the system theme.
-            static INITIAL_SEEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-            let was_init = INITIAL_SEEN.swap(true, std::sync::atomic::Ordering::Relaxed);
-            if crate::settings::system_dark_changed(dark) && was_init {
+            if crate::settings::system_dark_changed(dark) {
                 crate::settings::system_appearance_changed(dark);
                 crate::settings::follow_system_appearance(cx);
                 if matches!(crate::settings::theme_override(), crate::settings::ThemePref::System) {
@@ -3489,6 +3508,7 @@ impl Workspace {
             glass_cloaked: false,
             glass_capture: rf_win::glass::CaptureMode::Off,
             glass_gen: 0,
+            glass_live_gen: std::rc::Rc::new(std::cell::Cell::new(0)),
             sidebar_lens: false,
             sidebar_lens_claimed: std::cell::Cell::new(false),
             tab_lens: false,
@@ -6207,7 +6227,30 @@ impl Workspace {
                 self.focus_active(window, cx);
             }
             cx.notify();
+        } else if crate::settings::animations() {
+            // Brief horizontal shake on the navigation capsule when Back/Forward cannot go further.
+            Self::trigger_nav_shake();
+            cx.notify();
         }
+    }
+
+    pub(super) fn trigger_nav_shake() {
+        NAV_SHAKE.with(|c| c.set(Some(std::time::Instant::now())));
+    }
+
+    pub(super) fn nav_shake_dx(window: &Window) -> f32 {
+        let animate = crate::settings::animations();
+        if !animate {
+            return 0.0;
+        }
+        let Some(since) = NAV_SHAKE.with(|c| c.get()) else { return 0.0 };
+        let elapsed = since.elapsed();
+        if elapsed >= rf_ui::tokens::motion::SHAKE {
+            NAV_SHAKE.with(|c| c.set(None));
+            return 0.0;
+        }
+        window.request_animation_frame();
+        rf_ui::motion::shake_offset(elapsed, rf_ui::tokens::motion::SHAKE, 5.0, true)
     }
 
     fn clear_suggestions(&mut self) {
@@ -7139,6 +7182,7 @@ impl Workspace {
                             .text_color(p.text_secondary)
                             // the reach strip above the tab shares this group so hovering the top edge fills the tab too (issue 4216)
                             .hover(|s| s.bg(tab_paint.hover_bg))
+                            .active(|s| s.bg(p.pressed))
                             // (only with that strip there: without a group around the tab its last known hover counts, which a drag
                             // does not keep up to date, and the tab that came to stand in its place looked hovered)
                             .when(reach_strip, |d| d.group_hover("tab", |s| s.bg(tab_paint.hover_bg)))
@@ -7239,6 +7283,7 @@ impl Workspace {
                                 .when(!roomy, |d| d.hidden())
                                 .group_hover("tab", |s| s.visible())
                                 .hover(|s| s.bg(p.pressed).text_color(p.text))
+                                .active(|s| s.bg(p.finder_control_pressed()).text_color(p.text))
                                 .when(!popups_open, |d| {
                                     d.tooltip(|_, cx| {
                                         rf_ui::tooltip::label(t!("Terminalde aç"), cx)
@@ -7434,6 +7479,7 @@ impl Workspace {
             .text_color(p.text_secondary)
             // (one hover for both looks: an element takes only one)
             .hover(|s| s.bg(if finder_tabs { p.finder_control_strong() } else { p.hover }))
+            .active(|s| s.bg(if finder_tabs { p.finder_control_pressed() } else { p.pressed }))
             .child(new_tab_icon)
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(cx.listener(|this, _, window, cx| this.open_new_tab(window, cx)))
@@ -7827,6 +7873,7 @@ impl Workspace {
                     .when_some(tab_paint.border, |d, border| d.border_1().border_color(border))
                     .text_color(p.text_secondary)
                     .hover(|s| s.bg(tab_paint.hover_bg))
+                    .active(|s| s.bg(p.pressed))
             })
             .when_some(tab_paint.divider, |d, (thickness, color)| {
                 d.relative().child(
@@ -7903,6 +7950,7 @@ impl Workspace {
                         .when(!active, |d| d.invisible())
                         .group_hover("vtab", |s| s.visible())
                         .hover(|s| s.bg(p.pressed).text_color(p.text))
+                        .active(|s| s.bg(p.finder_control_pressed()).text_color(p.text))
                         .when(!popups_open, |d| {
                             d.tooltip(|_, cx| rf_ui::tooltip::label(t!("Terminalde aç"), cx))
                         })
@@ -7929,6 +7977,7 @@ impl Workspace {
                         .when(!active, |d| d.invisible())
                         .group_hover("vtab", |s| s.visible())
                         .hover(|s| s.bg(p.pressed))
+                        .active(|s| s.bg(p.finder_control_pressed()))
                         .child(Icon::new(L::X).size(icon::XS))
                         // the press stays with the x: the tab's own press would bring the tab forward first (#145)
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -9182,6 +9231,7 @@ impl Workspace {
                         .justify_center()
                         .rounded(theme::RADIUS_SM)
                         .hover(|s| s.bg(p.hover))
+                        .active(|s| s.bg(p.pressed))
                         .child(Icon::new(L::X).size(px(11.)))
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .on_click(cx.listener(|this, _, window, cx| this.exit_search(window, cx))),
@@ -10043,7 +10093,9 @@ impl Workspace {
                         .items_center()
                         .justify_center()
                         .rounded(theme::RADIUS_SM)
+                        .cursor_pointer()
                         .hover(|s| s.bg(p.hover))
+                        .active(|s| s.bg(p.pressed))
                         .tooltip(move |_, cx| crate::preview::clear_of_preview(rf_ui::tooltip::text(format!("{tip}  (Ctrl+Shift+G)"), cx), cx))
                         .on_click(cx.listener(|this, _, _, cx| {
                             let tab = this.active_tab().clone();
@@ -10467,6 +10519,7 @@ impl Workspace {
                 .map(|d| if windows_theme { d.pl(px(5.6)).pr(px(8.)).pb(px(1.6)) } else { d.px_1() })
                 .rounded(theme::RADIUS_SM)
                 .hover(|s| s.bg(p.hover))
+                .active(|s| s.bg(p.pressed))
                 .child(if windows_theme {
                     if show_this_pc {
                         crate::icons::explorer_svg_icon(crate::icons::ExplorerSvg::ThisPc, px(17.6), p.dark)
@@ -10993,7 +11046,7 @@ impl Workspace {
                 d.child(crate::glass::lens_stand_in(p.dark, if extra_compact { row_h } else { 32. }))
             })
             .when_some(lens_key, |d, key| d.child(crate::glass::lens_probe(crate::glass::SLOT_SIDEBAR, key)))
-            .when(!active, |d| d.hover(|s| if finder { s.bg(p.finder_pill().opacity(0.6)) } else { s.bg(p.hover) }))
+            .when(!active, |d| d.hover(|s| if finder { s.bg(p.finder_pill().opacity(0.6)) } else { s.bg(p.hover) }).active(|s| if finder { s.bg(p.finder_pill()) } else { s.bg(p.pressed) }))
             .child(
                 div()
                     .relative()
@@ -11067,6 +11120,7 @@ impl Workspace {
                         .justify_center()
                         .rounded(theme::RADIUS_SM)
                         .hover(|s| s.bg(p.hover))
+                        .active(|s| s.bg(p.pressed))
                         .on_click(cx.listener(move |this, _, window, cx| {
                             cx.stop_propagation();
                             if let Some(path) = location.path() {
@@ -11099,6 +11153,7 @@ impl Workspace {
                         .justify_center()
                         .rounded(theme::RADIUS_SM)
                         .hover(move |s| s.bg(eject_hover))
+                        .active(|s| s.bg(p.pressed))
                         .tooltip(|_, cx| rf_ui::tooltip::label(crate::i18n::t("Güvenle çıkar"), cx))
                         .on_click(cx.listener(move |this, _, window, cx| {
                             cx.stop_propagation();
@@ -11996,6 +12051,7 @@ impl Workspace {
                         .justify_center()
                         .rounded(px(4.))
                         .hover(|d| d.bg(p.hover))
+                        .active(|d| d.bg(p.pressed))
                         .child(Icon::new(if open { L::ChevronDown } else { L::ChevronRight }).size(icon::XS).text_color(p.text_tertiary))
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .on_click(cx.listener(move |this, _, _, cx| {
@@ -12067,6 +12123,7 @@ impl Workspace {
                     .justify_center()
                     .rounded(px(4.))
                     .hover(|d| d.bg(p.hover))
+                    .active(|d| d.bg(p.pressed))
                     .tooltip(|_, cx| rf_ui::tooltip::label(t!("Yeni etiket"), cx))
                     // (a press on the button is not a press on the heading: it does not fold the section)
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -12358,6 +12415,7 @@ impl Workspace {
                     .items_center()
                     .rounded(theme::RADIUS_SM)
                     .hover(|s| s.bg(p.hover).text_color(p.text))
+                    .active(|s| s.bg(p.pressed))
                     .tooltip(|_, cx| rf_ui::tooltip::label(t!("Klasörü düzenleyicide aç"), cx))
                     .child(Icon::new(L::Code).size(icon::XS))
                     .child(t!("Aç"))
@@ -12445,6 +12503,7 @@ impl Workspace {
                                 .border_color(rgb(if p.dark { 0x636363 } else { 0x8A8A8A }))
                         })
                         .hover(|s| s.bg(p.hover))
+                        .active(|s| s.bg(p.pressed))
                         .tooltip(move |_, cx| rf_ui::tooltip::label(name, cx))
                         .child(crate::icons::explorer_svg_icon(svg, px(16.), p.dark))
                         .on_click(move |_, window, cx| window.dispatch_action(action.boxed_clone(), cx))
@@ -14107,8 +14166,12 @@ impl Workspace {
             return;
         }
         self._sidebar_edge_task = Some(cx.spawn(async move |this, cx| {
+            let mut last = std::time::Instant::now();
             loop {
-                cx.background_executor().timer(std::time::Duration::from_millis(16)).await;
+                cx.background_executor().timer(std::time::Duration::from_millis(8)).await;
+                let now_t = std::time::Instant::now();
+                let dt_scale = (now_t.saturating_duration_since(last).as_secs_f32() * 60.0).clamp(0.1, 4.0);
+                last = now_t;
                 let go = this
                     .update(cx, |this, cx| {
                         let dir = this.sidebar_edge;
@@ -14119,7 +14182,7 @@ impl Workspace {
                         let scroll = this.side_tree.scroll_handle().clone();
                         let (now, most) = (scroll.offset(), scroll.max_offset());
                         // (the offset runs from 0 down to minus the most)
-                        let y = (now.y - px(EDGE_STEP * dir as f32)).clamp(-most.y, px(0.));
+                        let y = (now.y - px(EDGE_STEP * dir as f32 * dt_scale)).clamp(-most.y, px(0.));
                         if y != now.y {
                             scroll.set_offset(point(now.x, y));
                             cx.notify();
@@ -14250,6 +14313,7 @@ fn render_backend_badge(p: &Palette) -> impl IntoElement + use<> {
         .rounded_full()
         .bg(p.hover)
         .hover(|s| s.bg(p.pressed))
+        .active(|s| s.bg(p.finder_control_pressed()))
         .cursor_pointer()
         .child(Icon::new(if is_cpu { L::Cpu } else { L::Gauge }).size(icon::XS).text_color(if is_cpu { p.danger } else { p.accent }))
         .child(format!("{backend} · {mode_label}"))
@@ -14475,6 +14539,7 @@ impl Workspace {
     fn start_glass(&mut self, dark: bool, window: &mut Window, cx: &mut Context<Self>) {
         let hwnd = crate::look::window::hwnd_of(window);
         self.glass_gen = self.glass_gen.wrapping_add(1);
+        self.glass_live_gen.set(self.glass_gen);
         let attached = hwnd != 0 && rf_win::glass::attach(hwnd, dark);
         if !attached {
             let why = match rf_win::glass::state(hwnd) {
@@ -14538,12 +14603,20 @@ impl Workspace {
                     crate::glass::set_shown(self.glass_hwnd, true); // the palette thins its washes over the glass
                     let reveal = std::mem::take(&mut self.glass_cloaked);
                     let hwnd = self.glass_hwnd;
+                    let live_gen = self.glass_live_gen.clone();
                     window.on_next_frame(move |window, _| {
-                        window.set_background_appearance(WindowBackgroundAppearance::Transparent);
-                        if reveal {
+                        // Guard against the glass stopping or failing before the next frame fires.
+                        if live_gen.get() == generation && rf_win::glass::state(hwnd) == rf_win::glass::GlassState::Running {
+                            window.set_background_appearance(WindowBackgroundAppearance::Transparent);
+                            if reveal {
+                                rf_win::glass::set_opening(hwnd, false);
+                                rf_win::window::set_cloaked(hwnd, false);
+                                crate::start_mark("revealed with the glass");
+                            }
+                        } else if reveal {
                             rf_win::glass::set_opening(hwnd, false);
                             rf_win::window::set_cloaked(hwnd, false);
-                            crate::start_mark("revealed with the glass");
+                            crate::start_mark("revealed without the glass");
                         }
                     });
                     cx.notify();
@@ -14573,6 +14646,8 @@ impl Workspace {
     /// The glass is not kept: the engine lets go of the window, the settings page gets the reason and the next render puts Mica on. The
     /// saved setting stays; choosing it again (or another one and back) tries again.
     fn give_up_glass(&mut self, why: String, cx: &mut Context<Self>) {
+        self.glass_gen = self.glass_gen.wrapping_add(1);
+        self.glass_live_gen.set(self.glass_gen);
         log::warn!("glass: giving up on this window, Acrylic is used: {why}");
         crate::glass::note_failure(&why);
         if std::mem::take(&mut self.glass_cloaked) && self.glass_hwnd != 0 {
@@ -14596,6 +14671,7 @@ impl Workspace {
     fn stop_glass(&mut self, window: &mut Window) {
         self.reveal_after_glass(window);
         self.glass_gen = self.glass_gen.wrapping_add(1);
+        self.glass_live_gen.set(self.glass_gen);
         if self.glass_hwnd != 0 {
             rf_win::glass::detach(self.glass_hwnd);
             crate::glass::set_shown(self.glass_hwnd, false);
@@ -15278,7 +15354,7 @@ impl Render for Workspace {
                                         .when(i == last, |d| d.font_weight(if finder_panes { FontWeight::SEMIBOLD } else { FontWeight::MEDIUM }))
                                         .when(i < last, |d| d.text_color(above))
                                         .when(i < last || opens_drives, |d| {
-                                            d.cursor_pointer().hover(|s| s.bg(if finder_panes { p.finder_control_strong() } else { p.hover }).text_color(p.text))
+                                            d.cursor_pointer().hover(|s| s.bg(if finder_panes { p.finder_control_strong() } else { p.hover }).text_color(p.text)).active(|s| s.bg(if finder_panes { p.finder_control_pressed() } else { p.pressed }))
                                         })
                                         .when(opens_drives, |d| {
                                             d.child(canvas(move |bounds, _, _| seg_bounds.set(bounds), |_, _, _, _| ()).absolute().size_full())

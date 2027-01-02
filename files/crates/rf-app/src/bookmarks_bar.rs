@@ -368,7 +368,7 @@ impl Workspace {
             Bookmark::Folder { children, .. } => t!("{n} yer imi").replace("{n}", &children.len().to_string()).into(),
         };
         let (clicked, middle) = (b.clone(), b.clone());
-        let accent = p.accent;
+        let accent = p.ring();
         let drag = BookmarkDrag {
             ix: i,
             name: b.name().to_string().into(),

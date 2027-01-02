@@ -92,27 +92,28 @@ pub(crate) fn bar_slide(left: f32, track: f32, most: f32, width: f32) -> f32 {
 /// The tree's place sideways: how far it is moved to the left, and the slide that takes it there.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Slide {
-    from: f32,
-    to: f32,
-    since: Option<Instant>,
+    track: rf_ui::motion::Track,
 }
 
 impl Slide {
-    const REST: Slide = Slide { from: 0.0, to: 0.0, since: None };
+    const REST: Slide = Slide { track: rf_ui::motion::Track::at(0.0, Duration::from_millis(SLIDE_MS as u64)) };
+
+    #[inline]
+    fn to(&self) -> f32 {
+        self.track.target()
+    }
 
     /// Where the tree is now, and whether it is still on its way.
     fn at(&self, now: Instant) -> (f32, bool) {
-        let Some(since) = self.since else { return (self.to, false) };
-        let x = now.saturating_duration_since(since).as_secs_f32() * 1000.0 / SLIDE_MS;
-        if x >= 1.0 { (self.to, false) } else { (self.from + (self.to - self.from) * rf_win::dock::spring::curve_with(x, 0.0), true) }
+        (self.track.value(now, true), self.track.running(now, true))
     }
 
     /// Sends it to `to`: from where it is at this moment (a slide that is turned around does not jump), or at once.
     fn go(&mut self, to: f32, now: Instant, animated: bool) {
-        if (to - self.to).abs() < 0.5 {
+        if (to - self.track.target()).abs() < 0.5 {
             return;
         }
-        *self = Slide { from: self.at(now).0, to, since: animated.then_some(now) };
+        self.track.aim(to, now, animated);
     }
 }
 /// How long a slow listing's spinner pulses (three pulses), then it stands still: a listing that hangs (an offline share) must not
@@ -929,9 +930,9 @@ impl SidebarTree {
     /// goes on to the sidebar (which takes a sideways turn as one up or down, as it always did).
     fn slide_by(&mut self, dx: f32, cx: &mut Context<Self>) -> bool {
         let most = sideways_most(self.deepest.1, self.tree_w.get());
-        let to = (self.slide.to + dx).clamp(0.0, most);
-        if (to - self.slide.to).abs() > 0.01 {
-            self.slide = Slide { from: to, to, since: None };
+        let to = (self.slide.to() + dx).clamp(0.0, most);
+        if (to - self.slide.to()).abs() > 0.01 {
+            self.slide.track.jump(to);
             cx.notify();
         }
         most > 0.0
@@ -950,8 +951,8 @@ impl SidebarTree {
         let width = self.tree_w.get();
         let most = sideways_most(self.deepest.1, width);
         let to = bar_slide(left, track, most, width);
-        if (to - self.slide.to).abs() > 0.01 || self.slide.since.is_some() {
-            self.slide = Slide { from: to, to, since: None };
+        if (to - self.slide.to()).abs() > 0.01 || self.slide.track.running(Instant::now(), true) {
+            self.slide.track.jump(to);
             cx.notify();
         }
     }
@@ -986,8 +987,8 @@ impl SidebarTree {
         let (now, animated) = (Instant::now(), crate::settings::animations());
         let most = sideways_most(self.deepest.1, width);
         let to = match moved_for {
-            Some((_, depth)) => sideways_goal(self.slide.to, indent_of(depth), width).min(most),
-            None => self.slide.to.min(most),
+            Some((_, depth)) => sideways_goal(self.slide.to(), indent_of(depth), width).min(most),
+            None => self.slide.to().min(most),
         };
         self.slide.go(to, now, animated);
         let (x, sliding) = self.slide.at(now);
@@ -1185,7 +1186,7 @@ impl SidebarTree {
             })
             .when(covers, |d| d.bg(p.hover))
             .when(cursor && !selected, |d| d.bg(p.pressed))
-            .when(!selected && !covers && !cursor, |d| d.hover(|s| s.bg(p.hover)))
+            .when(!selected && !covers && !cursor, |d| d.hover(|s| s.bg(p.hover)).active(|s| s.bg(p.pressed)))
             .when_some(full_name, |d, name| d.tooltip(move |_, cx| rf_ui::tooltip::text(&name, cx)))
             .child(
                 div()
@@ -1198,7 +1199,7 @@ impl SidebarTree {
                     .items_center()
                     .justify_center()
                     .rounded(theme::RADIUS_SM)
-                    .when(can_expand, |d| d.hover(|s| s.bg(p.pressed)))
+                    .when(can_expand, |d| d.hover(|s| s.bg(p.pressed)).active(|s| s.bg(p.finder_control_pressed())))
                     .child(chevron)
                     .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                         // opening a branch is not navigating

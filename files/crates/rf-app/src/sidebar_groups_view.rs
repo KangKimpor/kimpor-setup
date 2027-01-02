@@ -74,7 +74,7 @@ impl Workspace {
         let name = g.name.clone();
         let folded = g.folded;
         let group_id: SharedString = format!("sb-grp-h-{gi}").into();
-        let (drop_bg, accent, hover_text) = (p.selection, p.accent, p.text_secondary);
+        let (drop_bg, accent, hover_text) = (p.selection, p.ring(), p.text_secondary);
         let button = |id: &'static str, icon: L, tip: &'static str| {
             div()
                 .id((id, gi))
@@ -183,7 +183,7 @@ impl Workspace {
     /// A folder's row in a group, which can be dragged to another place in it, into another group, or onto a group's heading.
     #[allow(clippy::too_many_arguments)]
     fn group_row(&self, id: usize, j: usize, group: &str, path: &Path, title: String, row: impl IntoElement, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
-        let accent = p.accent;
+        let accent = p.ring();
         let drag = GroupFolderDrag { group: group.to_string(), path: path.to_path_buf(), title: title.into() };
         let (to, target) = (group.to_string(), path.to_path_buf());
         let same_group = group.to_string();

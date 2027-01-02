@@ -147,7 +147,7 @@ fn field(id: impl Into<SharedString>, p: &Palette, label: impl Into<SharedString
     let (field, chevron) = if p.liquid {
         let dark = p.dark;
         (
-            base.px(px(14.)).rounded(px(height / 2.)).bg(liquid::dropdown_fill(dark, false)).hover(move |s| s.bg(liquid::dropdown_fill(dark, true))),
+            base.px(px(14.)).rounded(px(height / 2.)).bg(liquid::dropdown_fill(dark, false)).hover(move |s| s.bg(liquid::dropdown_fill(dark, true))).active(move |s| s.bg(liquid::dropdown_fill(dark, true))),
             L::ChevronDown,
         )
     } else if explorer {

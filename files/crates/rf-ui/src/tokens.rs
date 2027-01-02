@@ -306,9 +306,17 @@ pub mod typography {
 pub mod motion {
     use std::time::Duration;
 
+    pub const PRESS: Duration = Duration::from_millis(100);
+    pub const HOVER_OUT: Duration = Duration::from_millis(120);
+    pub const MENU_IN: Duration = Duration::from_millis(120);
+    pub const MENU_OUT: Duration = Duration::from_millis(100);
     pub const QUICK: Duration = Duration::from_millis(120);
+    pub const DIALOG_IN: Duration = Duration::from_millis(160);
     pub const STANDARD: Duration = Duration::from_millis(180);
+    pub const SHAKE: Duration = Duration::from_millis(240);
     pub const REVEAL: Duration = Duration::from_millis(350);
+    pub const ITEM_FLASH: Duration = Duration::from_millis(900);
+    pub const TICK_FLASH: Duration = Duration::from_millis(1400);
     pub const SCROLL_IDLE: Duration = Duration::from_secs(2);
     pub const TRANSFER_PULSE: Duration = Duration::from_millis(1200);
     pub const TRANSFER_DIM: f32 = 0.35;

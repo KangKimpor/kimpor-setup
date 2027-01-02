@@ -308,6 +308,10 @@ pub struct MenuView {
     pending_since: std::collections::HashMap<&'static str, Instant>,
     /// Rows held back until their lazy items arrive (`hold_back`): added at the end, after a line, only when something came.
     held: std::collections::HashMap<&'static str, Item>,
+    /// Last two pointer positions & open submenu bounds for diagonal safe-triangle grace.
+    prev_ptr: std::cell::Cell<Option<(f32, f32)>>,
+    last_ptr: std::cell::Cell<Option<(f32, f32)>>,
+    last_rects: RefCell<Vec<Bounds<Pixels>>>,
     hover_gen: u64,
     focus: FocusHandle,
     /// Set when the levels live in their own Acrylic popup windows.
@@ -457,6 +461,9 @@ fn show_ex(
         pending: Default::default(),
         pending_since: Default::default(),
         held: Default::default(),
+        prev_ptr: std::cell::Cell::new(None),
+        last_ptr: std::cell::Cell::new(None),
+        last_rects: RefCell::new(Vec::new()),
         hover_gen: 0,
         focus: cx.focus_handle(),
         popup: None,
@@ -1382,6 +1389,23 @@ impl MenuView {
             cx.notify();
             return;
         }
+        // Keep an open submenu alive while the pointer cuts diagonally across a sibling row toward it.
+        if self.open.len() > level && !(is_sub && self.open.len() == level + 1 && self.open[level] == ix) {
+            if let (Some(prev), Some(cursor)) = (self.prev_ptr.get(), self.last_ptr.get())
+                && let Some(sub_r) = self.last_rects.borrow().get(level + 1).copied()
+            {
+                let (sl, sr, st, sb) = (
+                    f32::from(sub_r.origin.x),
+                    f32::from(sub_r.origin.x + sub_r.size.width),
+                    f32::from(sub_r.origin.y),
+                    f32::from(sub_r.origin.y + sub_r.size.height),
+                );
+                if rf_ui::motion::safe_triangle(cursor, prev, sl, sr, st, sb) {
+                    cx.notify();
+                    return;
+                }
+            }
+        }
         cx.spawn(async move |this, cx| {
             cx.background_executor().timer(HOVER_DELAY).await;
             let _ = this.update(cx, |m, cx| {
@@ -1654,6 +1678,7 @@ impl MenuView {
                     .flex_shrink_0()
                     // (the liquid highlight is the capsule behind the rows, not a fill of the row)
                     .when(!self.surface.glass(), |d| d.rounded(px(4.)).when(highlighted && enabled, |d| d.bg(p.menu_hover_fill())).when(enabled, |d| d.active(|s| s.bg(p.pressed))))
+                    .when(self.surface.glass() && enabled, |d| d.rounded(px(m.hl_h / 2.0)).active(|s| s.bg(p.pressed)))
                     .on_hover(cx.listener(move |m, on: &bool, _, cx| {
                         if *on {
                             m.hover_row(level, ix, false, cx)
@@ -1715,7 +1740,8 @@ impl MenuView {
                 .id(("mr", level * 1000 + ix))
                 .h(px(m.row_h))
                 .flex_shrink_0()
-                .when(!self.surface.glass(), |d| d.rounded(px(4.)).when(highlighted, |d| d.bg(p.menu_hover_fill())))
+                .when(!self.surface.glass(), |d| d.rounded(px(4.)).when(highlighted, |d| d.bg(p.menu_hover_fill())).active(|s| s.bg(p.pressed)))
+                .when(self.surface.glass(), |d| d.rounded(px(m.hl_h / 2.0)).active(|s| s.bg(p.pressed)))
                 .on_hover(cx.listener(move |m, on: &bool, _, cx| {
                     if *on {
                         m.hover_row(level, ix, true, cx)
@@ -2073,29 +2099,35 @@ impl Render for MenuView {
         let area = Bounds::new(point(px(0.), px(0.)), vp);
         let levels = self.levels();
         let rects = self.layout(area, self.pos);
+        *self.last_rects.borrow_mut() = rects.clone();
+        let animate = crate::settings::animations();
         let mut panels: Vec<AnyElement> = Vec::new();
         for (lv, (items, r)) in levels.iter().zip(&rects).enumerate() {
             let (x, y) = (f32::from(r.origin.x), f32::from(r.origin.y));
             let content = self.render_level(lv, items, &p, Some(f32::from(r.size.height)), cx);
-            panels.push(
-                Popup::Card.panel(div(), p.border)
-                    .id(("menu", lv))
-                    .absolute()
-                    .left(px(x))
-                    .top(px(y))
-                    .w(px(self.width()))
-                    .bg(p.popup_fill(Popup::Card, None))
-                    .text_color(p.text)
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
-                    .on_scroll(|_, _, cx| cx.stop_propagation())
-                    .child(content)
-                    // Fluent flyout entrance: a short fade with a few pixels of drop
-                    .with_animation(("menu-in", lv), Animation::new(Duration::from_millis(140)).with_easing(ease_out_quint()), move |el, t| {
-                        el.opacity(t).top(px(y - 6. * (1. - t)))
+            let panel = Popup::Card.panel(div(), p.border)
+                .id(("menu", lv))
+                .absolute()
+                .left(px(x))
+                .top(px(y))
+                .w(px(self.width()))
+                .bg(p.popup_fill(Popup::Card, None))
+                .text_color(p.text)
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+                .on_scroll(|_, _, cx| cx.stop_propagation())
+                .child(content);
+            let el = if animate {
+                // Fluent flyout entrance: short fade + subtle drop from anchor (<= 120 ms).
+                panel
+                    .with_animation(("menu-in", lv), Animation::new(rf_ui::tokens::motion::MENU_IN).with_easing(ease_out_quint()), move |el, t| {
+                        el.opacity(t).top(px(y - 5. * (1. - t)))
                     })
-                    .into_any_element(),
-            );
+                    .into_any_element()
+            } else {
+                panel.into_any_element()
+            };
+            panels.push(el);
         }
 
         // a highlight capsule still on its way: draw again next frame (and only then)
@@ -2108,6 +2140,15 @@ impl Render for MenuView {
             .inset_0()
             .track_focus(&self.focus)
             .on_key_down(cx.listener(|m, ev: &KeyDownEvent, window, cx| m.on_key(ev, window, cx)))
+            .on_mouse_move(cx.listener(|m, ev: &MouseMoveEvent, _, _| {
+                let next = (f32::from(ev.position.x), f32::from(ev.position.y));
+                if let Some(old) = m.last_ptr.get()
+                    && ((next.0 - old.0).abs() > 0.5 || (next.1 - old.1).abs() > 0.5)
+                {
+                    m.prev_ptr.set(Some(old));
+                }
+                m.last_ptr.set(Some(next));
+            }))
             // click-away
             .on_mouse_down(MouseButton::Left, cx.listener(|_, _, window, cx| close(window, cx)))
             // right-click elsewhere: the click also reaches the list below, which may open a
