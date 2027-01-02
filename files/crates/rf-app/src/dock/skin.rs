@@ -347,17 +347,24 @@ pub fn flyout_accent(dark: bool) -> (gpui::Hsla, gpui::Hsla) {
     (fill, if dark { gpui::black() } else { gpui::white() })
 }
 
-/// Flyout surface fill: opaque system colour in High Contrast, transparent when Windows 11 Acrylic GPU glass is active, solid panel colour otherwise.
+/// Flyout surface fill: opaque system colour in High Contrast or when transparency is off,
+/// transparent when Windows 11 Acrylic GPU glass is running, and matching translucent fallback
+/// while glass starts so the panel never pops from a solid opaque box to blurred glass.
 pub fn panel_fill_win11(dark: bool, glass_fallback: bool) -> Tint {
     let hc = os_settings().high_contrast;
     if hc.enabled {
         return Tint::new(hc.bg, 1.0);
     }
-    if transparency_enabled() && !glass_fallback {
+    if !transparency_enabled() {
+        let rgb = if dark { FLYOUT_DARK_RGB } else { FLYOUT_LIGHT_RGB };
+        return Tint::new(rgb, 1.0);
+    }
+    if !glass_fallback {
         Tint::new(0x000000, 0.0)
     } else {
+        // Match the panel acrylic's effective tone while the engine starts its first frame.
         let rgb = if dark { FLYOUT_DARK_RGB } else { FLYOUT_LIGHT_RGB };
-        Tint::new(rgb, 1.0)
+        Tint::new(rgb, FLYOUT_ACRYLIC_ALPHA)
     }
 }
 

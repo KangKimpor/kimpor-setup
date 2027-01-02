@@ -423,11 +423,13 @@ fn sync_live_monitors(cx: &mut App) -> bool {
         }
         for (handle, view, active) in updates {
             let bg = cover_background(active);
+            // Update the view first so returning from a live wallpaper begins showing static content
+            // before changing the window background back to Opaque (avoids a solid blank flash).
+            view.update(cx, |v, cx| v.set_live_active(active, cx));
             let _ = handle.update(cx, |_, window, _| {
                 window.set_background_appearance(bg);
                 window.refresh();
             });
-            view.update(cx, |v, cx| v.set_live_active(active, cx));
         }
         if returned_to_static && let Some(host) = cx.try_global::<CoverHost>() && host.wallpaper.is_none() {
             host._follower.poke(rf_win::desktop::wallwatch::Cause::Manual);
@@ -673,6 +675,11 @@ fn start(cx: &mut App) {
 
     let load_tx = tx.clone();
     let spawned = std::thread::Builder::new().name("rf-cover-load".into()).spawn(move || {
+        // Warm persisted desktop icons in parallel so frame 1 shows real pictures instead of placeholders.
+        let cached_icons = super::desktop::icon_disk_cache::warm_from_disk();
+        if cached_icons > 0 {
+            super::timing::mark(&format!("desktop: {cached_icons} cached icons loaded from disk"));
+        }
         let change_tx = parking_lot::Mutex::new(load_tx.clone());
         let mut loaded = source::load(&args, visibility, config_dir, move |c| {
             let _ = change_tx.lock().unbounded_send(Event::Items(c));

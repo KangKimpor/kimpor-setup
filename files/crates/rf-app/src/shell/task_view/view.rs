@@ -108,6 +108,9 @@ pub struct TaskView {
     closing_at: Option<Instant>,
     /// Reason for closing (Finding 11: only `CancelRestorePrevious` restores `previous_fg`).
     closing_reason: Option<CloseReason>,
+    closing_from: f32,
+    last_thumb_rects: Vec<Rect>,
+    _motion: Option<Task<()>>,
     /// Only used when previewing a synthetic test set (never touches real user windows).
     preview_only: bool,
     focus: FocusHandle,
@@ -348,6 +351,9 @@ impl TaskView {
             opened_at: Instant::now(),
             closing_at: None,
             closing_reason: None,
+            closing_from: 1.0,
+            last_thumb_rects: Vec::new(),
+            _motion: None,
             preview_only,
             focus,
         }
@@ -377,9 +383,11 @@ impl TaskView {
 
     fn motion_progress(&self) -> f32 {
         if let Some(t) = self.closing_at {
-            1.0 - layout::ease_progress(t.elapsed().as_millis() as f32, self.animations)
+            // Reversing mid-open starts from the exact progress reached instead of jumping to 1.0.
+            let p = 1.0 - layout::ease_progress(t.elapsed().as_secs_f32() * 1000.0, self.animations);
+            self.closing_from * p
         } else {
-            layout::ease_progress(self.opened_at.elapsed().as_millis() as f32, self.animations)
+            layout::ease_progress(self.opened_at.elapsed().as_secs_f32() * 1000.0, self.animations)
         }
     }
 
@@ -451,43 +459,48 @@ impl TaskView {
             })
             .collect();
         if let Some(thumbs) = &mut self.thumbs {
+            if self.last_thumb_rects.len() < moves.len() {
+                self.last_thumb_rects.resize(moves.len(), Rect::default());
+            }
             for (i, boxr) in moves {
-                thumbs.move_in(i, boxr);
+                if self.last_thumb_rects.get(i) != Some(&boxr) {
+                    self.last_thumb_rects[i] = boxr;
+                    thumbs.move_in(i, boxr);
+                }
             }
         }
     }
 
     fn run_motion(&mut self, closing: bool, cx: &mut Context<Self>) {
         if !self.animations {
+            self._motion = None;
             if closing {
                 self.finish_close(cx);
             }
             return;
         }
         let reason = self.closing_reason;
-        cx.spawn(async move |this, cx| {
-            let steps = (layout::MOTION_MS as u64 / 16).max(1);
-            for _ in 0..=steps {
-                cx.background_executor().timer(Duration::from_millis(16)).await;
-                let keep_going = this
-                    .update(cx, |v, cx| {
-                        v.update_motion_thumbs();
-                        cx.notify();
-                        true
-                    })
-                    .unwrap_or(false);
-                if !keep_going {
-                    return;
+        let weak = cx.entity().downgrade();
+        let dur_ms = layout::MOTION_MS;
+        let label = if closing { "task_view_close" } else { "task_view_open" };
+        self._motion = Some(crate::shell::motion::run_on_vsync(label, cx, move |elapsed, cx| {
+            let done = elapsed.as_secs_f32() * 1000.0 >= dur_ms;
+            let keep = weak.update(cx, |v, cx| {
+                v.update_motion_thumbs();
+                cx.notify();
+                if done {
+                    v._motion = None;
+                    if closing {
+                        v.closing_reason = reason;
+                        v.finish_close(cx);
+                    }
+                    false
+                } else {
+                    true
                 }
-            }
-            if closing {
-                let _ = this.update(cx, |v, cx| {
-                    v.closing_reason = reason;
-                    v.finish_close(cx);
-                });
-            }
-        })
-        .detach();
+            });
+            matches!(keep, Ok(true))
+        }));
     }
 
     fn relayout(&mut self, cx: &mut Context<Self>) {
@@ -531,6 +544,7 @@ impl TaskView {
         if self.closing_at.is_some() {
             return;
         }
+        self.closing_from = self.motion_progress();
         self.closing_reason = Some(reason);
         self.closing_at = Some(Instant::now());
         if self.animations {
@@ -890,6 +904,8 @@ impl Render for TaskView {
             .aria_label(t!("Görev Görünümü"))
             .relative()
             .size_full()
+            // Opaque theme-matched base so a missing blurred wallpaper on frame 1 never composites scrim over GPUI's white clear colour.
+            .bg(if self.dark { rgb(0x0B0E14) } else { rgb(0xE8EEF6) })
             .track_focus(&self.focus)
             .key_context("TaskView")
             .font_family("Segoe UI Variable Text")

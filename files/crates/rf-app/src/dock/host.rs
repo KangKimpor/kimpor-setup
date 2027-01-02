@@ -2597,30 +2597,33 @@ fn autohide_step(cx: &mut App) -> bool {
 }
 
 fn wake_glass_poll(cx: &mut App) {
-    cx.spawn(async move |cx| {
-        for _ in 0..40 {
-            cx.background_executor().timer(Duration::from_millis(30)).await;
-            let keep_going = cx.update(|cx| {
-                let Some(host) = cx.try_global::<Host>() else { return false };
-                let now = host.now_ms();
-                let mut changed = false;
-                let mut all_settled = true;
-                for p in host.docks.iter().flat_map(|d| &d.placed) {
-                    let mut g = p.glass.borrow_mut();
-                    changed |= g.tick(now);
-                    all_settled &= g.settled();
-                }
-                if changed {
-                    crate::shell::cover::refresh_dock_windows(cx);
-                }
-                !all_settled
-            });
-            if !keep_going {
-                break;
+    // Pace glass wake transitions by display refresh (capped at 1200 ms elapsed) and refresh only the dock islands,
+    // not every unrelated window.
+    let task = crate::shell::motion::run_on_vsync("wake_glass_poll", cx, |elapsed, cx| {
+        if elapsed >= Duration::from_millis(1200) {
+            return false;
+        }
+        let Some(host) = cx.try_global::<Host>() else { return false };
+        let now = host.now_ms();
+        let mut changed = false;
+        let mut all_settled = true;
+        let mut dirty_windows = Vec::new();
+        for p in host.docks.iter().flat_map(|d| &d.placed) {
+            let mut g = p.glass.borrow_mut();
+            if g.tick(now) {
+                changed = true;
+                dirty_windows.push(p.handle);
+            }
+            all_settled &= g.settled();
+        }
+        if changed {
+            for handle in dirty_windows {
+                let _ = handle.update(cx, |_, window, _| window.refresh());
             }
         }
-    })
-    .detach();
+        !all_settled
+    });
+    task.detach();
 }
 
 /// The "solid background" switch changed (issue 113): every island's glass goes away or comes back, and the islands paint again.
@@ -3764,6 +3767,12 @@ pub fn run(messages: Option<UnboundedReceiver<String>>, cx: &mut App) {
     if as_shell && !rf_win::shellhost::mode::end_last() {
         log::warn!("dock: SetProcessShutdownParameters(0x101, 0) failed");
     }
+    // In shell mode, start the desktop cover loader in parallel with creating the bar windows
+    // so the desktop does not wait behind the bar's startup work (476 ms in real sign-in logs).
+    if as_shell {
+        crate::shell::cover::on_settings(cx);
+        crate::shell::task_view::prewarm();
+    }
     let initial_look = cx.try_global::<Settings>().map_or(crate::settings::DockLook::Windows11, |s| s.kimpor_dock_look);
     let initial_bar = choose_session_bar_with(as_shell, initial_look, false, dock_binary_available());
     let (city, locate) = (prefs.city.clone(), prefs.location);
@@ -3889,7 +3898,9 @@ pub fn run(messages: Option<UnboundedReceiver<String>>, cx: &mut App) {
     }
     // the parts the one switch brings (`parts.rs`): the desktop cover, the keyboard layer, the tray host, Explorer's taskbar. The tray
     // host and the keyboard layer come before the taskbar is hidden, so that no icon and no key is lost in between.
-    crate::shell::cover::on_settings(cx);
+    if !as_shell {
+        crate::shell::cover::on_settings(cx);
+    }
     crate::shell::keylayer::on_settings(cx);
     // (the default-file-manager registration is written by the Settings switch in another process: looked at again every few seconds)
     crate::shell::keylayer::watch(cx, crate::shell::keylayer::Role::Dock);

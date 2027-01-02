@@ -27,6 +27,7 @@ pub mod keylayer;
 pub mod live;
 pub mod lost_guard;
 pub mod managed_dock;
+pub mod motion;
 pub mod probe;
 pub mod startup;
 pub mod task_view;

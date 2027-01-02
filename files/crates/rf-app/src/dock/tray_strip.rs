@@ -53,7 +53,8 @@ use super::look::{Env, Palette};
 use super::right::RightIsland;
 use super::tray_source::{self, IconKey, TrayClick, TrayIcon, TraySnapshot};
 
-/// How often a held button on an icon looks at the pointer.
+/// Fallback interval only (active drags use `shell::motion::run_on_vsync`).
+#[allow(dead_code)]
 const POLL_EVERY: Duration = Duration::from_millis(16);
 /// How often the island with the keyboard in it looks at the foreground.
 const KEY_WATCH_EVERY: Duration = Duration::from_millis(100);
@@ -943,14 +944,8 @@ pub fn press(src: Source, button: PointerButton, count: usize, cx: &mut App) {
     };
     super::tray_tip::press(cx);
     cx.global_mut::<TrayState>().press = Some(PressState { press: Press { button, count, at, dragging: false }, source: src, key, id });
-    let task = cx.spawn(async move |cx| {
-        loop {
-            cx.background_executor().timer(POLL_EVERY).await;
-            if !cx.update(poll_once) {
-                break;
-            }
-        }
-    });
+    // Pace held-button/drag polling by display refresh so tray icon drags track smoothly on 120–165 Hz screens.
+    let task = crate::shell::motion::run_on_vsync("tray_strip_drag", cx, |_, cx| poll_once(cx));
     cx.global_mut::<TrayState>().poll = Some(task);
 }
 

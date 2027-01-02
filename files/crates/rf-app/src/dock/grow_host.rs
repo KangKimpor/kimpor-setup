@@ -591,14 +591,8 @@ pub fn shown(cx: &mut App) {
         start_clock(cx);
         return;
     }
-    let task = cx.spawn(async move |cx| {
-        loop {
-            cx.background_executor().timer(Duration::from_millis(8)).await;
-            if cx.update(arm_step) {
-                break;
-            }
-        }
-    });
+    // Pace glass-arming checks by display refresh instead of an 8 ms timer (which Windows rounds to ~15.6 ms).
+    let task = crate::shell::motion::run_on_vsync("grow_arm", cx, |_, cx| !arm_step(cx));
     if let Some(g) = grow_mut(cx) {
         g.arm = Some(task);
     }

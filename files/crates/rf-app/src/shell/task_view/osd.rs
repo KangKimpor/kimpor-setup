@@ -129,45 +129,76 @@ pub fn show_themed(notice: SwitchNotice, dark: bool, cx: &mut App) {
     let hwnd = handle
         .update(cx, |_, window, _| {
             use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+            window.refresh();
             match window.window_handle().ok().map(|w| w.as_raw()) {
                 Some(RawWindowHandle::Win32(h)) => h.hwnd.get(),
                 _ => 0,
             }
         })
         .unwrap_or(0);
-    if hwnd != 0 {
-        rf_win::switcher::mark_shell_window(hwnd);
-        rf_win::window::answer_no_activate(hwnd);
-        geo::show_at(hwnd, rect);
-        geo::show_at(hwnd, rect);
-    }
-    cx.spawn(async move |cx| {
-        let total = if animations { HOLD_MS + FADE_MS } else { HOLD_MS };
-        let steps = if animations { (total / 16).max(1) } else { 1 };
-        for _ in 0..steps {
-            cx.background_executor().timer(Duration::from_millis(if animations { 16 } else { total })).await;
-            let alive = cx.update(|cx| {
-                if cx.try_global::<ActiveOsd>().is_some_and(|a| a.serial == serial) {
-                    let _ = handle.update(cx, |_, _, cx| cx.notify());
-                    true
-                } else {
-                    false
-                }
-            });
+    let total = if animations { HOLD_MS + FADE_MS } else { HOLD_MS };
+    if animations {
+        // Wait for one rendered frame before showing so the pill never flashes blank,
+        // then drive fade/slide on each display refresh by elapsed time.
+        let task = crate::shell::motion::run_on_vsync("desktop_osd", cx, move |elapsed, cx| {
+            let alive = cx.try_global::<ActiveOsd>().is_some_and(|a| a.serial == serial);
             if !alive {
-                return;
+                return false;
             }
-        }
-        cx.update(|cx| {
-            if cx.try_global::<ActiveOsd>().is_some_and(|a| a.serial == serial) {
+            if elapsed.as_millis() >= u128::from(total) {
                 let _ = handle.update(cx, |v, window, _| {
                     v.closing = true;
                     rf_win::switcher::unmark_shell_window(hwnd);
                     window.remove_window();
                 });
                 cx.remove_global::<ActiveOsd>();
+                return false;
             }
+            let _ = handle.update(cx, |_, _, cx| cx.notify());
+            true
         });
-    })
-    .detach();
+        cx.spawn(async move |cx| {
+            cx.background_executor().spawn(async { rf_win::dock::band_backdrop::wait_vsync() }).await;
+            if !cx.update(|cx| cx.try_global::<ActiveOsd>().is_some_and(|a| a.serial == serial)) {
+                return;
+            }
+            if hwnd != 0 {
+                rf_win::switcher::mark_shell_window(hwnd);
+                rf_win::window::answer_no_activate(hwnd);
+                geo::show_at(hwnd, rect);
+                if rf_win::dock::island::rect(hwnd) != Some(rect) {
+                    geo::show_at(hwnd, rect);
+                }
+            }
+            task.await;
+        })
+        .detach();
+    } else {
+        cx.spawn(async move |cx| {
+            cx.background_executor().spawn(async { rf_win::dock::band_backdrop::wait_vsync() }).await;
+            if !cx.update(|cx| cx.try_global::<ActiveOsd>().is_some_and(|a| a.serial == serial)) {
+                return;
+            }
+            if hwnd != 0 {
+                rf_win::switcher::mark_shell_window(hwnd);
+                rf_win::window::answer_no_activate(hwnd);
+                geo::show_at(hwnd, rect);
+                if rf_win::dock::island::rect(hwnd) != Some(rect) {
+                    geo::show_at(hwnd, rect);
+                }
+            }
+            cx.background_executor().timer(Duration::from_millis(total)).await;
+            cx.update(|cx| {
+                if cx.try_global::<ActiveOsd>().is_some_and(|a| a.serial == serial) {
+                    let _ = handle.update(cx, |v, window, _| {
+                        v.closing = true;
+                        rf_win::switcher::unmark_shell_window(hwnd);
+                        window.remove_window();
+                    });
+                    cx.remove_global::<ActiveOsd>();
+                }
+            });
+        })
+        .detach();
+    }
 }

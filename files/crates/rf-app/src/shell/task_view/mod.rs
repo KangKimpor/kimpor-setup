@@ -81,6 +81,15 @@ pub fn open(cx: &mut App) -> bool {
     open_ours(cx)
 }
 
+/// Warms Task View's blurred wallpaper cache off the UI thread so the first opening has it on frame 0.
+pub fn prewarm() {
+    let displays = rf_win::dock::monitors::displays();
+    let wall_monitors: Vec<(String, Rect)> = displays.iter().map(|d| (d.name.clone(), d.info.rect)).collect();
+    if !wall_monitors.is_empty() {
+        wallpaper_blur::prewarm(wall_monitors);
+    }
+}
+
 /// Opens our Task View overlay directly (used in shell mode).
 pub fn open_ours(cx: &mut App) -> bool {
     if is_open(cx) {
@@ -220,6 +229,8 @@ fn open_with_entries(entries: Vec<CardEntry>, snap: vdesk::Snapshot, dark: bool,
     };
     let previous_fg = if preview_only { 0 } else { rf_win::dock::foreground_root() };
     // Finding 14: real monitor list passed to wallpaper loader, loaded off the UI thread.
+    // Use the cached blurred wallpaper on frame 0 so Task View never flashes a solid backdrop first.
+    let cached_wall = wallpaper_blur::cached();
     let wall_monitors: Vec<(String, Rect)> = displays.iter().map(|d| (d.name.clone(), d.info.rect)).collect();
 
     let mut opened: Vec<(WindowHandle<TaskView>, isize)> = Vec::new();
@@ -258,9 +269,10 @@ fn open_with_entries(entries: Vec<CardEntry>, snap: vdesk::Snapshot, dark: bool,
                 .collect()
         };
         let snap_c = snap.clone();
+        let wall_c = cached_wall.clone();
         let primary = d.primary;
         match cx.open_window_sync(opts, move |window, cx| {
-            cx.new(|cx| TaskView::new(mon.rect, mon.work, scale, primary, dark, previous_fg, mon_entries, snap_c, None, preview_only, window, cx))
+            cx.new(|cx| TaskView::new(mon.rect, mon.work, scale, primary, dark, previous_fg, mon_entries, snap_c, wall_c, preview_only, window, cx))
         }) {
             Ok(handle) => {
                 let hwnd = handle.update(cx, |v, _, _| v.hwnd()).unwrap_or(0);
@@ -280,27 +292,44 @@ fn open_with_entries(entries: Vec<CardEntry>, snap: vdesk::Snapshot, dark: bool,
     let handles_for_wall: Vec<WindowHandle<TaskView>> = opened.iter().map(|(h, _)| *h).collect();
     cx.set_global(Active { windows: opened });
 
-    // Load and blur wallpaper off the UI thread (Finding 14).
+    // Refresh blurred wallpaper cache off the UI thread (updates only if the wallpaper file changed).
+    let had_cached = cached_wall;
     cx.spawn(async move |cx| {
         let blurred = cx
             .background_executor()
             .spawn(async move { wallpaper_blur::load_blurred_wallpaper(&wall_monitors) })
             .await;
-        let _ = cx.update(|cx| {
-            for h in handles_for_wall {
-                let _ = h.update(cx, |v, _, cx| v.set_blurred_wallpaper(blurred.clone(), cx));
-            }
-        });
+        let same = match (&had_cached, &blurred) {
+            (Some(a), Some(b)) => std::sync::Arc::ptr_eq(a, b),
+            (None, None) => true,
+            _ => false,
+        };
+        if !same {
+            let _ = cx.update(|cx| {
+                for h in handles_for_wall {
+                    let _ = h.update(cx, |v, _, cx| v.set_blurred_wallpaper(blurred.clone(), cx));
+                }
+            });
+        }
     })
     .detach();
 
+    // Paint the first frame while hidden, then show on the next display refresh to avoid a blank flash.
     cx.spawn(async move |cx| {
+        let _ = cx.update(|cx| {
+            for (handle, _, _, _) in &show_list {
+                let _ = handle.update(cx, |_, window, _| window.refresh());
+            }
+        });
+        cx.background_executor().spawn(async { rf_win::dock::band_backdrop::wait_vsync() }).await;
         for (_, hwnd, rect, primary) in &show_list {
             if *hwnd != 0 {
                 rf_win::window::set_dark_mode(*hwnd, dark);
                 rf_win::switcher::mark_shell_window(*hwnd);
                 rf_win::dock::panel::show_at(*hwnd, *rect);
-                rf_win::dock::panel::show_at(*hwnd, *rect);
+                if rf_win::dock::island::rect(*hwnd) != Some(*rect) {
+                    rf_win::dock::panel::show_at(*hwnd, *rect);
+                }
                 if *primary {
                     rf_win::window::bring_to_front_quietly(*hwnd);
                 }

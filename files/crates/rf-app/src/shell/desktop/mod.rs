@@ -33,6 +33,7 @@ pub mod args;
 pub mod choices;
 pub mod drop;
 pub mod geometry;
+pub mod icon_disk_cache;
 pub mod label;
 pub mod label_shadow;
 pub mod links;

@@ -752,6 +752,12 @@ impl StartView {
 
     // ------------------------------------------------------------------ the data
 
+    /// Loads apps, pins, and user details while the pre-warmed window is still hidden so the first open shows real tiles immediately.
+    pub(crate) fn prewarm(&mut self, cx: &mut Context<Self>) {
+        self.load_data(cx);
+        self.load_recs(cx);
+    }
+
     /// Reads the app list (cached by the quick search after the first time) and the pins in the background; sorts again only when the
     /// list is a new one.
     fn load_data(&mut self, cx: &mut Context<Self>) {

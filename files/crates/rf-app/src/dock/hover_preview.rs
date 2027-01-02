@@ -637,11 +637,10 @@ impl PreviewView {
         }
     }
 
-    /// New cards: whatever pictures the last ones had are let go first (DWM thumbnails are unregistered before the window moves or
-    /// changes size, and registered again once it has).
-    fn set_cards(&mut self, cards: Vec<Card>, layout: Layout, icon: Option<Arc<RenderImage>>, icon_small: Option<Arc<RenderImage>>, scale: f32, cx: &mut Context<Self>) {
-        self.thumbs = None;
-        self.pictures.clear();
+    /// New cards: prepared without repainting a blank intermediate frame. The previous DWM thumbnails
+    /// are unregistered right as the new ones replace them in `on_shown`, so moving from app A to app B
+    /// does not blink empty between frames.
+    fn set_cards(&mut self, cards: Vec<Card>, layout: Layout, icon: Option<Arc<RenderImage>>, icon_small: Option<Arc<RenderImage>>, scale: f32, _cx: &mut Context<Self>) {
         self.cards = cards;
         self.layout = layout;
         self.icon = icon;
@@ -649,7 +648,6 @@ impl PreviewView {
         self.scale = scale;
         self.hover = None;
         self.shown = true;
-        cx.notify();
     }
 
     /// The window is on the screen: the glass goes on, then the live pictures (after the glass, so that nothing of the engine can be

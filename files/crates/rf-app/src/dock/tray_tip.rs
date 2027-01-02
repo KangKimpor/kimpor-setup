@@ -273,9 +273,19 @@ fn show_now(key: IconKey, started: Instant, cx: &mut App) {
     // show without activating (never brought to the front: the program in front keeps the keyboard), then the glass
     cx.spawn(async move |cx| {
         // The new text is drawn first, then the window is shown: shown at once, it came up for a frame with the previous tip's text
-        // and size and then changed (issue 147: the drawer's tips were "redrawing twice"). One frame's wait.
+        // and size and then changed (issue 147: the drawer's tips were "redrawing twice"). Wait for one display refresh instead of a 17 ms timer.
         let _ = handle.update(cx, |_, window, _| window.refresh());
-        cx.background_executor().timer(Duration::from_millis(17)).await;
+        let waited = cx
+            .background_executor()
+            .spawn(async {
+                let at = Instant::now();
+                rf_win::dock::band_backdrop::wait_vsync();
+                at.elapsed()
+            })
+            .await;
+        if waited < Duration::from_millis(1) {
+            cx.background_executor().timer(Duration::from_millis(6)).await;
+        }
         // (closed or swapped meanwhile: nothing is shown)
         if cx.update(|cx| cx.try_global::<TipHost>().is_none_or(|h| h.generation != generation)) {
             return;
