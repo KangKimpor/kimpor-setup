@@ -293,11 +293,12 @@ fn options<T: Copy + Eq + 'static>(
 
 fn pill(id: &'static str, label: impl Into<SharedString>, glyph: L, active: bool, p: &Palette) -> Stateful<Div> {
     let label = label.into();
+    let (pl, pr) = rf_ui::optical::icon_label_padding(8.0);
     h_flex().id(id).role(Role::Button).aria_label(label.clone())
-        .flex_shrink_0().h(px(25.)).px_2().gap_1().items_center().rounded(theme::RADIUS)
+        .flex_shrink_0().h(px(25.)).pl(px(pl)).pr(px(pr)).gap_1().items_center().rounded(theme::RADIUS)
         .text_xs().text_color(if active { p.accent } else { p.text })
         .border_1().border_color(if active { p.ring() } else { p.border })
-        .when(active, |d| d.bg(p.selection)).hover(|style| style.bg(p.hover))
+        .when(active, |d| d.bg(p.selection)).hover(|style| style.bg(p.hover)).active(|style| style.bg(p.pressed))
         .cursor_pointer()
         .child(Icon::new(glyph).size(icon::XS))
         .child(label)

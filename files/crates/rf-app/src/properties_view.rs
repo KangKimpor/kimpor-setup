@@ -2233,6 +2233,12 @@ fn row(p: &Palette, k: &'static str, v: String) -> AnyElement {
 fn value_cell(p: &Palette, group: SharedString, v: String) -> AnyElement {
     let copy = v.clone();
     let id = ElementId::Name(SharedString::from(format!("{group}-copy")));
+    let id_click = id.clone();
+    let flashed = COPY_TICKS.with(|m| {
+        m.borrow()
+            .get(&id)
+            .is_some_and(|at| at.elapsed() < rf_ui::tokens::motion::TICK_FLASH)
+    });
     h_flex()
         .flex_1()
         .min_w_0()
@@ -2247,16 +2253,37 @@ fn value_cell(p: &Palette, group: SharedString, v: String) -> AnyElement {
                     .p(px(3.))
                     .rounded(theme::RADIUS_SM)
                     .cursor_pointer()
-                    .text_color(p.text_secondary)
-                    .invisible()
-                    .group_hover(group, |s| s.visible())
+                    .text_color(if flashed { p.accent } else { p.text_secondary })
+                    .when(!flashed, |d| d.invisible().group_hover(group, |s| s.visible()))
                     .hover(|s| s.bg(p.hover))
-                    .tooltip(|_, cx| rf_ui::tooltip::label(t!("Kopyala"), cx))
-                    .on_click(move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(unbreakable(&copy))))
-                    .child(Icon::new(L::Copy).size(px(13.))),
+                    .active(|s| s.bg(p.pressed))
+                    .tooltip(move |_, cx| rf_ui::tooltip::label(if flashed { t!("Kopyalandı") } else { t!("Kopyala") }, cx))
+                    .on_click(move |_, window, cx| {
+                        cx.write_to_clipboard(ClipboardItem::new_string(unbreakable(&copy)));
+                        if crate::settings::animations() {
+                            let key = id_click.clone();
+                            COPY_TICKS.with(|m| {
+                                m.borrow_mut().insert(key.clone(), Instant::now());
+                            });
+                            window.refresh();
+                            cx.spawn(async move |cx| {
+                                cx.background_executor().timer(rf_ui::tokens::motion::TICK_FLASH).await;
+                                COPY_TICKS.with(|m| {
+                                    m.borrow_mut().remove(&key);
+                                });
+                                let _ = cx.update(|cx| cx.refresh_windows());
+                            })
+                            .detach();
+                        }
+                    })
+                    .child(Icon::new(if flashed { L::Check } else { L::Copy }).size(px(13.))),
             )
         })
         .into_any_element()
+}
+
+thread_local! {
+    static COPY_TICKS: std::cell::RefCell<std::collections::HashMap<ElementId, Instant>> = std::cell::RefCell::new(std::collections::HashMap::new());
 }
 
 /// [`row`] with a name that is data (a stream's name), not one of our texts.
@@ -2464,7 +2491,7 @@ impl Render for PropsView {
                 .text_sm()
                 .border_b_2()
                 .when(on, |d| d.border_color(p.accent).text_color(p.text).font_weight(FontWeight::SEMIBOLD))
-                .when(!on, |d| d.border_color(gpui::transparent_black()).text_color(p.text_secondary).hover(|s| s.text_color(p.text)))
+                .when(!on, |d| d.border_color(gpui::transparent_black()).text_color(p.text_secondary).hover(|s| s.bg(p.hover).text_color(p.text)).active(|s| s.bg(p.pressed)))
                 .child(label)
                 .on_click(cx.listener(move |v, _, _, cx| {
                     v.page = pg;

@@ -964,10 +964,12 @@ impl DiskUsageView {
     fn render_scanning(&self, p: &Palette) -> impl IntoElement {
         let (entries, bytes) = self.progress;
         let secs = self.started.elapsed().as_secs();
+        let lift = rf_ui::optical::empty_state_lift();
         v_flex()
             .size_full()
             .items_center()
             .justify_center()
+            .pb(px(lift * 2.))
             .gap_2()
             .child(Icon::new(L::ChartPie).size(px(40.)).text_color(p.accent))
             .child(div().text_color(p.text).child(t!("Disk kullanımı hesaplanıyor…")))

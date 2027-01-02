@@ -153,6 +153,7 @@ fn notice_button(id: &'static str, label: &'static str, accent: bool, p: Palette
         .cursor_pointer()
         .when(accent, |d| d.text_color(p.accent))
         .hover(|st| st.bg(p.hover))
+        .active(|st| st.bg(p.pressed))
         .child(label)
 }
 

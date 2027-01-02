@@ -10,7 +10,9 @@ use rf_ui::{IconName as L, LoadingIcon};
 use std::path::Path;
 
 pub fn loading_icon(side: Pixels, dark: bool, fallback: Option<Category>) -> AnyElement {
-    LoadingIcon::new(side, fallback.map(|cat| (icon_for(cat), crate::theme::kind_color(cat, dark)))).into_any_element()
+    // Use a calm neutral placeholder while the real shell icon loads so rows never flash saturated category colors (e.g. purple -> green on .svg).
+    let tint = gpui::hsla(0., 0., if dark { 1. } else { 0. }, if dark { 0.16 } else { 0.14 });
+    LoadingIcon::new(side, fallback.map(|cat| (icon_for(cat), tint))).into_any_element()
 }
 
 /// The Finder look's folder `w` logical pixels wide, drawn for a screen at `scale`.

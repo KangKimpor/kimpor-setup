@@ -86,14 +86,27 @@ impl Workspace {
         };
         let show_views = show_commands && can_sort_or_filter(&location) && inner_w >= views_min_w;
 
-        let navigation = capsule(p).id("finder-nav").px_0p5()
+        let nav_dx = Self::nav_shake_dx(window);
+        let navigation = capsule(p).id("finder-nav").relative().left(px(nav_dx)).px_0p5()
             .child(button("finder-back", L::ChevronLeft, t!("Geri  (Alt+←)"), can_back, p)
                 .on_mouse_down(MouseButton::Right, cx.listener(|this, _, window, cx| this.show_history_menu(true, window, cx)))
-                .when(can_back, |d| d.on_click(cx.listener(|this, _, window, cx| this.nav_history(window, cx, |v, cx| v.back(cx))))))
+                .when(can_back, |d| d.on_click(cx.listener(|this, _, window, cx| this.nav_history(window, cx, |v, cx| v.back(cx)))))
+                .when(!can_back, |d| d.on_click(cx.listener(|_, _, _, cx| {
+                    if crate::settings::animations() {
+                        Self::trigger_nav_shake();
+                        cx.notify();
+                    }
+                }))))
             .child(div().w(px(1.)).h(px(16.)).bg(p.finder_edge()))
             .child(button("finder-forward", L::ChevronRight, t!("İleri  (Alt+→)"), can_fwd, p)
                 .on_mouse_down(MouseButton::Right, cx.listener(|this, _, window, cx| this.show_history_menu(false, window, cx)))
-                .when(can_fwd, |d| d.on_click(cx.listener(|this, _, window, cx| this.nav_history(window, cx, |v, cx| v.forward(cx))))));
+                .when(can_fwd, |d| d.on_click(cx.listener(|this, _, window, cx| this.nav_history(window, cx, |v, cx| v.forward(cx)))))
+                .when(!can_fwd, |d| d.on_click(cx.listener(|_, _, _, cx| {
+                    if crate::settings::animations() {
+                        Self::trigger_nav_shake();
+                        cx.notify();
+                    }
+                }))));
 
         let (address, search) = if address_field { (Some(omnibar), None) }
             else if search_field { (None, Some(omnibar)) }
@@ -115,16 +128,49 @@ impl Workspace {
         });
         let views = show_views.then(|| {
             let (track, seg, hover_bg, strong) = (p.finder_track(), p.finder_segment(), p.finder_hover(), p.finder_control_strong());
-            h_flex().id("finder-views").h(px(32.)).flex_shrink_0().rounded_full().bg(track).p(px(2.)).items_center().occlude()
+            let sel_ix = VIEWS.iter().position(|(_, _, mode, style)| *mode == layout_now.0 && (*mode != ViewMode::Grid || *style == layout_now.1)).unwrap_or(0);
+            let animate = crate::settings::animations();
+            let now = std::time::Instant::now();
+            let win_id = window.window_handle().window_id();
+            thread_local! {
+                static VIEW_PILL: std::cell::RefCell<std::collections::HashMap<gpui::WindowId, rf_ui::motion::Track>> =
+                    std::cell::RefCell::new(std::collections::HashMap::new());
+            }
+            let (pill_pos, pill_running) = VIEW_PILL.with(|cell| {
+                let mut map = cell.borrow_mut();
+                let tr = map.entry(win_id).or_insert_with(|| rf_ui::motion::Track::at(sel_ix as f32, rf_ui::tokens::motion::STANDARD));
+                let x = tr.aim(sel_ix as f32, now, animate);
+                (x, tr.running(now, animate))
+            });
+            h_flex().id("finder-views").relative().h(px(32.)).flex_shrink_0().rounded_full().bg(track).p(px(2.)).items_center().occlude()
+                .child(
+                    div()
+                        .absolute()
+                        .top(px(2.))
+                        .left(px(2. + pill_pos * 32.))
+                        .h(px(28.))
+                        .w(px(32.))
+                        .rounded_full()
+                        .bg(seg)
+                        .when(!p.dark, |d| d.shadow_sm()),
+                )
+                .when(pill_running, |d| {
+                    d.child(
+                        canvas(|_, _, _| (), |_, _, window, _| window.request_animation_frame())
+                            .absolute()
+                            .top_0()
+                            .left_0()
+                            .size_full(),
+                    )
+                })
                 .children(VIEWS.into_iter().enumerate().map(|(ix, (label, glyph, mode, style))| {
                     let selected = mode == layout_now.0 && (mode != ViewMode::Grid || style == layout_now.1);
                     let name = crate::i18n::t(label);
-                    div().id(("finder-view", ix)).role(Role::Button).aria_label(name)
+                    div().id(("finder-view", ix)).relative().role(Role::Button).aria_label(name)
                         .aria_toggled(if selected { Toggled::True } else { Toggled::False })
                         .flex().items_center().justify_center().flex_shrink_0()
                         .h(px(28.)).w(px(32.)).rounded_full().cursor_pointer()
                         .text_color(if selected { p.text } else { p.text_secondary })
-                        .when(selected, |d| d.bg(seg).when(!p.dark, |d| d.shadow_sm()))
                         .when(!selected, |d| d.hover(move |s| s.bg(hover_bg).text_color(p.text)).active(move |s| s.bg(strong)))
                         .tooltip(move |_, cx| rf_ui::tooltip::label(name, cx))
                         .child(if mode == ViewMode::Grid && style == GridStyle::Photos {

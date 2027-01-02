@@ -323,7 +323,8 @@ impl Palette {
         let mut p = Self::for_appearance(crate::settings::theme_override(), || window.appearance());
         let explorer_look = crate::settings::windows_file_explorer_theme();
         if !explorer_look && !p.black {
-            p.apply_finder(crate::settings::materials_available() && rf_win::accent::transparency_enabled() && window.is_window_active());
+            // Keep Finder sidebar translucency steady across focus changes so transient popups/dialogs never snap it opaque mid-frame.
+            p.apply_finder(crate::settings::materials_available() && rf_win::accent::transparency_enabled());
         }
         // Windows File Explorer mode follows Windows' own system accent when no custom override is set.
         if explorer_look && !p.black {
@@ -733,6 +734,23 @@ impl Palette {
         let look = Look { dark: self.dark, card: self.card_bg, tint_glass: self.custom_card, black_ground: self.black.then_some(self.window_bg) };
         look.fill(surface, glass.is_none_or(|g| g.fallback()))
     }
+}
+
+/// The initial DWM backdrop a window should request at creation so it never opens as Mica and then flashes into Acrylic or Solid on its first frame.
+pub fn initial_window_material(matte: bool) -> WindowBackgroundAppearance {
+    use crate::settings::BackdropPref;
+    let backdrop = if crate::glass::forced() { BackdropPref::Glass } else { crate::settings::backdrop_kind() };
+    let backdrop = if backdrop == BackdropPref::Glass && !crate::settings::glass_gpu() { BackdropPref::Acrylic } else { backdrop };
+    let black = crate::settings::theme_override() == crate::settings::ThemePref::Black;
+    let backdrop = if matte || black { BackdropPref::Solid } else { backdrop };
+    main_window_material(match backdrop {
+        BackdropPref::Mica => WindowBackgroundAppearance::MicaBackdrop,
+        BackdropPref::MicaAlt => WindowBackgroundAppearance::MicaAltBackdrop,
+        BackdropPref::Acrylic => WindowBackgroundAppearance::Blurred,
+        BackdropPref::Solid if crate::settings::solid_cleartype() => WindowBackgroundAppearance::Opaque,
+        BackdropPref::Solid => WindowBackgroundAppearance::MicaBackdrop,
+        BackdropPref::Glass => WindowBackgroundAppearance::MicaBackdrop,
+    })
 }
 
 /// [`window_material`] for a MAIN window: on a Windows without materials it may still have Acrylic, the old blur behind it, when that

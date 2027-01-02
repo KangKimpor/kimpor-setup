@@ -185,6 +185,7 @@ pub const EN: &[(&str, &str)] = &[
     ("Tümünü seç", "Select all"),
     ("Seçimi kaldır", "Select none"),
     ("Kopyala", "Copy"),
+    ("Kopyalandı", "Copied"),
     ("Sıkışık öğeler", "Compact items"),
     ("Kenar çubuğunda yazı boyutu", "Sidebar text size"),
     ("Kenar çubuğunda simge boyutu", "Sidebar icon size"),

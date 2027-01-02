@@ -341,6 +341,8 @@ pub struct WindowGlass {
     dark: bool,
     /// Ends the watching task of an earlier attach.
     generation: u32,
+    /// Shared with `on_next_frame` callbacks so a cancelled/stopped glass never turns the window transparent.
+    live_gen: std::rc::Rc<std::cell::Cell<u32>>,
     /// The material the window goes back to.
     base: WindowBackgroundAppearance,
 }
@@ -386,6 +388,7 @@ impl WindowGlass {
         }
         let hwnd = crate::look::window::hwnd_of(window);
         self.generation = self.generation.wrapping_add(1);
+        self.live_gen.set(self.generation);
         if hwnd == 0 || !rf_win::glass::attach(hwnd, dark) {
             let why = match rf_win::glass::state(hwnd) {
                 GlassState::Failed(why) => why,
@@ -436,11 +439,18 @@ impl WindowGlass {
             }
             GlassState::Running => {
                 if !self.shown {
-                    // the glass is on the window: now the scene may be see-through
+                    // Thin the palette and trigger the glass scene first, then flip the backdrop to Transparent when the next frame commits so both land together.
                     self.shown = true;
                     crate::glass::forget_window(self.hwnd); // a glass that shows now has no lens yet: send them all again
                     crate::glass::set_shown(self.hwnd, true); // the palette thins its washes over the glass
-                    window.set_background_appearance(WindowBackgroundAppearance::Transparent);
+                    let hwnd = self.hwnd;
+                    let live_gen = self.live_gen.clone();
+                    window.on_next_frame(move |window, _| {
+                        // Guard against the glass stopping or failing before the next frame fires.
+                        if live_gen.get() == generation && rf_win::glass::state(hwnd) == GlassState::Running {
+                            window.set_background_appearance(WindowBackgroundAppearance::Transparent);
+                        }
+                    });
                     cx.notify();
                 }
                 true
@@ -461,17 +471,22 @@ impl WindowGlass {
     /// Takes the glass off and puts the window's own material back. Safe to call without glass.
     fn stop(&mut self, window: &mut Window) {
         self.generation = self.generation.wrapping_add(1);
+        self.live_gen.set(self.generation);
         let was_shown = self.shown;
         self.release();
         if was_shown {
-            // "Transparent" turns on a window accent policy that the Mica calls do not turn off: clear it first so the material is clean
-            window.set_background_appearance(WindowBackgroundAppearance::Opaque);
+            // "Transparent" turns on a window accent policy that the Mica calls do not turn off: clear it first so the material is clean.
+            if matches!(self.base, WindowBackgroundAppearance::MicaBackdrop | WindowBackgroundAppearance::MicaAltBackdrop) {
+                window.set_background_appearance(WindowBackgroundAppearance::Opaque);
+            }
             window.set_background_appearance(self.base);
         }
     }
 
     /// Lets the engine go of the window and clears the app's marks of it (no window needed: also what a closing window does).
     fn release(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        self.live_gen.set(self.generation);
         if self.attached {
             rf_win::glass::detach(self.hwnd);
             crate::glass::set_shown(self.hwnd, false);

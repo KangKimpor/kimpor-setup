@@ -2265,6 +2265,244 @@ fn home_tile_opens_on_single_click(pref: crate::settings::ClickPref) -> bool {
     !matches!(pref, crate::settings::ClickPref::Never)
 }
 
+/// Read-only visual snapshot of the previous folder's top visible rows, painted inertly while a
+/// new folder loads (under `SLOW_LOAD`) so navigating between folders never flashes empty.
+/// Completely separate from `entries` / `visible` / `selected`: nothing can select, open, drag,
+/// delete, rename, or ask for icons using the new folder's path.
+struct LastDrawn {
+    rows: Vec<FrozenRow>,
+    row_h: Pixels,
+    finder: bool,
+    /// The visible index of the first row, for the stripes.
+    first: usize,
+    /// How far the first row was scrolled out at the top.
+    cut: f32,
+}
+
+struct FrozenRow {
+    entry: Entry,
+    /// Original directory this row came from (never combined with the new location).
+    origin_dir: Option<Arc<Path>>,
+    /// The name as the list showed it (extension hidden or not).
+    label: SharedString,
+    /// The Size column's text.
+    size: SharedString,
+    selected: bool,
+    dim: bool,
+}
+
+/// Whether a column is shown, and its place in `DrawnWidths::cols`.
+fn col_slot(k: ColKey, vis: &Cols) -> (bool, usize) {
+    match k {
+        ColKey::Tags => (vis.tags, 4),
+        ColKey::Git => (vis.git, 5),
+        ColKey::Sync => (vis.sync, 6),
+        ColKey::GitMessage => (vis.commit[0], 7),
+        ColKey::GitAuthor => (vis.commit[1], 8),
+        ColKey::GitDate => (vis.commit[2], 9),
+        ColKey::GitHash => (vis.commit[3], 10),
+        ColKey::Modified => (vis.modified, 0),
+        ColKey::ModifiedAge => (vis.modified_age, AGE_COL),
+        ColKey::Created => (vis.created, 1),
+        ColKey::Kind => (vis.kind, 2),
+        ColKey::Size => (vis.size, 3),
+        ColKey::Duration => (vis.duration, DURATION_COL),
+    }
+}
+
+/// True when incoming listing messages should discard the previous folder's frozen picture.
+/// `ShellName`, `ShellTrail`, `ShellAddress`, and `Stage` can arrive before the first batch.
+#[inline]
+fn should_clear_last_drawn(msgs: &[Msg]) -> bool {
+    msgs.iter().any(|m| matches!(m, Msg::Batch(_) | Msg::Hits(_, _) | Msg::Shell(_, _) | Msg::ShellKept(_, _) | Msg::View(_) | Msg::Done(_)))
+}
+
+/// Clears a listing's model fields in one place so every navigation leaves zero stale state.
+fn clear_listing_state(v: &mut FolderView) {
+    Arc::make_mut(&mut v.entries).clear();
+    v.entries_gen += 1;
+    v.grouped_at = 0;
+    v.photo_aspects.clear();
+    v.parents.clear();
+    v.shell_items.clear();
+    v.shell_kept.clear();
+    v.shell_kept_ix.clear();
+    v.shell_merge_wait = None;
+    v.shell_merge_task = None;
+    v.shell_title = None;
+    v.shell_trail.clear();
+    v.shell_address = None;
+    v.search_stage = None;
+    v.visible.clear();
+    // (issue 3669: the grouped rows belong to the old listing. Keeping them lets Photos read
+    // visible indices that are already gone while the next folder loads)
+    v.rows.clear();
+    v.row_of_vi.clear();
+    v.photo_layout = None;
+    v.selected.clear();
+    v.bump_selection();
+    v.cursor = None;
+    v.anchor = None;
+    v.focus_walk = false;
+    v.error = None;
+    v.load_ms = None;
+    v.back_row = None;
+    v.entries_dir = v.location().path().map(Arc::<Path>::from);
+    v.scroll.scroll_to_item(0, ScrollStrategy::Top);
+}
+
+impl FolderView {
+    /// Captures an inert picture of the top visible Details rows before `clear_listing_state`.
+    fn capture_last_drawn(&self, cx: &App) -> Option<LastDrawn> {
+        if self.view_mode != ViewMode::Details || self.visible.is_empty() || self.grouped() {
+            return None;
+        }
+        // Only snapshot rows whose original directory is known (never guess from `location()`,
+        // which `history.navigate()` has already switched to the new folder).
+        if self.entries_dir.is_none() && self.parents.is_empty() {
+            return None;
+        }
+        if matches!(
+            self.location(),
+            Location::Home | Location::Settings | Location::WhatsNew | Location::RecycleBin | Location::Gallery | Location::DiskUsage(_)
+        ) {
+            return None;
+        }
+        let max_rows = 48usize;
+        let off = -f32::from(self.scroll.0.borrow().base_handle.offset().y);
+        let prefs = cx.global::<crate::settings::Settings>();
+        let finder = self.finder_mode(cx);
+        let row_h = if finder { rf_ui::tokens::finder::FILE_ROW } else { self.row_h() };
+        let rh = f32::from(row_h).max(1.0);
+        let first = (off / rh).floor().max(0.0) as usize;
+        let (ext, size_step) = (ExtDisplay::from_settings(prefs), prefs.size_column_unit.step());
+        let on_disk = prefs.folder_size_on_disk;
+        let unmeasured = if finder { "--" } else if prefs.windows_file_explorer_theme { "" } else { t!("Boyutu hesapla") };
+        let mut rows = Vec::with_capacity(max_rows);
+        for &ei in self.visible.iter().skip(first).take(max_rows) {
+            let Some(e) = self.entries.get(ei as usize) else { continue };
+            let origin_dir = self.parents.get(ei as usize).cloned().or_else(|| self.entries_dir.clone());
+            let size: SharedString = if e.is_dir() {
+                let measured = origin_dir.as_ref().and_then(|d| self.folder_sizes.get(&d.join(&*e.name))).and_then(|s| s.shown(on_disk, size_step));
+                measured.map_or_else(|| unmeasured.into(), Into::into)
+            } else {
+                format::size_in_step(e.size, size_step).into()
+            };
+            rows.push(FrozenRow {
+                entry: e.clone(),
+                origin_dir,
+                label: crate::rtl::display_text(&self.row_label(e, ext, None)).into(),
+                size,
+                selected: self.selected.contains(&ei),
+                dim: e.is_hidden() || e.is_cloud_placeholder(),
+            });
+        }
+        let cut = (off - first as f32 * rh).max(0.);
+        (!rows.is_empty()).then_some(LastDrawn { rows, row_h, finder, first, cut })
+    }
+
+    /// The picture of the last folder's rows, in the columns the header shows. Nothing in it answers the pointer or the keyboard. The
+    /// columns whose text is not kept (tags, git, properties) stay blank at their width, so no other column moves.
+    fn render_last_drawn(&self, p: &Palette, snap: &LastDrawn, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+        let prefs = cx.global::<crate::settings::Settings>();
+        let (finder, explorer) = (snap.finder, !snap.finder && prefs.windows_file_explorer_theme);
+        let row_icons = icons::RowIcons::new(prefs, p.dark, snap.row_h).with_finder(finder);
+        let (alternating, date_format, checkboxes) = (prefs.alternating_rows, prefs.date_format, prefs.show_checkboxes);
+        let (sel_bg, sel_primary, sel_secondary) = finder_list_colors(p, window.is_window_active() && self.focus.is_focused(window));
+        let radius = if finder { FINDER_LIST_ROW_RADIUS } else if explorer { theme::explorer_radius() } else { theme::RADIUS_SM };
+        let (vis, drawn, name_w, h_off) = (self.visible_cols(cx), self.drawn_widths(cx), self.name_fixed(cx), self.h_off);
+        let columns: Vec<(Option<ColKey>, Pixels)> = self
+            .col_places(cx)
+            .into_iter()
+            .filter_map(|place| match place {
+                ColPlace::Prop(i) => drawn.props.get(i).map(|w| (None, px(*w))),
+                ColPlace::Fixed(k) => {
+                    let (on, i) = col_slot(k, &vis);
+                    on.then(|| (Some(k), if k == ColKey::Kind { drawn.kind } else { px(drawn.cols[i]) }))
+                }
+            })
+            .collect();
+        let list_pad = if finder { 20. } else { 6. };
+        let images = self.images.clone();
+        let mut list = v_flex().w_full().flex_shrink_0().mt(px(-snap.cut));
+        for (ix, row) in snap.rows.iter().enumerate() {
+            let e = &row.entry;
+            let selected = row.selected;
+            let picture = row_icons.render(&images, row.origin_dir.as_deref(), e, None, cx);
+            let secondary = if finder && selected { sel_secondary } else { p.text_secondary };
+            let cells = columns.iter().map(|(k, w)| {
+                let text: SharedString = match k {
+                    Some(ColKey::Modified) => item_datetime(e.modified_ms, finder, date_format).into(),
+                    Some(ColKey::Created) => item_datetime(e.created_ms, finder, date_format).into(),
+                    Some(ColKey::Kind) => item_kind_label(e, finder).into(),
+                    Some(ColKey::Size) => row.size.clone(),
+                    _ => SharedString::default(),
+                };
+                let size = *k == Some(ColKey::Size);
+                div()
+                    .w(*w)
+                    .flex_shrink_0()
+                    .flex()
+                    .when(size, |d| d.justify_end())
+                    .when(explorer && *k != Some(ColKey::Kind), |d| d.font_features(gpui::FontFeatures::new([(gpui::FontFeatureTag::expect_valid(*b"tnum"), 1)])))
+                    .map(|d| if explorer { d.pl(px(5.6)).pr(px(if size { 8. } else { 2. })) } else { d.px_2() })
+                    .whitespace_nowrap()
+                    .overflow_hidden()
+                    .text_color(secondary)
+                    .child(div().min_w_0().flex_shrink(1.).overflow_hidden().whitespace_nowrap().text_ellipsis().child(text))
+            });
+            list = list.child(
+                h_flex()
+                    .h(snap.row_h)
+                    .flex_shrink_0()
+                    .map(|d| if name_w.is_some() { d.self_start().max_w_full() } else { d.w_full() })
+                    .px(px(if finder { 10. } else { 4. }))
+                    .rounded(radius)
+                    .when(selected, |d| d.bg(if finder { sel_bg } else { theme::selected_item(p, cx) }))
+                    .when(!selected && alternating && (snap.first + ix) % 2 == 1, |d| d.bg(if finder { p.finder_stripe() } else { p.stripe() }))
+                    .child(
+                        h_flex()
+                            .h_full()
+                            .map(|d| match name_w {
+                                Some(w) => d.w(px(w)).flex_shrink_0(),
+                                None => d.flex_1().min_w(px(180.)),
+                            })
+                            .map(|d| if explorer { d.pl(px(10.2)).pr_2().gap(px(4.4)) } else if finder { d.pr_2().gap(px(9.)) } else { d.px_2().gap_2() })
+                            .items_center()
+                            .overflow_hidden()
+                            .when(checkboxes, |d| d.child(div().size(px(16.)).flex_shrink_0()))
+                            .child(faded(picture, row.dim, row_icons.side))
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .flex_shrink(1.)
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .text_ellipsis()
+                                    .when(finder && selected, |d| d.text_color(sel_primary))
+                                    .when(row.dim, |d| d.opacity(0.6))
+                                    .child(row.label.clone()),
+                            ),
+                    )
+                    .child(div().h_full().flex().items_center().flex_shrink(1.).min_w_0().overflow_hidden().child(
+                        h_flex().h_full().items_center().flex_shrink_0().relative().left(px(-h_off)).children(cells),
+                    )),
+            );
+        }
+        v_flex()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .overflow_hidden()
+            .py_1()
+            .pl(px(list_pad))
+            .pr(px(list_pad + self.gutter()))
+            .text_size(crate::settings::list_text_px(window))
+            .child(list)
+            .into_any_element()
+    }
+}
+
 pub struct FolderView {
     pub history: History,
     /// Set by the workspace while this view is one of two panes.
@@ -2387,6 +2625,9 @@ pub struct FolderView {
     sorted_cache: Option<(SortSpec, u64, Arc<Vec<u32>>)>,
     /// Changes whenever `entries` do (cache key of `sorted_cache`).
     entries_gen: u64,
+    /// Directory the current `entries` actually came from (kept separate from `location()`,
+    /// which changes before `load_inner` snapshots `last_drawn`).
+    entries_dir: Option<Arc<Path>>,
     /// The sort of a big folder made off the interface thread (see `rebuild_after_sort`) and the number it was started under: a
     /// result is used only while nothing else has started or installed a view since.
     view_task: Option<Task<()>>,
@@ -2600,6 +2841,8 @@ pub struct FolderView {
     load_serial: u64,
     /// Entries of an in-flight background refresh (swapped in atomically when complete).
     soft_pending: Option<Vec<Entry>>,
+    /// Inert visual snapshot of the previous folder's top rows while a new folder loads (< `SLOW_LOAD`).
+    last_drawn: Option<LastDrawn>,
     /// When Space opened Quick Look (a long press closes it again on release).
     space_hold: Option<Instant>,
     /// When the current soft reload (watcher) started (for the live trace).
@@ -2978,6 +3221,7 @@ impl FolderView {
         let init_is_photos = init_view_mode == ViewMode::Grid && init_grid_style == GridStyle::Photos;
         let (init_group, init_photo_group, _) =
             photo_group_transition(false, init_is_photos, GroupBy::None, false, false);
+        let entries_dir = location.path().map(Arc::<Path>::from);
         let mut this = Self {
             history: History::new(location),
             dual: false,
@@ -3032,6 +3276,7 @@ impl FolderView {
             entries: Arc::new(Vec::new()),
             sorted_cache: None,
             entries_gen: 0,
+            entries_dir,
             view_task: None,
             view_job: 0,
             grouped_at: 0,
@@ -3158,6 +3403,7 @@ impl FolderView {
             first_click: None,
             load_serial: 0,
             soft_pending: None,
+            last_drawn: None,
             space_hold: None,
             soft_started: Instant::now(),
             _watch: None,
@@ -3775,6 +4021,13 @@ impl FolderView {
                     .text_size(list_text)
                     .relative()
                     .when_some(motion.and_then(|now| self.motion.pose(&e.name, now)), posed)
+                .when_some(
+                    motion.map(|now| self.motion.flash_alpha(&e.name, now, crate::settings::animations())).filter(|&a| a > 0.005),
+                    |d, a| {
+                        let r = if finder { FINDER_LIST_ROW_RADIUS } else if crate::settings::windows_file_explorer_theme() { theme::explorer_radius() } else { theme::RADIUS_SM };
+                        d.child(div().absolute().inset_0().rounded(r).bg(hsla(0., 0., if p.dark { 1. } else { 0. }, a)))
+                    },
+                )
                     .when(hand_cursor(cx.global::<crate::settings::Settings>().single_click, is_dir), |d| d.cursor_pointer())
                     .when(finder && selected, |d| d.bg(sel_bg))
                     .when(!finder && selected, |d| d.bg(theme::selected_item(&p, cx)).child(theme::selection_pill(&p)))
@@ -4105,11 +4358,13 @@ impl FolderView {
                 cx.stop_propagation();
                 this.grant_access(cx);
             }));
+        let lift = rf_ui::optical::empty_state_lift();
         v_flex()
             .flex_1()
             .size_full()
             .items_center()
             .justify_center()
+            .pb(px(lift * 2.))
             .gap_2()
             .child(Icon::new(L::TriangleAlert).size(px(40.)).text_color(p.text_tertiary))
             .child(div().text_color(p.text_secondary).child(t!("Erişim reddedildi")))
@@ -4862,41 +5117,17 @@ impl FolderView {
         } else {
             self.nav_anim = None;
             self.soft_pending = None;
-            Arc::make_mut(&mut self.entries).clear();
-            self.entries_gen += 1;
-            self.grouped_at = 0;
-            self.photo_aspects.clear();
-            self.parents.clear();
-            self.shell_items.clear();
-            self.shell_kept.clear();
-            self.shell_kept_ix.clear();
-            self.shell_merge_wait = None;
-            self.shell_merge_task = None;
-            self.shell_title = None;
-            self.shell_trail.clear();
-            self.shell_address = None;
-            self.search_stage = None;
-            self.visible.clear();
-            // (issue 3669: the grouped rows belong to the old listing. Keeping them lets Photos read
-            // visible indices that are already gone while the next folder loads)
-            self.rows.clear();
-            self.row_of_vi.clear();
-            self.photo_layout = None;
-            self.selected.clear();
-            self.bump_selection();
-            self.cursor = None;
-            self.anchor = None;
-            self.focus_walk = false;
-            self.error = None;
-            self.load_ms = None;
-            self.back_row = None;
-            self.scroll.scroll_to_item(0, ScrollStrategy::Top);
+            // Snapshot only inert visual rows before wiping the model immediately so nothing
+            // from the previous folder can ever be selected, opened, dragged, deleted, or queried.
+            self.last_drawn = self.capture_last_drawn(cx);
+            clear_listing_state(self);
             // slow sources (offline share, FTP, big network folder): show a placeholder after a
             // moment instead of a blank pane; fast folders never see it
             self._slow_task = Some(cx.spawn(async move |this, cx| {
                 cx.background_executor().timer(SLOW_LOAD).await;
                 let _ = this.update(cx, |v, cx| {
                     if v.loading {
+                        v.last_drawn = None;
                         cx.notify();
                     }
                 });
@@ -5585,6 +5816,9 @@ impl FolderView {
             self.apply_soft(msgs, cx);
             return;
         }
+        if self.last_drawn.is_some() && should_clear_last_drawn(&msgs) {
+            self.last_drawn = None;
+        }
         let mut done = false;
         let mut view = None;
         for m in msgs {
@@ -6006,10 +6240,12 @@ impl FolderView {
     fn motion_now(&mut self, window: &Window) -> Option<Instant> {
         let now = Instant::now();
         let moving = self.motion.running(now);
-        if moving {
+        let flashing = self.motion.flashing(now);
+        let active = moving || flashing;
+        if active {
             window.request_animation_frame();
         }
-        moving.then_some(now)
+        active.then_some(now)
     }
 
     /// Puts a new listing of the same folder in place, keeping the selection, the cursor and a
@@ -11473,8 +11709,12 @@ impl FolderView {
             return;
         }
         cx.spawn_in(window, async move |this, cx| {
+            let mut last = Instant::now();
             loop {
-                cx.background_executor().timer(Duration::from_millis(16)).await;
+                cx.background_executor().timer(Duration::from_millis(8)).await;
+                let now = Instant::now();
+                let dt_scale = (now.saturating_duration_since(last).as_secs_f32() * 60.0).clamp(0.1, 4.0);
+                last = now;
                 let go = this
                     .update(cx, |v, cx| {
                         let Some((speed, seen)) = v.drag_edge else { return false };
@@ -11485,7 +11725,7 @@ impl FolderView {
                         }
                         let handle = v.scroll.0.borrow().base_handle.clone();
                         let (off, max) = (handle.offset(), handle.max_offset());
-                        let y = (f32::from(off.y) - speed).clamp(-f32::from(max.y), 0.);
+                        let y = (f32::from(off.y) - speed * dt_scale).clamp(-f32::from(max.y), 0.);
                         if (y - f32::from(off.y)).abs() > f32::EPSILON {
                             handle.set_offset(point(off.x, px(y)));
                             cx.notify();
@@ -12049,21 +12289,7 @@ impl FolderView {
                     ColPlace::Fixed(k) => k,
                     ColPlace::Prop(i) => return (i < drawn.props.len()).then_some((place, i)),
                 };
-                let (on, i) = match k {
-                    ColKey::Tags => (vis.tags, 4),
-                    ColKey::Git => (vis.git, 5),
-                    ColKey::Sync => (vis.sync, 6),
-                    ColKey::GitMessage => (vis.commit[0], 7),
-                    ColKey::GitAuthor => (vis.commit[1], 8),
-                    ColKey::GitDate => (vis.commit[2], 9),
-                    ColKey::GitHash => (vis.commit[3], 10),
-                    ColKey::Modified => (vis.modified, 0),
-                    ColKey::ModifiedAge => (vis.modified_age, AGE_COL),
-                    ColKey::Created => (vis.created, 1),
-                    ColKey::Kind => (vis.kind, 2),
-                    ColKey::Size => (vis.size, 3),
-                    ColKey::Duration => (vis.duration, DURATION_COL),
-                };
+                let (on, i) = col_slot(k, &vis);
                 on.then_some((place, i))
             })
             .collect();
@@ -12307,6 +12533,7 @@ impl FolderView {
                 // Square, so the hover fills the cell to its edges.
                 .cursor_pointer()
                 .hover(|s| s.bg(p.hover))
+                .active(|s| s.bg(p.pressed))
                 .text_color(if explorer_hdr { if p.dark { rgb(0xDEDEDE).into() } else { p.text_secondary } } else if active { p.text } else { p.text_secondary })
                 .when(right, |d| d.justify_end())
                 .overflow_hidden()
@@ -13091,6 +13318,13 @@ impl FolderView {
                 .text_size(list_text)
                 .relative()
                 .when_some(motion.and_then(|now| self.motion.pose(&e.name, now)), posed)
+                .when_some(
+                    motion.map(|now| self.motion.flash_alpha(&e.name, now, crate::settings::animations())).filter(|&a| a > 0.005),
+                    |d, a| {
+                        let r = if finder { FINDER_LIST_ROW_RADIUS } else if crate::settings::windows_file_explorer_theme() { theme::explorer_radius() } else { theme::RADIUS_SM };
+                        d.child(div().absolute().inset_0().rounded(r).bg(hsla(0., 0., if p.dark { 1. } else { 0. }, a)))
+                    },
+                )
                 .when(!names_only && hand, |d| d.cursor_pointer())
                 .when(finder && selected, |d| d.bg(sel_bg))
                 .when(!finder && selected, |d| d.bg(theme::selected_item(&p, cx)).child(theme::selection_pill_joined(&p, sel_above, sel_below)))
@@ -13375,7 +13609,8 @@ impl FolderView {
                 };
                 #[cfg(not(windows))]
                 let label = t!("Yeniden dene");
-                v_flex().size_full().items_center().justify_center().gap_2()
+                let lift = rf_ui::optical::empty_state_lift();
+                v_flex().size_full().items_center().justify_center().pb(px(lift * 2.)).gap_2()
                     .child(Icon::new(L::Cloud).size(px(40.)).text_color(p.text_tertiary))
                     .child(div().text_color(p.text_secondary).child(err.clone()))
                     .child(div().id("retry-cloud").role(Role::Button).cursor_pointer().text_color(p.accent)
@@ -13408,6 +13643,10 @@ impl FolderView {
             } else {
                 empty_state(p, L::TriangleAlert, crate::i18n::td(err), t!("Klasör açılamadı")).into_any_element()
             }
+        } else if shown == 0 && self.loading && self.load_started.elapsed() < SLOW_LOAD && let Some(snap) = self.last_drawn.take() {
+            let el = self.render_last_drawn(p, &snap, window, cx);
+            self.last_drawn = Some(snap);
+            el
         } else if shown == 0 && self.loading && self.load_started.elapsed() >= SLOW_LOAD {
             let text = self.search_stage.map_or_else(|| t!("Yükleniyor…").to_string(), |s| s.text().to_string());
             empty_state(p, L::LoaderCircle, text, "").into_any_element()
@@ -16692,11 +16931,14 @@ fn same_root(root: &Path, path: &Path) -> bool {
 }
 
 fn empty_state(p: &Palette, icon: L, title: String, sub: &'static str) -> impl IntoElement {
+    // Lift slightly above geometric centre in the macOS/Finder look so the composition reads balanced.
+    let lift = rf_ui::optical::empty_state_lift();
     v_flex()
         .flex_1()
         .size_full()
         .items_center()
         .justify_center()
+        .pb(px(lift * 2.))
         .gap_2()
         .child(Icon::new(icon).size(px(40.)).text_color(p.text_tertiary))
         .child(div().text_color(p.text_secondary).child(title))
@@ -20408,6 +20650,36 @@ mod explorer_d_code_tests {
         stored[3] = 115.;
         let kept = super::explorer_default_widths(stored);
         assert_eq!((kept[0], kept[2], kept[3]), (210., 185., 115.));
+    }
+
+    #[test]
+    fn last_drawn_snapshot_clears_on_data_view_or_error_not_early_metadata() {
+        // Early metadata messages must NOT discard the frozen picture before the first batch.
+        assert!(!super::should_clear_last_drawn(&[super::Msg::ShellName("Phone".into())]));
+        assert!(!super::should_clear_last_drawn(&[super::Msg::ShellTrail(vec![])]));
+        assert!(!super::should_clear_last_drawn(&[super::Msg::ShellAddress("addr".into())]));
+        assert!(!super::should_clear_last_drawn(&[super::Msg::Stage(super::SearchStage::Index)]));
+        // Any listing data, view, or terminal error (even without a batch) clears it immediately.
+        assert!(super::should_clear_last_drawn(&[super::Msg::Batch(vec![])]));
+        assert!(super::should_clear_last_drawn(&[super::Msg::Hits(vec![], vec![])]));
+        assert!(super::should_clear_last_drawn(&[super::Msg::Shell(vec![], vec![])]));
+        assert!(super::should_clear_last_drawn(&[super::Msg::ShellKept(vec![], vec![])]));
+        assert!(super::should_clear_last_drawn(&[super::Msg::Done(Err("failed".into()))]));
+        assert!(super::should_clear_last_drawn(&[super::Msg::Done(Ok(0))]));
+        assert!(super::should_clear_last_drawn(&[super::Msg::View(super::View {
+            visible: vec![],
+            sorted: std::sync::Arc::new(vec![]),
+            rows: vec![],
+            row_of_vi: vec![],
+            spec: (super::Narrow::default(), rf_core::SortSpec::default(), super::GroupBy::None, rf_core::SortThen::NONE),
+            len: 0,
+        })]));
+
+        // Frozen rows keep their own origin directory so icon lookups never mix the old name with the new folder.
+        let dir_a: std::sync::Arc<std::path::Path> = std::path::Path::new(r"C:\folder_a").into();
+        let entry = rf_core::Entry::new("same.txt", rf_core::EntryKind::File, 0, 0, 0, 0);
+        let row = super::FrozenRow { entry, origin_dir: Some(dir_a.clone()), label: "same.txt".into(), size: "".into(), selected: false, dim: false };
+        assert_eq!(row.origin_dir.as_deref(), Some(std::path::Path::new(r"C:\folder_a")));
     }
 }
 

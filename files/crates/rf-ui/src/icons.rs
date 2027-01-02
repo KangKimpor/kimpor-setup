@@ -3,7 +3,7 @@
 use gpui::{
     App, Bounds, Element, ElementId, GlobalElementId, Hsla, InspectorElementId, LayoutId,
     Pixels, Radians, SharedString, Style, Styled, Svg, TextStyle, TimedTransformation, Transformation,
-    TransformationMatrix, Window, radians, size, svg,
+    TransformationMatrix, Window, point, px, radians, size, svg,
 };
 
 use crate::tokens::{icon, motion};
@@ -18,7 +18,7 @@ macro_rules! icons {
         ];
 
         #[cfg(test)]
-        const NAMES: &[IconName] = &[$(IconName::$name,)+];
+        pub(crate) const NAMES: &[IconName] = &[$(IconName::$name,)+];
     };
 }
 
@@ -381,12 +381,20 @@ pub struct Icon {
     tint: Option<Hsla>,
     angle: Radians,
     first_line: bool,
+    geometric: bool,
 }
 
 impl Icon {
     #[inline]
     pub fn new(name: IconName) -> Self {
-        Self { name, side: None, tint: None, angle: radians(0.), first_line: false }
+        Self { name, side: None, tint: None, angle: radians(0.), first_line: false, geometric: false }
+    }
+
+    /// Opt out of optical ink-centre nudging (keep exact geometric box centre).
+    #[inline]
+    pub fn geometric(mut self) -> Self {
+        self.geometric = true;
+        self
     }
 
     #[inline]
@@ -435,7 +443,19 @@ impl Icon {
     }
 
     fn transform(&self, bounds: Bounds<Pixels>, scale: f32) -> TransformationMatrix {
-        let matrix = TransformationMatrix::unit();
+        let mut matrix = TransformationMatrix::unit();
+        if !self.geometric && self.angle == radians(0.) {
+            let (ox, oy) = crate::optical::icon_offset(self.name);
+            if ox != 0.0 || oy != 0.0 {
+                // Shift in rounded device pixels so strokes stay crisp at 100/125/150/200 %.
+                let dx = (ox * f32::from(bounds.size.width) * scale).round();
+                let dy = (oy * f32::from(bounds.size.height) * scale).round();
+                if dx != 0.0 || dy != 0.0 {
+                    matrix = matrix.translate(point(px(dx), px(dy)).scale(1.0));
+                }
+            }
+            return matrix;
+        }
         if self.angle == radians(0.) {
             return matrix;
         }
