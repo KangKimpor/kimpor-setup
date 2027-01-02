@@ -6,13 +6,15 @@
 use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::sync::{Mutex, OnceLock};
-use std::sync::atomic::{AtomicIsize, AtomicU32, Ordering::Relaxed};
-use windows::core::{w, Result, PCWSTR};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering::Relaxed};
+use windows::core::{implement, w, Ref, Result, PCWSTR};
 use windows::Win32::Foundation::*;
+use windows::Win32::System::Com::{IDataObject, DVASPECT_CONTENT, FORMATETC, TYMED_HGLOBAL};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Ole::{IDropTarget, IDropTarget_Impl, RegisterDragDrop, ReleaseStgMedium, CF_HDROP, DROPEFFECT, DROPEFFECT_COPY, DROPEFFECT_MOVE};
 use windows::Win32::System::Power::{RegisterPowerSettingNotification, POWERBROADCAST_SETTING};
 use windows::Win32::System::RemoteDesktop::{WTSRegisterSessionNotification, NOTIFY_FOR_THIS_SESSION};
-use windows::Win32::System::SystemServices::GUID_CONSOLE_DISPLAY_STATE;
+use windows::Win32::System::SystemServices::{GUID_CONSOLE_DISPLAY_STATE, MODIFIERKEYS_FLAGS};
 use windows::Win32::UI::Accessibility::{SetWinEventHook, HWINEVENTHOOK};
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
@@ -66,6 +68,10 @@ pub enum Event {
     Deactivated(Id),
     CaptureLost(Id),
     Drop(Vec<String>),
+    /// Live OLE drag-over position on the Dock, or `None` on drag leave.
+    DropHover(Option<(f32, f32)>),
+    /// Files dropped on the Dock at screen coordinates.
+    DropAt(Vec<String>, f32, f32),
     Shell(u32, isize),
     AppBar(Id, u32, isize),
     Hook(HookKey),
@@ -115,6 +121,11 @@ const WM_TRASH: u32 = WM_APP + 4;
 static MAIN: AtomicIsize = AtomicIsize::new(0);
 static SHELL_MSG: AtomicU32 = AtomicU32::new(0);
 static TASKBAR_MSG: AtomicU32 = AtomicU32::new(0);
+static DOCK_RESIZE_CURSOR: AtomicBool = AtomicBool::new(false);
+
+pub fn set_dock_resize_cursor(on: bool) {
+    DOCK_RESIZE_CURSOR.store(on, Relaxed);
+}
 
 static QUEUE: Mutex<VecDeque<Event>> = Mutex::new(VecDeque::new());
 
@@ -248,9 +259,67 @@ pub fn create(id: Id) -> Result<HWND> {
             SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA)?;
         }
         if id == Id::DockInput {
-            DragAcceptFiles(hwnd, true);
+            let target: IDropTarget = DockDropTarget.into();
+            if RegisterDragDrop(hwnd, &target).is_err() {
+                DragAcceptFiles(hwnd, true);
+            }
         }
         Ok(hwnd)
+    }
+}
+
+#[implement(IDropTarget)]
+struct DockDropTarget;
+
+fn drop_files(data: Ref<IDataObject>) -> Vec<String> {
+    let Some(obj) = data.as_ref() else { return vec![] };
+    let fmt = FORMATETC {
+        cfFormat: CF_HDROP.0,
+        ptd: std::ptr::null_mut(),
+        dwAspect: DVASPECT_CONTENT.0,
+        lindex: -1,
+        tymed: TYMED_HGLOBAL.0 as u32,
+    };
+    unsafe {
+        let Ok(mut med) = obj.GetData(&fmt) else { return vec![] };
+        let drop = HDROP(med.u.hGlobal.0);
+        let n = DragQueryFileW(drop, u32::MAX, None);
+        let files = (0..n)
+            .map(|i| {
+                let mut buf = vec![0u16; DragQueryFileW(drop, i, None) as usize + 1];
+                DragQueryFileW(drop, i, Some(&mut buf));
+                String::from_utf16_lossy(&buf[..buf.len().saturating_sub(1)])
+            })
+            .collect();
+        ReleaseStgMedium(&mut med);
+        files
+    }
+}
+
+#[allow(non_snake_case)]
+impl IDropTarget_Impl for DockDropTarget_Impl {
+    fn DragEnter(&self, _: Ref<IDataObject>, _: MODIFIERKEYS_FLAGS, pt: &POINTL, pdweffect: *mut DROPEFFECT) -> Result<()> {
+        push(Event::DropHover(Some((pt.x as f32, pt.y as f32))));
+        unsafe { *pdweffect = DROPEFFECT_COPY | DROPEFFECT_MOVE };
+        Ok(())
+    }
+    fn DragOver(&self, _: MODIFIERKEYS_FLAGS, pt: &POINTL, pdweffect: *mut DROPEFFECT) -> Result<()> {
+        push(Event::DropHover(Some((pt.x as f32, pt.y as f32))));
+        unsafe { *pdweffect = DROPEFFECT_COPY | DROPEFFECT_MOVE };
+        Ok(())
+    }
+    fn DragLeave(&self) -> Result<()> {
+        push(Event::DropHover(None));
+        Ok(())
+    }
+    fn Drop(&self, data: Ref<IDataObject>, _: MODIFIERKEYS_FLAGS, pt: &POINTL, pdweffect: *mut DROPEFFECT) -> Result<()> {
+        let files = drop_files(data);
+        push(Event::DropHover(None));
+        if !files.is_empty() {
+            push(Event::DropAt(files, pt.x as f32, pt.y as f32));
+        }
+        unsafe { *pdweffect = DROPEFFECT_COPY };
+        Ok(())
     }
 }
 
@@ -389,6 +458,13 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             let _ = ReleaseCapture();
         }
         WM_CAPTURECHANGED => push(Event::CaptureLost(id)),
+        WM_SETCURSOR if id == Id::DockInput => {
+            let cur = if DOCK_RESIZE_CURSOR.load(Relaxed) { IDC_SIZENS } else { IDC_ARROW };
+            if let Ok(c) = LoadCursorW(None, cur) {
+                SetCursor(Some(c));
+                return LRESULT(1);
+            }
+        }
         WM_RBUTTONUP => {
             let (x, y) = xy();
             push(Event::RightUp(id, x, y));

@@ -463,9 +463,10 @@ impl Pad {
         let g = ctx.glyph('\u{E721}', 17.0);
         q.mask_scaled(&g, gx, gy, k, alpha(ink, 0.7 * a));
         let hint = self.typed.is_empty();
+        let cap = crate::dock::cap_shift(ctx, Face::Regular, 20.0);
         let t = ctx.label(if hint { "Search Apps" } else { &self.typed }, Face::Regular, 20.0, WIDE - PAD * 2.0 - 60.0);
         let (tx, ty) = px(PAD + 40.0, SEARCH * 0.5);
-        q.mask_scaled(&t, tx + t.w * 0.5 * k, ty - s, k, alpha(ink, if hint { 0.45 } else { 1.0 } * a));
+        q.mask_scaled(&t, tx + t.w * 0.5 * k, ty + cap * k, k, alpha(ink, if hint { 0.45 } else { 1.0 } * a));
         let caret = tx + if hint { -2.0 * s } else { (t.w + 1.5 * s) * k };
         q.fill(caret, ty - 11.0 * s, 1.6 * s, 22.0 * s, 0.8 * s, [0.04, 0.48, 1.0, a]);
         let (lx, ly) = px(0.0, SEARCH);

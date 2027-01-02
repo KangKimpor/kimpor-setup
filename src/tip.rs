@@ -71,6 +71,7 @@ impl Tip {
             return false;
         }
         let s = ctx.scale;
+        let cap = crate::dock::cap_shift(ctx, Face::Semibold, 12.5);
         let lines: Vec<&str> = lines(&self.text).collect();
         let size = |l: &&str| {
             let t = ctx.text_mask(l, Face::Semibold, 12.5, WIDEST);
@@ -92,7 +93,7 @@ impl Tip {
             q.soft(cx, cy + 1.5 * s, hw, hh, 9.0 * s, 5.0 * s, [0.0, 0.0, 0.0, 0.28 * v]);
             q.fill(cx, cy, hw, hh, 9.0 * s, ink);
             q.stroke(cx, cy, hw, hh, 9.0 * s, 1.0, alpha(WHITE, 0.16 * v));
-            let mut y = cy - high * 0.5 - 0.5 * s;
+            let mut y = cy - high * 0.5 + cap;
             for (l, t) in lines.iter().zip(&sizes) {
                 q.mask(&ctx.text_mask(l, Face::Semibold, 12.5, WIDEST), cx - t.0 * 0.5, y, alpha(WHITE, v));
                 y += t.1;

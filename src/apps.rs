@@ -708,6 +708,76 @@ pub fn empty_trash() {
     });
 }
 
+/// Moves dropped files to the Recycle Bin on a background thread.
+pub fn move_to_trash(paths: Vec<String>) {
+    if paths.is_empty() {
+        return;
+    }
+    let _ = std::thread::Builder::new().name("trash-drop".into()).stack_size(256 << 10).spawn(move || unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let mut from: Vec<u16> = Vec::new();
+        for p in &paths {
+            from.extend(p.encode_utf16());
+            from.push(0);
+        }
+        from.push(0); // double-null terminated list
+        let mut op = SHFILEOPSTRUCTW {
+            wFunc: FO_DELETE,
+            pFrom: PCWSTR(from.as_ptr()),
+            fFlags: (FOF_ALLOWUNDO | FOF_NOERRORUI).0 as u16,
+            ..Default::default()
+        };
+        let _ = SHFileOperationW(&mut op);
+        CoUninitialize();
+    });
+}
+
+/// Reveals a shortcut or executable's location in Kimpor's Files (or Explorer).
+pub fn show_in_files(path: &str) {
+    let path = path.to_owned();
+    if path.starts_with(APPS) {
+        return;
+    }
+    let _ = std::thread::Builder::new().name("show-in-files".into()).stack_size(256 << 10).spawn(move || {
+        if let Some(parent) = Path::new(&path).parent() {
+            if let Some(exe) = files() {
+                if spawn_files(&exe, &parent.to_string_lossy()).is_ok() {
+                    return;
+                }
+            }
+        }
+        let arg = format!("/select,\"{path}\"");
+        let _ = std::process::Command::new(explorer()).arg(arg).spawn();
+    });
+}
+
+/// Opens dropped files with the given app path on a background thread.
+pub fn open_with(app_path: &str, files: Vec<String>) {
+    if files.is_empty() {
+        return;
+    }
+    let app = HSTRING::from(app_path);
+    let params = files
+        .into_iter()
+        .map(|f| format!("\"{}\"", f.replace('"', "\"\"")))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let params = HSTRING::from(params);
+    let _ = std::thread::Builder::new().name("open-with".into()).stack_size(256 << 10).spawn(move || unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+        let mut info = SHELLEXECUTEINFOW {
+            cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
+            fMask: SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI,
+            lpFile: PCWSTR(app.as_ptr()),
+            lpParameters: PCWSTR(params.as_ptr()),
+            nShow: SW_SHOWNORMAL.0,
+            ..Default::default()
+        };
+        let _ = ShellExecuteExW(&mut info);
+        CoUninitialize();
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

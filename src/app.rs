@@ -897,7 +897,9 @@ impl App {
         self.cancel(Timer::ShowDock);
         self.waits.0 = None;
         self.dock.hide.to = 0.0;
-        let _ = self.dock.resize(&mut self.ctx);
+        if self.dock.surface.is_none() {
+            let _ = self.dock.resize(&mut self.ctx);
+        }
         self.covered = self.over.1 && self.dock.visible;
         if !self.capture.active() {
             self.still();
@@ -1072,6 +1074,8 @@ impl App {
                 self.cancel(t);
             }
             self.waits = (None, None);
+            // Full-screen app has the screen: let go of the graphics device.
+            self.arm(Timer::Sleep, 0);
         }
         self.curtains();
         self.settle();
@@ -1364,7 +1368,6 @@ impl App {
         if self.switch.open {
             return self.switch.step(back);
         }
-        let since = Instant::now();
         self.close_panel();
         self.menu.close();
         self.preview.close();
@@ -1382,8 +1385,8 @@ impl App {
         // Whoever has let go already goes there without seeing any of this.
         if alt_held() && self.wake() && self.switch.prepare(&self.ctx).is_ok() && self.prime() {
             let _ = self.switch.draw(&mut self.ctx);
-            // Whoever has let go by then knows where they are going.
-            self.arm(Timer::ShowSwitch, 45u64.saturating_sub(since.elapsed().as_millis() as u64));
+            // Show right away once the first frame is ready: no delay, no flash.
+            self.switch.show();
         }
     }
 
@@ -1507,6 +1510,7 @@ impl App {
             Row::Line,
             Row::Check("Full Screen Apps".into(), c.fullscreen, Do::FullScreen),
             Row::Check("Automatically Hide Dock".into(), c.autohide, Do::AutoHide),
+            Row::Check("Click Again to Minimise".into(), c.click_minimise, Do::ClickMinimise),
             Row::Check("Clear Glass Icons".into(), c.clear_icons, Do::ClearIcons),
         ];
         if !managed {
@@ -1525,6 +1529,11 @@ impl App {
     }
 
     fn dock_menu(&mut self, x: f32, y: f32) {
+        if self.dock.on_divider(x, y, self.ctx.scale) {
+            let top = self.dock.plate().top as f32 - self.ctx.px(8.0);
+            let rows = self.settings_rows();
+            return self.open_menu(rows, x, top, At::Above);
+        }
         let Some(i) = self.dock.item_at(x, y) else {
             let top = self.dock.plate().top as f32 - self.ctx.px(8.0);
             let rows = self.settings_rows();
@@ -1533,27 +1542,37 @@ impl App {
         let it = &self.dock.items[i];
         let rows = match &it.kind {
             Kind::Launcher => self.settings_rows(),
-            Kind::Trash => vec![Row::Action("Open".into(), Do::OpenTrash), Row::Line, Row::Action("Empty Recycle Bin...".into(), Do::EmptyTrash)],
+            Kind::Trash => vec![Row::Action("Open".into(), Do::OpenTrash), Row::Line, Row::Action("Empty Trash...".into(), Do::EmptyTrash)],
             Kind::App(a) => {
                 let app = || a.path.clone();
                 let mut rows: Vec<Row> = it.windows.iter().take(8).map(|h| Row::Check(apps::title(*h), *h == self.front, Do::Raise(h.0 as isize))).collect();
                 if !rows.is_empty() {
                     rows.push(Row::Line);
                 }
-                rows.push(Row::Action(if it.windows.is_empty() { "Open" } else { "New Window" }.into(), Do::NewWindow(app())));
                 if apps::is_files(&a.path) {
+                    rows.push(Row::Action(if it.windows.is_empty() { "Open" } else { "New Window" }.into(), Do::NewWindow(app())));
                     rows.push(Row::Line);
                     rows.push(Row::Action("This PC".into(), Do::Files(apps::THIS_PC.into())));
-                    rows.push(Row::Action("Recycle Bin".into(), Do::Files(TRASH.into())));
+                    rows.push(Row::Action("Trash".into(), Do::Files(TRASH.into())));
                     rows.extend(self.files.state.destinations.iter().take(8).map(|(label, path)| Row::Action(label.clone(), Do::Files(path.clone()))));
                     rows.push(Row::Line);
                     rows.push(Row::Action("Settings…".into(), Do::FilesSettings(app())));
+                    rows.push(Row::Line);
                 }
-                rows.push(if it.pinned { Row::Action("Remove from Dock".into(), Do::Unpin(app())) } else { Row::Action("Keep in Dock".into(), Do::Pin(app())) });
-                match it.windows.len() {
-                    0 => {}
-                    1 => rows.extend([Row::Line, Row::Action("Close Window".into(), Do::CloseAll(app()))]),
-                    n => rows.extend([Row::Line, Row::Action(format!("Close All {n} Windows"), Do::CloseAll(app()))]),
+                // Mac order: windows list, divider, Options, Show All Windows, Hide, Quit.
+                rows.push(Row::Action("Options…".into(), Do::Options(app())));
+                if it.windows.is_empty() {
+                    if !apps::is_files(&a.path) {
+                        rows.push(Row::Action("Open".into(), Do::NewWindow(app())));
+                    }
+                } else {
+                    let all_min = it.windows.iter().all(|h| unsafe { IsIconic(*h).as_bool() });
+                    if it.windows.len() > 1 || all_min {
+                        rows.push(Row::Action("Show All Windows".into(), Do::ShowAllWindows(app())));
+                    }
+                    rows.push(Row::Action(if all_min { "Show" } else { "Hide" }.into(), Do::HideApp(app())));
+                    rows.push(Row::Line);
+                    rows.push(Row::Action("Quit".into(), Do::CloseAll(app())));
                 }
                 rows
             }
@@ -1600,7 +1619,12 @@ impl App {
         if runs && !self.menu.open {
             self.cancel(Timer::ClosePreview);
             // Once one is up, sliding along the dock switches immediately.
-            self.arm(Timer::OpenPreview, if self.preview.open { 30 } else { 380 });
+            if self.preview.open {
+                self.cancel(Timer::OpenPreview);
+                self.open_preview();
+            } else {
+                self.arm(Timer::OpenPreview, 380);
+            }
         } else {
             self.cancel(Timer::OpenPreview);
             if self.preview.open {
@@ -1631,21 +1655,44 @@ impl App {
             }
             Kind::App(a) if it.windows.is_empty() => {
                 apps::launch(&a.path);
-                self.dock.items[i].start_bounce(5);
+                self.dock.items[i].start_launch_bounce();
             }
             Kind::App(a) => {
                 let picked = (self.preview.open && self.preview.touched && self.preview.owner.as_deref() == Some(&a.path)).then(|| self.preview.current()).flatten();
-                let front = it.windows.contains(&self.front);
+                let wins = it.windows.clone();
+                let front = wins.contains(&self.front);
+                self.dock.items[i].stop_bounce();
                 match picked {
                     Some(h) => apps::activate(h),
-                    None if front && it.windows.len() == 1 => {
-                        if unsafe { IsIconic(self.front).as_bool() } { apps::activate(self.front) } else { apps::minimize(self.front) }
+                    None if self.ctx.cfg.click_minimise => {
+                        if front && wins.len() == 1 {
+                            if unsafe { IsIconic(self.front).as_bool() } { apps::activate(self.front) } else { apps::minimize(self.front) }
+                        } else if front {
+                            // Already in front: cycle to this app's rearmost window.
+                            apps::activate(*wins.last().unwrap());
+                        } else {
+                            apps::activate(wins[0]);
+                        }
                     }
-                    // Already in front: cycle to this app's rearmost window.
-                    None if front => apps::activate(*it.windows.last().unwrap()),
-                    None => apps::activate(it.windows[0]),
+                    None => {
+                        // Mac default: bring all windows forward; if all are minimised, restore the
+                        // last used one; an app already in front stays as it is.
+                        let visible: Vec<HWND> = wins.iter().copied().filter(|h| !unsafe { IsIconic(*h).as_bool() }).collect();
+                        if visible.is_empty() {
+                            let last = self.recent.iter().copied().find(|r| wins.contains(r)).unwrap_or(wins[0]);
+                            apps::activate(last);
+                        } else if !front {
+                            for h in visible.iter().rev().skip(1) {
+                                unsafe {
+                                    let _ = SetWindowPos(*h, Some(HWND_TOP), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+                                }
+                            }
+                            let top = self.recent.iter().copied().find(|r| visible.contains(r)).unwrap_or(visible[0]);
+                            apps::activate(top);
+                        }
+                    }
                 }
-                self.preview.close();
+                self.preview.vanish();
             }
         }
     }
@@ -1706,9 +1753,50 @@ impl App {
                     self.unpin(i);
                 }
             }
+            Do::Options(p) => {
+                if let Some(i) = self.item_of(&p) {
+                    let pinned = self.dock.items[i].pinned;
+                    let mut rows = vec![if pinned {
+                        Row::Action("Remove from Dock".into(), Do::Unpin(p.clone()))
+                    } else {
+                        Row::Action("Keep in Dock".into(), Do::Pin(p.clone()))
+                    }];
+                    if !p.starts_with(apps::APPS) {
+                        rows.push(Row::Action("Show in Files".into(), Do::ShowInFiles(p)));
+                    }
+                    let (ax, ay) = self.dock.anchor(&self.ctx, i);
+                    self.open_menu(rows, ax, ay - self.ctx.px(8.0), At::Above);
+                }
+            }
+            Do::ShowInFiles(p) => apps::show_in_files(&p),
+            Do::ShowAllWindows(p) => {
+                if let Some(i) = self.item_of(&p) {
+                    let wins: Vec<HWND> = self.dock.items[i].windows.clone();
+                    for h in wins.iter().rev() {
+                        apps::activate(*h);
+                    }
+                }
+            }
+            Do::HideApp(p) => {
+                if let Some(i) = self.item_of(&p) {
+                    let wins: Vec<HWND> = self.dock.items[i].windows.clone();
+                    let all_min = wins.iter().all(|h| unsafe { IsIconic(*h).as_bool() });
+                    for h in wins {
+                        if all_min {
+                            apps::activate(h);
+                        } else {
+                            apps::minimize(h);
+                        }
+                    }
+                }
+            }
             Do::CloseAll(p) => self.item_of(&p).into_iter().flat_map(|i| &self.dock.items[i].windows).for_each(|h| apps::close(*h)),
             Do::OpenTrash => apps::launch(TRASH),
             Do::EmptyTrash => apps::empty_trash(),
+            Do::ClickMinimise => {
+                self.ctx.cfg.click_minimise ^= true;
+                self.ctx.cfg.save();
+            }
             Do::AutoHide => {
                 self.ctx.cfg.autohide ^= true;
                 self.ctx.cfg.save();
@@ -1984,11 +2072,17 @@ impl App {
             Event::Move(Id::DockInput, x, y) => {
                 self.cancel(Timer::AutoHide);
                 let before = self.dock.hover;
-                self.dock.on_move(&self.ctx, x, y);
+                let (dragging, resized) = self.dock.on_move(&self.ctx, x, y);
+                if let Some(icon) = resized {
+                    if (icon - self.ctx.cfg.icon).abs() >= 0.5 {
+                        self.ctx.cfg.icon = icon;
+                        let _ = self.dock.resize(&mut self.ctx);
+                    }
+                }
                 if before != self.dock.hover {
                     self.hover_changed();
                 }
-                if self.dock.dragging() && self.preview.open {
+                if dragging && self.preview.open {
                     self.preview.close();
                 }
             }
@@ -2005,7 +2099,7 @@ impl App {
                 if self.panel.open {
                     self.close_panel();
                 }
-                self.dock.on_down(x, y);
+                self.dock.on_down(x, y, self.ctx.scale, self.ctx.cfg.icon);
                 if self.dock.hover.is_some_and(|i| self.dock.items.get(i).is_some_and(|i| matches!(i.kind, Kind::Launcher))) {
                     self.ready_pad();
                 }
@@ -2015,6 +2109,11 @@ impl App {
                     Click::Item(i) => self.click_item(i),
                     Click::Rearranged => self.save_pins(),
                     Click::Removed(i) => self.unpin(i),
+                    Click::Resized => {
+                        self.ctx.cfg.save();
+                        self.reserve();
+                        self.arm(Timer::Still, 250);
+                    }
                     Click::None => {}
                 }
                 if self.dock_tucks() {
@@ -2033,6 +2132,27 @@ impl App {
                 } else if self.dock.hover.is_some() {
                     self.cancel(Timer::OpenPreview);
                     self.open_preview();
+                }
+            }
+            Event::DropHover(pos) => {
+                self.dock.on_drop_hover(pos);
+            }
+            Event::DropAt(files, x, y) => {
+                self.dock.on_drop_hover(None);
+                match self.dock.item_at(x, y).map(|i| &self.dock.items[i].kind) {
+                    Some(Kind::Trash) => apps::move_to_trash(files),
+                    Some(Kind::App(a)) if !files.iter().all(|f| matches!(f.rsplit('.').next().unwrap_or_default().to_ascii_lowercase().as_str(), "lnk" | "exe")) => {
+                        apps::open_with(&a.path, files);
+                    }
+                    _ => {
+                        for f in files {
+                            let ext = f.rsplit('.').next().unwrap_or_default().to_lowercase();
+                            let Some(info) = matches!(ext.as_str(), "lnk" | "exe").then(|| apps::resolve(&f)).flatten() else { continue };
+                            self.add_pin(info);
+                        }
+                        self.save_pins();
+                        self.arm(Timer::Still, 300);
+                    }
                 }
             }
             Event::Drop(files) => {
@@ -2217,11 +2337,11 @@ impl App {
             }
 
             Event::Shell(code, hwnd) => {
-                // 0x8006: a window is flashing for attention.
+                // 0x8006: a window is flashing for attention (one parabolic hop for informational).
                 if code == 0x8006 {
                     let h = HWND(hwnd as *mut _);
                     if let Some(i) = self.dock.items.iter().position(|i| i.windows.contains(&h)).filter(|_| h != self.front) {
-                        self.dock.items[i].start_bounce(2);
+                        self.dock.items[i].start_bounce(1);
                         self.dock.dirty = true;
                     }
                 } else {
@@ -2488,20 +2608,27 @@ impl App {
         if self.last_input.elapsed().as_millis() < REST as u128 { REST } else { 300 }
     }
 
-    /// Lets go of the graphics device once nothing has moved for a while. The compositor keeps
-    /// showing what was drawn last.
+    /// Trims unused driver memory when the Dock can still be reached, keeping the device warm so
+    /// the next hover answers in the same frame. Drops the device only when the display is off,
+    /// the PC is locked, or a full-screen program has the screen.
     fn sleep(&mut self) {
         if self.ctx.g.awake() {
             let popup = [&self.panel.surface, &self.hud.surface, &self.menu.surface, &self.preview.surface, &self.pad.surface, &self.switch.surface].iter().any(|s| s.is_some());
-            if !self.unseen() {
+            if !self.unseen() && self.dock.visible {
                 if popup || self.capture.active() {
                     return self.arm(Timer::Sleep, REST);
                 }
-                // Something may be about to be drawn: do not stop only to start again.
                 let still = self.last_draw.elapsed().as_millis() as u64;
                 if still < self.rest() || (self.dock.dirty && self.dock.seen()) {
                     return self.arm(Timer::Sleep, self.rest().saturating_sub(still).max(200));
                 }
+                // Keep device, swap chain, and icon array warm; only release reclaimable memory.
+                self.ctx.g.trim();
+                unsafe {
+                    let now = HEAP_OPTIMIZE_RESOURCES;
+                    let _ = HeapSetInformation(None, HeapOptimizeResources, Some(now.as_ptr().cast()), size_of_val(&now));
+                }
+                return;
             }
             let top = self.dock.glass_top(self.ctx.scale);
             if let Some(s) = &mut self.dock.surface {
@@ -2558,7 +2685,7 @@ impl App {
         }
         self.settle();
 
-        self.dock.suppress_label = self.preview.open || self.menu.open;
+        self.dock.suppress_label = self.preview.open || self.menu.open || self.pad.open || self.switch.open;
         let dock = self.dock.tick(&mut self.ctx, dt);
         let bar = self.bar.tick(dt);
         let panel = self.panel.tick(dt);
@@ -2739,6 +2866,31 @@ impl App {
 
     pub fn clear_icons(&mut self) {
         self.run(Do::ClearIcons);
+    }
+
+    pub fn force_idle_sleep(&mut self) {
+        self.last_draw = Instant::now() - Duration::from_secs(10);
+        self.last_input = Instant::now() - Duration::from_secs(10);
+        self.dock.dirty = false;
+        self.sleep();
+    }
+
+    pub fn gpu_awake(&self) -> bool {
+        self.ctx.g.awake()
+    }
+
+    pub fn bounce_test_item(&mut self) {
+        if self.dock.items.len() > 1 {
+            self.dock.items[1].start_bounce(3);
+            self.dock.dirty = true;
+        }
+    }
+
+    pub fn force_fullscreen_sleep(&mut self) {
+        let was = self.dock.visible;
+        self.dock.visible = false;
+        self.sleep();
+        self.dock.visible = was;
     }
 
     pub fn composite(&self, file: &str) -> Result<()> {

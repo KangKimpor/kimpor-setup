@@ -78,7 +78,7 @@ impl Desktop {
 /// Measuring speed rather than looks: frames are not copied.
 pub fn benching() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| var("KIMPOR_BENCH").is_ok())
+    *ON.get_or_init(|| var("KIMPOR_BENCH").is_ok() || var("KIMPOR_MEASURE").is_ok())
 }
 
 const DT: f32 = 1.0 / 120.0;
@@ -251,6 +251,131 @@ fn bench(app: &mut App) {
     });
 }
 
+fn percentile_stats(samples: &mut [f64]) -> (f64, f64, f64) {
+    samples.sort_by(f64::total_cmp);
+    let n = samples.len();
+    if n == 0 {
+        return (0.0, 0.0, 0.0);
+    }
+    let p50 = samples[n / 2];
+    let p95 = samples[((n as f64 * 0.95).ceil() as usize).min(n) - 1];
+    let max = samples[n - 1];
+    (p50, p95, max)
+}
+
+fn mem_mb() -> (f64, f64) {
+    use windows::Win32::System::Threading::GetCurrentProcess;
+    #[repr(C)]
+    #[derive(Default)]
+    struct Counters {
+        cb: u32,
+        page_fault_count: u32,
+        peak_working_set_size: usize,
+        working_set_size: usize,
+        quota_peak_paged_pool_usage: usize,
+        quota_paged_pool_usage: usize,
+        quota_peak_non_paged_pool_usage: usize,
+        quota_non_paged_pool_usage: usize,
+        pagefile_usage: usize,
+        peak_pagefile_usage: usize,
+        private_usage: usize,
+    }
+    extern "system" {
+        fn K32GetProcessMemoryInfo(process: windows::Win32::Foundation::HANDLE, ppsmemcounters: *mut Counters, cb: u32) -> i32;
+    }
+    unsafe {
+        let mut pmc = Counters { cb: size_of::<Counters>() as u32, ..Default::default() };
+        if K32GetProcessMemoryInfo(GetCurrentProcess(), &mut pmc, pmc.cb) != 0 {
+            (pmc.working_set_size as f64 / (1024.0 * 1024.0), pmc.private_usage as f64 / (1024.0 * 1024.0))
+        } else {
+            (0.0, 0.0)
+        }
+    }
+}
+
+/// Focused smoothness & wake measurements (`KIMPOR_MEASURE=1`).
+fn measure(app: &mut App) {
+    use std::time::Instant;
+    let (w, h) = app.size();
+    let dt = 1.0 / 165.0;
+
+    let t0 = Instant::now();
+    let mut probe = Gpu::new().unwrap();
+    let _ = probe.wake();
+    let dev_ms = t0.elapsed().as_secs_f64() * 1e3;
+    probe.sleep();
+    println!("device_create_ms             {:7.2}", dev_ms);
+
+    // Warm up dock with icons loaded.
+    for _ in 0..30 {
+        app.frame(dt);
+    }
+    let (ws_warm, priv_warm) = mem_mb();
+    println!("mem_warm_mb                  ws={ws_warm:.1}  private={priv_warm:.1}");
+
+    // Force idle sleep path (real App::sleep) and measure first hover after idle.
+    app.force_idle_sleep();
+    let (ws_idle, priv_idle) = mem_mb();
+    println!("mem_after_idle_sleep_mb      ws={ws_idle:.1}  private={priv_idle:.1}");
+    println!("gpu_awake_after_idle_sleep   {}", app.gpu_awake());
+
+    let t_hover = Instant::now();
+    app.handle(Event::Move(Id::DockInput, w * 0.5, h - 40.0));
+    app.frame(dt);
+    let first_hover_ms = t_hover.elapsed().as_secs_f64() * 1e3;
+    println!("first_hover_after_idle_ms    {:7.2}", first_hover_ms);
+
+    // Measure magnify sweep (real frame CPU+GPU time, no sleep between frames).
+    let mut magnify_ms = Vec::with_capacity(200);
+    for i in 0..200 {
+        let t = Instant::now();
+        app.handle(Event::Move(Id::DockInput, w * (0.5 + 0.14 * (i as f32 * 0.05).sin()), h - 40.0));
+        app.frame(dt);
+        magnify_ms.push(t.elapsed().as_secs_f64() * 1e3);
+    }
+    let (p50, p95, max) = percentile_stats(&mut magnify_ms);
+    println!("magnify_frame_ms             p50={p50:.3}  p95={p95:.3}  max={max:.3}");
+
+    // Leave to settle.
+    app.handle(Event::Leave(Id::DockInput));
+    for _ in 0..80 {
+        app.frame(dt);
+    }
+
+    // Measure autohide slide out + in.
+    app.cover(true);
+    let mut slide_ms = Vec::with_capacity(160);
+    for _ in 0..80 {
+        let t = Instant::now();
+        app.frame(dt);
+        slide_ms.push(t.elapsed().as_secs_f64() * 1e3);
+    }
+    app.cover(false);
+    for _ in 0..80 {
+        let t = Instant::now();
+        app.frame(dt);
+        slide_ms.push(t.elapsed().as_secs_f64() * 1e3);
+    }
+    let (p50, p95, max) = percentile_stats(&mut slide_ms);
+    println!("slide_frame_ms               p50={p50:.3}  p95={p95:.3}  max={max:.3}");
+
+    // Measure bounce movement.
+    app.bounce_test_item();
+    let mut bounce_ms = Vec::with_capacity(160);
+    for _ in 0..160 {
+        let t = Instant::now();
+        app.frame(dt);
+        bounce_ms.push(t.elapsed().as_secs_f64() * 1e3);
+    }
+    let (p50, p95, max) = percentile_stats(&mut bounce_ms);
+    println!("bounce_frame_ms              p50={p50:.3}  p95={p95:.3}  max={max:.3}");
+
+    app.force_fullscreen_sleep();
+    let (ws_fs, priv_fs) = mem_mb();
+    println!("mem_after_fs_sleep_mb        ws={ws_fs:.1}  private={priv_fs:.1}");
+    println!("gpu_awake_after_fs_sleep     {}", app.gpu_awake());
+}
+
 fn a_rest(app: &mut App) {
     app.handle(Event::Leave(Id::DockInput));
     for _ in 0..90 {
@@ -275,6 +400,11 @@ pub fn run() -> Result<()> {
     }
     let save = |app: &App, name: &str| app.composite(&format!("{dir}/{name}.bgra"));
     settle(&mut app, 60);
+    if var("KIMPOR_MEASURE").is_ok() {
+        measure(&mut app);
+        app.shutdown();
+        return Ok(());
+    }
     if var("KIMPOR_BENCH").is_ok() {
         bench(&mut app);
         app.shutdown();

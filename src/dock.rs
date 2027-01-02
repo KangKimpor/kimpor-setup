@@ -6,15 +6,119 @@ use crate::ctx::Ctx;
 use crate::gfx::{alpha, Color, Kind as Quad, Optics, Icon, Shape, Surface, WHITE};
 use crate::text::Face;
 use crate::wnd::{self, Id};
-use std::f32::consts::{FRAC_PI_2, PI};
+use std::cell::RefCell;
+use std::f32::consts::FRAC_PI_2;
 use std::rc::Rc;
 use windows::core::Result;
 use windows::Win32::Foundation::*;
+
+/// Vertical offset (in px) to shift a text mask's centre so its cap height—not its line box—sits
+/// optically centred on a button, pill, or row. Measured once per `(face, px)` from `'H'`.
+pub fn cap_shift(ctx: &mut Ctx, face: Face, size: f32) -> f32 {
+    let key_face = match face {
+        Face::Regular => 0u8,
+        Face::Semibold => 1,
+        Face::Icon => 2,
+    };
+    let key_px = (size * ctx.scale * 16.0) as u32;
+    thread_local! {
+        static CACHE: RefCell<Vec<(u8, u32, f32)>> = const { RefCell::new(Vec::new()) };
+    }
+    if let Some((_, _, shift)) = CACHE.with(|c| c.borrow().iter().copied().find(|&(f, p, _)| f == key_face && p == key_px)) {
+        return shift;
+    }
+    let m = ctx.text_mask("H", face, size, 0.0);
+    let shift = if m.w == 0 || m.h == 0 || m.a8.is_empty() {
+        0.0
+    } else {
+        let (mut top, mut bot) = (m.h, 0u32);
+        for y in 0..m.h {
+            let row = &m.a8[(y * m.w) as usize..((y + 1) * m.w) as usize];
+            if row.iter().any(|&a| a > 64) {
+                top = top.min(y);
+                bot = bot.max(y);
+            }
+        }
+        if top <= bot {
+            m.h as f32 * 0.5 - (top + bot + 1) as f32 * 0.5
+        } else {
+            0.0
+        }
+    };
+    CACHE.with(|c| {
+        let mut v = c.borrow_mut();
+        if v.len() > 32 {
+            v.clear();
+        }
+        v.push((key_face, key_px, shift));
+    });
+    shift
+}
 
 pub enum Kind {
     Launcher,
     App(AppInfo),
     Trash,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum BounceMode {
+    /// Launch bounce: keeps hopping until the app's window appears (or safety timeout).
+    UntilReady { max_time: f32 },
+    /// Fixed number of hops (e.g. 1 for informational attention request, or finishing a launch).
+    Hops(u32),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Bounce {
+    t: f32,
+    mode: BounceMode,
+}
+
+const HOP: f32 = 0.50;
+const LAND: f32 = 0.16;
+
+impl Bounce {
+    /// Height fraction in `0..=1`: true gravity parabola for each hop plus a soft landing settle.
+    fn height(&self) -> f32 {
+        match self.mode {
+            BounceMode::UntilReady { .. } => {
+                let u = (self.t % HOP) / HOP;
+                4.0 * u * (1.0 - u)
+            }
+            BounceMode::Hops(n) => {
+                let end = HOP * n as f32;
+                if self.t < end {
+                    let u = (self.t % HOP) / HOP;
+                    4.0 * u * (1.0 - u)
+                } else {
+                    let v = ((self.t - end) / LAND).clamp(0.0, 1.0);
+                    0.14 * 4.0 * v * (1.0 - v)
+                }
+            }
+        }
+    }
+
+    fn advance(&mut self, dt: f32) -> bool {
+        self.t += dt;
+        match self.mode {
+            BounceMode::UntilReady { max_time } => {
+                if self.t >= max_time {
+                    let n = (self.t / HOP).ceil().max(1.0) as u32;
+                    self.mode = BounceMode::Hops(n);
+                }
+                true
+            }
+            BounceMode::Hops(n) => self.t < HOP * n as f32 + LAND,
+        }
+    }
+
+    fn settle(&mut self) {
+        if matches!(self.mode, BounceMode::UntilReady { .. }) {
+            let n = (self.t / HOP).floor() as u32 + 1;
+            self.mode = BounceMode::Hops(n);
+        }
+    }
 }
 
 pub struct Item {
@@ -27,19 +131,17 @@ pub struct Item {
     pub asked: bool,
     /// 0 while entering or leaving the dock, 1 when settled.
     grow: Spring,
-    /// Leftover offset after a reorder, so neighbours glide instead of jumping.
+    /// Leftover offset after a reorder or drag release, so icons glide instead of jumping.
     dx: Spring,
+    dy: Spring,
     fade: Spring,
-    /// Seconds into the bounce, and how many hops to do.
-    bounce: Option<(f32, u32)>,
+    bounce: Option<Bounce>,
     leaving: bool,
 }
 
-const HOP: f32 = 0.46;
-
 impl Item {
     pub fn new(kind: Kind, pinned: bool) -> Self {
-        Self { kind, pinned, windows: vec![], icon: None, asked: false, grow: Spring::new(0.0, 22.0, 0.9), dx: Spring::new(0.0, 24.0, 0.85), fade: Spring::new(0.0, 16.0, 1.0), bounce: None, leaving: false }
+        Self { kind, pinned, windows: vec![], icon: None, asked: false, grow: Spring::new(0.0, 26.0, 0.95), dx: Spring::new(0.0, 26.0, 0.88), dy: Spring::new(0.0, 26.0, 0.88), fade: Spring::new(0.0, 18.0, 1.0), bounce: None, leaving: false }
     }
 
     pub fn app(&self) -> Option<&AppInfo> {
@@ -53,13 +155,25 @@ impl Item {
         match &self.kind {
             Kind::Launcher => "Start",
             Kind::App(a) => &a.name,
-            Kind::Trash => "Recycle Bin",
+            Kind::Trash => "Trash",
         }
     }
 
+    /// Bounces a fixed number of parabolic hops (1 for informational attention requests).
     pub fn start_bounce(&mut self, hops: u32) {
-        if self.bounce.is_none() {
-            self.bounce = Some((0.0, hops));
+        if self.bounce.is_none() && hops > 0 {
+            self.bounce = Some(Bounce { t: 0.0, mode: BounceMode::Hops(hops) });
+        }
+    }
+
+    /// Bounces continuously until the app's window appears (or safety timeout), then lands.
+    pub fn start_launch_bounce(&mut self) {
+        self.bounce = Some(Bounce { t: 0.0, mode: BounceMode::UntilReady { max_time: 15.0 } });
+    }
+
+    pub fn stop_bounce(&mut self) {
+        if let Some(b) = &mut self.bounce {
+            b.settle();
         }
     }
 
@@ -96,6 +210,8 @@ pub enum Click {
     Removed(usize),
     /// Order or pin state changed.
     Rearranged,
+    /// Divider drag finished; caller saves config and updates reserved space.
+    Resized,
     None,
 }
 
@@ -112,11 +228,13 @@ pub struct Dock {
     mouse: Option<(f32, f32)>,
     last_x: f32,
     amp: Spring,
-    label: Spring,
-    label_text: String,
     pub hide: Spring,
     pub hover: Option<usize>,
+    /// Item highlighted during an external file drag over the Dock.
+    pub drop_hover: Option<usize>,
     press: Option<Press>,
+    /// Live vertical resize by dragging the divider: `(start_screen_y, start_icon_dip)`.
+    resizing: Option<(f32, f32)>,
     layout: Layout,
     /// Left and right end of the plate without magnification.
     rest: (f32, f32),
@@ -147,12 +265,12 @@ impl Dock {
             margin: 8.0,
             mouse: None,
             last_x: 0.0,
-            amp: Spring::new(0.0, 26.0, 0.95),
-            label: Spring::new(0.0, 28.0, 1.0),
-            label_text: String::new(),
+            amp: Spring::new(0.0, 32.0, 1.0),
             hide: Spring::new(0.0, 21.0, 0.95),
             hover: None,
+            drop_hover: None,
             press: None,
+            resizing: None,
             layout: Layout::default(),
             rest: (0.0, 0.0),
             dirty: true,
@@ -204,18 +322,22 @@ impl Dock {
         let need = (rest + grow + ctx.px(SIDE) * 2.0).max(ctx.px(300.0)).min(mw).ceil() as u32; // room for a long name too
         let w = need.next_multiple_of(128).min(mw as u32);
         let hop = self.icon * (ctx.cfg.magnify - 1.0).max(0.6);
-        let h = (self.plate_h() + ctx.px(MARGIN) + hop + ctx.px(48.0)).ceil() as u32;
-        if self.surface.as_ref().is_none_or(|s| s.h != h || s.w < need || s.w > w + 256) {
+        let need_h = (self.plate_h() + ctx.px(MARGIN) + hop + ctx.px(48.0)).ceil() as u32;
+        let h = need_h.next_multiple_of(32);
+        if self.surface.as_ref().is_none_or(|s| s.h < need_h || s.h > h + 64 || s.w < need || s.w > w + 256) {
             self.surface = None;
             self.surface = Some(Surface::new(&ctx.g, self.hwnd, w, h, true)?);
         }
         let s = self.surface.as_ref().unwrap();
         let left = mon.left + (mw as i32 - s.w as i32) / 2;
-        self.win = RECT { left, right: left + s.w as i32, top: mon.bottom - s.h as i32, bottom: mon.bottom };
-        wnd::place(self.hwnd, self.win);
+        let next_win = RECT { left, right: left + s.w as i32, top: mon.bottom - s.h as i32, bottom: mon.bottom };
+        if next_win != self.win {
+            self.win = next_win;
+            wnd::place(self.hwnd, self.win);
+        }
         self.layout = self.compute(ctx);
         self.measure_rest();
-        self.place_input(ctx, true);
+        self.place_input(ctx, false);
         self.dirty = true;
         Ok(())
     }
@@ -332,8 +454,48 @@ impl Dock {
         (x - self.win.left as f32, y - self.win.top as f32)
     }
 
-    /// Returns true if an item is being dragged.
-    pub fn on_move(&mut self, ctx: &Ctx, sx: f32, sy: f32) -> bool {
+    /// Local x coordinate of the divider separating apps from Trash.
+    fn divider_local_x(&self) -> Option<f32> {
+        let i = self.items.iter().position(|it| matches!(it.kind, Kind::Trash))?;
+        let c = self.layout.cells.get(i)?;
+        Some(c.left - self.icon * 0.21)
+    }
+
+    /// True when screen point `(sx, sy)` sits over the divider line.
+    pub fn on_divider(&self, sx: f32, sy: f32, scale: f32) -> bool {
+        if self.dragging() || self.hide.to > 0.5 {
+            return false;
+        }
+        let Some(dx) = self.divider_local_x() else { return false };
+        let (x, y) = self.local(sx, sy);
+        let base = (self.win.bottom - self.win.top) as f32;
+        let top = base - self.margin - self.plate_h();
+        (x - dx).abs() <= 8.0 * scale && y >= top && y <= base
+    }
+
+    pub fn resizing_divider(&self) -> bool {
+        self.resizing.is_some()
+    }
+
+    /// Updates hover highlight for an external file drag. Returns true when changed.
+    pub fn on_drop_hover(&mut self, pos: Option<(f32, f32)>) -> bool {
+        let next = pos.and_then(|(sx, sy)| self.item_at(sx, sy)).filter(|&i| matches!(self.items[i].kind, Kind::App(_) | Kind::Trash));
+        if next != self.drop_hover {
+            self.drop_hover = next;
+            self.dirty = true;
+            return true;
+        }
+        false
+    }
+
+    /// Returns `(dragging_item, resized_icon_dip)`.
+    pub fn on_move(&mut self, ctx: &Ctx, sx: f32, sy: f32) -> (bool, Option<f32>) {
+        if let Some((start_y, start_icon)) = self.resizing {
+            let icon = (start_icon + (start_y - sy) / ctx.scale).clamp(28.0, 80.0).round();
+            wnd::set_dock_resize_cursor(true);
+            self.dirty = true;
+            return (false, Some(icon));
+        }
         let (x, y) = self.local(sx, sy);
         self.dirty = true;
         if let Some(p) = &mut self.press {
@@ -344,9 +506,16 @@ impl Dock {
                 self.mouse = Some((x, y));
                 self.last_x = x;
                 self.drag(ctx);
-                return true;
+                wnd::set_dock_resize_cursor(false);
+                return (true, None);
             }
         }
+        if self.on_divider(sx, sy, ctx.scale) {
+            wnd::set_dock_resize_cursor(true);
+            self.hover = None;
+            return (false, None);
+        }
+        wnd::set_dock_resize_cursor(false);
         let (over, hover) = self.hit(x, y);
         if over {
             self.mouse = Some((x, y));
@@ -362,13 +531,14 @@ impl Dock {
             self.on_leave();
         }
         self.place_input(ctx, false);
-        false
+        (false, None)
     }
 
     pub fn on_leave(&mut self) {
-        if self.press.as_ref().is_some_and(|p| p.dragging) {
+        if self.press.as_ref().is_some_and(|p| p.dragging) || self.resizing.is_some() {
             return;
         }
+        wnd::set_dock_resize_cursor(false);
         self.dirty |= self.mouse.take().is_some() || self.hover.take().is_some() || self.amp.to != 0.0;
         self.hover = None;
         self.amp.to = 0.0;
@@ -395,7 +565,13 @@ impl Dock {
         }
     }
 
-    pub fn on_down(&mut self, sx: f32, sy: f32) {
+    pub fn on_down(&mut self, sx: f32, sy: f32, scale: f32, current_icon_dip: f32) {
+        if self.on_divider(sx, sy, scale) {
+            self.resizing = Some((sy, current_icon_dip));
+            wnd::set_dock_resize_cursor(true);
+            self.dirty = true;
+            return;
+        }
         let (x, y) = self.local(sx, sy);
         if let (true, Some(item)) = self.hit(x, y) {
             self.press = Some(Press { item, x, y, dragging: false });
@@ -405,14 +581,22 @@ impl Dock {
 
     pub fn on_up(&mut self, sx: f32, sy: f32) -> Click {
         self.dirty = true;
+        if self.resizing.take().is_some() {
+            wnd::set_dock_resize_cursor(false);
+            return Click::Resized;
+        }
         let Some(p) = self.press.take() else { return Click::None };
         let (x, y) = self.local(sx, sy);
         if p.dragging {
-            let top = (self.win.bottom - self.win.top) as f32 - self.margin - self.plate_h();
+            let base_h = (self.win.bottom - self.win.top) as f32;
+            let top = base_h - self.margin - self.plate_h();
             let removed = y < top - self.icon * 1.1;
             let cell = self.layout.cells[p.item];
+            let rest_cy = base_h - self.margin - self.icon * 0.225 - cell.size * 0.5;
             self.items[p.item].dx.x = x - (cell.left + cell.width * 0.5);
             self.items[p.item].dx.to = 0.0;
+            self.items[p.item].dy.x = (y.min(rest_cy)) - rest_cy;
+            self.items[p.item].dy.to = 0.0;
             self.items[p.item].pinned = !removed;
             if !self.hit(x, y).0 {
                 self.on_leave();
@@ -426,6 +610,10 @@ impl Dock {
     }
 
     pub fn cancel_press(&mut self) {
+        if self.resizing.take().is_some() {
+            wnd::set_dock_resize_cursor(false);
+            self.dirty = true;
+        }
         if let Some(p) = self.press.take() {
             self.dirty = true;
             if p.dragging {
@@ -469,20 +657,11 @@ impl Dock {
     /// Advances animations. Returns true while anything is still moving.
     pub fn tick(&mut self, ctx: &mut Ctx, dt: f32) -> bool {
         let mut busy = self.amp.step(dt) | self.hide.step(dt);
-        let show = self.hover.is_some() && !self.suppress_label && !self.dragging();
-        if let (true, Some(i)) = (show, self.hover) {
-            if self.items[i].name() != self.label_text {
-                self.label_text = self.items[i].name().to_string();
-            }
-        }
-        self.label.to = show as u32 as f32;
-        busy |= self.label.step(dt);
         for it in &mut self.items {
-            busy |= it.grow.step(dt) | it.dx.step(dt) | it.fade.step(dt);
-            if let Some((t, hops)) = &mut it.bounce {
-                *t += dt;
+            busy |= it.grow.step(dt) | it.dx.step(dt) | it.dy.step(dt) | it.fade.step(dt);
+            if let Some(b) = &mut it.bounce {
                 busy = true;
-                if *t >= HOP * *hops as f32 {
+                if !b.advance(dt) {
                     it.bounce = None;
                 }
             }
@@ -491,6 +670,7 @@ impl Dock {
             // Indices held elsewhere refer to the old order.
             self.items.retain(|i| !(i.leaving && i.grow.resting()));
             self.hover = None;
+            self.drop_hover = None;
             self.press = None;
             let _ = self.resize(ctx);
             busy = true;
@@ -505,92 +685,127 @@ impl Dock {
 
     /// Landing early feels right when the app's window shows up mid-bounce.
     pub fn settle_bounce(&mut self, i: usize) {
-        if let Some((t, hops)) = &mut self.items[i].bounce {
-            *hops = (*hops).min((*t / HOP).ceil() as u32);
+        if let Some(it) = self.items.get_mut(i) {
+            it.stop_bounce();
         }
     }
 
     pub fn draw(&mut self, ctx: &mut Ctx, active: Option<usize>) -> Result<()> {
         self.layout = self.compute(ctx);
-        if !self.wide {
+        let growing = self.items.iter().any(|it| !it.grow.resting() || it.leaving);
+        if !self.wide && !growing && self.resizing.is_none() {
             self.place_input(ctx, false);
         }
         let Some(s) = &self.surface else { return Ok(()) };
         let k = ctx.scale;
+        let dragged = self.press.as_ref().filter(|p| p.dragging).map(|p| p.item);
+        let moving = !self.amp.resting()
+            || !self.hide.resting()
+            || dragged.is_some()
+            || self.resizing.is_some()
+            || self.items.iter().any(|it| !it.dx.resting() || !it.dy.resting() || !it.grow.resting() || it.bounce.is_some());
+        let snap = |v: f32| if moving { v } else { v.round() };
+
         let slide = self.hide.x.max(0.0) * (self.plate_h() + self.margin * 2.0 + 24.0 * k);
-        let bottom = s.h as f32 - self.margin + slide;
-        let h = self.plate_h();
+        let bottom = snap(s.h as f32 - self.margin + slide);
+        let h = snap(self.plate_h());
         let l = &self.layout;
         let ink = s.ink();
         let light = ink != WHITE;
         // Clear icons are white glass; over something bright they turn into dark glass.
         let base_tint = if light && ctx.cfg.clear_icons { 0.16 } else { 1.0 };
 
+        // Concentric outer corner radius = icon squircle visual radius + average edge padding.
+        let avg_pad = ((self.pad() + self.gap() * 0.5) + self.icon * 0.175) * 0.5;
+        let plate_r = (self.icon * 0.225 + avg_pad).min(h * 0.5);
+        let px0 = snap(l.x0);
+        let px1 = snap(l.x1);
+
         ctx.shapes.clear();
-        ctx.shapes.push(Shape { cx: (l.x0 + l.x1) * 0.5, cy: bottom - h * 0.5, hx: (l.x1 - l.x0) * 0.5, hy: h * 0.5, radius: self.icon * 0.42, fill: 0.0, lift: 0.0, opacity: 1.0 });
+        ctx.shapes.push(Shape { cx: (px0 + px1) * 0.5, cy: bottom - h * 0.5, hx: (px1 - px0) * 0.5, hy: h * 0.5, radius: plate_r, fill: 0.0, lift: 0.0, opacity: 1.0 });
         let mut q = std::mem::take(&mut ctx.quads);
         q.clear();
-        let dragged = self.press.as_ref().filter(|p| p.dragging).map(|p| p.item);
         let base = bottom - self.icon * 0.225;
         let order = (0..self.items.len()).filter(|i| Some(*i) != dragged).chain(dragged);
+        let mut removing_label_pos: Option<(f32, f32)> = None;
         for i in order {
             let (it, c) = (&self.items[i], l.cells[i]);
             if c.size < 1.0 {
                 continue;
             }
-            let mut cx = c.left + c.width * 0.5 + it.dx.x;
-            let mut cy = base - c.size * 0.5;
+            let mut cx = snap(c.left + c.width * 0.5 + it.dx.x);
+            let mut cy = snap(base - c.size * 0.5 + it.dy.x);
             if matches!(it.kind, Kind::Trash) {
-                let x = c.left - self.icon * 0.21;
-                q.fill(x - 0.5 * k, bottom - h * 0.80, k.max(1.0), h * 0.60, 0.5, alpha(ink, 0.28 * it.grow.x));
+                let div_w = if moving { k.max(1.0) } else { k.round().max(1.0) };
+                let div_h = snap(self.icon * 0.84);
+                let icon_mid_y = base - self.icon * 0.5;
+                let x = snap(c.left - self.icon * 0.21 - div_w * 0.5);
+                q.fill(x, snap(icon_mid_y - div_h * 0.5), div_w, div_h, div_w * 0.5, alpha(ink, 0.28 * it.grow.x));
             }
-            if let Some((t, _)) = it.bounce {
-                cy -= (t / HOP * PI).sin().abs() * self.icon * 0.52;
+            if let Some(b) = it.bounce {
+                cy -= b.height() * self.icon * 0.52;
             }
             let mut a = it.fade.x.clamp(0.0, 1.0) * it.grow.x.clamp(0.0, 1.0);
-            let mut half = c.size * 0.5;
+            let half = if moving { c.size * 0.5 } else { (c.size * 0.5).round() };
             if dragged == Some(i) {
                 if let Some((mx, my)) = self.mouse {
                     (cx, cy) = (mx, my.min(cy));
                     // Fades as it leaves the dock to say "let go and it is gone".
                     let away = smooth(0.4, 1.4, (bottom - h - my) / self.icon);
                     a *= 1.0 - 0.5 * away;
+                    if my < bottom - h - self.icon * 1.1 {
+                        removing_label_pos = Some((cx, cy - half));
+                    }
                 }
-            } else if self.press.as_ref().is_some_and(|p| p.item == i) && self.hover == Some(i) {
-                half *= 0.94;
+            }
+            let drop_lit = self.drop_hover == Some(i);
+            if drop_lit {
+                q.push(Quad::Fill, cx, cy, half * 1.14, half * 1.14, half * 0.42, 0.0, 0.0, alpha(ink, 0.22), None);
             }
             if let Some(t) = &it.icon {
                 if !matches!(it.kind, Kind::Trash) {
                     q.push(Quad::Soft, cx, cy + half * 0.10, half * 0.86, half * 0.86, half * 0.5, half * 0.16, 0.0, [0.0, 0.0, 0.0, if ctx.cfg.clear_icons { 0.07 } else { 0.26 } * a], None);
                 }
                 let pressed = self.press.as_ref().is_some_and(|p| p.item == i && !p.dragging) && self.hover == Some(i);
-                let m = base_tint * if pressed { 0.72 } else { 1.0 };
+                let m = base_tint * if pressed { 0.72 } else if drop_lit { 1.18 } else { 1.0 };
                 q.push(Quad::Image, cx, cy, half, half, 0.0, 0.0, 0.0, [m, m, m, a], Some(t));
             } else {
                 q.push(Quad::Fill, cx, cy, half, half, half * 0.56, 0.0, 0.0, alpha(WHITE, 0.10 * it.grow.x), None);
             }
             if !it.windows.is_empty() && dragged != Some(i) {
-                let r = 2.0 * k;
+                let r = if moving { 2.0 * k } else { (2.0 * k).round().max(2.0) };
                 let on = if active == Some(i) { 1.0 } else { 0.62 };
                 let wide = if active == Some(i) { 2.2 } else { 1.0 };
-                q.push(Quad::Fill, c.left + c.width * 0.5 + it.dx.x, bottom - self.icon * 0.115, r * wide, r, r, 0.0, 0.0, alpha(ink, on * it.grow.x), None);
+                let rx = if moving { r * wide } else { (r * wide).round() };
+                // Vertically centred in the space between icon foot and plate bottom, slightly clear of the rim highlight.
+                let dot_y = snap(bottom - self.icon * 0.118);
+                q.push(Quad::Fill, snap(c.left + c.width * 0.5 + it.dx.x), dot_y, rx, r, r, 0.0, 0.0, alpha(ink, on * it.grow.x), None);
             }
         }
-        if self.label.x > 0.01 {
-            let t = ctx.label(&self.label_text, Face::Semibold, 12.5, 260.0);
-            if let Some(c) = self.hover.and_then(|i| l.cells.get(i)).copied().or_else(|| nearest(l, self.last_x)) {
-                let a = self.label.x.clamp(0.0, 1.0);
-                let (hw, hh) = (t.w * 0.5 + 11.0 * k, 13.0 * k);
-                let cx = (c.left + c.width * 0.5).min(s.w as f32 - hw - 2.0).max(hw + 2.0);
-                let cy = base - c.size - 13.0 * k - hh + (1.0 - a) * 4.0 * k;
-                let ink: Color = [0.10, 0.11, 0.13, 0.80 * a];
-                q.push(Quad::Soft, cx, cy + 2.0 * k, hw, hh, hh, 5.0 * k, 0.0, [0.0, 0.0, 0.0, 0.28 * a], None);
-                q.push(Quad::Fill, cx, cy, hw, hh, 9.0 * k, 0.0, 0.0, ink, None);
-                let tip = 4.6 * k;
-                q.push(Quad::Tip, c.left + c.width * 0.5, cy + hh + tip * 0.5, tip * 1.5, tip * 0.5, 0.0, 0.0, 0.0, ink, None);
-                q.push(Quad::Stroke, cx, cy, hw, hh, 9.0 * k, 1.0, 0.0, alpha(WHITE, 0.14 * a), None);
-                q.mask_centered(&t, cx, cy - 0.5 * k, alpha(WHITE, a));
-            }
+        // Labels appear immediately without fading and move directly from icon to icon.
+        let label_info = if let Some((lx, ltop)) = removing_label_pos {
+            Some(("Remove", lx, ltop))
+        } else if !self.suppress_label && !self.dragging() && self.resizing.is_none() {
+            self.hover.and_then(|i| {
+                let c = l.cells.get(i)?;
+                Some((self.items[i].name(), c.left + c.width * 0.5, base - c.size))
+            })
+        } else {
+            None
+        };
+        if let Some((text, target_x, top_y)) = label_info {
+            let cap = cap_shift(ctx, Face::Semibold, 12.5);
+            let t = ctx.label(text, Face::Semibold, 12.5, 260.0);
+            let (hw, hh) = (snap(t.w * 0.5 + 11.0 * k), snap(13.0 * k));
+            let cx = snap(target_x.min(s.w as f32 - hw - 2.0).max(hw + 2.0));
+            let cy = snap((top_y - 13.0 * k - hh).max(hh + 2.0));
+            let pill_ink: Color = [0.10, 0.11, 0.13, 0.82];
+            q.push(Quad::Soft, cx, cy + 2.0 * k, hw, hh, hh, 5.0 * k, 0.0, [0.0, 0.0, 0.0, 0.28], None);
+            q.push(Quad::Fill, cx, cy, hw, hh, 9.0 * k, 0.0, 0.0, pill_ink, None);
+            let tip = 4.6 * k;
+            q.push(Quad::Tip, target_x, cy + hh + tip * 0.5, tip * 1.5, tip * 0.5, 0.0, 0.0, 0.0, pill_ink, None);
+            q.push(Quad::Stroke, cx, cy, hw, hh, 9.0 * k, 1.0, 0.0, alpha(WHITE, 0.14), None);
+            q.mask_centered(&t, cx, cy + cap, WHITE);
         }
         let o = Optics { frost: if light { 0.85 } else { 0.42 }, refraction: 17.0 * k, bevel: 12.0 * k, tint: 0.34, shadow: 0.34, ..ctx.optics() };
         let r = s.draw(&ctx.g, &o, &ctx.shapes, &q);
@@ -600,9 +815,35 @@ impl Dock {
     }
 }
 
-fn nearest(l: &Layout, x: f32) -> Option<Cell> {
-    l.cells.iter().copied().min_by(|a, b| {
-        let d = |c: &Cell| (c.left + c.width * 0.5 - x).abs();
-        d(a).total_cmp(&d(b))
-    })
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bounce_parabola_and_launch_settle() {
+        let mut b = Bounce { t: 0.0, mode: BounceMode::UntilReady { max_time: 10.0 } };
+        assert_eq!(b.height(), 0.0);
+        b.t = HOP * 0.5;
+        assert!((b.height() - 1.0).abs() < 1e-4, "peak must be 1.0, got {}", b.height());
+        b.t = HOP * 1.25;
+        assert!((b.height() - 0.75).abs() < 1e-4, "parabola at 0.25 must be 0.75, got {}", b.height());
+        // Settling mid-hop finishes the current hop and lands with soft settle.
+        b.settle();
+        assert_eq!(b.mode, BounceMode::Hops(2));
+        while b.advance(1.0 / 60.0) {
+            assert!(b.t < HOP * 3.0);
+        }
+        assert!(b.t >= HOP * 2.0 + LAND);
+    }
+
+    #[test]
+    fn single_hop_attention_bounce_ends_cleanly() {
+        let mut b = Bounce { t: 0.0, mode: BounceMode::Hops(1) };
+        let mut max_h = 0.0f32;
+        while b.advance(1.0 / 120.0) {
+            max_h = max_h.max(b.height());
+        }
+        assert!((max_h - 1.0).abs() < 0.01);
+        assert_eq!(b.height(), 0.0);
+    }
 }
