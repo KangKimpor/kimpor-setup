@@ -279,6 +279,18 @@ impl Gpu {
         Ok(true)
     }
 
+    /// Asks DXGI to release transient driver memory while keeping the device and surfaces alive
+    /// so the next hover answers in the same frame.
+    pub fn trim(&self) {
+        if let Some(l) = &self.live {
+            unsafe {
+                if let Ok(d3) = l.dev.cast::<IDXGIDevice3>() {
+                    d3.Trim();
+                }
+            }
+        }
+    }
+
     /// Lets go of the device and with it the driver's memory. Surfaces have to go first.
     pub fn sleep(&mut self) {
         if let Some(l) = self.live.take() {

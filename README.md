@@ -122,9 +122,10 @@ writes frames to disk without touching your desktop; see `src/snapshot.rs`.
 
 ## How it stays light
 
-- **The graphics driver is only loaded while something moves.** It is by far the largest thing in the
-  process, so a few seconds after the last change the Direct3D device is let go. Windows keeps
-  showing the last frame, and the next movement brings the device back.
+- **The graphics device stays warm while the Dock can be reached**, so the first hover answers in
+  the same frame instead of recreating the device (which can take 200 to 600 ms on a discrete GPU).
+  When idle, unused driver memory is released with `IDXGIDevice3::Trim()`. The device is dropped
+  only when the display is off, the PC is locked, or a full-screen program has the screen.
 - The top bar has no glass and is painted without the graphics driver, so the clock does not wake it.
 - Each surface takes one draw for its glass and one for everything on it. The glass is split into
   cells that only look at the shapes next to them. Shaders are compiled at build time.
