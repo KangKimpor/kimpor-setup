@@ -2508,11 +2508,10 @@ fn render_page_tabs(p: &Palette, at: Place, pane_w: f32, focus: &FocusHandle, wi
     let cur_ix = cats.iter().position(|(c, _, _)| *c == at.cat && at.sub != Some(Sub::ContextMenu));
     let cat_ids: Vec<Cat> = cats.iter().map(|(c, _, _)| *c).collect();
 
+    let win_id = window.window_handle().window_id();
     thread_local! {
-        static SETTINGS_TAB_PILL: std::cell::RefCell<(rf_ui::motion::Track, rf_ui::motion::Track)> = std::cell::RefCell::new((
-            rf_ui::motion::Track::at(0.0, rf_ui::tokens::motion::STANDARD),
-            rf_ui::motion::Track::at(0.0, rf_ui::tokens::motion::STANDARD),
-        ));
+        static SETTINGS_TAB_PILL: std::cell::RefCell<std::collections::HashMap<gpui::WindowId, (rf_ui::motion::Track, rf_ui::motion::Track)>> =
+            std::cell::RefCell::new(std::collections::HashMap::new());
     }
     let active_ix = cur_ix.unwrap_or(0);
     let target_x: f32 = layout.widths.iter().take(active_ix).sum::<f32>() + (active_ix as f32) * SETTINGS_TAB_GAP;
@@ -2520,11 +2519,13 @@ fn render_page_tabs(p: &Palette, at: Place, pane_w: f32, focus: &FocusHandle, wi
     let animate = crate::settings::animations();
     let now = std::time::Instant::now();
     let (pill_x, pill_w, pill_running) = SETTINGS_TAB_PILL.with(|cell| {
-        let mut st = cell.borrow_mut();
-        if st.0.target() == 0.0 && st.1.target() == 0.0 {
-            st.0.jump(target_x);
-            st.1.jump(target_w);
-        }
+        let mut map = cell.borrow_mut();
+        let st = map.entry(win_id).or_insert_with(|| {
+            (
+                rf_ui::motion::Track::at(target_x, rf_ui::tokens::motion::STANDARD),
+                rf_ui::motion::Track::at(target_w, rf_ui::tokens::motion::STANDARD),
+            )
+        });
         let x = st.0.aim(target_x, now, animate);
         let w = st.1.aim(target_w, now, animate);
         (x, w, st.0.running(now, animate) || st.1.running(now, animate))

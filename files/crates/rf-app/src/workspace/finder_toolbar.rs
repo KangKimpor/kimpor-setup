@@ -131,12 +131,14 @@ impl Workspace {
             let sel_ix = VIEWS.iter().position(|(_, _, mode, style)| *mode == layout_now.0 && (*mode != ViewMode::Grid || *style == layout_now.1)).unwrap_or(0);
             let animate = crate::settings::animations();
             let now = std::time::Instant::now();
+            let win_id = window.window_handle().window_id();
             thread_local! {
-                static VIEW_PILL: std::cell::RefCell<Option<rf_ui::motion::Track>> = const { std::cell::RefCell::new(None) };
+                static VIEW_PILL: std::cell::RefCell<std::collections::HashMap<gpui::WindowId, rf_ui::motion::Track>> =
+                    std::cell::RefCell::new(std::collections::HashMap::new());
             }
             let (pill_pos, pill_running) = VIEW_PILL.with(|cell| {
-                let mut opt = cell.borrow_mut();
-                let tr = opt.get_or_insert_with(|| rf_ui::motion::Track::at(sel_ix as f32, rf_ui::tokens::motion::STANDARD));
+                let mut map = cell.borrow_mut();
+                let tr = map.entry(win_id).or_insert_with(|| rf_ui::motion::Track::at(sel_ix as f32, rf_ui::tokens::motion::STANDARD));
                 let x = tr.aim(sel_ix as f32, now, animate);
                 (x, tr.running(now, animate))
             });

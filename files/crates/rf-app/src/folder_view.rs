@@ -6114,10 +6114,12 @@ impl FolderView {
     fn motion_now(&mut self, window: &Window) -> Option<Instant> {
         let now = Instant::now();
         let moving = self.motion.running(now);
-        if moving {
+        let flashing = self.motion.flashing(now);
+        let active = moving || flashing;
+        if active {
             window.request_animation_frame();
         }
-        moving.then_some(now)
+        active.then_some(now)
     }
 
     /// Puts a new listing of the same folder in place, keeping the selection, the cursor and a

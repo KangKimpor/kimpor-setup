@@ -28,8 +28,6 @@ struct Item {
     moved: Instant,
     /// When it came, for a new one.
     came: Option<Instant>,
-    /// When a confirmation highlight began (created / renamed / pasted / dropped).
-    flash: Option<Instant>,
 }
 
 impl Item {
@@ -38,22 +36,18 @@ impl Item {
         Pose { dx: fade(self.dx, 0., self.moved), dy: fade(self.dy, 0., self.moved), opacity: self.came.map_or(1., |c| fade(0., 1., c)) }
     }
 
-    fn flash_alpha(&self, now: Instant, animate: bool) -> f32 {
-        self.flash.map_or(0.0, |since| {
-            rf_ui::motion::flash_alpha(now.saturating_duration_since(since), rf_ui::tokens::motion::ITEM_FLASH, 0.16, animate)
-        })
-    }
-
     fn over(&self, now: Instant) -> bool {
         let done = |since: Instant| now.saturating_duration_since(since) >= DURATION;
-        let flash_done = self.flash.is_none_or(|since| now.saturating_duration_since(since) >= rf_ui::tokens::motion::ITEM_FLASH);
-        done(self.moved) && self.came.is_none_or(done) && flash_done
+        done(self.moved) && self.came.is_none_or(done)
     }
 }
 
 #[derive(Default)]
 pub struct ListMotion {
     items: HashMap<Arc<str>, Item>,
+    /// Brief confirmation highlights for created / renamed / pasted / dropped items.
+    /// Kept separate from `items` so movement completes in `DURATION` without waiting for `ITEM_FLASH`.
+    flashes: HashMap<Arc<str>, Instant>,
 }
 
 impl ListMotion {
@@ -65,6 +59,7 @@ impl ListMotion {
         // Only flash confirmation highlights for small user-scale edits, never mass folder loads/unpacks.
         let allow_flash = !old.is_empty() && new.len().abs_diff(old.len()) <= 20;
         let mut items = HashMap::new();
+        let mut flashes = HashMap::new();
         for (name, x, y) in new {
             let was_renamed = matches!(renamed, Some((from, to)) if to == &**name && !before.contains_key(to) && before.contains_key(from));
             let was = match renamed {
@@ -72,32 +67,50 @@ impl ListMotion {
                 _ => &**name,
             };
             let item = match before.get(was) {
-                None => Item { dx: 0., dy: 0., moved: now, came: Some(now), flash: allow_flash.then_some(now) },
+                None => {
+                    if allow_flash {
+                        flashes.insert(name.clone(), now);
+                    }
+                    Item { dx: 0., dy: 0., moved: now, came: Some(now) }
+                }
                 Some(&(old_x, old_y)) => {
-                    let (last, came, prev_flash) = self.items.get(was).map_or((None, None, None), |i| (Some(i.pose(now)), i.came, i.flash));
+                    let (last, came) = self.items.get(was).map_or((None, None), |i| (Some(i.pose(now)), i.came));
                     let (dx, dy) = last.map_or((0., 0.), |p| (p.dx, p.dy));
                     let (dx, dy) = ((old_x + dx - x).clamp(-reach, reach), (old_y + dy - y).clamp(-reach, reach));
-                    let flash = if allow_flash && was_renamed { Some(now) } else { prev_flash };
-                    Item { dx, dy, moved: now, came, flash }
+                    if allow_flash && was_renamed {
+                        flashes.insert(name.clone(), now);
+                    } else if let Some(&prev) = self.flashes.get(was) {
+                        flashes.insert(name.clone(), prev);
+                    }
+                    Item { dx, dy, moved: now, came }
                 }
             };
-            if item.came.is_some() || item.flash.is_some() || item.dx.abs() > 0.5 || item.dy.abs() > 0.5 {
+            if item.came.is_some() || item.dx.abs() > 0.5 || item.dy.abs() > 0.5 {
                 items.insert(name.clone(), item);
             }
         }
         items.retain(|_, i| !i.over(now));
+        flashes.retain(|_, since| now.saturating_duration_since(*since) < rf_ui::tokens::motion::ITEM_FLASH);
         self.items = items;
+        self.flashes = flashes;
     }
 
     /// Everything is where it belongs (another folder, another layout).
     pub fn clear(&mut self) {
         self.items.clear();
+        self.flashes.clear();
     }
 
     /// Whether something still moves: a frame has to be asked for. Forgets what has arrived.
     pub fn running(&mut self, now: Instant) -> bool {
         self.items.retain(|_, i| !i.over(now));
         !self.items.is_empty()
+    }
+
+    /// Whether a confirmation highlight is still fading out. Forgets expired flashes.
+    pub fn flashing(&mut self, now: Instant) -> bool {
+        self.flashes.retain(|_, since| now.saturating_duration_since(*since) < rf_ui::tokens::motion::ITEM_FLASH);
+        !self.flashes.is_empty()
     }
 
     /// How item `name` is drawn now; `None`: as the list puts it.
@@ -107,7 +120,9 @@ impl ListMotion {
 
     /// Brief neutral confirmation highlight opacity for a created/renamed/pasted/dropped item.
     pub fn flash_alpha(&self, name: &str, now: Instant, animate: bool) -> f32 {
-        self.items.get(name).map_or(0.0, |i| i.flash_alpha(now, animate))
+        self.flashes.get(name).map_or(0.0, |&since| {
+            rf_ui::motion::flash_alpha(now.saturating_duration_since(since), rf_ui::tokens::motion::ITEM_FLASH, 0.16, animate)
+        })
     }
 }
 
@@ -175,9 +190,10 @@ mod tests {
         // in place: does not glide or fade, only shows a brief confirmation flash
         let mut m = ListMotion::default();
         change(&mut m, &["a", "b"], &["a", "b2"], t);
-        assert_eq!(m.pose("b2", t), Some(Pose { dx: 0., dy: 0., opacity: 1. }));
+        assert!(!m.running(t));
+        assert!(m.flashing(t));
         assert!(m.flash_alpha("b2", t + Duration::from_millis(120), true) > 0.0);
-        assert!(!m.running(t + rf_ui::tokens::motion::ITEM_FLASH));
+        assert!(!m.flashing(t + rf_ui::tokens::motion::ITEM_FLASH));
     }
 
     #[test]
