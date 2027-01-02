@@ -708,28 +708,29 @@ pub fn empty_trash() {
     });
 }
 
-/// Moves dropped files to the Recycle Bin on a background thread.
+/// Moves dropped files to the Recycle Bin on a background thread. Windows asks first about anything it cannot keep there (too
+/// big, or on a drive without a bin): nothing is ever deleted for good without a word.
+///
+/// Not without Explorer: Windows' own delete may then pass the bin by, and only Files knows how to fill it itself.
 pub fn move_to_trash(paths: Vec<String>) {
-    if paths.is_empty() {
+    if paths.is_empty() || crate::managed::active() {
         return;
     }
     let _ = std::thread::Builder::new().name("trash-drop".into()).stack_size(256 << 10).spawn(move || unsafe {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-        let mut from: Vec<u16> = Vec::new();
-        for p in &paths {
-            from.extend(p.encode_utf16());
-            from.push(0);
-        }
-        from.push(0); // double-null terminated list
-        let mut op = SHFILEOPSTRUCTW {
-            wFunc: FO_DELETE,
-            pFrom: PCWSTR(from.as_ptr()),
-            fFlags: (FOF_ALLOWUNDO | FOF_NOERRORUI).0 as u16,
-            ..Default::default()
-        };
-        let _ = SHFileOperationW(&mut op);
+        let _ = recycle(&paths);
         CoUninitialize();
     });
+}
+
+unsafe fn recycle(paths: &[String]) -> Result<()> {
+    let op: IFileOperation = CoCreateInstance(&FileOperation, None, CLSCTX_ALL)?;
+    op.SetOperationFlags(FOF_ALLOWUNDO | FOF_WANTNUKEWARNING | FOFX_RECYCLEONDELETE)?;
+    for p in paths {
+        let item: IShellItem = SHCreateItemFromParsingName(&HSTRING::from(p.as_str()), None)?;
+        op.DeleteItem(&item, None)?;
+    }
+    op.PerformOperations()
 }
 
 /// Reveals a shortcut or executable's location in Kimpor's Files (or Explorer).

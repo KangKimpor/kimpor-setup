@@ -11,7 +11,7 @@ use windows::core::{implement, w, Ref, Result, PCWSTR};
 use windows::Win32::Foundation::*;
 use windows::Win32::System::Com::{IDataObject, DVASPECT_CONTENT, FORMATETC, TYMED_HGLOBAL};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::System::Ole::{IDropTarget, IDropTarget_Impl, RegisterDragDrop, ReleaseStgMedium, CF_HDROP, DROPEFFECT, DROPEFFECT_COPY, DROPEFFECT_MOVE};
+use windows::Win32::System::Ole::{IDropTarget, IDropTarget_Impl, RegisterDragDrop, ReleaseStgMedium, CF_HDROP, DROPEFFECT, DROPEFFECT_COPY, DROPEFFECT_MOVE, DROPEFFECT_NONE};
 use windows::Win32::System::Power::{RegisterPowerSettingNotification, POWERBROADCAST_SETTING};
 use windows::Win32::System::RemoteDesktop::{WTSRegisterSessionNotification, NOTIFY_FOR_THIS_SESSION};
 use windows::Win32::System::SystemServices::{GUID_CONSOLE_DISPLAY_STATE, MODIFIERKEYS_FLAGS};
@@ -122,6 +122,19 @@ static MAIN: AtomicIsize = AtomicIsize::new(0);
 static SHELL_MSG: AtomicU32 = AtomicU32::new(0);
 static TASKBAR_MSG: AtomicU32 = AtomicU32::new(0);
 static DOCK_RESIZE_CURSOR: AtomicBool = AtomicBool::new(false);
+
+/// What is being dragged is no list of files.
+static DROP_FOREIGN: AtomicBool = AtomicBool::new(false);
+/// The place under the pointer does not take the files.
+static DROP_REFUSED: AtomicBool = AtomicBool::new(false);
+
+pub fn refuse_drop(on: bool) {
+    DROP_REFUSED.store(on, Relaxed);
+}
+
+fn drop_effect(good: DROPEFFECT) -> DROPEFFECT {
+    if DROP_FOREIGN.load(Relaxed) || DROP_REFUSED.load(Relaxed) { DROPEFFECT_NONE } else { good }
+}
 
 pub fn set_dock_resize_cursor(on: bool) {
     DOCK_RESIZE_CURSOR.store(on, Relaxed);
@@ -271,15 +284,13 @@ pub fn create(id: Id) -> Result<HWND> {
 #[implement(IDropTarget)]
 struct DockDropTarget;
 
+fn file_list() -> FORMATETC {
+    FORMATETC { cfFormat: CF_HDROP.0, ptd: std::ptr::null_mut(), dwAspect: DVASPECT_CONTENT.0, lindex: -1, tymed: TYMED_HGLOBAL.0 as u32 }
+}
+
 fn drop_files(data: Ref<IDataObject>) -> Vec<String> {
     let Some(obj) = data.as_ref() else { return vec![] };
-    let fmt = FORMATETC {
-        cfFormat: CF_HDROP.0,
-        ptd: std::ptr::null_mut(),
-        dwAspect: DVASPECT_CONTENT.0,
-        lindex: -1,
-        tymed: TYMED_HGLOBAL.0 as u32,
-    };
+    let fmt = file_list();
     unsafe {
         let Ok(mut med) = obj.GetData(&fmt) else { return vec![] };
         let drop = HDROP(med.u.hGlobal.0);
@@ -298,14 +309,21 @@ fn drop_files(data: Ref<IDataObject>) -> Vec<String> {
 
 #[allow(non_snake_case)]
 impl IDropTarget_Impl for DockDropTarget_Impl {
-    fn DragEnter(&self, _: Ref<IDataObject>, _: MODIFIERKEYS_FLAGS, pt: &POINTL, pdweffect: *mut DROPEFFECT) -> Result<()> {
-        push(Event::DropHover(Some((pt.x as f32, pt.y as f32))));
-        unsafe { *pdweffect = DROPEFFECT_COPY | DROPEFFECT_MOVE };
+    fn DragEnter(&self, data: Ref<IDataObject>, _: MODIFIERKEYS_FLAGS, pt: &POINTL, pdweffect: *mut DROPEFFECT) -> Result<()> {
+        let files = data.as_ref().is_some_and(|d| unsafe { d.QueryGetData(&file_list()) } == S_OK);
+        DROP_FOREIGN.store(!files, Relaxed);
+        DROP_REFUSED.store(false, Relaxed);
+        if files {
+            push(Event::DropHover(Some((pt.x as f32, pt.y as f32))));
+        }
+        unsafe { *pdweffect = drop_effect(DROPEFFECT_COPY | DROPEFFECT_MOVE) };
         Ok(())
     }
     fn DragOver(&self, _: MODIFIERKEYS_FLAGS, pt: &POINTL, pdweffect: *mut DROPEFFECT) -> Result<()> {
-        push(Event::DropHover(Some((pt.x as f32, pt.y as f32))));
-        unsafe { *pdweffect = DROPEFFECT_COPY | DROPEFFECT_MOVE };
+        if !DROP_FOREIGN.load(Relaxed) {
+            push(Event::DropHover(Some((pt.x as f32, pt.y as f32))));
+        }
+        unsafe { *pdweffect = drop_effect(DROPEFFECT_COPY | DROPEFFECT_MOVE) };
         Ok(())
     }
     fn DragLeave(&self) -> Result<()> {
@@ -318,7 +336,8 @@ impl IDropTarget_Impl for DockDropTarget_Impl {
         if !files.is_empty() {
             push(Event::DropAt(files, pt.x as f32, pt.y as f32));
         }
-        unsafe { *pdweffect = DROPEFFECT_COPY };
+        // Never "moved": a program that hears that deletes its own copy.
+        unsafe { *pdweffect = drop_effect(DROPEFFECT_COPY) };
         Ok(())
     }
 }

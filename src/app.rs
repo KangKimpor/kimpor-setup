@@ -1542,7 +1542,7 @@ impl App {
         let it = &self.dock.items[i];
         let rows = match &it.kind {
             Kind::Launcher => self.settings_rows(),
-            Kind::Trash => vec![Row::Action("Open".into(), Do::OpenTrash), Row::Line, Row::Action("Empty Trash...".into(), Do::EmptyTrash)],
+            Kind::Trash => vec![Row::Action("Open".into(), Do::OpenTrash), Row::Line, Row::Action("Empty Recycle Bin...".into(), Do::EmptyTrash)],
             Kind::App(a) => {
                 let app = || a.path.clone();
                 let mut rows: Vec<Row> = it.windows.iter().take(8).map(|h| Row::Check(apps::title(*h), *h == self.front, Do::Raise(h.0 as isize))).collect();
@@ -1553,7 +1553,7 @@ impl App {
                     rows.push(Row::Action(if it.windows.is_empty() { "Open" } else { "New Window" }.into(), Do::NewWindow(app())));
                     rows.push(Row::Line);
                     rows.push(Row::Action("This PC".into(), Do::Files(apps::THIS_PC.into())));
-                    rows.push(Row::Action("Trash".into(), Do::Files(TRASH.into())));
+                    rows.push(Row::Action("Recycle Bin".into(), Do::Files(TRASH.into())));
                     rows.extend(self.files.state.destinations.iter().take(8).map(|(label, path)| Row::Action(label.clone(), Do::Files(path.clone()))));
                     rows.push(Row::Line);
                     rows.push(Row::Action("Settings…".into(), Do::FilesSettings(app())));

@@ -155,7 +155,7 @@ impl Item {
         match &self.kind {
             Kind::Launcher => "Start",
             Kind::App(a) => &a.name,
-            Kind::Trash => "Trash",
+            Kind::Trash => "Recycle Bin",
         }
     }
 
@@ -473,13 +473,13 @@ impl Dock {
         (x - dx).abs() <= 8.0 * scale && y >= top && y <= base
     }
 
-    pub fn resizing_divider(&self) -> bool {
-        self.resizing.is_some()
-    }
-
     /// Updates hover highlight for an external file drag. Returns true when changed.
     pub fn on_drop_hover(&mut self, pos: Option<(f32, f32)>) -> bool {
         let next = pos.and_then(|(sx, sy)| self.item_at(sx, sy)).filter(|&i| matches!(self.items[i].kind, Kind::App(_) | Kind::Trash));
+        // Without Explorer the bin takes nothing from here (`apps::move_to_trash`): say so while the files are still in the hand.
+        let refused = crate::managed::active() && next.is_some_and(|i| matches!(self.items[i].kind, Kind::Trash));
+        wnd::refuse_drop(refused);
+        let next = next.filter(|_| !refused);
         if next != self.drop_hover {
             self.drop_hover = next;
             self.dirty = true;
