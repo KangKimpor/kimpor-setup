@@ -133,7 +133,13 @@ impl Paper<'_> {
     }
 
     pub fn mask_centered(&mut self, m: &Mask, cx: f32, cy: f32, c: Color) {
-        self.mask(m, cx - m.w as f32 * 0.5, cy - m.h as f32 * 0.5, c);
+        let (x, y) = m.optical_at(cx, cy);
+        self.mask(m, x, y, c);
+    }
+
+    /// Places a label with its cap height centred vertically on `cy`.
+    pub fn mask_cap(&mut self, m: &Mask, x: f32, cy: f32, c: Color) {
+        self.mask(m, x, m.cap_top(cy), c);
     }
 
     pub fn pill(&mut self, x0: f32, x1: f32, inset: f32, c: Color, on: f32) {
@@ -155,7 +161,7 @@ mod tests {
         // Everything hangs over an edge.
         p.fill(0.0, 5.0, 4.0, 40.0, 2.0, WHITE);
         p.stroke(20.0, 10.0, 6.0, 6.0, 3.0, 1.0, WHITE);
-        p.mask(&Mask { w: 3, h: 2, a8: &[255; 6] }, 18.0, -1.0, alpha(WHITE, 0.5));
+        p.mask(&Mask { w: 3, h: 2, cap_center: 1.0, ink_cx: 1.5, ink_cy: 1.0, a8: &[255; 6] }, 18.0, -1.0, alpha(WHITE, 0.5));
         assert_eq!(px[5 * 20], [255; 4]);
         assert_eq!(px[5 * 20 + 8], [0, 0, 0, 128]);
         assert_eq!(px[19], [128, 128, 128, 192]);

@@ -3,7 +3,7 @@
 use crate::config::Config;
 use crate::gfx::*;
 use crate::sys::Worker;
-use crate::text::{Face, Mask, Text};
+use crate::text::{Face, Mask, Placed, Text};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::UI::HiDpi::*;
@@ -31,10 +31,21 @@ impl Ctx {
         self.text.get(&self.g, s, face, px, max)
     }
 
+    pub fn label_placed(&mut self, s: &str, face: Face, size: f32, max: f32) -> Placed {
+        let (px, max) = (size * self.scale, max * self.scale);
+        self.text.get_placed(&self.g, s, face, px, max)
+    }
+
     pub fn glyph(&mut self, code: char, size: f32) -> Tex {
         let mut b = [0; 4];
         let px = size * self.scale;
         self.text.get(&self.g, code.encode_utf8(&mut b), Face::Icon, px, 0.0)
+    }
+
+    pub fn glyph_placed(&mut self, code: char, size: f32) -> Placed {
+        let mut b = [0; 4];
+        let px = size * self.scale;
+        self.text.get_placed(&self.g, code.encode_utf8(&mut b), Face::Icon, px, 0.0)
     }
 
     /// The same two without the graphics device.
