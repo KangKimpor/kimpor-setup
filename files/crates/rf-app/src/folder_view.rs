@@ -3097,6 +3097,7 @@ impl FolderView {
         let init_is_photos = init_view_mode == ViewMode::Grid && init_grid_style == GridStyle::Photos;
         let (init_group, init_photo_group, _) =
             photo_group_transition(false, init_is_photos, GroupBy::None, false, false);
+        let entries_dir = location.path().map(Arc::<Path>::from);
         let mut this = Self {
             history: History::new(location),
             dual: false,
@@ -3151,7 +3152,7 @@ impl FolderView {
             entries: Arc::new(Vec::new()),
             sorted_cache: None,
             entries_gen: 0,
-            entries_dir: location.path().map(Arc::<Path>::from),
+            entries_dir,
             view_task: None,
             view_job: 0,
             grouped_at: 0,

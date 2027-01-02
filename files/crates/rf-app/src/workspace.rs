@@ -63,6 +63,30 @@ thread_local! {
     static NAV_SHAKE: std::cell::Cell<Option<std::time::Instant>> = const { std::cell::Cell::new(None) };
 }
 
+/// Returns DWM's `DWMWA_CLOAKED` bitmask (1 = app, 2 = shell/virtual desktop, 4 = inherited).
+fn dwm_cloaked_bits(hwnd: isize) -> u32 {
+    #[cfg(windows)]
+    {
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
+        let mut bits: u32 = 0;
+        unsafe {
+            let _ = DwmGetWindowAttribute(
+                HWND(hwnd as *mut _),
+                DWMWA_CLOAKED,
+                &mut bits as *mut _ as _,
+                std::mem::size_of::<u32>() as u32,
+            );
+        }
+        bits
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = hwnd;
+        0
+    }
+}
+
 /// The thin edge of what follows the pointer in a drag: neutral in the Finder look, which has no accent outlines, the accent in the
 /// Explorer look.
 fn drag_ghost_edge(p: &Palette) -> Hsla {
@@ -3136,21 +3160,24 @@ impl Workspace {
         rf_win::window::set_dark_mode(hwnd, initial_dark);
         rf_win::window::set_system_corners(hwnd);
         // Hold the window cloaked until its first rendered frame is ready so DWM never flashes an un-composited backdrop (fast_start WARP grey flash).
-        let should_cloak = hwnd != 0 && !matches!(crate::settings::backdrop_kind(), crate::settings::BackdropPref::Glass) && !crate::glass::forced();
+        let should_cloak = hwnd != 0
+            && !matches!(crate::settings::backdrop_kind(), crate::settings::BackdropPref::Glass)
+            && !crate::glass::forced()
+            && dwm_cloaked_bits(hwnd) == 0;
         if should_cloak {
             rf_win::window::set_cloaked(hwnd, true);
             let pending = std::rc::Rc::new(std::cell::Cell::new(true));
             let pending_frame = pending.clone();
             window.on_next_frame(move |_, _| {
-                if pending_frame.replace(false) && rf_win::glass::state(hwnd) == rf_win::glass::GlassState::Off {
+                // Only uncloak if we still own the sole DWM_CLOAKED_APP bit (never uncloak a shell/virtual-desktop or glass-held window).
+                if pending_frame.replace(false) && rf_win::glass::state(hwnd) == rf_win::glass::GlassState::Off && dwm_cloaked_bits(hwnd) == 1 {
                     rf_win::window::set_cloaked(hwnd, false);
                     crate::start_mark("startup on_next_frame uncloaked");
                 }
             });
             cx.spawn_in(window, async move |_, cx| {
                 cx.background_executor().timer(std::time::Duration::from_millis(200)).await;
-                // Only uncloak if on_next_frame did not fire and glass is not holding the window.
-                if pending.replace(false) && rf_win::glass::state(hwnd) == rf_win::glass::GlassState::Off {
+                if pending.replace(false) && rf_win::glass::state(hwnd) == rf_win::glass::GlassState::Off && dwm_cloaked_bits(hwnd) == 1 {
                     rf_win::window::set_cloaked(hwnd, false);
                     crate::start_mark("startup fallback timer uncloaked");
                 }
