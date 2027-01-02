@@ -216,7 +216,8 @@ fn aside(app: &mut App) {
     assert_eq!(app.in_view(), (true, true), "not back on the desktop");
 }
 
-/// Speed test (`KIMPOR_BENCH=1`): the same scripted input for every version, in CPU cycles.
+/// Speed test (`KIMPOR_BENCH=1`): the same scripted input for every version, in CPU cycles and
+/// per-frame median / p95 / worst timings for Control Center open, close, and slider drag.
 fn bench(app: &mut App) {
     use std::time::Instant;
     use windows::Win32::System::Threading::GetCurrentProcess;
@@ -225,6 +226,14 @@ fn bench(app: &mut App) {
         let mut c = 0;
         unsafe { QueryProcessCycleTime(GetCurrentProcess(), &mut c).unwrap() };
         c
+    };
+    let stats = |name: &str, mut samples: Vec<f64>| {
+        samples.sort_by(|a, b| a.total_cmp(b));
+        let n = samples.len();
+        let med = samples[n / 2];
+        let p95 = samples[((n * 95) / 100).min(n - 1)];
+        let max = samples[n - 1];
+        println!("{name:28} med {:6.3} ms  p95 {:6.3} ms  worst {:6.3} ms  ({n} frames)", med, p95, max);
     };
     let (w, h) = app.size();
     let run = |app: &mut App, name: &str, n: usize, step: &mut dyn FnMut(&mut App, usize)| {
@@ -249,6 +258,48 @@ fn bench(app: &mut App) {
             for _ in 0..60 { wait(); a.frame(1.0 / 165.0); }
         }
     });
+
+    // Exact UI-thread CPU + GPU-submit frame times (no compositor sleep) for Part B.
+    let mut open_ms = vec![];
+    let mut close_ms = vec![];
+    let mut drag_ms = vec![];
+    for _ in 0..3 {
+        let t0 = Instant::now();
+        app.handle(Event::Hook(HookKey::ControlCenter));
+        open_ms.push(t0.elapsed().as_secs_f64() * 1e3);
+        for _ in 0..45 {
+            let t = Instant::now();
+            let busy = app.frame(1.0 / 120.0);
+            open_ms.push(t.elapsed().as_secs_f64() * 1e3);
+            if !busy { break; }
+        }
+        let (x0, y) = app.panel_point(0.20, 6.55);
+        let (x1, _) = app.panel_point(0.75, 6.55);
+        app.handle(Event::Down(Id::Panel, x0, y));
+        app.frame(1.0 / 120.0);
+        for i in 0..40 {
+            let x = x0 + (x1 - x0) * (i as f32 / 39.0);
+            let t = Instant::now();
+            app.handle(Event::Move(Id::Panel, x, y));
+            app.frame(1.0 / 120.0);
+            drag_ms.push(t.elapsed().as_secs_f64() * 1e3);
+        }
+        app.handle(Event::Up(Id::Panel, x1, y));
+        app.frame(1.0 / 120.0);
+
+        let t0 = Instant::now();
+        app.handle(Event::Key(Id::Panel, 0x1b));
+        close_ms.push(t0.elapsed().as_secs_f64() * 1e3);
+        for _ in 0..30 {
+            let t = Instant::now();
+            let busy = app.frame(1.0 / 120.0);
+            close_ms.push(t.elapsed().as_secs_f64() * 1e3);
+            if !busy { break; }
+        }
+    }
+    stats("CC open frame", open_ms);
+    stats("CC slider drag frame", drag_ms);
+    stats("CC close frame", close_ms);
 }
 
 fn a_rest(app: &mut App) {
@@ -307,6 +358,16 @@ pub fn run() -> Result<()> {
     std::thread::sleep(std::time::Duration::from_millis(1500));
     settle(&mut app, 60);
     save(&app, "panel")?;
+    // Open Wi-Fi detail view (right side of wide Wi-Fi tile at row 1)
+    let (wx, wy) = app.panel_point(0.35, 1.45);
+    app.handle(Event::Down(Id::Panel, wx, wy));
+    app.handle(Event::Up(Id::Panel, wx, wy));
+    settle(&mut app, 45);
+    save(&app, "panel-detail-wifi")?;
+    assert!(app.panel_detail_open(), "Wi-Fi detail did not open");
+    app.handle(Event::Key(Id::Panel, 0x1b)); // back to grid
+    settle(&mut app, 45);
+    assert!(!app.panel_detail_open() && app.popups().1, "Esc should return to grid before closing");
     let (x, y) = app.panel_point(0.55, 6.55);
     app.handle(Event::Down(Id::Panel, x, y));
     settle(&mut app, 30);
@@ -319,6 +380,23 @@ pub fn run() -> Result<()> {
     save(&app, "panel-edit")?;
     app.handle(Event::Key(Id::Panel, 0x1b));
     settle(&mut app, 60);
+    // Transient volume pill snapshot
+    app.trigger_hud(0.62, false);
+    settle(&mut app, 35);
+    save(&app, "hud")?;
+    app.handle(Event::Hook(HookKey::ControlCenter)); // dismisses HUD
+    app.handle(Event::Key(Id::Panel, 0x1b));
+    settle(&mut app, 60);
+    // Bar button-down menu snapshot
+    if let Some((bx, by)) = app.bar_spot_center(crate::bar::Spot::Start) {
+        app.handle(Event::Down(Id::Bar, bx, by));
+        app.handle(Event::Up(Id::Bar, bx, by));
+        settle(&mut app, 30);
+        save(&app, "menu-bar-start")?;
+        assert!(app.popups().0.is_some(), "Start menu did not open on button down");
+        app.handle(Event::Key(Id::Menu, 0x1b));
+        settle(&mut app, 40);
+    }
     app.handle(Event::RightUp(Id::Bar, 200.0, 10.0));
     settle(&mut app, 60);
     save(&app, "menu-settings")?;
