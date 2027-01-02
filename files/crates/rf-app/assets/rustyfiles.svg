@@ -1,17 +1,28 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256">
-  <defs>
-    <linearGradient id="tab" x2="0" y2="1">
-      <stop stop-color="#55bdfc"/><stop offset="1" stop-color="#0752c5"/>
-    </linearGradient>
-    <linearGradient id="cover" x2=".16" y2="1">
-      <stop stop-color="#94eaff"/><stop offset=".46" stop-color="#48baff"/><stop offset="1" stop-color="#1375ed"/>
-    </linearGradient>
-  </defs>
-  <path d="M14 58Q14 34 38 34H88C107 34 110 54 129 54H218Q242 54 242 78V198Q242 222 218 222H38Q14 222 14 198Z" fill="url(#tab)"/>
-  <rect x="27" y="69" width="202" height="115" rx="12" fill="#bddefc"/>
-  <rect x="22" y="76" width="212" height="114" rx="12" fill="white"/>
-  <rect x="10" y="87" width="236" height="138" rx="24" fill="#0b50b0"/>
-  <rect x="10" y="84" width="236" height="138" rx="24" fill="url(#cover)" stroke="#b0eaff" stroke-width="2"/>
-  <path d="M155 115L111 155 155 194M105 116V194" stroke="#0856b6" opacity=".35" stroke-width="16" stroke-linejoin="round" stroke-linecap="round" fill="none"/>
-  <path d="M155 112L111 152 155 191M105 113V191" stroke="white" stroke-width="16" stroke-linejoin="round" stroke-linecap="round" fill="none"/>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024">
+<defs>
+<clipPath id="kf-tile"><path d="M975.1 695.2C973.9 744.0 971.5 770.5 967.9 794.9C964.3 819.3 959.4 838.6 953.3 855.5C947.1 872.3 939.6 886.4 930.6 898.8C921.6 911.1 911.1 921.6 898.8 930.6C886.4 939.6 872.3 947.1 855.5 953.3C838.6 959.4 819.3 964.3 794.9 967.9C770.5 971.5 744.0 973.9 695.2 975.1C646.5 976.3 377.5 976.3 328.8 975.1C280.0 973.9 253.5 971.5 229.1 967.9C204.7 964.3 185.4 959.4 168.5 953.3C151.7 947.1 137.6 939.6 125.2 930.6C112.9 921.6 102.4 911.1 93.4 898.8C84.4 886.4 76.9 872.3 70.7 855.5C64.6 838.6 59.7 819.3 56.1 794.9C52.5 770.5 50.1 744.0 48.9 695.2C47.7 646.5 47.7 377.5 48.9 328.8C50.1 280.0 52.5 253.5 56.1 229.1C59.7 204.7 64.6 185.4 70.7 168.5C76.9 151.7 84.4 137.6 93.4 125.2C102.4 112.9 112.9 102.4 125.2 93.4C137.6 84.4 151.7 76.9 168.5 70.7C185.4 64.6 204.7 59.7 229.1 56.1C253.5 52.5 280.0 50.1 328.8 48.9C377.5 47.7 646.5 47.7 695.2 48.9C744.0 50.1 770.5 52.5 794.9 56.1C819.3 59.7 838.6 64.6 855.5 70.7C872.3 76.9 886.4 84.4 898.8 93.4C911.1 102.4 921.6 112.9 930.6 125.2C939.6 137.6 947.1 151.7 953.3 168.5C959.4 185.4 964.3 204.7 967.9 229.1C971.5 253.5 973.9 280.0 975.1 328.8C976.3 377.5 976.3 646.5 975.1 695.2Z"/></clipPath>
+<linearGradient id="kf-ground" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#1d7560"/><stop offset="1" stop-color="#08332b"/></linearGradient>
+<linearGradient id="kf-back" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#ffe597"/><stop offset="0.5" stop-color="#ffd15a"/><stop offset="1" stop-color="#f5b12a"/></linearGradient>
+<linearGradient id="kf-up" x1="430" y1="600" x2="930" y2="80" gradientUnits="userSpaceOnUse"><stop offset="0" stop-color="#c9730a"/><stop offset="0.28" stop-color="#ec9c1d"/><stop offset="1" stop-color="#ffce55"/></linearGradient>
+<linearGradient id="kf-low" x1="400" y1="470" x2="950" y2="960" gradientUnits="userSpaceOnUse"><stop offset="0" stop-color="#f5ac27"/><stop offset="0.2" stop-color="#ffca4e"/><stop offset="1" stop-color="#ffe9a6"/></linearGradient>
+<linearGradient id="kf-sheet" x1="400" y1="520" x2="700" y2="0" gradientUnits="userSpaceOnUse"><stop offset="0" stop-color="#a9c9bd"/><stop offset="0.5" stop-color="#f3f8f5"/><stop offset="1" stop-color="#fff"/></linearGradient>
+<filter id="kf-soft" x="-30%" y="-30%" width="160%" height="160%"><feGaussianBlur stdDeviation="22"/></filter>
+<filter id="kf-near" x="-30%" y="-30%" width="160%" height="160%"><feGaussianBlur stdDeviation="9"/></filter>
+<clipPath id="kf-inup"><path d="M324 566V520L812 20H1100V250L600 700Z"/></clipPath>
+<clipPath id="kf-inboth"><path d="M324 426H410Q436 426 456 446L1040 1000V1100H724L324 668Z"/><path d="M324 566V520L812 20H1100V250L600 700Z"/></clipPath>
+<linearGradient id="kf-edge" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#fff" stop-opacity="0.42"/><stop offset="0.3" stop-color="#fff" stop-opacity="0.06"/><stop offset="1" stop-color="#fff" stop-opacity="0.14"/></linearGradient>
+</defs>
+<path d="M975.1 695.2C973.9 744.0 971.5 770.5 967.9 794.9C964.3 819.3 959.4 838.6 953.3 855.5C947.1 872.3 939.6 886.4 930.6 898.8C921.6 911.1 911.1 921.6 898.8 930.6C886.4 939.6 872.3 947.1 855.5 953.3C838.6 959.4 819.3 964.3 794.9 967.9C770.5 971.5 744.0 973.9 695.2 975.1C646.5 976.3 377.5 976.3 328.8 975.1C280.0 973.9 253.5 971.5 229.1 967.9C204.7 964.3 185.4 959.4 168.5 953.3C151.7 947.1 137.6 939.6 125.2 930.6C112.9 921.6 102.4 911.1 93.4 898.8C84.4 886.4 76.9 872.3 70.7 855.5C64.6 838.6 59.7 819.3 56.1 794.9C52.5 770.5 50.1 744.0 48.9 695.2C47.7 646.5 47.7 377.5 48.9 328.8C50.1 280.0 52.5 253.5 56.1 229.1C59.7 204.7 64.6 185.4 70.7 168.5C76.9 151.7 84.4 137.6 93.4 125.2C102.4 112.9 112.9 102.4 125.2 93.4C137.6 84.4 151.7 76.9 168.5 70.7C185.4 64.6 204.7 59.7 229.1 56.1C253.5 52.5 280.0 50.1 328.8 48.9C377.5 47.7 646.5 47.7 695.2 48.9C744.0 50.1 770.5 52.5 794.9 56.1C819.3 59.7 838.6 64.6 855.5 70.7C872.3 76.9 886.4 84.4 898.8 93.4C911.1 102.4 921.6 112.9 930.6 125.2C939.6 137.6 947.1 151.7 953.3 168.5C959.4 185.4 964.3 204.7 967.9 229.1C971.5 253.5 973.9 280.0 975.1 328.8C976.3 377.5 976.3 646.5 975.1 695.2Z" fill="url(#kf-ground)"/>
+<g clip-path="url(#kf-tile)">
+<path d="M324 600V470L600 0H860Z" fill="url(#kf-sheet)"/>
+<path d="M324 566V520L812 20H1100V250L600 700Z" fill="#04231d" opacity=".35" filter="url(#kf-near)"/>
+<path d="M324 566V520L812 20H1100V250L600 700Z" fill="url(#kf-up)"/>
+<g clip-path="url(#kf-inup)"><path d="M324 426H410Q436 426 456 446L1040 1000V1100H724L324 668Z" fill="#7a3d00" opacity=".55" filter="url(#kf-soft)" transform="translate(6 -10)"/></g>
+<path d="M324 426H410Q436 426 456 446L1040 1000V1100H724L324 668Z" fill="url(#kf-low)"/>
+<g clip-path="url(#kf-inboth)"><path d="M-10 -10H344V1034H-10Z" fill="#8a4a00" opacity=".6" filter="url(#kf-soft)" transform="translate(14 0)"/></g>
+<path d="M-10 -10H344V1034H-10Z" fill="url(#kf-back)"/>
+<path d="M341 0V1024" stroke="#fff6d8" stroke-opacity=".75" stroke-width="6"/>
+<path d="M442 436L1030 996" stroke="#fff6d8" stroke-opacity=".6" stroke-width="5"/>
+</g>
+<path d="M975.1 695.2C973.9 744.0 971.5 770.5 967.9 794.9C964.3 819.3 959.4 838.6 953.3 855.5C947.1 872.3 939.6 886.4 930.6 898.8C921.6 911.1 911.1 921.6 898.8 930.6C886.4 939.6 872.3 947.1 855.5 953.3C838.6 959.4 819.3 964.3 794.9 967.9C770.5 971.5 744.0 973.9 695.2 975.1C646.5 976.3 377.5 976.3 328.8 975.1C280.0 973.9 253.5 971.5 229.1 967.9C204.7 964.3 185.4 959.4 168.5 953.3C151.7 947.1 137.6 939.6 125.2 930.6C112.9 921.6 102.4 911.1 93.4 898.8C84.4 886.4 76.9 872.3 70.7 855.5C64.6 838.6 59.7 819.3 56.1 794.9C52.5 770.5 50.1 744.0 48.9 695.2C47.7 646.5 47.7 377.5 48.9 328.8C50.1 280.0 52.5 253.5 56.1 229.1C59.7 204.7 64.6 185.4 70.7 168.5C76.9 151.7 84.4 137.6 93.4 125.2C102.4 112.9 112.9 102.4 125.2 93.4C137.6 84.4 151.7 76.9 168.5 70.7C185.4 64.6 204.7 59.7 229.1 56.1C253.5 52.5 280.0 50.1 328.8 48.9C377.5 47.7 646.5 47.7 695.2 48.9C744.0 50.1 770.5 52.5 794.9 56.1C819.3 59.7 838.6 64.6 855.5 70.7C872.3 76.9 886.4 84.4 898.8 93.4C911.1 102.4 921.6 112.9 930.6 125.2C939.6 137.6 947.1 151.7 953.3 168.5C959.4 185.4 964.3 204.7 967.9 229.1C971.5 253.5 973.9 280.0 975.1 328.8C976.3 377.5 976.3 646.5 975.1 695.2Z" fill="none" stroke="url(#kf-edge)" stroke-width="7"/>
 </svg>

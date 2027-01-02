@@ -1,5 +1,5 @@
 """Writes crates/rf-app/assets/rustyfiles-wordmark.svg: the logo (assets/rustyfiles.svg) beside the name, "Kimpor's" in ink and
-"Files" in blue, with the letters drawn as outlines from Bricolage Grotesque 96pt SemiBold (assets/fonts), so the file is the
+"Files" in green, with the letters drawn as outlines from Bricolage Grotesque 96pt SemiBold (assets/fonts), so the file is the
 whole picture on its own: no font needed to show it. The speed test card and the About page draw it; the site and posts can
 use it as it is.
 
@@ -18,7 +18,7 @@ from fontTools.ttLib import TTFont
 ROOT = Path(__file__).resolve().parent.parent
 ASSETS = ROOT / "crates" / "rf-app" / "assets"
 FONT = ASSETS / "fonts" / "BricolageGrotesque96pt-SemiBold.otf"
-INK, BLUE = "#f2f0ec", "#2386ff"
+INK, GREEN = "#f2f0ec", "#27937a"  # the green reads on dark and on light
 
 LOGO_SIZE = 1000.0  # the logo is drawn in a square this big
 TEXT_SIZE = 475.0  # the name's font size, in the same units
@@ -45,11 +45,11 @@ def main():
     scale = TEXT_SIZE / upem
     cap = tt["OS/2"].sCapHeight * scale
     xh = tt["OS/2"].sxHeight * scale
-    # the name sits so that its x-height is centred on the folder's body (the lower part of the logo square)
-    baseline = LOGO_SIZE * 0.69
+    # the capitals' height is centred on the tile: that is the middle the eye sees, not the line's box
+    baseline = LOGO_SIZE / 2 + cap / 2
     x = LOGO_SIZE + GAP
     parts = []
-    for word, colour in (("Kimpor's ", INK), ("Files", BLUE)):
+    for word, colour in (("Kimpor's ", INK), ("Files", GREEN)):
         pen = SVGPathPen(glyphs)
         for gid, adv, xo, yo in shape(data, word):
             # font units have y up; the SVG has y down
