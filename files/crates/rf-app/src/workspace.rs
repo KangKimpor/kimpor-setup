@@ -64,7 +64,7 @@ thread_local! {
 }
 
 /// Returns DWM's `DWMWA_CLOAKED` bitmask (1 = app, 2 = shell/virtual desktop, 4 = inherited).
-fn dwm_cloaked_bits(hwnd: isize) -> u32 {
+pub(crate) fn dwm_cloaked_bits(hwnd: isize) -> u32 {
     #[cfg(windows)]
     {
         use windows::Win32::Foundation::HWND;
@@ -3159,35 +3159,6 @@ impl Workspace {
             || (crate::settings::theme_override() == crate::settings::ThemePref::System && rf_ui::theme::dark(window.appearance()));
         rf_win::window::set_dark_mode(hwnd, initial_dark);
         rf_win::window::set_system_corners(hwnd);
-        // Hold the window cloaked until its first rendered frame is ready so DWM never flashes an un-composited backdrop (fast_start WARP grey flash).
-        let should_cloak = hwnd != 0
-            && !matches!(crate::settings::backdrop_kind(), crate::settings::BackdropPref::Glass)
-            && !crate::glass::forced()
-            && dwm_cloaked_bits(hwnd) == 0;
-        if should_cloak {
-            rf_win::window::set_cloaked(hwnd, true);
-            // (Uncloaking takes back only this app's own cloak, never the one Windows puts on a window of another virtual desktop, so it
-            // is always safe here, and a window is never left hidden.)
-            let pending = std::rc::Rc::new(std::cell::Cell::new(true));
-            let pending_frame = pending.clone();
-            // The callback runs before its frame is drawn: the first picture is on the window one frame later.
-            window.on_next_frame(move |window, _| {
-                window.on_next_frame(move |_, _| {
-                    if pending_frame.replace(false) {
-                        rf_win::window::set_cloaked(hwnd, false);
-                        crate::start_mark("startup on_next_frame uncloaked");
-                    }
-                });
-            });
-            cx.spawn_in(window, async move |_, cx| {
-                cx.background_executor().timer(std::time::Duration::from_millis(200)).await;
-                if pending.replace(false) {
-                    rf_win::window::set_cloaked(hwnd, false);
-                    crate::start_mark("startup fallback timer uncloaked");
-                }
-            })
-            .detach();
-        }
         // a press on a file leaves the window behind until it is not a drag, as in Explorer (issue 169)
         rf_win::press_activate::install(hwnd);
         // the portable copy: a taskbar pin of this window starts its launcher, which updates keep (issue 184)
@@ -14633,24 +14604,19 @@ impl Workspace {
                     self.glass_shown = true;
                     crate::glass::forget_window(self.glass_hwnd); // a glass that shows now has no lens yet: send them all again
                     crate::glass::set_shown(self.glass_hwnd, true); // the palette thins its washes over the glass
-                    let reveal = std::mem::take(&mut self.glass_cloaked);
-                    let hwnd = self.glass_hwnd;
-                    let live_gen = self.glass_live_gen.clone();
-                    window.on_next_frame(move |window, _| {
-                        // Guard against the glass stopping or failing before the next frame fires.
-                        if live_gen.get() == generation && rf_win::glass::state(hwnd) == rf_win::glass::GlassState::Running {
-                            window.set_background_appearance(WindowBackgroundAppearance::Transparent);
-                            if reveal {
-                                rf_win::glass::set_opening(hwnd, false);
-                                rf_win::window::set_cloaked(hwnd, false);
-                                crate::start_mark("revealed with the glass");
+                    if self.glass_cloaked {
+                        // (a window nobody sees gets no frames, so waiting for the next one would leave it hidden; nor is there anything to match yet)
+                        window.set_background_appearance(WindowBackgroundAppearance::Transparent);
+                        self.reveal_after_glass(window);
+                    } else {
+                        let (hwnd, live_gen) = (self.glass_hwnd, self.glass_live_gen.clone());
+                        window.on_next_frame(move |window, _| {
+                            // Guard against the glass stopping or failing before the next frame fires.
+                            if live_gen.get() == generation && rf_win::glass::state(hwnd) == rf_win::glass::GlassState::Running {
+                                window.set_background_appearance(WindowBackgroundAppearance::Transparent);
                             }
-                        } else if reveal {
-                            rf_win::glass::set_opening(hwnd, false);
-                            rf_win::window::set_cloaked(hwnd, false);
-                            crate::start_mark("revealed without the glass");
-                        }
-                    });
+                        });
+                    }
                     cx.notify();
                 }
                 let mode = rf_win::glass::capture_mode();

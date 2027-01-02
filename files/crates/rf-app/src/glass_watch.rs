@@ -443,14 +443,18 @@ impl WindowGlass {
                     self.shown = true;
                     crate::glass::forget_window(self.hwnd); // a glass that shows now has no lens yet: send them all again
                     crate::glass::set_shown(self.hwnd, true); // the palette thins its washes over the glass
-                    let hwnd = self.hwnd;
-                    let live_gen = self.live_gen.clone();
-                    window.on_next_frame(move |window, _| {
-                        // Guard against the glass stopping or failing before the next frame fires.
-                        if live_gen.get() == generation && rf_win::glass::state(hwnd) == GlassState::Running {
-                            window.set_background_appearance(WindowBackgroundAppearance::Transparent);
-                        }
-                    });
+                    if crate::workspace::dwm_cloaked_bits(self.hwnd) != 0 {
+                        // (a hidden window gets no frames to wait for)
+                        window.set_background_appearance(WindowBackgroundAppearance::Transparent);
+                    } else {
+                        let (hwnd, live_gen) = (self.hwnd, self.live_gen.clone());
+                        window.on_next_frame(move |window, _| {
+                            // Guard against the glass stopping or failing before the next frame fires.
+                            if live_gen.get() == generation && rf_win::glass::state(hwnd) == GlassState::Running {
+                                window.set_background_appearance(WindowBackgroundAppearance::Transparent);
+                            }
+                        });
+                    }
                     cx.notify();
                 }
                 true

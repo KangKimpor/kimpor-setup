@@ -2032,17 +2032,24 @@ fn open_main_window_handle(
             placed.unwrap_or_else(|| (WindowBounds::Windowed(on_primary(size(px(1280.), px(800.)), cx)), None))
         }
     };
+    // The window is drawn while it is hidden and shown with its first picture: shown before it, it was a plain grey box for a moment. (Not
+    // with the glass, whose engine needs a window that is shown: that one stays cloaked until its glass is there, see `Workspace`.)
+    let drawn_first = cfg!(windows) && !crate::glass::forced() && crate::settings::backdrop_kind() != crate::settings::BackdropPref::Glass;
     let options = gpui::WindowOptions {
         window_bounds: Some(bounds),
         display_id,
         window_min_size: Some(size(px(MAIN_WINDOW_MIN_SIZE.0), px(MAIN_WINDOW_MIN_SIZE.1))),
         window_background: crate::theme::initial_window_material(false),
+        show: !drawn_first,
         #[cfg(target_os = "linux")]
         app_id: Some(installer::window_app_id().into()),
         ..rf_ui::title_bar::window_options()
     };
     match rf_ui::root::open(options, cx, move |window, cx| cx.new(|cx| Workspace::new(start, ipc, window, cx))) {
         Ok((handle, ws)) => {
+            if drawn_first {
+                let _ = handle.update(cx, |_, window, _| window.activate_window());
+            }
             // (the first main window after an update opens the "What's new" tab; a window of a picker or a side process never comes here)
             whats_new::offer(cx);
             app_icon::on_window_opened(cx);
