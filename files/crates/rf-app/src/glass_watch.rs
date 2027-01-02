@@ -436,11 +436,13 @@ impl WindowGlass {
             }
             GlassState::Running => {
                 if !self.shown {
-                    // the glass is on the window: now the scene may be see-through
+                    // Thin the palette and trigger the glass scene first, then flip the backdrop to Transparent when the next frame commits so both land together.
                     self.shown = true;
                     crate::glass::forget_window(self.hwnd); // a glass that shows now has no lens yet: send them all again
                     crate::glass::set_shown(self.hwnd, true); // the palette thins its washes over the glass
-                    window.set_background_appearance(WindowBackgroundAppearance::Transparent);
+                    window.on_next_frame(move |window, _| {
+                        window.set_background_appearance(WindowBackgroundAppearance::Transparent);
+                    });
                     cx.notify();
                 }
                 true
@@ -464,8 +466,10 @@ impl WindowGlass {
         let was_shown = self.shown;
         self.release();
         if was_shown {
-            // "Transparent" turns on a window accent policy that the Mica calls do not turn off: clear it first so the material is clean
-            window.set_background_appearance(WindowBackgroundAppearance::Opaque);
+            // "Transparent" turns on a window accent policy that the Mica calls do not turn off: clear it first so the material is clean.
+            if matches!(self.base, WindowBackgroundAppearance::MicaBackdrop | WindowBackgroundAppearance::MicaAltBackdrop) {
+                window.set_background_appearance(WindowBackgroundAppearance::Opaque);
+            }
             window.set_background_appearance(self.base);
         }
     }

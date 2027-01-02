@@ -3122,10 +3122,29 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let hwnd = crate::look::window::hwnd_of(window);
+        // Set dark mode and system corners before the first frame is presented so DWM never flashes a light border or small corners.
+        let initial_dark = matches!(crate::settings::theme_override(), crate::settings::ThemePref::Dark | crate::settings::ThemePref::Black)
+            || (crate::settings::theme_override() == crate::settings::ThemePref::System && rf_ui::theme::dark(window.appearance()));
+        rf_win::window::set_dark_mode(hwnd, initial_dark);
+        rf_win::window::set_system_corners(hwnd);
+        // Hold the window cloaked until its first rendered frame is ready so DWM never flashes an un-composited backdrop (fast_start WARP grey flash).
+        let should_cloak = hwnd != 0 && !matches!(crate::settings::backdrop_kind(), crate::settings::BackdropPref::Glass) && !crate::glass::forced();
+        if should_cloak {
+            rf_win::window::set_cloaked(hwnd, true);
+            window.on_next_frame(move |_, _| {
+                rf_win::window::set_cloaked(hwnd, false);
+            });
+            cx.spawn_in(window, async move |_, cx| {
+                cx.background_executor().timer(std::time::Duration::from_millis(200)).await;
+                rf_win::window::set_cloaked(hwnd, false);
+            })
+            .detach();
+        }
         // a press on a file leaves the window behind until it is not a drag, as in Explorer (issue 169)
-        rf_win::press_activate::install(crate::look::window::hwnd_of(window));
+        rf_win::press_activate::install(hwnd);
         // the portable copy: a taskbar pin of this window starts its launcher, which updates keep (issue 184)
-        rf_win::portable::mark_window(crate::look::window::hwnd_of(window), crate::installer::window_app_id());
+        rf_win::portable::mark_window(hwnd, crate::installer::window_app_id());
         if let Some(mut rx) = ipc {
             cx.spawn_in(window, async move |this, cx| {
                 use futures::StreamExt;
@@ -3359,13 +3378,16 @@ impl Workspace {
         // (`set_dark`) are decided in `render`, so a window left alone would keep the old theme until the next click.
         cx.observe_window_appearance(window, |_: &mut Self, window, cx| {
             let dark = matches!(window.appearance(), WindowAppearance::Dark | WindowAppearance::VibrantDark);
-            // (once per real switch: the other windows, and a window just made, only draw again)
-            if crate::settings::system_dark_changed(dark) {
+            // Ignore the initial appearance notification (LAST starts at 0) and only clear themed icon caches when following the system theme.
+            static INITIAL_SEEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+            let was_init = INITIAL_SEEN.swap(true, std::sync::atomic::Ordering::Relaxed);
+            if crate::settings::system_dark_changed(dark) && was_init {
                 crate::settings::system_appearance_changed(dark);
                 crate::settings::follow_system_appearance(cx);
-                crate::icon_theme::clear_caches();
-                crate::image_cache::clear_for_pack_change(cx);
-                crate::settings::prewarm_icon_pack(cx);
+                if matches!(crate::settings::theme_override(), crate::settings::ThemePref::System) {
+                    crate::icon_theme::clear_caches();
+                    crate::settings::prewarm_icon_pack(cx);
+                }
             }
             window.refresh();
             cx.notify();
@@ -14510,13 +14532,21 @@ impl Workspace {
             }
             rf_win::glass::GlassState::Running => {
                 if !self.glass_shown {
-                    // the glass is on the window: now the scene may be see-through
+                    // Thin the palette and draw the glass scene first, then switch the backdrop to Transparent on the next frame so both land together.
                     self.glass_shown = true;
                     crate::glass::forget_window(self.glass_hwnd); // a glass that shows now has no lens yet: send them all again
                     crate::glass::set_shown(self.glass_hwnd, true); // the palette thins its washes over the glass
-                    window.set_background_appearance(WindowBackgroundAppearance::Transparent);
+                    let reveal = std::mem::take(&mut self.glass_cloaked);
+                    let hwnd = self.glass_hwnd;
+                    window.on_next_frame(move |window, _| {
+                        window.set_background_appearance(WindowBackgroundAppearance::Transparent);
+                        if reveal {
+                            rf_win::glass::set_opening(hwnd, false);
+                            rf_win::window::set_cloaked(hwnd, false);
+                            crate::start_mark("revealed with the glass");
+                        }
+                    });
                     cx.notify();
-                    self.reveal_after_glass(window);
                 }
                 let mode = rf_win::glass::capture_mode();
                 if mode != self.glass_capture {
@@ -14574,8 +14604,10 @@ impl Workspace {
             self.glass_dark = None;
         }
         self.glass_shown = false;
-        // "Transparent" turns on a window accent policy that the Mica calls do not turn off: clear it first so the next material is clean
-        window.set_background_appearance(WindowBackgroundAppearance::Opaque);
+        // Clear the accent policy only when moving back to Mica/MicaAlt; Solid/Acrylic avoid an opaque flash frame.
+        if matches!(self.applied_backdrop, Some(crate::settings::BackdropPref::Mica | crate::settings::BackdropPref::MicaAlt)) {
+            window.set_background_appearance(WindowBackgroundAppearance::Opaque);
+        }
     }
 }
 

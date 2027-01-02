@@ -2036,7 +2036,7 @@ fn open_main_window_handle(
         window_bounds: Some(bounds),
         display_id,
         window_min_size: Some(size(px(MAIN_WINDOW_MIN_SIZE.0), px(MAIN_WINDOW_MIN_SIZE.1))),
-        window_background: crate::theme::window_material(WindowBackgroundAppearance::MicaBackdrop),
+        window_background: crate::theme::initial_window_material(false),
         #[cfg(target_os = "linux")]
         app_id: Some(installer::window_app_id().into()),
         ..rf_ui::title_bar::window_options()

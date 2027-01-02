@@ -2600,6 +2600,8 @@ pub struct FolderView {
     load_serial: u64,
     /// Entries of an in-flight background refresh (swapped in atomically when complete).
     soft_pending: Option<Vec<Entry>>,
+    /// True while navigating to a new folder with the previous folder's listing kept on screen until the first batch arrives (no empty flash).
+    replace_pending: bool,
     /// When Space opened Quick Look (a long press closes it again on release).
     space_hold: Option<Instant>,
     /// When the current soft reload (watcher) started (for the live trace).
@@ -3158,6 +3160,7 @@ impl FolderView {
             first_click: None,
             load_serial: 0,
             soft_pending: None,
+            replace_pending: false,
             space_hold: None,
             soft_started: Instant::now(),
             _watch: None,
@@ -4862,41 +4865,53 @@ impl FolderView {
         } else {
             self.nav_anim = None;
             self.soft_pending = None;
-            Arc::make_mut(&mut self.entries).clear();
-            self.entries_gen += 1;
-            self.grouped_at = 0;
-            self.photo_aspects.clear();
-            self.parents.clear();
-            self.shell_items.clear();
-            self.shell_kept.clear();
-            self.shell_kept_ix.clear();
-            self.shell_merge_wait = None;
-            self.shell_merge_task = None;
-            self.shell_title = None;
-            self.shell_trail.clear();
-            self.shell_address = None;
-            self.search_stage = None;
-            self.visible.clear();
-            // (issue 3669: the grouped rows belong to the old listing. Keeping them lets Photos read
-            // visible indices that are already gone while the next folder loads)
-            self.rows.clear();
-            self.row_of_vi.clear();
-            self.photo_layout = None;
-            self.selected.clear();
-            self.bump_selection();
-            self.cursor = None;
-            self.anchor = None;
-            self.focus_walk = false;
-            self.error = None;
-            self.load_ms = None;
-            self.back_row = None;
-            self.scroll.scroll_to_item(0, ScrollStrategy::Top);
+            let keep_until_first = !self.entries.is_empty()
+                && !matches!(self.location(), Location::Home | Location::Settings | Location::WhatsNew | Location::RecycleBin | Location::Gallery | Location::DiskUsage(_));
+            if keep_until_first {
+                // Keep the previous listing on screen until the new folder's first batch (or Done) arrives so fast folder switches never flash empty.
+                self.replace_pending = true;
+                self.motion.clear();
+            } else {
+                self.replace_pending = false;
+                Arc::make_mut(&mut self.entries).clear();
+                self.entries_gen += 1;
+                self.grouped_at = 0;
+                self.photo_aspects.clear();
+                self.parents.clear();
+                self.shell_items.clear();
+                self.shell_kept.clear();
+                self.shell_kept_ix.clear();
+                self.shell_merge_wait = None;
+                self.shell_merge_task = None;
+                self.shell_title = None;
+                self.shell_trail.clear();
+                self.shell_address = None;
+                self.search_stage = None;
+                self.visible.clear();
+                // (issue 3669: the grouped rows belong to the old listing. Keeping them lets Photos read
+                // visible indices that are already gone while the next folder loads)
+                self.rows.clear();
+                self.row_of_vi.clear();
+                self.photo_layout = None;
+                self.selected.clear();
+                self.bump_selection();
+                self.cursor = None;
+                self.anchor = None;
+                self.focus_walk = false;
+                self.error = None;
+                self.load_ms = None;
+                self.back_row = None;
+                self.scroll.scroll_to_item(0, ScrollStrategy::Top);
+            }
             // slow sources (offline share, FTP, big network folder): show a placeholder after a
             // moment instead of a blank pane; fast folders never see it
             self._slow_task = Some(cx.spawn(async move |this, cx| {
                 cx.background_executor().timer(SLOW_LOAD).await;
                 let _ = this.update(cx, |v, cx| {
                     if v.loading {
+                        if v.replace_pending {
+                            v.clear_for_replace();
+                        }
                         cx.notify();
                     }
                 });
@@ -5577,6 +5592,38 @@ impl FolderView {
         cx.notify();
     }
 
+    /// Clears the previous folder's state atomically right before the new folder's first batch (or Done/timeout) is shown.
+    fn clear_for_replace(&mut self) {
+        self.replace_pending = false;
+        Arc::make_mut(&mut self.entries).clear();
+        self.entries_gen += 1;
+        self.grouped_at = 0;
+        self.photo_aspects.clear();
+        self.parents.clear();
+        self.shell_items.clear();
+        self.shell_kept.clear();
+        self.shell_kept_ix.clear();
+        self.shell_merge_wait = None;
+        self.shell_merge_task = None;
+        self.shell_title = None;
+        self.shell_trail.clear();
+        self.shell_address = None;
+        self.search_stage = None;
+        self.visible.clear();
+        self.rows.clear();
+        self.row_of_vi.clear();
+        self.photo_layout = None;
+        self.selected.clear();
+        self.bump_selection();
+        self.cursor = None;
+        self.anchor = None;
+        self.focus_walk = false;
+        self.error = None;
+        self.load_ms = None;
+        self.back_row = None;
+        self.scroll.scroll_to_item(0, ScrollStrategy::Top);
+    }
+
     fn apply(&mut self, generation: u64, msgs: Vec<Msg>, cx: &mut Context<Self>) {
         if generation != self.generation {
             return;
@@ -5584,6 +5631,9 @@ impl FolderView {
         if self.soft_pending.is_some() {
             self.apply_soft(msgs, cx);
             return;
+        }
+        if self.replace_pending && msgs.iter().any(|m| matches!(m, Msg::Batch(_) | Msg::Hits(_, _) | Msg::Shell(_, _) | Msg::ShellKept(_, _) | Msg::Done(_))) {
+            self.clear_for_replace();
         }
         let mut done = false;
         let mut view = None;
