@@ -26,8 +26,8 @@ use windows::Win32::Graphics::Dwm::{
     DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND, DwmFlush, DwmSetWindowAttribute,
 };
 use windows::Win32::Graphics::Gdi::{
-    AC_SRC_ALPHA, AC_SRC_OVER, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLACK_BRUSH, BLENDFUNCTION, CreateCompatibleDC, CreateDIBSection,
-    CreateRectRgn, CreateRoundRectRgn, DIB_RGB_COLORS, DeleteDC, DeleteObject, GetStockObject, HBRUSH, HGDIOBJ, SelectObject,
+    AC_SRC_ALPHA, AC_SRC_OVER, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION, CreateCompatibleDC, CreateDIBSection,
+    CreateRectRgn, CreateRoundRectRgn, DIB_RGB_COLORS, DeleteDC, DeleteObject, HBRUSH, HGDIOBJ, SelectObject,
     SetWindowRgn,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -761,7 +761,8 @@ fn register_class(once: &Once, name: PCWSTR) -> Option<windows::Win32::Foundatio
                 hInstance: hinst.into(),
                 lpszClassName: name,
                 hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
-                hbrBackground: HBRUSH(GetStockObject(BLACK_BRUSH).0),
+                // Null background brush prevents Windows from erasing the window to solid black before the first frame paints.
+                hbrBackground: HBRUSH::default(),
                 ..Default::default()
             };
             RegisterClassExW(&wc);
@@ -794,13 +795,14 @@ fn create_glass(spec: Spec) -> Option<Win> {
         let hwnd = h.0 as isize;
         let after = insert_after(spec.behind_hwnd);
         let _ = SetWindowPos(h, Some(after), r.left, r.top, r.width(), r.height(), SWP_NOACTIVATE | SWP_NOOWNERZORDER);
-        let _ = ShowWindow(h, SW_SHOWNOACTIVATE);
-        let _ = SetWindowPos(h, Some(after), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+        // Attach glass before showing so the engine begins its first frame immediately instead of flashing an empty surface.
         if !crate::glass::attach_with(hwnd, glass_options_for(spec)) {
             let _ = DestroyWindow(h);
             return None;
         }
         crate::glass::set_effects(hwnd, glass_effects_for(spec));
+        let _ = ShowWindow(h, SW_SHOWNOACTIVATE);
+        let _ = SetWindowPos(h, Some(after), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
         Some(Win { mon: spec.mon, hwnd, kind: SurfaceKind::Glass, spec })
     }
 }

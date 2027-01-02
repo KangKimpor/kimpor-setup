@@ -752,15 +752,27 @@ fn open_panel(id: PanelId, cx: &mut App) {
     let h = hooks.clone();
     let is_grown = grown.is_some();
     cx.spawn(async move |cx| {
+        if !is_grown {
+            // Paint the opened state while still hidden and wait one display refresh so panels (especially Start)
+            // never appear for a frame as an empty blurred box before their controls draw.
+            let _ = cx.update(|cx| h.redraw(cx));
+            cx.background_executor().spawn(async { rf_win::dock::band_backdrop::wait_vsync() }).await;
+            // Closed again, or opened again, during that refresh: this opening is over and must not put the window back.
+            if !cx.update(|cx| panel(cx).is_some_and(|p| p.open == Some(id) && p.serial == serial)) {
+                return;
+            }
+        }
         rf_win::window::set_dark_mode(hwnd, dark);
         geo::prepare_panel_window(hwnd);
-        geo::show_at(hwnd, rect);
         if is_grown {
-            // Applied after `show_at` so `SetWindowRgn` targets the already-visible, already-sized frameless window.
+            // Size the hidden window and apply the frameless style + region BEFORE showing,
+            // so the full unclipped panel never flashes for a frame.
+            rf_win::dock::island::place(hwnd, rect);
             if let Some(prepare_window) = cx.update(grow_host::before_show) {
                 prepare_window();
             }
         }
+        geo::show_at(hwnd, rect);
         // (the quiet kind: no tap of the Alt key into the window that is in front; the click that opened the panel was ours)
         rf_win::window::bring_to_front_quietly(hwnd);
         if is_grown && let Some(island) = cx.update(|cx| grow_host::island_to_raise(cx)) {

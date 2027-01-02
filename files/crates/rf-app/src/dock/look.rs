@@ -21,14 +21,21 @@ impl Tint {
         h
     }
 
-    /// Between two tints: `t` 0 is `a`, 1 is `b` (colour channel by channel, and the opacity).
+    /// Between two tints: `t` 0 is `a`, 1 is `b`.
     pub fn mix(a: Tint, b: Tint, t: f32) -> Tint {
         let t = t.clamp(0.0, 1.0);
+        let alpha = a.alpha + (b.alpha - a.alpha) * t;
+        if alpha <= 1e-5 {
+            return Tint { rgb: 0, alpha: 0.0 };
+        }
+        // Premultiplied RGB interpolation prevents darkening or greying when fading between
+        // transparent and opaque colours (e.g. a white hover plate over clear glass).
         let ch = |shift: u32| {
-            let (x, y) = (((a.rgb >> shift) & 0xFF) as f32, ((b.rgb >> shift) & 0xFF) as f32);
-            (x + (y - x) * t).round() as u32
+            let x = ((a.rgb >> shift) & 0xFF) as f32 * a.alpha;
+            let y = ((b.rgb >> shift) & 0xFF) as f32 * b.alpha;
+            ((x + (y - x) * t) / alpha).round().clamp(0.0, 255.0) as u32
         };
-        Tint { rgb: ch(16) << 16 | ch(8) << 8 | ch(0), alpha: a.alpha + (b.alpha - a.alpha) * t }
+        Tint { rgb: ch(16) << 16 | ch(8) << 8 | ch(0), alpha }
     }
 }
 
@@ -498,8 +505,9 @@ mod tests {
         assert_eq!(Tint::mix(a, b, 1.0), b);
         assert_eq!(Tint::mix(a, b, 7.0), b, "beyond the ends is the end");
         assert_eq!(Tint::mix(a, b, -1.0), a);
+        // Premultiplied RGB: fading from fully transparent into white keeps white instead of darkening through grey.
         let m = Tint::mix(a, b, 0.5);
-        assert_eq!(m.rgb, 0x808080);
+        assert_eq!(m.rgb, 0xFFFFFF);
         assert!((m.alpha - 0.5).abs() < 1e-6);
     }
 

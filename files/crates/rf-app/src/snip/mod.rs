@@ -211,13 +211,19 @@ pub fn start(cx: &mut App) {
     .detach();
 }
 
+/// Remembers the last time HyperSnip was reported missing so repeated Win+Shift+S presses neither
+/// re-stat the add-ons folder nor spam `WARN` lines every snip.
+static HYPERSNIP_MISSING_LOGGED: AtomicBool = AtomicBool::new(false);
+
 /// Starts `hypersnip.exe --snip` when the add-on is installed; false when it is not, or did not start.
 fn hand_to_hypersnip() -> bool {
     let Some(exe) = crate::addons::program(HYPERSNIP_ADDON) else {
-        // (a warning, not a note: the switch is on, so the user expects HyperSnip, and the log must say why the built-in came)
-        log::warn!("snip: HyperSnip is not installed where rustyfiles looks ({:?}), the built-in snip runs", crate::addons::root());
+        if !HYPERSNIP_MISSING_LOGGED.swap(true, Ordering::Relaxed) {
+            log::warn!("snip: HyperSnip is not installed where rustyfiles looks ({:?}), the built-in snip runs (logged once per session)", crate::addons::root());
+        }
         return false;
     };
+    HYPERSNIP_MISSING_LOGGED.store(false, Ordering::Relaxed);
     match std::process::Command::new(&exe).arg("--snip").spawn() {
         Ok(_) => {
             log::info!("snip: handed to HyperSnip");

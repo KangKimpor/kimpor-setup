@@ -205,13 +205,9 @@ impl LeftIsland {
         }
         let Some(from) = rf_win::dock::panel::cursor() else { return };
         self.carry = Some(Carry { app, picture, from, moving: false, ghost: None });
-        self.carry_watch = Some(cx.spawn(async move |this, cx| {
-            loop {
-                cx.background_executor().timer(Duration::from_millis(16)).await;
-                if !matches!(this.update(cx, |me, cx| me.carry_tick(cx)), Ok(true)) {
-                    break;
-                }
-            }
+        let weak = cx.entity().downgrade();
+        self.carry_watch = Some(crate::shell::motion::run_on_vsync("dock_left_carry", cx, move |_, cx| {
+            matches!(weak.update(cx, |me, cx| me.carry_tick(cx)), Ok(true))
         }));
     }
 

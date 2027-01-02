@@ -66,8 +66,9 @@ pub struct RightIsland {
     tip_on: Option<OwnTip>,
     /// The icons of the IMEs the button has shown, by text service (`rf_win::inputlang::ImeTool::clsid`): read once each, on a worker.
     ime_icons: std::collections::HashMap<String, Option<std::sync::Arc<RenderImage>>>,
-    /// DirectWrite-measured logical width of the Windows 11 clock box (time/date lines + padding).
+    /// DirectWrite-measured logical width of the Windows 11 clock box, cached by `(time, date, scale_bits)`.
     win11_clock_w: Option<f32>,
+    win11_clock_key: Option<(String, String, u32)>,
     /// A part of a wheel notch turned over the volume symbol and not used yet (a touchpad turns in small parts).
     vol_rest: f32,
 }
@@ -94,9 +95,6 @@ const BELL_BADGE_TOP: f32 = 0.0;
 const BELL_BADGE_RIGHT: f32 = 0.0;
 /// From this many notifications the badge reads "99+": a fourth digit would not fit inside the button.
 const BELL_BADGE_MAX: usize = 99;
-
-/// How often the pointer is looked at while one of the island's own buttons is held (the tray strip's rate).
-const STATUS_POLL: Duration = Duration::from_millis(16);
 
 /// The size the IMEs' icons are read at, device px (drawn at 20 units on the input language's button and 20 px in its list: sharp up
 /// to about 160 % scale, and still clear above it).
@@ -161,7 +159,7 @@ impl RightIsland {
             })
             .detach();
         }
-        let mut island = RightIsland { glass, mon, content, lines, seconds: clock_seconds_on(cx), clock_task: None, reported, tray_extra: 0.0, focus: None, drives_read: false, status_press: None, lang: Default::default(), win11_clock_w: None, vol_rest: 0.0, tip_on: None, ime_icons: Default::default() };
+        let mut island = RightIsland { glass, mon, content, lines, seconds: clock_seconds_on(cx), clock_task: None, reported, tray_extra: 0.0, focus: None, drives_read: false, status_press: None, lang: Default::default(), win11_clock_w: None, win11_clock_key: None, vol_rest: 0.0, tip_on: None, ime_icons: Default::default() };
         cx.observe_global::<super::sysstate::SysState>(|_, cx| cx.notify()).detach();
         island.start_clock(cx);
         island
@@ -372,13 +370,9 @@ impl RightIsland {
         }
         let Some(at) = geo::cursor() else { return };
         self.status_press = Some(StatusPress { which, press: Press { button: PointerButton::Left, count, at, dragging: false }, target: None });
-        cx.spawn(async move |this, cx| {
-            loop {
-                cx.background_executor().timer(STATUS_POLL).await;
-                if !this.update(cx, |me, cx| me.status_poll(cx)).unwrap_or(false) {
-                    break;
-                }
-            }
+        let weak = cx.entity().downgrade();
+        crate::shell::motion::run_on_vsync("dock_right_status_drag", cx, move |_, cx| {
+            matches!(weak.update(cx, |me, cx| me.status_poll(cx)), Ok(true))
         })
         .detach();
     }
@@ -1419,18 +1413,27 @@ impl Render for RightIsland {
         let btn_h = px(if win11 { super::skin::PLATE_SIZE } else { plan::CLOCK_H } * k);
         let clock_pad_r = if show_sd { super::skin::CLOCK_PAD_RIGHT_WITH_STRIP } else { super::skin::CLOCK_PAD_RIGHT_NO_STRIP };
         let clock_w = if win11 && !vertical {
-            let font_px = px(super::skin::CLOCK_TEXT_SIZE * k);
-            let mut style = window.text_style();
-            style.font_family = super::skin::FONT_FAMILY.into();
-            style.font_features = clock_digits();
-            let measure = |s: &str| -> f32 {
-                if s.is_empty() {
-                    return 0.0;
-                }
-                f32::from(window.text_system().layout_line(s, font_px, &[style.to_run(s.len())], None).width) / k.max(0.01)
+            let key = (self.lines.time.clone(), self.lines.date.clone(), k.to_bits());
+            let measured = if self.win11_clock_key.as_ref() == Some(&key)
+                && let Some(cached) = self.win11_clock_w
+            {
+                cached
+            } else {
+                let font_px = px(super::skin::CLOCK_TEXT_SIZE * k);
+                let mut style = window.text_style();
+                style.font_family = super::skin::FONT_FAMILY.into();
+                style.font_features = clock_digits();
+                let measure = |s: &str| -> f32 {
+                    if s.is_empty() {
+                        return 0.0;
+                    }
+                    f32::from(window.text_system().layout_line(s, font_px, &[style.to_run(s.len())], None).width) / k.max(0.01)
+                };
+                let text_w = measure(&self.lines.time).max(measure(&self.lines.date));
+                let m = (text_w + super::skin::CLOCK_PAD_LEFT + clock_pad_r + 1.0).max(super::skin::CLOCK_MIN_W).ceil();
+                self.win11_clock_key = Some(key);
+                m
             };
-            let text_w = measure(&self.lines.time).max(measure(&self.lines.date));
-            let measured = (text_w + super::skin::CLOCK_PAD_LEFT + clock_pad_r + 1.0).max(super::skin::CLOCK_MIN_W).ceil();
             if self.win11_clock_w.is_none_or(|prev| (prev - measured).abs() > 0.5) {
                 self.win11_clock_w = Some(measured);
                 let wanted = self.wanted_width(cx);

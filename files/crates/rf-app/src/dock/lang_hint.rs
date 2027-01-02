@@ -40,8 +40,6 @@ const LOOK_EVERY: Duration = Duration::from_millis(100);
 const LOOK_IDLE: Duration = Duration::from_secs(5);
 /// The longest the worker looks without asking whether it is still wanted (the setting may have gone off, the dock may be ending).
 const ROUND: Duration = Duration::from_secs(10);
-/// A frame of the fade.
-const FRAME: Duration = Duration::from_millis(16);
 
 struct Made {
     handle: WindowHandle<HintView>,
@@ -206,7 +204,7 @@ fn show(seen: Seen, cx: &mut App) {
     cx.spawn(async move |cx| {
         // the new name is drawn first, then the window is shown (as the tray's tip: never a frame of the previous name)
         let _ = handle.update(cx, |_, window, _| window.refresh());
-        cx.background_executor().timer(FRAME).await;
+        cx.background_executor().spawn(async { rf_win::dock::band_backdrop::wait_vsync() }).await;
         if !cx.update(|cx| is_showing(shown, cx)) {
             return;
         }
@@ -218,7 +216,12 @@ fn show(seen: Seen, cx: &mut App) {
         }
         let began = Instant::now();
         cx.background_executor().timer(Duration::from_millis(rules::HOLD_MS)).await;
+        if !cx.update(|cx| is_showing(shown, cx)) {
+            return;
+        }
+        let mut trace = crate::shell::motion::FrameTrace::new("lang_hint");
         loop {
+            trace.tick();
             let opacity = rules::opacity_at(began.elapsed().as_millis() as u64, animate);
             let going = cx.update(|cx| {
                 if !is_showing(shown, cx) {
@@ -235,8 +238,19 @@ fn show(seen: Seen, cx: &mut App) {
             if !going {
                 break;
             }
-            cx.background_executor().timer(FRAME).await;
+            let waited = cx
+                .background_executor()
+                .spawn(async {
+                    let at = Instant::now();
+                    rf_win::dock::band_backdrop::wait_vsync();
+                    at.elapsed()
+                })
+                .await;
+            if waited < Duration::from_millis(1) {
+                cx.background_executor().timer(Duration::from_millis(6)).await;
+            }
         }
+        trace.finish();
         if cx.update(|cx| is_showing(shown, cx)) {
             geo::hide(hwnd);
             cx.update(|cx| {

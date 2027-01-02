@@ -183,6 +183,18 @@ impl SwitcherView {
         });
         let count = session.items().len();
         let icon_px = layout.large_icon().max(32) as u32;
+        // Pre-seed cached icons before the first hidden frame so returning apps do not pop in after the switcher is visible.
+        let mut icons = HashMap::new();
+        for item in session.items() {
+            if item.icon_key_is_stable() {
+                let key = item.icon_key(icon_px);
+                if !icons.contains_key(&key)
+                    && let Some(img) = cached_icon(&key)
+                {
+                    icons.insert(key, img);
+                }
+            }
+        }
         let window_handle = window.window_handle();
         SwitcherView {
             hwnd: crate::look::window::hwnd_of(window),
@@ -202,7 +214,7 @@ impl SwitcherView {
             hooked,
             moving_until: None,
             icon_px,
-            icons: HashMap::new(),
+            icons,
             _tasks: Vec::new(),
             focus: cx.focus_handle(),
             been_active: false,
@@ -232,19 +244,25 @@ impl SwitcherView {
         (self.session.items().len(), self.pictures.iter().filter(|p| matches!(p, Some(Picture::Live(_)))).count())
     }
 
-    /// The window is on the screen: the glass goes on (unless Settings › Dock › "Alt+Tab: glass background" is off, issue 1874),
+    /// Attaches the glass engine before the window is shown so its first blurred frame can land alongside the cards.
+    pub fn prepare_glass(&mut self, cx: &mut Context<Self>) {
+        if self.closing || !self.glass || self.popup.is_some() {
+            return;
+        }
+        // (the Dock panels' way: with the Dock's "Solid background" there is no glass, so no capture exclusion either; with glass on
+        // Windows 10 every capture leaves the switcher out, and NVIDIA's desktop recording stopped at each Alt+Tab, issue 2249)
+        self.popup = Some(PopupGlass::start_dock_panel(self.hwnd, self.dark));
+        self._watch = Some(glass_watch::watch(cx, |this: &mut Self| this.popup.as_mut()));
+    }
+
+    /// The window is on the screen: ensure glass is attached (unless Settings › Dock › "Alt+Tab: glass background" is off, issue 1874),
     /// then the live pictures (after the glass, so that nothing of the engine can be above them), and the keyboard goes to the
     /// view. The icons are asked for.
     pub fn on_shown(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.closing {
             return;
         }
-        // (the Dock panels' way: with the Dock's "Solid background" there is no glass, so no capture exclusion either; with glass on
-        // Windows 10 every capture leaves the switcher out, and NVIDIA's desktop recording stopped at each Alt+Tab, issue 2249)
-        if self.glass {
-            self.popup = Some(PopupGlass::start_dock_panel(self.hwnd, self.dark));
-            self._watch = Some(glass_watch::watch(cx, |this: &mut Self| this.popup.as_mut()));
-        }
+        self.prepare_glass(cx);
         self.show_pictures();
         if !self.hooked {
             window.focus(&self.focus, cx);

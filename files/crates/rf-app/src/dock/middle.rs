@@ -249,6 +249,33 @@ pub struct MiddleIsland {
     /// With the pinned apps that are not running in the left island (`Settings::dock_pins_left`): those apps, with their icon's key and
     /// sources. This dock's middle island holds them and loads their pictures; its left island draws them (`left.rs`).
     left_pins: Vec<(rf_win::dock::DockApp, String, Vec<IconSource>)>,
+    /// Per-item Windows 11 micro-interaction springs (press dip, running-line width/colour, instant-in/soft-out hover plate).
+    win11_feel: std::collections::HashMap<String, Win11Feel>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Win11Feel {
+    press: crate::shell::motion::Spring,
+    ind_w: crate::shell::motion::Spring,
+    ind_active: crate::shell::motion::Spring,
+    hover: crate::shell::motion::HoverFade,
+}
+
+impl Win11Feel {
+    fn new(active: bool) -> Self {
+        let w = if active { super::skin::INDICATOR_ACTIVE_W } else { super::skin::INDICATOR_INACTIVE_W };
+        let a = if active { 1.0 } else { 0.0 };
+        Self {
+            press: crate::shell::motion::Spring::new(1.0, super::skin::PRESS_MS).with_epsilon(0.002),
+            ind_w: crate::shell::motion::Spring::new(w, super::skin::INDICATOR_ANIM_MS).with_epsilon(0.05),
+            ind_active: crate::shell::motion::Spring::new(a, super::skin::INDICATOR_ANIM_MS).with_epsilon(0.005),
+            hover: crate::shell::motion::HoverFade::new(140),
+        }
+    }
+
+    fn moving(&self, now: Instant, animate: bool) -> bool {
+        animate && (self.press.moving(now) || self.ind_w.moving(now) || self.ind_active.moving(now) || self.hover.moving(now, true))
+    }
 }
 
 impl MiddleIsland {
@@ -343,6 +370,7 @@ impl MiddleIsland {
             icon_seen: std::collections::HashMap::new(),
             badges: Vec::new(),
             left_pins: Vec::new(),
+            win11_feel: std::collections::HashMap::new(),
         };
         // (the app menu tells it when the dock's own pin list changed)
         super::own_pins::register(cx.entity().downgrade(), cx);
@@ -742,6 +770,9 @@ impl MiddleIsland {
             return;
         }
         self.frozen = None;
+        if super::skin::win11() && self.hover_ix.take().is_some() {
+            cx.notify();
+        }
         if self.presence.is_in() {
             let now = self.now_ms();
             self.presence.set_duration(bell_duration(cx));
@@ -1061,8 +1092,8 @@ impl MiddleIsland {
         if self.drag.is_some() {
             return;
         }
-        // (with "Highlight" the plate follows the pointer: the island is drawn again)
-        if cx.global::<Settings>().dock_hover().highlights() {
+        // (with "Highlight" or Windows 11 the plate follows the pointer: the island is drawn again)
+        if super::skin::win11() || cx.global::<Settings>().dock_hover().highlights() {
             cx.notify();
         }
         if on {
@@ -1418,29 +1449,31 @@ impl MiddleIsland {
 
     /// While an icon is in the hand, Escape and a button that is no longer down are looked for: the dock's windows are never
     /// activated, so no key reaches them, and a release that happened where the view did not see it must not leave the icon in the hand.
-    /// A button seen up for 80 ms is the lost release (a shorter while may be the release whose message is just in the queue). The
-    /// look is taken every 16 ms, a frame, because the same tick moves the picture that follows the pointer off the island.
+    /// A button seen up for 80 ms (elapsed time, not frame count) is the lost release. Paced by display refresh (`DwmFlush`) so the
+    /// carried picture follows the pointer at the monitor's real refresh rate (e.g. 165 Hz).
     fn watch_drag(&mut self, cx: &mut Context<Self>) {
-        self.drag_watch = Some(cx.spawn(async move |this, cx| {
-            let mut up = 0u32;
-            loop {
-                cx.background_executor().timer(Duration::from_millis(16)).await;
-                let go = this.update(cx, |me, cx| {
-                    if me.drag.is_none() {
-                        return false;
-                    }
-                    up = if rf_win::dock::panel::any_button_down() { 0 } else { up + 1 };
-                    if rf_win::dock::dragkeys::escape_down() || up >= 5 {
-                        me.end_drag(false, cx);
-                        return false;
-                    }
-                    me.carry_picture(cx);
-                    true
-                });
-                if !matches!(go, Ok(true)) {
-                    break;
+        let weak = cx.entity().downgrade();
+        let mut up_since: Option<Instant> = None;
+        self.drag_watch = Some(crate::shell::motion::run_on_vsync("dock_middle_drag", cx, move |_, cx| {
+            let go = weak.update(cx, |me, cx| {
+                if me.drag.is_none() {
+                    return false;
                 }
-            }
+                let lost = if rf_win::dock::panel::any_button_down() {
+                    up_since = None;
+                    false
+                } else {
+                    let start = *up_since.get_or_insert_with(Instant::now);
+                    start.elapsed() >= Duration::from_millis(80)
+                };
+                if rf_win::dock::dragkeys::escape_down() || lost {
+                    me.end_drag(false, cx);
+                    return false;
+                }
+                me.carry_picture(cx);
+                true
+            });
+            matches!(go, Ok(true))
         }));
     }
 
@@ -1737,6 +1770,7 @@ impl MiddleIsland {
         let active_border_top = skin::plate_border_top(dark).hsla();
 
         let now = self.now_ms();
+        let instant_now = Instant::now();
         // M13: prune completed feedback entries just like the regular path so the map never grows.
         if !self.feedback.is_empty() {
             self.feedback.prune(now);
@@ -1747,6 +1781,14 @@ impl MiddleIsland {
             .enumerate()
             .filter_map(|(ix, it)| matches!(it, DockItem::App(_) | DockItem::Place(_)).then_some(ix))
             .collect();
+        if self.win11_feel.len() > icon_indices.len().saturating_add(16) {
+            let live: std::collections::HashSet<&str> = icon_indices
+                .iter()
+                .filter_map(|&ix| self.feel_keys.get(ix).map(String::as_str))
+                .collect();
+            self.win11_feel.retain(|k, _| live.contains(k.as_str()));
+        }
+        let mut any_feel_moving = false;
         let wanted_w = skin::layout_middle(icon_indices.len(), show_tv, f32::INFINITY, false).width;
         if (wanted_w - self.reported).abs() > 0.5 {
             cx.spawn(async move |this, cx| {
@@ -1875,8 +1917,35 @@ impl MiddleIsland {
             let wants = show_flashing && matches!(item, DockItem::App(a) if self.wanting.contains(&a.key));
             let pressed = self.pressed_ix == Some(ix);
             let hovered = self.hover_ix == Some(ix);
-            let icon_side = if pressed { skin::ICON_SIZE * skin::PRESS_SCALE } else { skin::ICON_SIZE };
-            let drawn_px = icon_side * scale;
+            let feel_key = self.feel_keys.get(ix).cloned().unwrap_or_default();
+            let (press_scale, ind_w, ind_act, hover_a) = if !feel_key.is_empty() {
+                let is_active = in_front && running;
+                let f = self.win11_feel.entry(feel_key).or_insert_with(|| Win11Feel::new(is_active));
+                f.press.set_target(if pressed { skin::PRESS_SCALE } else { 1.0 }, instant_now, animate);
+                f.ind_w.set_target(if is_active { skin::INDICATOR_ACTIVE_W } else { skin::INDICATOR_INACTIVE_W }, instant_now, animate);
+                f.ind_active.set_target(if is_active { 1.0 } else { 0.0 }, instant_now, animate);
+                f.hover.set_hovered(hovered, instant_now, animate);
+                let vals = (
+                    f.press.sample(instant_now),
+                    f.ind_w.sample(instant_now),
+                    f.ind_active.sample(instant_now),
+                    f.hover.value(instant_now, animate),
+                );
+                if f.moving(instant_now, animate) {
+                    any_feel_moving = true;
+                }
+                vals
+            } else {
+                let is_active = in_front && running;
+                (
+                    if pressed { skin::PRESS_SCALE } else { 1.0 },
+                    if is_active { skin::INDICATOR_ACTIVE_W } else { skin::INDICATOR_INACTIVE_W },
+                    if is_active { 1.0 } else { 0.0 },
+                    if hovered { 1.0 } else { 0.0 },
+                )
+            };
+            let icon_side = skin::ICON_SIZE * press_scale;
+            let drawn_px = skin::ICON_SIZE * scale;
             let shown = self
                 .icon_srcs
                 .get(ix)
@@ -1914,14 +1983,21 @@ impl MiddleIsland {
                 pressed_bg
             } else if in_front && running {
                 active_bg
-            } else if hovered {
-                hover_bg
+            } else if hover_a > 0.002 {
+                let mut t = skin::plate_hover(dark);
+                t.alpha *= hover_a;
+                t.hsla()
             } else {
                 gpui::hsla(0., 0., 0., 0.)
             };
             let show_border = in_front && running && !wants;
-            let (ind_w, ind_h) = skin::running_indicator_size(in_front && running);
-            let ind_color = skin::running_indicator_color(dark, in_front && running, accent).hsla();
+            let ind_h = skin::INDICATOR_H;
+            let ind_color = look::Tint::mix(
+                skin::running_indicator_color(dark, false, accent),
+                skin::running_indicator_color(dark, true, accent),
+                ind_act,
+            )
+            .hsla();
 
             let cell = div()
                 .id(("dock-item", ix))
@@ -1943,8 +2019,6 @@ impl MiddleIsland {
                                 .border_color(active_border)
                                 .child(div().absolute().top(px(-1.0)).left(px(skin::PLATE_RADIUS)).right(px(skin::PLATE_RADIUS)).h(px(1.0)).bg(active_border_top))
                         })
-                        .when(!wants && !pressed && !(in_front && running), |d| d.hover(move |s| s.bg(hover_bg)))
-                        .when(animate, |d| d)
                         .flex()
                         .items_center()
                         .justify_center()
@@ -2049,6 +2123,9 @@ impl MiddleIsland {
             );
         }
 
+        if any_feel_moving {
+            window.request_animation_frame();
+        }
         div()
             .size_full()
             .font_family(skin::FONT_FAMILY)

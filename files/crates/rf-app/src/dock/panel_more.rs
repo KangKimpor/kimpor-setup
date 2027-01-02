@@ -158,9 +158,40 @@ fn register(id: PanelId, island: Rc<RefCell<IslandGlass>>, window: WindowId, hwn
     true
 }
 
-/// Called once from the dock's start-up, where the clock's and the bell's panels' windows used to be made: they are made when first
-/// opened now (see the top of this file), so there is nothing to do.
-pub fn init_extra(_cx: &mut App) {}
+/// Called once from the dock's start-up. In Windows 11 mode, staggers hidden creation of Start,
+/// Quick Settings, and Calendar while idle so the first click opens immediately with no window-creation stall.
+pub fn init_extra(cx: &mut App) {
+    if !crate::dock::skin::win11() {
+        return;
+    }
+    cx.spawn(async move |cx| {
+        // Wait for startup work to settle before warming each hidden panel window one at a time.
+        cx.background_executor().timer(std::time::Duration::from_secs(3)).await;
+        for id in [PanelId::START, PanelId::CONTROL_CENTRE, CALENDAR] {
+            let still_alive = cx.update(|cx| {
+                if !crate::dock::skin::win11() || panel(cx).is_none() {
+                    return false;
+                }
+                if !has_slot(id, cx) && !is_making(id) {
+                    if create(id, cx) {
+                        if id == PanelId::START
+                            && let Some(start) = panel(cx).and_then(|p| p.start.clone())
+                        {
+                            start.update(cx, |v, cx| v.prewarm(cx));
+                        }
+                        log::info!("dock: pre-warmed panel {} while idle", id.0);
+                    }
+                }
+                true
+            });
+            if !still_alive {
+                break;
+            }
+            cx.background_executor().timer(std::time::Duration::from_millis(500)).await;
+        }
+    })
+    .detach();
+}
 
 // ---------------------------------------------------------------- opening
 

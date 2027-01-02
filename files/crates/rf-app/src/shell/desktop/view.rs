@@ -1125,13 +1125,15 @@ impl DesktopView {
                 // The Recycle Bin has a picture for full and one for empty: the state is part of the key, so the shell is asked again
                 // when it changes, and the old picture stays up until the new one has come (no flash of the stand-in).
                 let state = it.recycle_full.map_or(0u8, |full| if full { 2 } else { 1 });
+                let disk_key = super::icon_disk_cache::cache_key(&k.parsing_name(), true, 0, 0, state, px);
                 let got = self.images.update(cx, |c, cx| c.shell_icon_state(&k.parsing_name(), px, state, Some(px), cx));
                 match got {
                     Some(img) => {
+                        super::icon_disk_cache::save_async(disk_key, img.clone());
                         self.last_virtual.insert(k, img.clone());
                         Some(img)
                     }
-                    None => self.last_virtual.get(&k).cloned(),
+                    None => self.last_virtual.get(&k).cloned().or_else(|| super::icon_disk_cache::get_preloaded(disk_key)),
                 }
             }
             o => {
@@ -1139,7 +1141,8 @@ impl DesktopView {
                 let e = Entry::new(&it.name, if it.is_dir { EntryKind::Dir } else { EntryKind::File }, it.size, it.modified_ms, 0, it.attrs);
                 // an online-only file is shown by its icon, never read for a thumbnail (that would download it)
                 let thumbs = if it.is_dir { frame.folder_thumbs } else { frame.thumbs };
-                self.images.update(cx, |c, cx| {
+                let disk_key = super::icon_disk_cache::cache_key(&it.name, it.is_dir, it.size, it.modified_ms, u8::from(thumbs), px);
+                let got = self.images.update(cx, |c, cx| {
                     if thumbs && !it.cloud_placeholder {
                         // Even a small preview shows the same folder pictures. Fit the shell's answer on the worker.
                         c.thumbnail_fit(&dir, &e, frame.tl.icon, px, cx)
@@ -1147,7 +1150,14 @@ impl DesktopView {
                         // The list's 32 px icon was stretched even at 100 % (a medium desktop icon is 48 px).
                         c.icon_sized(&dir, &e, px, cx)
                     }
-                })
+                });
+                match got {
+                    Some(img) => {
+                        super::icon_disk_cache::save_async(disk_key, img.clone());
+                        Some(img)
+                    }
+                    None => super::icon_disk_cache::get_preloaded(disk_key),
+                }
             }
         }
     }

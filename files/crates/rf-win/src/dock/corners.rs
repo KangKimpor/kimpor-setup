@@ -15,7 +15,7 @@
 use std::sync::{Mutex, MutexGuard, Once};
 
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, WPARAM};
-use windows::Win32::Graphics::Gdi::{BLACK_BRUSH, GetStockObject, HBRUSH};
+use windows::Win32::Graphics::Gdi::HBRUSH;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::Input::KeyboardAndMouse::{TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent};
@@ -166,7 +166,8 @@ fn create(r: Rect) -> Option<isize> {
                 hInstance: hinst.into(),
                 lpszClassName: CLASS,
                 hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
-                hbrBackground: HBRUSH(GetStockObject(BLACK_BRUSH).0),
+                // Null background brush avoids flashing solid black before alpha applies.
+                hbrBackground: HBRUSH::default(),
                 ..Default::default()
             };
             RegisterClassExW(&wc);

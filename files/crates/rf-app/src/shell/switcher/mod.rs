@@ -156,13 +156,21 @@ pub fn open(req: OpenRequest, cx: &mut App) -> bool {
     let took = listing.took;
     // (showing, ordering and focusing a window send it messages: from a task, with nothing borrowed, like the dock's panels)
     cx.spawn(async move |cx| {
+        // Attach glass and paint the first frame while hidden, then show on the next display refresh so the switcher
+        // never flashes blank or unblurred before its cards appear.
+        let _ = cx.update(|cx| handle.update(cx, |v, window, cx| {
+            v.prepare_glass(cx);
+            window.refresh();
+        }));
+        cx.background_executor().spawn(async { rf_win::dock::band_backdrop::wait_vsync() }).await;
         rf_win::window::set_dark_mode(hwnd, dark);
         rf_win::switcher::mark_shell_window(hwnd);
+        crate::shell::motion::hold_for_glass(hwnd);
         geo::show_at(hwnd, plan.window);
-        // Again: on a monitor whose scale is not the one the window was made at, the first move changes the window's DPI, and the
-        // size Windows suggests for the new DPI (which GPUI takes) is the old one scaled, so the cards were cut off (issue 282:
-        // 125 % and 100 % monitors). The second time the DPI is the monitor's and the size stays as planned.
-        geo::show_at(hwnd, plan.window);
+        // Again only if Windows adjusted the size for a different monitor DPI (issue 282).
+        if rf_win::dock::island::rect(hwnd) != Some(plan.window) {
+            geo::show_at(hwnd, plan.window);
+        }
         if !hooked {
             // (the quiet kind: no tap of the Alt key into the program that is in front)
             rf_win::window::bring_to_front_quietly(hwnd);
@@ -173,6 +181,7 @@ pub fn open(req: OpenRequest, cx: &mut App) -> bool {
             v.counts()
         })
         .unwrap_or((0, 0)));
+        crate::shell::motion::reveal_with_glass(hwnd, cx).await;
         log::info!(
             "switcher: opened in {:?}: listing {:?} (facts {:?}, desktops {:?}, items {:?}; {} windows seen, {} listed, {} minimized, {} suspended, {} on other desktops), window made at {:?}, shown at {:?}, pictures and glass done at {:?}; {cards} cards, {live} live pictures",
             started.elapsed(),
