@@ -67,20 +67,19 @@ pub fn call<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> Option
     rx.recv_timeout(WAIT).ok()
 }
 
+fn read_banners_enabled() -> windows::core::Result<bool> {
+    with_settings(|s| unsafe {
+        let mut id = PWSTR::null();
+        s.get_profile(&mut id).ok()?;
+        let off = !id.is_null() && id.as_wide() == OFF.as_wide();
+        CoTaskMemFree(Some(id.0 as *const _));
+        Ok(off)
+    })
+}
+
 /// Whether the banners show ("Do not disturb" off). `None` when Windows cannot be asked.
 pub fn banners_enabled_checked() -> Option<bool> {
-    call(|| {
-        with_settings(|s| unsafe {
-            let mut id = PWSTR::null();
-            s.get_profile(&mut id).ok()?;
-            let off = !id.is_null() && id.as_wide() == OFF.as_wide();
-            CoTaskMemFree(Some(id.0 as *const _));
-            Ok(off)
-        })
-        .map_err(|e| log::warn!("toasts: cannot read Do not disturb: {e}"))
-        .ok()
-    })
-    .flatten()
+    call(|| read_banners_enabled().map_err(|e| log::warn!("toasts: cannot read Do not disturb: {e}")).ok()).flatten()
 }
 
 /// Whether the banners show ("Do not disturb" off). True when Windows cannot be asked.
@@ -90,26 +89,57 @@ pub fn banners_enabled() -> bool {
 
 /// Turns the banners on (`true`) or off (`false`). Returns whether they are as asked afterwards.
 pub fn set_banners_enabled(on: bool) -> bool {
+    set_banners_enabled_outcome(on) == SetOutcome::Applied
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SetOutcome {
+    Applied,
+    Unverified,
+    Rejected,
+}
+
+/// Changes the banner setting and distinguishes a rejected write from one that could not be confirmed.
+pub fn set_banners_enabled_outcome(on: bool) -> SetOutcome {
     call(move || {
-        if let Err(e) = with_settings(|s| unsafe { s.set_profile(if on { OFF } else { ON }).ok() }) {
-            log::warn!("toasts: cannot change Do not disturb: {e}");
-            return false;
-        }
-        with_settings(|s| unsafe {
-            let mut id = PWSTR::null();
-            s.get_profile(&mut id).ok()?;
-            let off = !id.is_null() && id.as_wide() == OFF.as_wide();
-            CoTaskMemFree(Some(id.0 as *const _));
-            Ok(off)
-        })
-        .ok()
-        == Some(on)
+        let written = with_settings(|s| unsafe { s.set_profile(if on { OFF } else { ON }).ok() });
+        verify_write(on, written, read_banners_enabled)
     })
-    .unwrap_or(false)
+    .unwrap_or(SetOutcome::Unverified)
+}
+
+fn verify_write(
+    on: bool,
+    written: windows::core::Result<()>,
+    read_back: impl FnOnce() -> windows::core::Result<bool>,
+) -> SetOutcome {
+    if let Err(e) = written {
+        log::warn!("toasts: cannot change Do not disturb: {e}");
+        return SetOutcome::Rejected;
+    }
+    match read_back() {
+        Ok(off) if off == on => SetOutcome::Applied,
+        Ok(_) => SetOutcome::Rejected,
+        Err(e) => {
+            log::warn!("toasts: cannot verify Do not disturb: {e}");
+            SetOutcome::Unverified
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
+    use super::{SetOutcome, verify_write};
+    use windows::Win32::Foundation::E_FAIL;
+
+    #[test]
+    fn write_outcome_distinguishes_rejection_from_missing_confirmation() {
+        assert_eq!(verify_write(false, Ok(()), || Ok(false)), SetOutcome::Applied);
+        assert_eq!(verify_write(false, Ok(()), || Ok(true)), SetOutcome::Rejected);
+        assert_eq!(verify_write(false, Ok(()), || Err(E_FAIL.into())), SetOutcome::Unverified);
+        assert_eq!(verify_write(false, Err(E_FAIL.into()), || panic!("rejected write")), SetOutcome::Rejected);
+    }
+
     /// By hand, on a real desktop (it flips the switch for a moment and puts it back):
     /// `cargo test -p rf-win --lib toasts::mute -- --ignored --nocapture`.
     #[test]

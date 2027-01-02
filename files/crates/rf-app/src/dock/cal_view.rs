@@ -34,6 +34,7 @@ use rf_win::dock::clock;
 use rf_win::dock::panel::{self as geo, CloseCause};
 use rf_win::dock::startapps;
 use rf_win::toasts::listener::{self, Watch};
+use rf_win::toasts::mute::SetOutcome;
 use rf_win::toasts::{self, Group, Snapshot};
 
 use super::cal_feed::FeedDay;
@@ -227,24 +228,30 @@ fn focus_saved_ok(s: rf_settings::merge::Saved) -> bool {
 }
 
 /// Pure ordered start sequence: read real previous DND state, persist the recovery record to disk, then mute ONLY if saved.
-/// If muting fails after saving, clears the record so no phantom recovery state remains.
+/// An unverified write may have applied, so keep the recovery record for restoration.
 pub(crate) fn focus_start_step(
     end_epoch: u64,
     read_prev_dnd: impl FnOnce() -> Option<bool>,
     mut save_record: impl FnMut(Option<u64>, Option<bool>) -> bool,
-    set_banners: impl FnOnce(bool) -> bool,
+    set_banners: impl FnOnce(bool) -> SetOutcome,
 ) -> Option<bool> {
     let prev_dnd = read_prev_dnd()?;
     if !save_record(Some(end_epoch), Some(prev_dnd)) {
         log::warn!("focus: recovery record could not be written; refusing to mute notifications");
         return None;
     }
-    if !set_banners(false) {
-        log::warn!("focus: muting notifications failed; clearing recovery record");
-        let _ = save_record(None, None);
-        return None;
+    match set_banners(false) {
+        SetOutcome::Applied => Some(prev_dnd),
+        SetOutcome::Unverified => {
+            log::warn!("focus: could not verify muted notifications; keeping recovery record");
+            None
+        }
+        SetOutcome::Rejected => {
+            log::warn!("focus: muting notifications was rejected; clearing recovery record");
+            let _ = save_record(None, None);
+            None
+        }
     }
-    Some(prev_dnd)
 }
 
 /// Pure ordered end sequence: restore previous banner state, and clear the recovery record ONLY after confirmed restore.
@@ -817,7 +824,7 @@ impl CalView {
                             end_epoch,
                             || rf_win::toasts::mute::banners_enabled_checked().map(|on| !on),
                             |e, p| focus_saved_ok(crate::settings::Settings::save_focus_fields(e, p)),
-                            rf_win::toasts::mute::set_banners_enabled,
+                            rf_win::toasts::mute::set_banners_enabled_outcome,
                         )
                     })
                     .flatten()
@@ -1881,6 +1888,7 @@ mod tests {
 
     #[test]
     fn focus_start_persists_before_muting_and_end_keeps_record_on_restore_failure() {
+        use super::SetOutcome;
         use std::cell::RefCell;
         // Start: must read, then save, then mute in strict order.
         let events = RefCell::new(Vec::new());
@@ -1898,7 +1906,7 @@ mod tests {
             |on| {
                 events.borrow_mut().push("mute");
                 assert!(!on);
-                true
+                SetOutcome::Applied
             },
         );
         assert_eq!(got, Some(false));
@@ -1906,15 +1914,9 @@ mod tests {
 
         // Start: if saving fails, never mute.
         let mut muted = false;
-        let got = super::focus_start_step(500, || Some(false), |_, _| false, |_| { muted = true; true });
+        let got = super::focus_start_step(500, || Some(false), |_, _| false, |_| { muted = true; SetOutcome::Applied });
         assert_eq!(got, None);
         assert!(!muted);
-
-        // Start: if muting fails after save, clear the record.
-        let mut saves = Vec::new();
-        let got = super::focus_start_step(500, || Some(true), |e, p| { saves.push((e, p)); true }, |_| false);
-        assert_eq!(got, None);
-        assert_eq!(saves, vec![(Some(500), Some(true)), (None, None)]);
 
         // Start: if reading real previous state fails, abort.
         let got = super::focus_start_step(500, || None, |_, _| panic!("must not save"), |_| panic!("must not mute"));
@@ -1941,5 +1943,27 @@ mod tests {
             },
         ));
         assert_eq!(*order.borrow(), vec!["restore", "clear"]);
+    }
+
+    #[test]
+    fn focus_start_keeps_recovery_for_an_unverified_write_and_clears_it_for_rejection() {
+        use super::SetOutcome;
+        for (outcome, expected) in [
+            (SetOutcome::Unverified, (Some(500), Some(false))),
+            (SetOutcome::Rejected, (None, None)),
+        ] {
+            let mut record = (None, None);
+            let got = super::focus_start_step(
+                500,
+                || Some(false),
+                |end, prev| {
+                    record = (end, prev);
+                    true
+                },
+                |_| outcome,
+            );
+            assert_eq!(got, None);
+            assert_eq!(record, expected);
+        }
     }
 }

@@ -16,6 +16,7 @@ pub struct Ctx {
     /// Pixels per dip on the primary monitor.
     pub scale: f32,
     pub monitor: RECT,
+    pub monitor_name: String,
     pub quads: Quads,
     pub shapes: Vec<Shape>,
 }
@@ -51,17 +52,19 @@ impl Ctx {
     }
 
     pub fn measure_monitor(&mut self) {
-        (self.monitor, self.scale) = primary_monitor();
+        (self.monitor, self.scale, self.monitor_name) = primary_monitor();
     }
 }
 
-pub fn primary_monitor() -> (RECT, f32) {
+pub fn primary_monitor() -> (RECT, f32, String) {
     unsafe {
         let m = MonitorFromPoint(POINT::default(), MONITOR_DEFAULTTOPRIMARY);
-        let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
-        let _ = GetMonitorInfoW(m, &mut info);
+        let mut info = MONITORINFOEXW::default();
+        info.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
+        let _ = GetMonitorInfoW(m, std::ptr::addr_of_mut!(info).cast());
+        let name = String::from_utf16_lossy(&info.szDevice).trim_end_matches('\0').to_string();
         let (mut dx, mut dy) = (96, 96);
         let _ = GetDpiForMonitor(m, MDT_EFFECTIVE_DPI, &mut dx, &mut dy);
-        (info.rcMonitor, dx as f32 / 96.0)
+        (info.monitorInfo.rcMonitor, dx as f32 / 96.0, name)
     }
 }

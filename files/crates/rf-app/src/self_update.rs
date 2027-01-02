@@ -23,6 +23,7 @@ const FEED: &str = "latest.json";
 const WAITING: &str = "waiting.json";
 const STARTED: &str = "started";
 const FAILED: &str = "failed.txt";
+const SHELL_PENDING: &str = "shell-pending.txt";
 /// `--finish-update <pid> <program> <version> <arguments of the start>...`
 const FINISH_ARG: &str = "--finish-update";
 const UPDATED_ENV: &str = "KIMPORS_FILES_UPDATED";
@@ -36,7 +37,7 @@ const MAX_SIZE: u64 = 1 << 30;
 static UPDATED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// What a check found and did not download.
 static AVAILABLE: std::sync::Mutex<Option<Release>> = std::sync::Mutex::new(None);
-/// One check or download at a time (the background check and the button).
+/// Serializes checks, downloads and changes to the waiting update within this process.
 static WORKING: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -246,33 +247,67 @@ fn undo(exe: &Path, old: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+fn undo_after_error(exe: &Path, old: &Path, error: String) -> String {
+    match undo(exe, old) {
+        Ok(()) => error,
+        Err(e) => format!("{error}; could not restore the old program: {e}"),
+    }
+}
+
+/// Keeps the backup until the guard sees the updated shell host become ready.
+fn swap_for_shell(exe: &Path, dir: &Path, r: &Release) -> Result<PathBuf, String> {
+    let old = swap(exe, &dir.join(PROGRAM), &r.sha256)?;
+    let pending = dir.join(SHELL_PENDING);
+    if let Err(e) = std::fs::write(&pending, &r.version) {
+        let _ = std::fs::remove_file(&pending);
+        return Err(undo_after_error(exe, &old, format!("{}: {e}", pending.display())));
+    }
+    Ok(old)
+}
+
+fn swap_for_running_shell(exe: &Path, dir: &Path, r: &Release, restart: impl FnOnce() -> bool) -> Result<PathBuf, String> {
+    let old = swap_for_shell(exe, dir, r)?;
+    if !restart() {
+        let _ = std::fs::remove_file(dir.join(SHELL_PENDING));
+        return Err(undo_after_error(exe, &old, "the running shell could not be restarted".into()));
+    }
+    Ok(old)
+}
+
 /// Replaces this program by the update that waits and starts the helper. The caller ends this process at once after `Ok`.
 fn apply(args: &[String], stop_dock: bool) -> Result<(), String> {
+    let _one = WORKING.lock().unwrap_or_else(|p| p.into_inner());
     let dir = dir().ok_or("no settings folder")?;
+    if dir.join(SHELL_PENDING).exists() {
+        return Err("the shell is still starting after an update".into());
+    }
     let r = waiting_in(&dir, &version()).ok_or("no update waits")?;
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-    let old = swap(&exe, &dir.join(PROGRAM), &r.sha256)?;
+    let shell = crate::dock::control::shell_session_owns_the_dock();
+    let old = if shell {
+        swap_for_running_shell(&exe, &dir, &r, restart_the_shell)?
+    } else {
+        swap(&exe, &dir.join(PROGRAM), &r.sha256)?
+    };
     // before the new one starts: a release that says a wrong version of itself would be applied again at every start
     forget_waiting(&dir);
     let _ = std::fs::remove_file(dir.join(STARTED));
-    if crate::dock::control::shell_session_owns_the_dock() {
-        restart_the_shell();
-    } else if stop_dock {
+    if !shell && stop_dock {
         stop_the_dock();
     }
     let helper = Command::new(&old).arg(FINISH_ARG).arg(std::process::id().to_string()).arg(&exe).arg(&r.version).args(args).current_dir(std::env::temp_dir()).spawn();
     if let Err(e) = helper {
-        let back = undo(&exe, &old);
-        return Err(format!("{e}{}", back.err().map(|b| format!("; {b}")).unwrap_or_default()));
+        if shell {
+            let _ = std::fs::remove_file(dir.join(SHELL_PENDING));
+        }
+        return Err(undo_after_error(&exe, &old, e.to_string()));
     }
     Ok(())
 }
 
 /// Without Explorer the running shell host is the old program too; its guard starts the one that is there now.
-fn restart_the_shell() {
-    if !rf_win::single_instance::send_to(crate::dock::control::APP, "restart") {
-        log::warn!("update: the shell host could not be told to restart");
-    }
+fn restart_the_shell() -> bool {
+    rf_win::single_instance::send_to(crate::dock::control::APP, "restart")
 }
 
 fn stop_the_dock() {
@@ -320,22 +355,25 @@ pub fn at_start() {
     if !usable() || (std::env::var_os("RUSTYFILES_MULTI_INSTANCE").is_some() && test_feed().is_none()) {
         return;
     }
-    let Some(r) = dir().and_then(|d| waiting_in(&d, &version())) else { return };
-    let dismissed = crate::settings::Settings::dismissed_update_only();
     if as_shell_host() {
-        if dismissed.as_deref() != Some(r.version.as_str())
-            && let (Some(dir), Ok(exe)) = (dir(), std::env::current_exe())
+        let _one = WORKING.lock().unwrap_or_else(|p| p.into_inner());
+        if let (Some(dir), Ok(exe)) = (dir(), std::env::current_exe())
+            && !dir.join(SHELL_PENDING).exists()
+            && let Some(r) = waiting_in(&dir, &version())
+            && crate::settings::Settings::dismissed_update_only().as_deref() != Some(r.version.as_str())
         {
-            // (a new version that cannot be the shell ends in the guard's fall-back: Explorer)
-            let swapped = swap(&exe, &dir.join(PROGRAM), &r.sha256);
+            let swapped = swap_for_shell(&exe, &dir, &r);
             // applied or not, it is not tried again at every start
             forget_waiting(&dir);
-            if swapped.is_ok() {
-                std::process::exit(crate::EXIT_RESTART);
+            match swapped {
+                Ok(_) => std::process::exit(crate::EXIT_RESTART),
+                Err(e) => log::warn!("update: could not apply {} at shell start: {e}", r.version),
             }
         }
         return;
     }
+    let Some(r) = dir().and_then(|d| waiting_in(&d, &version())) else { return };
+    let dismissed = crate::settings::Settings::dismissed_update_only();
     if crate::dock::control::shell_session_owns_the_dock() {
         return;
     }
@@ -394,14 +432,24 @@ fn finish(args: &[String]) {
     // (Windows holds the file of a program that just ended for a moment)
     for _ in 0..20 {
         if undo(&exe, &me).is_ok() {
-            if crate::dock::control::shell_session_owns_the_dock() {
-                restart_the_shell();
+            let _ = std::fs::remove_file(dir.join(SHELL_PENDING));
+            if crate::dock::control::shell_session_owns_the_dock() && !restart_the_shell() {
+                log::warn!("update: the shell host could not be told to restart");
             }
             break;
         }
         std::thread::sleep(Duration::from_millis(250));
     }
     let _ = start(false);
+}
+
+fn tidy_executables(dir: &Path, exe: &Path) {
+    let _ = std::fs::remove_file(beside(exe, "new"));
+    if !dir.join(SHELL_PENDING).exists() {
+        for word in ["old", "bad"] {
+            let _ = std::fs::remove_file(beside(exe, word));
+        }
+    }
 }
 
 /// Called once the program is up: tells the helper so after a moment, and removes what an update left behind.
@@ -419,13 +467,10 @@ pub fn started() {
         }
         // (the helper is the old file: it ends right after it saw the sign)
         std::thread::sleep(Duration::from_secs(3));
-        for word in ["old", "new", "bad"] {
-            let _ = std::fs::remove_file(beside(&exe, word));
-        }
+        let Ok(_one) = WORKING.try_lock() else { return };
+        tidy_executables(&dir, &exe);
         let _ = std::fs::remove_file(dir.join(STARTED));
-        if let Ok(_one) = WORKING.try_lock()
-            && waiting_in(&dir, &version()).is_none()
-        {
+        if waiting_in(&dir, &version()).is_none() {
             forget_waiting(&dir);
         }
     });
@@ -526,6 +571,47 @@ mod tests {
         assert!(swap(&exe, &d.join("missing"), "").is_err());
         assert_eq!(std::fs::read(&exe).unwrap(), b"old");
         assert!(!d.join("kimporfiles.new.exe").exists() && !d.join("kimporfiles.old.exe").exists());
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn tidy_keeps_the_backup_until_the_shell_is_ready() {
+        let d = temp("shell-tidy");
+        let exe = d.join("files.exe");
+        let old = beside(&exe, "old");
+        let new = beside(&exe, "new");
+        std::fs::write(&old, b"backup").unwrap();
+        std::fs::write(&new, b"scratch").unwrap();
+        std::fs::write(d.join(SHELL_PENDING), "1.0.0").unwrap();
+
+        tidy_executables(&d, &exe);
+        assert!(old.is_file());
+        assert!(!new.exists());
+
+        std::fs::remove_file(d.join(SHELL_PENDING)).unwrap();
+        tidy_executables(&d, &exe);
+        assert!(!old.exists());
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn a_failed_shell_restart_restores_the_program_and_keeps_the_update_staged() {
+        let d = temp("shell-restart");
+        let exe = d.join("files.exe");
+        let r = release("1.0.0", b"new");
+        std::fs::write(&exe, b"old").unwrap();
+        stage(&d, &r, b"new").unwrap();
+
+        let result = swap_for_running_shell(&exe, &d, &r, || {
+            assert_eq!(std::fs::read(&exe).unwrap(), b"new");
+            assert_eq!(std::fs::read_to_string(d.join(SHELL_PENDING)).unwrap(), r.version);
+            false
+        });
+        assert_eq!(result.unwrap_err(), "the running shell could not be restarted");
+        assert_eq!(std::fs::read(&exe).unwrap(), b"old");
+        assert_eq!(waiting_in(&d, "0.9.0"), Some(r));
+        assert!(!d.join(SHELL_PENDING).exists());
+        assert!(!beside(&exe, "old").exists());
         let _ = std::fs::remove_dir_all(d);
     }
 

@@ -189,12 +189,15 @@ pub fn send_bands(bands: Vec<BandMsg>) {
     send(DockMsg::Bands { bands });
 }
 
-pub fn send_band_edges(top_px: i32, bottom_px: i32) {
-    let bands = vec![
-        BandMsg { monitor: String::new(), edge: BandEdge::Top, px: top_px.max(0) },
-        BandMsg { monitor: String::new(), edge: BandEdge::Bottom, px: bottom_px.max(0) },
-    ];
-    send_bands(bands);
+pub fn send_band_edges(monitor: &str, top_px: i32, bottom_px: i32) {
+    send_bands(band_edges(monitor, top_px, bottom_px));
+}
+
+fn band_edges(monitor: &str, top_px: i32, bottom_px: i32) -> Vec<BandMsg> {
+    vec![
+        BandMsg { monitor: monitor.to_string(), edge: BandEdge::Top, px: top_px.max(0) },
+        BandMsg { monitor: monitor.to_string(), edge: BandEdge::Bottom, px: bottom_px.max(0) },
+    ]
 }
 
 pub fn send_open_files(uri: String) {
@@ -295,6 +298,16 @@ pub fn parse_arg(args: &[String]) -> Option<String> {
 mod tests {
     use super::*;
     use crate::menu::Do;
+
+    #[test]
+    fn bands_carry_the_monitor_device_name_on_both_edges() {
+        let monitor = r"\\.\DISPLAY2";
+        let bands = band_edges(monitor, 32, -1);
+        assert_eq!(bands, [
+            BandMsg { monitor: monitor.into(), edge: BandEdge::Top, px: 32 },
+            BandMsg { monitor: monitor.into(), edge: BandEdge::Bottom, px: 0 },
+        ]);
+    }
 
     #[test]
     fn parses_managed_pipe_argument() {

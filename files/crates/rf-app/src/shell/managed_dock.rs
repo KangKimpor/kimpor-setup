@@ -460,6 +460,14 @@ pub fn failed_over() -> bool {
     FAILED_OVER.load(Ordering::Relaxed)
 }
 
+/// Updates the saved look when the shell has to take over the bar.
+pub(crate) fn roll_back_dock_look(settings: &mut crate::settings::Settings) {
+    settings.kimpor_dock_look = crate::settings::DockLook::Windows11;
+    settings.follow_dock_look();
+    // The shell needs a bar even when the Dock's master switch is off.
+    settings.dock_enabled = true;
+}
+
 pub fn clear_failover() {
     FAILED_OVER.store(false, Ordering::Relaxed);
 }
@@ -559,7 +567,7 @@ fn trigger_failover(reason: String) {
         generation.stop_event.signal();
     }
     rf_win::trayhost::win::set_shell_bands_and_notify(Vec::new());
-    log::error!("managed dock: failing over to Windows 11 bar for this session: {reason}");
+    log::error!("managed dock: failing over to Windows 11 bar: {reason}");
     if let Some(m) = ON_FAILOVER.get() {
         if let Some(f) = m.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
             f(reason);
@@ -1173,6 +1181,15 @@ fn wait_io(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failover_selects_windows_11_and_enables_the_shell_bar() {
+        use crate::settings::{DockLook, Settings};
+        let mut settings = Settings { kimpor_dock_look: DockLook::MacOs, dock_enabled: false, ..Settings::default() };
+        roll_back_dock_look(&mut settings);
+        assert_eq!(settings.kimpor_dock_look, DockLook::Windows11);
+        assert!(settings.dock_enabled);
+    }
 
     #[test]
     fn restart_tracker_fails_over_on_third_exit_within_window() {

@@ -3291,7 +3291,7 @@ fn show_failover_notice(cx: &mut App) {
     };
     let title = SharedString::from(crate::t!("Kimpor's Dock"));
     // (why it ended is for the log)
-    let body = SharedString::from(crate::t!("macOS görünümlü Dock birkaç kez kapandı. Oturumu yeniden açana dek Windows 11 görev çubuğu kullanılacak."));
+    let body = SharedString::from(crate::t!("macOS görünümlü Dock birkaç kez kapandı. Windows 11 görev çubuğuna geçildi."));
     let opened = cx.open_window(options, move |_, cx| {
         cx.new(move |_| FailoverNotice { title, body, bg, border, fg, muted })
     });
@@ -3937,6 +3937,13 @@ pub fn run(messages: Option<UnboundedReceiver<String>>, cx: &mut App) {
             while let Some(reason) = failover_rx.next().await {
                 cx.update(|cx| {
                     log::error!("shell: managed Dock failed over to Windows 11 bar: {reason}");
+                    if cx.has_global::<Settings>() {
+                        let snapshot = cx.update_global::<Settings, _>(|settings, _| {
+                            crate::shell::managed_dock::roll_back_dock_look(settings);
+                            settings.clone()
+                        });
+                        cx.background_executor().spawn(async move { snapshot.save() }).detach();
+                    }
                     sync_shell_bar(cx);
                     // Non-blocking notice of our own, shown after the fallback bar is open (#6).
                     show_failover_notice(cx);

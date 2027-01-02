@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, WAIT_OBJECT_0};
 use windows::Win32::System::Console::{CTRL_LOGOFF_EVENT, CTRL_SHUTDOWN_EVENT, SetConsoleCtrlHandler};
-use windows::Win32::System::Threading::{CreateEventW, CreateMutexW, EVENT_MODIFY_STATE, OpenEventW, SYNCHRONIZATION_SYNCHRONIZE, SetEvent, WaitForSingleObject};
+use windows::Win32::System::Threading::{CreateEventW, CreateMutexW, EVENT_MODIFY_STATE, OpenEventW, SYNCHRONIZATION_SYNCHRONIZE, SetEvent, SetProcessShutdownParameters, WaitForSingleObject};
 use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_SHUTTINGDOWN};
 use windows::core::{BOOL, PCWSTR};
 
@@ -95,8 +95,10 @@ unsafe extern "system" fn on_ctrl(ctrl_type: u32) -> BOOL {
 
 /// Makes the guard notice log off and shut down (a process with no window gets them as console control events).
 pub fn install_end_session_handler() {
-    // SAFETY: `on_ctrl` is a plain function that only sets an atomic and an event.
+    // SAFETY: sets the current process's shutdown level. `on_ctrl` only sets an atomic and an event.
     unsafe {
+        // The host has level 0x101 and needs to shut down before the guard.
+        let _ = SetProcessShutdownParameters(0x100, 0);
         // (started again in a process group of its own, the guard had Ctrl+C off, and so had every program of its session: issue 3318)
         let _ = SetConsoleCtrlHandler(None, false);
         let _ = SetConsoleCtrlHandler(Some(on_ctrl), true);

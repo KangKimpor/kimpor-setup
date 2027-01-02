@@ -22,11 +22,15 @@ fn world() -> World {
 }
 
 fn go(w: &mut World, panic: bool) -> (RunReport, Vec<String>) {
+    go_with(w, &cfg(panic))
+}
+
+fn go_with(w: &mut World, cfg: &RunConfig) -> (RunReport, Vec<String>) {
     let mut lines = Vec::new();
     let report = {
         let mut log = |s: &str| lines.push(s.to_string());
         let mut sys = w.sys();
-        run_guard(&mut sys, &cfg(panic), &mut log)
+        run_guard(&mut sys, cfg, &mut log)
     };
     (report, lines)
 }
@@ -91,6 +95,89 @@ fn a_host_that_cannot_be_started_at_all_ends_in_explorer() {
     assert_eq!(report.outcome, Some(Outcome::FellBack(Reason::CrashLoop)));
     assert_eq!(count(&w, "procs.spawn_host"), 2);
     assert!(w.registry.shell.is_none());
+}
+
+fn update_files(tag: &str, pending: bool) -> (RunConfig, PathBuf) {
+    let dir = std::env::temp_dir().join(format!("rf-shellguard-test-{}-{tag}", std::process::id()));
+    let update = dir.join("Update");
+    std::fs::create_dir_all(&update).unwrap();
+    let mut config = cfg(false);
+    config.launch.exe = dir.join("kimporfiles.exe");
+    config.launch.state_dir = Some(dir);
+    std::fs::write(&config.launch.exe, b"new").unwrap();
+    std::fs::write(config.launch.exe.with_extension("old.exe"), b"old").unwrap();
+    if pending {
+        std::fs::write(update.join("shell-pending.txt"), "1.0.0").unwrap();
+    }
+    (config, update)
+}
+
+#[test]
+fn a_failed_shell_update_is_rolled_back_before_explorer_starts() {
+    for reason in [Reason::CrashLoop, Reason::SelfTestFailed] {
+        let (config, update) = update_files(reason.as_str(), true);
+        std::fs::write(update.join("failed.txt"), "0.9.0").unwrap();
+        let mut w = world();
+        if reason == Reason::CrashLoop {
+            w.procs.waits.extend([(0, Wait::HostExited { pid: 101, code: 1 }), (0, Wait::HostExited { pid: 102, code: 1 })]);
+        } else {
+            w.session.build = Some("new build".into());
+            w.procs.self_test = false;
+        }
+        w.procs.explorer_up.extend([false, true]);
+
+        let (report, logs) = go_with(&mut w, &config);
+        assert_eq!(report.outcome, Some(Outcome::FellBack(reason)));
+        let pos = |text: &str| logs.iter().position(|line| line.contains(text)).unwrap();
+        assert!(pos("stop the shell host") < pos("rolled back shell update 1.0.0"));
+        assert!(pos("rolled back shell update 1.0.0") < pos("start explorer.exe"));
+        assert_eq!(std::fs::read(&config.launch.exe).unwrap(), b"old");
+        assert_eq!(std::fs::read_to_string(update.join("failed.txt")).unwrap(), "1.0.0");
+        assert!(!update.join("shell-pending.txt").exists());
+        assert!(!config.launch.exe.with_extension("old.exe").exists());
+        assert!(!config.launch.exe.with_extension("bad.exe").exists());
+        let _ = std::fs::remove_dir_all(update.parent().unwrap());
+    }
+}
+
+#[test]
+fn a_fallback_keeps_the_backup_if_the_update_is_unmarked_or_the_host_is_still_alive() {
+    for pending in [false, true] {
+        let (config, update) = update_files(if pending { "shell-still-alive" } else { "shell-no-marker" }, pending);
+        let mut w = World::new(0);
+        w.procs.self_test = false;
+        if pending {
+            w.store.file.set_host_pid(Some(101));
+            w.store.file.set_host_start(Some(7));
+            w.procs.kill_ends = false;
+            w.procs.confirm_end = crate::sys::HostEnd::StillAlive;
+        }
+        w.procs.explorer_up.extend([false, true]);
+
+        let (report, _) = go_with(&mut w, &config);
+        assert_eq!(report.outcome, Some(Outcome::FellBack(Reason::SelfTestFailed)));
+        assert_eq!(std::fs::read(&config.launch.exe).unwrap(), b"new");
+        assert_eq!(std::fs::read(config.launch.exe.with_extension("old.exe")).unwrap(), b"old");
+        assert_eq!(update.join("shell-pending.txt").exists(), pending);
+        assert!(!update.join("failed.txt").exists());
+        let _ = std::fs::remove_dir_all(update.parent().unwrap());
+    }
+}
+
+#[test]
+fn signalling_shell_ready_clears_the_update_marker() {
+    let (config, update) = update_files("shell-ready", true);
+    let mut w = world();
+    w.procs.waits.extend([ready(101), (0, Wait::Extra)]);
+    w.session.ending.push_back(true);
+
+    let (report, _) = go_with(&mut w, &config);
+    assert_eq!(report.outcome, Some(Outcome::SessionEnded));
+    assert_eq!(count(&w, "session.signal_shell_ready"), 1);
+    assert!(!update.join("shell-pending.txt").exists());
+    assert!(!update.join("failed.txt").exists());
+    assert!(config.launch.exe.with_extension("old.exe").is_file());
+    let _ = std::fs::remove_dir_all(update.parent().unwrap());
 }
 
 #[test]

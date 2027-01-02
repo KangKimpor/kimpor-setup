@@ -187,7 +187,7 @@ impl App {
         }
         let (tx, rx) = channel();
         let out = Poster { tx, wake: wnd::wake };
-        let (monitor, scale) = primary_monitor();
+        let (monitor, scale, monitor_name) = primary_monitor();
         wnd::create(Id::Main)?;
         let (dock, bar) = (Dock::new()?, Bar::new()?);
         if apps::files().is_some_and(|p| cfg.pair_files(p)) && !cfg.first_run {
@@ -237,7 +237,7 @@ impl App {
             space: 0,
             ending_session: false,
             running: true,
-            ctx: Ctx { text: Text::new(), g, cfg, worker: Worker::new(out.clone()), scale, monitor, quads: Quads::default(), shapes: vec![] },
+            ctx: Ctx { text: Text::new(), g, cfg, worker: Worker::new(out.clone()), scale, monitor, monitor_name, quads: Quads::default(), shapes: vec![] },
             out,
         };
         app.start()?;
@@ -319,7 +319,7 @@ impl App {
         let bar = if self.ctx.cfg.fullscreen { 0 } else { self.bar.win.bottom - self.bar.win.top };
         let px = self.dock_space();
         if crate::managed::active() {
-            crate::managed::send_band_edges(bar, px);
+            crate::managed::send_band_edges(&self.ctx.monitor_name, bar, px);
         } else {
             self.shell.reserve(self.bar.hwnd, Id::Bar, m, bar);
             self.shell.reserve(self.dock.input, Id::DockInput, m, px);
@@ -470,7 +470,7 @@ impl App {
 
     fn release_space(&self) {
         if crate::managed::active() {
-            crate::managed::send_band_edges(0, 0);
+            crate::managed::send_band_edges(&self.ctx.monitor_name, 0, 0);
             return;
         }
         taskbar::lower_icons(0);

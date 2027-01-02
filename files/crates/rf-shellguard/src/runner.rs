@@ -2,10 +2,57 @@
 //! events. This is the only loop of the guard; everything it decides comes from `machine::step`.
 
 use std::collections::VecDeque;
+use std::fs;
+use std::io::{self, ErrorKind};
+use std::path::Path;
+use std::time::Duration;
 
-use crate::machine::{Action, Event, Facts, Outcome, Phase, State, step};
+use crate::machine::{Action, Event, Facts, Outcome, Phase, Reason, State, step};
 use crate::statefile::ShellStateFile;
 use crate::sys::{HostLaunch, Sys, Wait};
+
+const SHELL_PENDING: &str = "shell-pending.txt";
+
+/// Restores the executable only when Files left a backup for this unconfirmed shell update.
+fn rollback_shell_update(dir: &Path, exe: &Path) -> io::Result<Option<String>> {
+    let update = dir.join("Update");
+    let pending = update.join(SHELL_PENDING);
+    let version = match fs::read_to_string(&pending) {
+        Ok(version) => version,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let old = exe.with_extension("old.exe");
+    if !old.try_exists()? {
+        return Ok(None);
+    }
+    let bad = exe.with_extension("bad.exe");
+    let restore = || {
+        if exe.try_exists()? {
+            fs::rename(exe, &bad)?;
+        }
+        if let Err(e) = fs::rename(&old, exe) {
+            // Keep an executable at the address used by shortcuts if the backup cannot be moved.
+            let _ = fs::rename(&bad, exe);
+            return Err(e);
+        }
+        Ok(())
+    };
+    let mut restored = restore();
+    for _ in 0..4 {
+        if restored.is_ok() {
+            break;
+        }
+        // Windows can still hold the image briefly after the host has exited.
+        std::thread::sleep(Duration::from_millis(100));
+        restored = restore();
+    }
+    restored?;
+    let _ = fs::remove_file(&bad);
+    // The pending file already holds the failed version. Move it so recording the failure and clearing pending happen together.
+    fs::rename(pending, update.join("failed.txt"))?;
+    Ok(Some(version))
+}
 
 pub struct RunConfig {
     pub launch: HostLaunch,
@@ -140,7 +187,7 @@ impl Runner<'_, '_> {
     }
 
     /// Performs one action and returns the event that reports it.
-    fn exec(&mut self, action: &Action) -> Option<Event> {
+    fn exec(&mut self, action: &Action, phase: &Phase) -> Option<Event> {
         (self.log)(&format!("action: {}", action.describe()));
         let kind = action.kind();
         let ok = match action {
@@ -169,7 +216,21 @@ impl Runner<'_, '_> {
                     }
                 });
             }
-            Action::SignalShellReady => self.sys.session.signal_shell_ready().map_err(|e| (self.log)(&format!("ShellReadyEvent: {e}"))).is_ok(),
+            Action::SignalShellReady => match self.sys.session.signal_shell_ready() {
+                Ok(()) => {
+                    if let Some(dir) = &self.cfg.launch.state_dir
+                        && let Err(e) = fs::remove_file(dir.join("Update").join(SHELL_PENDING))
+                        && e.kind() != ErrorKind::NotFound
+                    {
+                        (self.log)(&format!("could not confirm the shell update: {e}"));
+                    }
+                    true
+                }
+                Err(e) => {
+                    (self.log)(&format!("ShellReadyEvent: {e}"));
+                    false
+                }
+            },
             Action::ReleaseIdentity => {
                 self.sys.session.release_identity();
                 true
@@ -221,7 +282,21 @@ impl Runner<'_, '_> {
                     false
                 }
             },
-            Action::ProbeExplorer => self.sys.procs.explorer_shell_up(0),
+            Action::ProbeExplorer => {
+                // The fall-back has already tried to end the host. Restore its backup before Explorer or startup programs can use it.
+                if !self.host_still_alive
+                    && matches!(phase, Phase::Fallback(fb) if matches!(fb.reason(), Reason::CrashLoop | Reason::SelfTestFailed))
+                    && let Some(dir) = &self.cfg.launch.state_dir
+                {
+                    let exe = &self.cfg.launch.exe;
+                    match rollback_shell_update(dir, exe) {
+                        Ok(Some(version)) => (self.log)(&format!("rolled back shell update {} at {}", version.trim(), exe.display())),
+                        Ok(None) => {}
+                        Err(e) => (self.log)(&format!("shell update rollback at {} did not complete: {e}", exe.display())),
+                    }
+                }
+                self.sys.procs.explorer_shell_up(0)
+            }
             Action::StartExplorer => {
                 if !std::mem::replace(&mut self.startup_handed_over, true) {
                     match self.sys.procs.hand_over_startup(&self.cfg.launch) {
@@ -295,7 +370,7 @@ pub fn run_guard(sys: &mut Sys, cfg: &RunConfig, log: &mut dyn FnMut(&str)) -> R
             let (next, actions) = step(state, ev, now);
             state = next;
             for a in &actions {
-                if let Some(e) = r.exec(a) {
+                if let Some(e) = r.exec(a, &state.phase) {
                     queue.push_back(e);
                 }
             }
