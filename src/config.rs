@@ -19,6 +19,8 @@ pub struct Config {
     pub in_captures: bool,
     /// Show notification icons in the bar.
     pub tray: bool,
+    /// Clicking the frontmost app cycles or minimises instead of leaving it in front (Mac default: false).
+    pub click_minimise: bool,
     pub pins: Vec<String>,
     /// Remember the paired copy even after unpinning or moving the bundle.
     files: Option<String>,
@@ -40,6 +42,7 @@ impl Default for Config {
             replace: true,
             in_captures: false,
             tray: true,
+            click_minimise: false,
             pins: vec![],
             files: None,
             hidden: vec!["cast".into(), "settings".into(), "lock".into()],
@@ -105,6 +108,7 @@ impl Config {
                 "replace" => c.replace = on,
                 "in_captures" => c.in_captures = on,
                 "tray" => c.tray = on,
+                "click_minimise" => c.click_minimise = on,
                 "pin" => c.pins.push(v.into()),
                 "files" => c.files = Some(v.into()),
                 "hidden" => c.hidden.push(v.into()),
@@ -118,8 +122,8 @@ impl Config {
     fn format(&self) -> String {
         let b = |x: bool| x as u8;
         let mut s = format!(
-            "icon={}\nmagnify={}\nautohide={}\nfullscreen={}\nclear_icons={}\nreplace={}\nin_captures={}\ntray={}\n",
-            self.icon, self.magnify, b(self.autohide), b(self.fullscreen), b(self.clear_icons), b(self.replace), b(self.in_captures), b(self.tray)
+            "icon={}\nmagnify={}\nautohide={}\nfullscreen={}\nclear_icons={}\nreplace={}\nin_captures={}\ntray={}\nclick_minimise={}\n",
+            self.icon, self.magnify, b(self.autohide), b(self.fullscreen), b(self.clear_icons), b(self.replace), b(self.in_captures), b(self.tray), b(self.click_minimise)
         );
         if let Some(t) = self.taskbar {
             s += &format!("taskbar={t}\n");
@@ -158,7 +162,7 @@ mod tests {
 
     #[test]
     fn round_trips() {
-        let c = Config { icon: 52.0, autohide: true, fullscreen: false, clear_icons: true, replace: false, taskbar: Some(2), pins: vec!["C:\\a b=c.lnk".into()], first_run: false, ..Default::default() };
+        let c = Config { icon: 52.0, autohide: true, fullscreen: false, clear_icons: true, replace: false, click_minimise: true, taskbar: Some(2), pins: vec!["C:\\a b=c.lnk".into()], first_run: false, ..Default::default() };
         assert_eq!(Config::parse(&c.format()), c);
     }
 

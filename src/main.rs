@@ -35,8 +35,9 @@ mod wnd;
 use std::time::Instant;
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::DirectComposition::DCompositionWaitForCompositorClock;
-use windows::Win32::System::Com::*;
+use windows::Win32::Graphics::Dwm::{DwmGetCompositionTimingInfo, DWM_TIMING_INFO};
 use windows::Win32::System::Diagnostics::Debug::*;
+use windows::Win32::System::Ole::OleInitialize;
 use windows::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
 use windows::Win32::UI::HiDpi::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -102,7 +103,7 @@ fn main() {
     unsafe {
         SetUnhandledExceptionFilter(Some(on_crash));
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+        let _ = OleInitialize(None);
     }
     if let Err(e) = run() {
         if !managed::active() {
@@ -190,11 +191,27 @@ fn run() -> windows::core::Result<()> {
     main_loop()
 }
 
+/// Nominal frame period of the compositor, used for the first frame after idle.
+fn first_dt() -> f32 {
+    unsafe {
+        let mut info = DWM_TIMING_INFO { cbSize: size_of::<DWM_TIMING_INFO>() as u32, ..Default::default() };
+        if DwmGetCompositionTimingInfo(HWND::default(), &mut info).is_ok()
+            && info.rateRefresh.uiNumerator > 0
+            && info.rateRefresh.uiDenominator > 0
+        {
+            let hz = (info.rateRefresh.uiNumerator as f32 / info.rateRefresh.uiDenominator as f32).clamp(30.0, 480.0);
+            return 1.0 / hz;
+        }
+    }
+    1.0 / 60.0
+}
+
 #[cfg_attr(feature = "snapshot", allow(dead_code))]
 fn main_loop() -> windows::core::Result<()> {
     let mut app = app::App::new()?;
     let mut last = Instant::now();
     let mut animating = false;
+    let mut nominal_dt = first_dt();
     while app.running {
         unsafe {
             if animating {
@@ -203,6 +220,7 @@ fn main_loop() -> windows::core::Result<()> {
             } else {
                 MsgWaitForMultipleObjectsEx(None, app.timeout(), QS_ALLINPUT, MWMO_INPUTAVAILABLE);
                 last = Instant::now();
+                nominal_dt = first_dt();
             }
             let mut m = MSG::default();
             while PeekMessageW(&mut m, None, 0, 0, PM_REMOVE).as_bool() {
@@ -218,8 +236,8 @@ fn main_loop() -> windows::core::Result<()> {
         }
         managed::beat();
         let now = Instant::now();
-        // After a pause, start with one nominal frame rather than a leap.
-        let dt = if animating { (now - last).as_secs_f32().min(0.05) } else { 1.0 / 120.0 };
+        // After a pause, start with one nominal frame for this display rather than a leap.
+        let dt = if animating { (now - last).as_secs_f32().min(0.05) } else { nominal_dt };
         last = now;
         animating = app.frame(dt);
     }

@@ -263,7 +263,8 @@ impl Switch {
         };
         let (px, py) = mid(self.pick.0.x, self.pick.1.x);
         let half = (self.side * 0.5 - 1.0) * s * k;
-        q.push(Kind::Fill, px, py, half, half, 21.0 * s, 0.0, 0.0, alpha(ink, 0.17 * a), None);
+        // Concentric with the outer glass radius minus PAD (28 - 16 = 12 dips).
+        q.push(Kind::Fill, px, py, half, half, 12.0 * s * k, 0.0, 0.0, alpha(ink, 0.17 * a), None);
         for (i, c) in self.cards.iter().enumerate() {
             let (col, row) = self.cell(i);
             let ((x, y), half) = (mid(col, row), ICON / CELL * self.side * 0.5 * s * k);
@@ -274,8 +275,9 @@ impl Switch {
         }
         if let Some(c) = self.cards.get(self.chosen) {
             let wide = self.cols as f32 * self.side + PAD;
+            let cap = crate::dock::cap_shift(ctx, Face::Regular, 14.0);
             let t = ctx.label(&c.title, Face::Regular, 14.0, wide);
-            let y = surface.h as f32 - (SIDE + PAD * 0.5 + TITLE * 0.5 - 1.0) * s;
+            let y = surface.h as f32 - (SIDE + PAD * 0.5 + TITLE * 0.5) * s + cap;
             q.mask_scaled(&t, cx, cy + (y - cy) * k, k, alpha(ink, 0.92 * a));
         }
         let o = Optics { frost: 0.96, tint: 0.68, opacity: v.clamp(0.0, 1.0), ..ctx.optics() };
